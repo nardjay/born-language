@@ -1,0 +1,8 @@
+import json
+start
+  var doc = "\{\"age\": 20, \"score\": 9.5, \"active\": true, \"temp\": -5\}"
+  out json.getInt(doc, "age")
+  out json.getFloat(doc, "score")
+  out json.getBool(doc, "active")
+  out json.getInt(doc, "temp")
+end

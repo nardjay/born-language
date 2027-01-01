@@ -1,0 +1,4 @@
+start
+  var name = ask "what is your name? "
+  out "hello {name}"
+end

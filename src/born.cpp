@@ -1,0 +1,3264 @@
+// Born compiler.
+//
+// Born is a programming language that is easy to write and stupidly fast.
+// This compiler translates Born source directly to native x86-64 machine
+// code: a Windows PE executable (.exe) or a Linux ELF executable. There is
+// no interpreter and no transpilation step; the output is a standalone
+// native program with the Born runtime machine code embedded in it.
+//
+// Build (Linux):   g++ -O2 -std=c++17 src/born.cpp -o born
+// Build (Windows): see build.bat (MinGW g++ or MSVC cl)
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "runtime_blobs.h"
+
+static const char* kVersion = "Born 1.0.0";
+
+// ------------------------------------------------------------------ errors
+
+struct CompileError {
+  std::string file;
+  int line = 0, col = 0;
+  std::string message;
+  std::string sourceLine;
+};
+
+[[noreturn]] static void fail(const std::string& file, int line, int col,
+                              const std::string& msg, const std::string& srcLine) {
+  throw CompileError{file, line, col, msg, srcLine};
+}
+
+static int editDistance(const std::string& a, const std::string& b) {
+  int n = (int)a.size(), m = (int)b.size();
+  std::vector<std::vector<int>> d(n + 1, std::vector<int>(m + 1));
+  for (int i = 0; i <= n; i++) d[i][0] = i;
+  for (int j = 0; j <= m; j++) d[0][j] = j;
+  for (int i = 1; i <= n; i++)
+    for (int j = 1; j <= m; j++)
+      d[i][j] = std::min({d[i - 1][j] + 1, d[i][j - 1] + 1,
+                          d[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)});
+  return d[n][m];
+}
+
+// ------------------------------------------------------------------ types
+
+enum class TypeKind { Int, Float, Bool, Str, List, Record, Void, Unknown };
+
+struct Type {
+  TypeKind kind = TypeKind::Unknown;
+  std::shared_ptr<Type> elem;   // for List
+  std::string record;           // for Record
+  static Type simple(TypeKind k) { Type t; t.kind = k; return t; }
+  static Type listOf(Type e) {
+    Type t; t.kind = TypeKind::List; t.elem = std::make_shared<Type>(e); return t;
+  }
+  static Type recordOf(const std::string& name) {
+    Type t; t.kind = TypeKind::Record; t.record = name; return t;
+  }
+  bool isNumeric() const { return kind == TypeKind::Int || kind == TypeKind::Float; }
+  std::string str() const {
+    switch (kind) {
+      case TypeKind::Int: return "int";
+      case TypeKind::Float: return "float";
+      case TypeKind::Bool: return "bool";
+      case TypeKind::Str: return "str";
+      case TypeKind::Void: return "nothing";
+      case TypeKind::List: return "list " + (elem ? elem->str() : std::string("?"));
+      case TypeKind::Record: return record;
+      default: return "?";
+    }
+  }
+};
+
+static bool typeEq(const Type& a, const Type& b) {
+  if (a.kind != b.kind) return false;
+  if (a.kind == TypeKind::List)
+    return a.elem && b.elem && typeEq(*a.elem, *b.elem);
+  if (a.kind == TypeKind::Record) return a.record == b.record;
+  return true;
+}
+// Can a value of type `from` be stored in a place of type `to`?
+static bool assignable(const Type& to, const Type& from) {
+  if (typeEq(to, from)) return true;
+  if (to.kind == TypeKind::Float && from.kind == TypeKind::Int) return true;
+  return false;
+}
+
+// ------------------------------------------------------------------ lexer
+
+enum class Tok {
+  End, Newline, Ident, IntLit, FloatLit, StrLit,
+  Plus, Minus, Star, Slash, Percent,
+  EqEq, NotEq, Lt, Gt, LtEq, GtEq, Assign,
+  PlusEq, MinusEq, StarEq, SlashEq,
+  LParen, RParen, LBracket, RBracket, Comma, Dot, DotDot, DotDotEq,
+  Colon, LBrace, RBrace,
+};
+
+struct StrPart { bool isExpr; std::string text; };
+
+struct Token {
+  Tok kind;
+  std::string text;              // identifier or literal text
+  int64_t intVal = 0;
+  double floatVal = 0;
+  std::vector<StrPart> parts;    // for StrLit
+  int line = 1, col = 1;
+};
+
+static const std::set<std::string> kKeywords = {
+    "start", "end", "fun", "ret", "var", "fix", "if", "else", "for",
+    "while", "break", "continue", "import", "type", "out", "ask",
+    "and", "or", "not", "true", "false"};
+
+struct Lexer {
+  std::string file;
+  std::string src;
+  std::vector<std::string> lines;
+  size_t pos = 0;
+  int line = 1, col = 1;
+
+  Lexer(std::string f, std::string s) : file(std::move(f)), src(std::move(s)) {
+    std::istringstream in(src);
+    std::string l;
+    while (std::getline(in, l)) lines.push_back(l);
+    if (lines.empty()) lines.push_back("");
+  }
+  std::string srcLine(int ln) const {
+    if (ln >= 1 && ln <= (int)lines.size()) return lines[ln - 1];
+    return "";
+  }
+  [[noreturn]] void error(int ln, int cl, const std::string& msg) const {
+    fail(file, ln, cl, msg, srcLine(ln));
+  }
+  char peek(size_t off = 0) const {
+    return pos + off < src.size() ? src[pos + off] : '\0';
+  }
+  char get() {
+    char c = peek();
+    if (c) { pos++; if (c == '\n') { line++; col = 1; } else col++; }
+    return c;
+  }
+
+  std::vector<Token> run() {
+    std::vector<Token> out;
+    for (;;) {
+      // Skip spaces/tabs/CR and comments, but keep newlines.
+      for (;;) {
+        char c = peek();
+        if (c == ' ' || c == '\t' || c == '\r') { get(); continue; }
+        if (c == '/' && peek(1) == '/') {
+          while (peek() && peek() != '\n') get();
+          continue;
+        }
+        break;
+      }
+      Token t;
+      t.line = line; t.col = col;
+      char c = peek();
+      if (!c) { t.kind = Tok::End; out.push_back(t); break; }
+      if (c == '\n') { get(); t.kind = Tok::Newline; out.push_back(t); continue; }
+      if (std::isalpha((unsigned char)c) || c == '_') {
+        std::string s;
+        while (std::isalnum((unsigned char)peek()) || peek() == '_') s += get();
+        t.kind = Tok::Ident; t.text = s; out.push_back(t); continue;
+      }
+      if (std::isdigit((unsigned char)c)) {
+        std::string s;
+        bool isFloat = false;
+        while (std::isdigit((unsigned char)peek())) s += get();
+        // A '.' starts a fraction only if a digit follows (1..10 is a range).
+        if (peek() == '.' && std::isdigit((unsigned char)peek(1))) {
+          isFloat = true; s += get();
+          while (std::isdigit((unsigned char)peek())) s += get();
+        }
+        if (peek() == 'e' || peek() == 'E') {
+          size_t save = pos; int sl = line, sc = col;
+          std::string es; es += get();
+          if (peek() == '+' || peek() == '-') es += get();
+          if (std::isdigit((unsigned char)peek())) {
+            isFloat = true;
+            while (std::isdigit((unsigned char)peek())) es += get();
+            s += es;
+          } else { pos = save; line = sl; col = sc; }
+        }
+        t.text = s;
+        if (isFloat) { t.kind = Tok::FloatLit; t.floatVal = std::strtod(s.c_str(), nullptr); }
+        else {
+          t.kind = Tok::IntLit;
+          try { t.intVal = std::stoll(s); }
+          catch (...) { error(t.line, t.col, "integer literal is too large: " + s); }
+        }
+        out.push_back(t); continue;
+      }
+      if (c == '"') {
+        get();
+        t.kind = Tok::StrLit;
+        std::string cur;
+        for (;;) {
+          char ch = peek();
+          if (!ch || ch == '\n') error(t.line, t.col, "string is not closed with a quote");
+          if (ch == '"') { get(); break; }
+          if (ch == '\\') {
+            get();
+            char e = get();
+            switch (e) {
+              case 'n': cur += '\n'; break;
+              case 't': cur += '\t'; break;
+              case 'r': cur += '\r'; break;
+              case '"': cur += '"'; break;
+              case '\\': cur += '\\'; break;
+              case '{': cur += '{'; break;
+              case '}': cur += '}'; break;
+              default: error(line, col, std::string("unknown escape '\\") + e + "' in string");
+            }
+            continue;
+          }
+          if (ch == '{') {
+            // Interpolation: capture until matching '}' (no nested strings).
+            if (!cur.empty()) { t.parts.push_back({false, cur}); cur.clear(); }
+            get();
+            std::string expr;
+            int depth = 1;
+            for (;;) {
+              char e = peek();
+              if (!e || e == '\n') error(t.line, t.col, "interpolation { is not closed with }");
+              if (e == '{') depth++;
+              if (e == '}') { depth--; if (depth == 0) { get(); break; } }
+              expr += get();
+            }
+            if (expr.empty()) error(t.line, t.col, "empty {} in string");
+            t.parts.push_back({true, expr});
+            continue;
+          }
+          cur += get();
+        }
+        if (!cur.empty() || t.parts.empty()) t.parts.push_back({false, cur});
+        out.push_back(t); continue;
+      }
+      auto two = [&](const char* s, Tok k) -> bool {
+        if (peek() == s[0] && peek(1) == s[1]) {
+          get(); get(); t.kind = k; out.push_back(t); return true;
+        }
+        return false;
+      };
+      if (peek() == '.' && peek(1) == '.' && peek(2) == '=') {
+        get(); get(); get(); t.kind = Tok::DotDotEq; out.push_back(t); continue;
+      }
+      if (two("..", Tok::DotDot) || two("==", Tok::EqEq) || two("!=", Tok::NotEq) ||
+          two("<=", Tok::LtEq) || two(">=", Tok::GtEq) || two("+=", Tok::PlusEq) ||
+          two("-=", Tok::MinusEq) || two("*=", Tok::StarEq) || two("/=", Tok::SlashEq))
+        continue;
+      get();
+      switch (c) {
+        case '+': t.kind = Tok::Plus; break;
+        case '-': t.kind = Tok::Minus; break;
+        case '*': t.kind = Tok::Star; break;
+        case '/': t.kind = Tok::Slash; break;
+        case '%': t.kind = Tok::Percent; break;
+        case '<': t.kind = Tok::Lt; break;
+        case '>': t.kind = Tok::Gt; break;
+        case '=': t.kind = Tok::Assign; break;
+        case '(': t.kind = Tok::LParen; break;
+        case ')': t.kind = Tok::RParen; break;
+        case '[': t.kind = Tok::LBracket; break;
+        case ']': t.kind = Tok::RBracket; break;
+        case ',': t.kind = Tok::Comma; break;
+        case '.': t.kind = Tok::Dot; break;
+        case ':': t.kind = Tok::Colon; break;
+        case '{': t.kind = Tok::LBrace; break;
+        case '}': t.kind = Tok::RBrace; break;
+        default:
+          error(t.line, t.col, std::string("unexpected character '") + c + "'");
+      }
+      out.push_back(t);
+    }
+    return out;
+  }
+};
+
+// ------------------------------------------------------------------ AST
+
+struct Symbol {
+  std::string name;
+  Type type;
+  bool fix = false;
+  enum Kind { Local, Global } kind = Local;
+  int index = -1;      // global slot index, or local declaration order
+  int reg = -1;        // assigned register (codegen) or -1 for stack slot
+  int slot = -1;       // stack slot (codegen)
+};
+
+struct Expr;
+using ExprPtr = std::shared_ptr<Expr>;
+
+struct Expr {
+  enum Kind {
+    IntLit, FloatLit, BoolLit, StrLit, Interp, Ident, ListLit, RecordLit,
+    Call, ModuleCall, ModuleConst, Field, Index, Unary, Binary, Ask
+  } kind;
+  int line = 1, col = 1;
+  Type type;                       // filled by checker
+  int64_t intVal = 0;
+  double floatVal = 0;
+  bool boolVal = false;
+  std::string text;                // string literal / name / operator / module
+  std::string text2;               // field or function name for module calls
+  std::vector<ExprPtr> args;       // operands / call args / list elements
+  std::vector<std::pair<std::string, ExprPtr>> fields;  // record literal
+  std::shared_ptr<Symbol> symbol;  // for Ident
+};
+
+struct Stmt;
+using StmtPtr = std::shared_ptr<Stmt>;
+
+struct Stmt {
+  enum Kind {
+    VarDecl, Assign, CompoundAssign, Out, ExprStmt, If, While, ForRange,
+    ForList, Break, Continue, Ret
+  } kind;
+  int line = 1, col = 1;
+  std::string name;                // variable / loop variable name
+  std::string op;                  // compound assignment operator
+  Type declaredType;               // VarDecl annotation (Unknown = infer)
+  bool isFix = false;
+  ExprPtr expr;                    // initializer / value / condition / iterable
+  ExprPtr expr2;                   // range end
+  bool inclusive = false;          // range ..=
+  ExprPtr target;                  // assignment target
+  std::vector<StmtPtr> body;
+  std::vector<std::pair<ExprPtr, std::vector<StmtPtr>>> elseIfs;
+  std::vector<StmtPtr> elseBody;
+  bool hasElse = false;
+  std::shared_ptr<Symbol> symbol;        // declared / loop variable
+  std::shared_ptr<Symbol> hidden;        // hidden end/index variable (loops)
+  std::shared_ptr<Symbol> hidden2;       // hidden list variable (for-list)
+};
+
+struct Param { std::string name; Type type; int line, col; };
+
+struct FuncDecl {
+  std::string name;
+  std::vector<Param> params;
+  Type returnType = Type::simple(TypeKind::Void);
+  std::vector<StmtPtr> body;
+  int line = 1, col = 1;
+  std::vector<std::shared_ptr<Symbol>> localsInOrder;  // filled by checker
+};
+
+struct RecordDecl {
+  std::string name;
+  std::vector<std::pair<std::string, Type>> fields;
+  int line = 1, col = 1;
+  int fieldIndex(const std::string& f) const {
+    for (int i = 0; i < (int)fields.size(); i++)
+      if (fields[i].first == f) return i;
+    return -1;
+  }
+};
+
+struct GlobalDecl {
+  std::string name;
+  Type declaredType;
+  bool isFix = false;
+  ExprPtr init;
+  int line = 1, col = 1;
+  std::shared_ptr<Symbol> symbol;
+};
+
+struct Program {
+  std::set<std::string> imports;
+  std::vector<GlobalDecl> globals;
+  std::map<std::string, RecordDecl> records;
+  std::vector<std::string> recordOrder;
+  std::map<std::string, FuncDecl> functions;
+  std::vector<std::string> functionOrder;
+  std::vector<StmtPtr> startBody;
+  bool hasStart = false;
+  int startLine = 1;
+};
+
+// ------------------------------------------------------------------ parser
+
+struct Parser {
+  std::string file;
+  Lexer& lexer;
+  std::vector<Token> toks;
+  size_t pos = 0;
+
+  Parser(std::string f, Lexer& lx, std::vector<Token> t)
+      : file(std::move(f)), lexer(lx), toks(std::move(t)) {}
+
+  const Token& cur() const { return toks[pos]; }
+  const Token& peekAt(size_t off) const {
+    return toks[std::min(pos + off, toks.size() - 1)];
+  }
+  Token take() { return toks[pos++]; }
+  bool isKw(const char* kw) const {
+    return cur().kind == Tok::Ident && cur().text == kw;
+  }
+  bool eatKw(const char* kw) { if (isKw(kw)) { pos++; return true; } return false; }
+  bool eat(Tok k) { if (cur().kind == k) { pos++; return true; } return false; }
+  [[noreturn]] void error(const Token& t, const std::string& msg) const {
+    fail(file, t.line, t.col, msg, lexer.srcLine(t.line));
+  }
+  void expect(Tok k, const std::string& what) {
+    if (cur().kind != k) error(cur(), "expected " + what);
+    pos++;
+  }
+  void expectKw(const char* kw) {
+    if (!isKw(kw)) error(cur(), std::string("expected '") + kw + "'");
+    pos++;
+  }
+  void skipNewlines() { while (cur().kind == Tok::Newline) pos++; }
+  void endOfLine() {
+    if (cur().kind == Tok::Newline) { skipNewlines(); return; }
+    if (cur().kind == Tok::End || isKw("end") || isKw("else")) return;
+    error(cur(), "expected end of line");
+  }
+  std::string expectName(const std::string& what) {
+    if (cur().kind != Tok::Ident || kKeywords.count(cur().text))
+      error(cur(), "expected " + what + " name");
+    return take().text;
+  }
+
+  Type parseType() {
+    Token t = cur();
+    if (isKw("list")) {
+      // 'list' is not a keyword; handled below as identifier.
+    }
+    if (cur().kind == Tok::Ident && cur().text == "list") {
+      take();
+      return Type::listOf(parseType());
+    }
+    if (cur().kind != Tok::Ident) error(t, "expected a type (int, float, bool, str, list ..., or a type name)");
+    std::string name = take().text;
+    if (name == "int") return Type::simple(TypeKind::Int);
+    if (name == "float") return Type::simple(TypeKind::Float);
+    if (name == "bool") return Type::simple(TypeKind::Bool);
+    if (name == "str") return Type::simple(TypeKind::Str);
+    return Type::recordOf(name);
+  }
+  bool startsType() const {
+    if (cur().kind != Tok::Ident) return false;
+    const std::string& s = cur().text;
+    return s == "int" || s == "float" || s == "bool" || s == "str" ||
+           s == "list" || (!s.empty() && std::isupper((unsigned char)s[0]));
+  }
+
+  Program parseProgram() {
+    Program prog;
+    skipNewlines();
+    while (cur().kind != Tok::End) {
+      if (isKw("import")) {
+        take();
+        Token t = cur();
+        std::string mod = expectName("module");
+        static const std::set<std::string> known = {"fs", "net", "json", "math", "time"};
+        if (!known.count(mod))
+          error(t, "unknown module '" + mod + "' (modules are: fs, net, json, math, time)");
+        prog.imports.insert(mod);
+        endOfLine();
+      } else if (isKw("type")) {
+        parseRecord(prog);
+      } else if (isKw("fun")) {
+        parseFunction(prog);
+      } else if (isKw("start")) {
+        Token t = take();
+        if (prog.hasStart) error(t, "program already has a start block");
+        prog.hasStart = true;
+        prog.startLine = t.line;
+        endOfLine();
+        prog.startBody = parseBlock();
+        expectKw("end");
+        endOfLine();
+      } else if (isKw("var") || isKw("fix")) {
+        parseGlobal(prog);
+      } else {
+        error(cur(), "expected import, type, fun, var, fix, or start at top level");
+      }
+      skipNewlines();
+    }
+    if (!prog.hasStart)
+      error(cur(), "program has no start block (every Born program runs inside start ... end)");
+    return prog;
+  }
+
+  void parseRecord(Program& prog) {
+    Token t = take();  // type
+    RecordDecl rec;
+    rec.line = t.line; rec.col = t.col;
+    rec.name = expectName("type");
+    if (prog.records.count(rec.name)) error(t, "type '" + rec.name + "' is already defined");
+    endOfLine();
+    skipNewlines();
+    while (!isKw("end")) {
+      if (cur().kind == Tok::End) error(cur(), "type '" + rec.name + "' is missing its end");
+      Token ft = cur();
+      std::string fname = expectName("field");
+      Type ftype = parseType();
+      for (auto& f : rec.fields)
+        if (f.first == fname) error(ft, "field '" + fname + "' is defined twice");
+      rec.fields.push_back({fname, ftype});
+      endOfLine();
+      skipNewlines();
+    }
+    take();  // end
+    endOfLine();
+    prog.recordOrder.push_back(rec.name);
+    prog.records[rec.name] = rec;
+  }
+
+  void parseGlobal(Program& prog) {
+    Token t = cur();
+    GlobalDecl g;
+    g.line = t.line; g.col = t.col;
+    g.isFix = isKw("fix");
+    take();
+    g.name = expectName("variable");
+    if (startsType() && cur().text != "list")
+      g.declaredType = parseType();
+    else if (cur().kind == Tok::Ident && cur().text == "list")
+      g.declaredType = parseType();
+    expect(Tok::Assign, "'=' and a value (globals need an initial value)");
+    g.init = parseExpr();
+    endOfLine();
+    prog.globals.push_back(g);
+  }
+
+  void parseFunction(Program& prog) {
+    Token t = take();  // fun
+    FuncDecl fn;
+    fn.line = t.line; fn.col = t.col;
+    fn.name = expectName("function");
+    if (prog.functions.count(fn.name)) error(t, "function '" + fn.name + "' is already defined");
+    expect(Tok::LParen, "'(' after function name");
+    skipNewlines();
+    if (cur().kind != Tok::RParen) {
+      for (;;) {
+        Token pt = cur();
+        Param p;
+        p.line = pt.line; p.col = pt.col;
+        p.name = expectName("parameter");
+        p.type = parseType();
+        fn.params.push_back(p);
+        skipNewlines();
+        if (!eat(Tok::Comma)) break;
+        skipNewlines();
+      }
+    }
+    expect(Tok::RParen, "')' after parameters");
+    if (startsType()) fn.returnType = parseType();
+    endOfLine();
+    fn.body = parseBlock();
+    expectKw("end");
+    endOfLine();
+    prog.functionOrder.push_back(fn.name);
+    prog.functions[fn.name] = fn;
+  }
+
+  // Statements until 'end' or 'else' (not consumed).
+  std::vector<StmtPtr> parseBlock() {
+    std::vector<StmtPtr> body;
+    skipNewlines();
+    while (cur().kind != Tok::End && !isKw("end") && !isKw("else")) {
+      body.push_back(parseStatement());
+      skipNewlines();
+    }
+    if (cur().kind == Tok::End) error(cur(), "block is missing its end");
+    return body;
+  }
+
+  StmtPtr makeStmt(Stmt::Kind k, const Token& t) {
+    auto s = std::make_shared<Stmt>();
+    s->kind = k; s->line = t.line; s->col = t.col;
+    return s;
+  }
+
+  StmtPtr parseStatement() {
+    Token t = cur();
+    if (isKw("var") || isKw("fix")) {
+      auto s = makeStmt(Stmt::VarDecl, t);
+      s->isFix = isKw("fix");
+      take();
+      s->name = expectName("variable");
+      if (cur().kind == Tok::Ident && cur().text == "list")
+        s->declaredType = parseType();
+      else if (startsType())
+        s->declaredType = parseType();
+      if (eat(Tok::Assign)) s->expr = parseExpr();
+      else if (s->isFix) error(t, "fix needs a value: fix " + s->name + " = ...");
+      else if (s->declaredType.kind == TypeKind::Unknown)
+        error(t, "var needs a value or a type: var " + s->name + " = ...");
+      endOfLine();
+      return s;
+    }
+    if (isKw("out")) {
+      auto s = makeStmt(Stmt::Out, t);
+      take();
+      if (cur().kind != Tok::Newline && cur().kind != Tok::End &&
+          !isKw("end") && !isKw("else"))
+        s->expr = parseExpr();
+      endOfLine();
+      return s;
+    }
+    if (isKw("ret")) {
+      auto s = makeStmt(Stmt::Ret, t);
+      take();
+      if (cur().kind != Tok::Newline && cur().kind != Tok::End &&
+          !isKw("end") && !isKw("else"))
+        s->expr = parseExpr();
+      endOfLine();
+      return s;
+    }
+    if (isKw("if")) {
+      auto s = makeStmt(Stmt::If, t);
+      take();
+      s->expr = parseExpr();
+      endOfLine();
+      s->body = parseBlock();
+      while (isKw("else")) {
+        take();
+        if (eatKw("if")) {
+          ExprPtr cond = parseExpr();
+          endOfLine();
+          auto blk = parseBlock();
+          s->elseIfs.push_back({cond, blk});
+        } else {
+          endOfLine();
+          s->hasElse = true;
+          s->elseBody = parseBlock();
+          break;
+        }
+      }
+      expectKw("end");
+      endOfLine();
+      return s;
+    }
+    if (isKw("while")) {
+      auto s = makeStmt(Stmt::While, t);
+      take();
+      s->expr = parseExpr();
+      endOfLine();
+      s->body = parseBlock();
+      expectKw("end");
+      endOfLine();
+      return s;
+    }
+    if (isKw("for")) {
+      take();
+      std::string varName = expectName("loop variable");
+      expectKw("in");
+      ExprPtr first = parseExpr();
+      StmtPtr s;
+      if (cur().kind == Tok::DotDot || cur().kind == Tok::DotDotEq) {
+        s = makeStmt(Stmt::ForRange, t);
+        s->inclusive = cur().kind == Tok::DotDotEq;
+        take();
+        s->expr = first;
+        s->expr2 = parseExpr();
+      } else {
+        s = makeStmt(Stmt::ForList, t);
+        s->expr = first;
+      }
+      s->name = varName;
+      endOfLine();
+      s->body = parseBlock();
+      expectKw("end");
+      endOfLine();
+      return s;
+    }
+    if (isKw("break")) { take(); endOfLine(); return makeStmt(Stmt::Break, t); }
+    if (isKw("continue")) { take(); endOfLine(); return makeStmt(Stmt::Continue, t); }
+    // Assignment or expression statement.
+    ExprPtr e = parseExpr();
+    if (cur().kind == Tok::Assign || cur().kind == Tok::PlusEq ||
+        cur().kind == Tok::MinusEq || cur().kind == Tok::StarEq ||
+        cur().kind == Tok::SlashEq) {
+      Token op = take();
+      auto s = makeStmt(op.kind == Tok::Assign ? Stmt::Assign : Stmt::CompoundAssign, t);
+      s->target = e;
+      s->op = op.kind == Tok::PlusEq ? "+" : op.kind == Tok::MinusEq ? "-"
+              : op.kind == Tok::StarEq ? "*" : "/";
+      s->expr = parseExpr();
+      endOfLine();
+      return s;
+    }
+    auto s = makeStmt(Stmt::ExprStmt, t);
+    s->expr = e;
+    endOfLine();
+    return s;
+  }
+
+  ExprPtr makeExpr(Expr::Kind k, const Token& t) {
+    auto e = std::make_shared<Expr>();
+    e->kind = k; e->line = t.line; e->col = t.col;
+    return e;
+  }
+
+  ExprPtr parseExpr() { return parseOr(); }
+  ExprPtr parseOr() {
+    ExprPtr left = parseAnd();
+    while (isKw("or")) {
+      Token t = take();
+      auto e = makeExpr(Expr::Binary, t);
+      e->text = "or";
+      e->args = {left, parseAnd()};
+      left = e;
+    }
+    return left;
+  }
+  ExprPtr parseAnd() {
+    ExprPtr left = parseNot();
+    while (isKw("and")) {
+      Token t = take();
+      auto e = makeExpr(Expr::Binary, t);
+      e->text = "and";
+      e->args = {left, parseNot()};
+      left = e;
+    }
+    return left;
+  }
+  ExprPtr parseNot() {
+    if (isKw("not")) {
+      Token t = take();
+      auto e = makeExpr(Expr::Unary, t);
+      e->text = "not";
+      e->args = {parseNot()};
+      return e;
+    }
+    return parseCompare();
+  }
+  ExprPtr parseCompare() {
+    ExprPtr left = parseAdd();
+    for (;;) {
+      std::string op;
+      switch (cur().kind) {
+        case Tok::EqEq: op = "=="; break;
+        case Tok::NotEq: op = "!="; break;
+        case Tok::Lt: op = "<"; break;
+        case Tok::Gt: op = ">"; break;
+        case Tok::LtEq: op = "<="; break;
+        case Tok::GtEq: op = ">="; break;
+        default: return left;
+      }
+      Token t = take();
+      auto e = makeExpr(Expr::Binary, t);
+      e->text = op;
+      e->args = {left, parseAdd()};
+      left = e;
+    }
+  }
+  ExprPtr parseAdd() {
+    ExprPtr left = parseMul();
+    while (cur().kind == Tok::Plus || cur().kind == Tok::Minus) {
+      Token t = take();
+      auto e = makeExpr(Expr::Binary, t);
+      e->text = t.kind == Tok::Plus ? "+" : "-";
+      e->args = {left, parseMul()};
+      left = e;
+    }
+    return left;
+  }
+  ExprPtr parseMul() {
+    ExprPtr left = parseUnary();
+    while (cur().kind == Tok::Star || cur().kind == Tok::Slash ||
+           cur().kind == Tok::Percent) {
+      Token t = take();
+      auto e = makeExpr(Expr::Binary, t);
+      e->text = t.kind == Tok::Star ? "*" : t.kind == Tok::Slash ? "/" : "%";
+      e->args = {left, parseUnary()};
+      left = e;
+    }
+    return left;
+  }
+  ExprPtr parseUnary() {
+    if (cur().kind == Tok::Minus) {
+      Token t = take();
+      auto e = makeExpr(Expr::Unary, t);
+      e->text = "-";
+      e->args = {parseUnary()};
+      return e;
+    }
+    return parsePostfix();
+  }
+  ExprPtr parsePostfix() {
+    ExprPtr e = parsePrimary();
+    for (;;) {
+      if (cur().kind == Tok::Dot) {
+        Token t = take();
+        std::string field = expectName("field");
+        auto f = makeExpr(Expr::Field, t);
+        f->text = field;
+        f->args = {e};
+        e = f;
+      } else if (cur().kind == Tok::LBracket) {
+        Token t = take();
+        skipNewlines();
+        ExprPtr idx = parseExpr();
+        skipNewlines();
+        expect(Tok::RBracket, "']'");
+        auto ix = makeExpr(Expr::Index, t);
+        ix->args = {e, idx};
+        e = ix;
+      } else break;
+    }
+    return e;
+  }
+
+  ExprPtr parseStringToken(const Token& t) {
+    bool hasExpr = false;
+    for (auto& p : t.parts) if (p.isExpr) hasExpr = true;
+    if (!hasExpr) {
+      auto e = makeExpr(Expr::StrLit, t);
+      for (auto& p : t.parts) e->text += p.text;
+      return e;
+    }
+    auto e = makeExpr(Expr::Interp, t);
+    for (auto& p : t.parts) {
+      if (!p.isExpr) {
+        auto lit = makeExpr(Expr::StrLit, t);
+        lit->text = p.text;
+        e->args.push_back(lit);
+      } else {
+        // Parse the interpolation expression with a fresh lexer/parser.
+        Lexer subLexer(file, p.text);
+        ExprPtr inner;
+        try {
+          Parser sub(file, subLexer, subLexer.run());
+          inner = sub.parseExpr();
+        } catch (const CompileError& err) {
+          // Report interpolation errors on the string's own line. A common
+          // cause is a literal { that should be escaped as \{.
+          error(t, "bad expression inside string {" + p.text + "}: " + err.message +
+                       " (write \\{ for a literal brace)");
+        }
+        // Point every node of the interpolation at the string token so
+        // checker errors report the right line and column.
+        std::vector<ExprPtr> stack = {inner};
+        while (!stack.empty()) {
+          ExprPtr n = stack.back();
+          stack.pop_back();
+          n->line = t.line;
+          n->col = t.col;
+          for (auto& a : n->args) stack.push_back(a);
+          for (auto& f : n->fields) stack.push_back(f.second);
+        }
+        e->args.push_back(inner);
+      }
+    }
+    return e;
+  }
+
+  ExprPtr parsePrimary() {
+    Token t = cur();
+    if (t.kind == Tok::IntLit) {
+      take();
+      auto e = makeExpr(Expr::IntLit, t);
+      e->intVal = t.intVal;
+      return e;
+    }
+    if (t.kind == Tok::FloatLit) {
+      take();
+      auto e = makeExpr(Expr::FloatLit, t);
+      e->floatVal = t.floatVal;
+      return e;
+    }
+    if (t.kind == Tok::StrLit) { take(); return parseStringToken(t); }
+    if (isKw("true") || isKw("false")) {
+      take();
+      auto e = makeExpr(Expr::BoolLit, t);
+      e->boolVal = t.text == "true";
+      return e;
+    }
+    if (isKw("ask")) {
+      take();
+      auto e = makeExpr(Expr::Ask, t);
+      // Optional prompt: a string literal or parenthesized expression.
+      if (cur().kind == Tok::StrLit) {
+        Token pt = take();
+        e->args = {parseStringToken(pt)};
+      } else if (cur().kind == Tok::LParen) {
+        take(); skipNewlines();
+        e->args = {parseExpr()};
+        skipNewlines();
+        expect(Tok::RParen, "')' after ask prompt");
+      }
+      return e;
+    }
+    if (t.kind == Tok::LParen) {
+      take(); skipNewlines();
+      ExprPtr e = parseExpr();
+      skipNewlines();
+      expect(Tok::RParen, "')'");
+      return e;
+    }
+    if (t.kind == Tok::LBracket) {
+      take(); skipNewlines();
+      auto e = makeExpr(Expr::ListLit, t);
+      if (cur().kind != Tok::RBracket) {
+        for (;;) {
+          e->args.push_back(parseExpr());
+          skipNewlines();
+          if (!eat(Tok::Comma)) break;
+          skipNewlines();
+        }
+      }
+      skipNewlines();
+      expect(Tok::RBracket, "']' after list");
+      return e;
+    }
+    if (t.kind == Tok::Ident && !kKeywords.count(t.text)) {
+      take();
+      std::string name = t.text;
+      // Module call or constant: fs.read(...), math.PI
+      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time"};
+      if (modules.count(name) && cur().kind == Tok::Dot &&
+          peekAt(1).kind == Tok::Ident) {
+        take();  // dot
+        std::string member = take().text;
+        if (cur().kind == Tok::LParen) {
+          auto e = makeExpr(Expr::ModuleCall, t);
+          e->text = name; e->text2 = member;
+          e->args = parseCallArgs();
+          return e;
+        }
+        auto e = makeExpr(Expr::ModuleConst, t);
+        e->text = name; e->text2 = member;
+        return e;
+      }
+      // Record literal: Player { name: "Xay", hp: 100 }
+      if (cur().kind == Tok::LBrace) {
+        take(); skipNewlines();
+        auto e = makeExpr(Expr::RecordLit, t);
+        e->text = name;
+        if (cur().kind != Tok::RBrace) {
+          for (;;) {
+            std::string fname = expectName("field");
+            expect(Tok::Colon, "':' after field name");
+            skipNewlines();
+            ExprPtr val = parseExpr();
+            e->fields.push_back({fname, val});
+            skipNewlines();
+            if (!eat(Tok::Comma)) break;
+            skipNewlines();
+          }
+        }
+        skipNewlines();
+        expect(Tok::RBrace, "'}' after record fields");
+        return e;
+      }
+      // Function call.
+      if (cur().kind == Tok::LParen) {
+        auto e = makeExpr(Expr::Call, t);
+        e->text = name;
+        e->args = parseCallArgs();
+        return e;
+      }
+      auto e = makeExpr(Expr::Ident, t);
+      e->text = name;
+      return e;
+    }
+    error(t, "expected a value (number, string, name, or expression)");
+  }
+
+  std::vector<ExprPtr> parseCallArgs() {
+    expect(Tok::LParen, "'('");
+    skipNewlines();
+    std::vector<ExprPtr> args;
+    if (cur().kind != Tok::RParen) {
+      for (;;) {
+        args.push_back(parseExpr());
+        skipNewlines();
+        if (!eat(Tok::Comma)) break;
+        skipNewlines();
+      }
+    }
+    skipNewlines();
+    expect(Tok::RParen, "')' after arguments");
+    return args;
+  }
+};
+
+// ------------------------------------------------------------------ checker
+
+struct ModuleSig {
+  std::vector<Type> params;
+  Type ret;
+  bool variadicNumeric = false;  // math.min/max/abs style handled specially
+};
+
+struct Checker {
+  std::string file;
+  Lexer& lexer;
+  Program& prog;
+  std::vector<std::map<std::string, std::shared_ptr<Symbol>>> scopes;
+  std::map<std::string, std::shared_ptr<Symbol>> globals;
+  FuncDecl* currentFunc = nullptr;
+  bool inStart = false;
+  int loopDepth = 0;
+  std::vector<std::shared_ptr<Symbol>>* localsSink = nullptr;
+
+  Checker(std::string f, Lexer& lx, Program& p)
+      : file(std::move(f)), lexer(lx), prog(p) {}
+
+  [[noreturn]] void error(int line, int col, const std::string& msg) const {
+    fail(file, line, col, msg, lexer.srcLine(line));
+  }
+  [[noreturn]] void errorAt(const Expr& e, const std::string& msg) const {
+    error(e.line, e.col, msg);
+  }
+  [[noreturn]] void errorAt(const Stmt& s, const std::string& msg) const {
+    error(s.line, s.col, msg);
+  }
+
+  void validateType(const Type& t, int line, int col) {
+    if (t.kind == TypeKind::Record && !prog.records.count(t.record))
+      error(line, col, "unknown type '" + t.record + "'");
+    if (t.kind == TypeKind::List && t.elem) validateType(*t.elem, line, col);
+  }
+
+  std::shared_ptr<Symbol> lookup(const std::string& name) {
+    for (int i = (int)scopes.size() - 1; i >= 0; i--) {
+      auto it = scopes[i].find(name);
+      if (it != scopes[i].end()) return it->second;
+    }
+    auto it = globals.find(name);
+    if (it != globals.end()) return it->second;
+    return nullptr;
+  }
+  std::string suggestion(const std::string& name) {
+    std::string best;
+    int bestDist = 3;
+    auto consider = [&](const std::string& cand) {
+      int d = editDistance(name, cand);
+      if (d < bestDist) { bestDist = d; best = cand; }
+    };
+    for (auto& sc : scopes) for (auto& kv : sc) consider(kv.first);
+    for (auto& kv : globals) consider(kv.first);
+    for (auto& kv : prog.functions) consider(kv.first);
+    return best;
+  }
+
+  void declareLocal(const Stmt& s, std::shared_ptr<Symbol> sym) {
+    if (scopes.back().count(sym->name))
+      errorAt(s, "'" + sym->name + "' is already declared in this block");
+    scopes.back()[sym->name] = sym;
+    if (localsSink) {
+      sym->index = (int)localsSink->size();
+      localsSink->push_back(sym);
+    }
+  }
+
+  void run() {
+    // Validate record field types.
+    for (auto& name : prog.recordOrder) {
+      auto& rec = prog.records[name];
+      for (auto& f : rec.fields) validateType(f.second, rec.line, rec.col);
+    }
+    // Globals: declare all first (forward references allowed), then check inits.
+    int gidx = 0;
+    for (auto& g : prog.globals) {
+      if (globals.count(g.name))
+        error(g.line, g.col, "'" + g.name + "' is already declared");
+      if (prog.functions.count(g.name) || prog.records.count(g.name))
+        error(g.line, g.col, "'" + g.name + "' is already used by a function or type");
+      auto sym = std::make_shared<Symbol>();
+      sym->name = g.name; sym->fix = g.isFix;
+      sym->kind = Symbol::Global; sym->index = gidx++;
+      sym->type = g.declaredType;
+      g.symbol = sym;
+      globals[g.name] = sym;
+    }
+    for (auto& g : prog.globals) {
+      validateType(g.declaredType, g.line, g.col);
+      Type initType = checkExpr(g.init, g.declaredType);
+      if (g.declaredType.kind == TypeKind::Unknown) {
+        if (initType.kind == TypeKind::Unknown)
+          error(g.line, g.col, "cannot tell the type of '" + g.name + "'; write it like: var " + g.name + " list int = []");
+        g.symbol->type = initType;
+      } else if (!assignable(g.declaredType, initType)) {
+        error(g.line, g.col, "'" + g.name + "' is " + g.declaredType.str() +
+              " but the value is " + initType.str());
+      }
+    }
+    // Functions.
+    for (auto& name : prog.functionOrder) {
+      FuncDecl& fn = prog.functions[name];
+      if (fn.params.size() > 8)
+        error(fn.line, fn.col, "function '" + fn.name + "' has more than 8 parameters");
+      for (auto& p : fn.params) validateType(p.type, p.line, p.col);
+      validateType(fn.returnType, fn.line, fn.col);
+      currentFunc = &fn;
+      inStart = false;
+      localsSink = &fn.localsInOrder;
+      scopes.clear();
+      scopes.push_back({});
+      std::set<std::string> seen;
+      for (auto& p : fn.params) {
+        if (!seen.insert(p.name).second)
+          error(p.line, p.col, "parameter '" + p.name + "' is used twice");
+        auto sym = std::make_shared<Symbol>();
+        sym->name = p.name; sym->type = p.type; sym->kind = Symbol::Local;
+        sym->index = (int)fn.localsInOrder.size();
+        fn.localsInOrder.push_back(sym);
+        scopes.back()[p.name] = sym;
+      }
+      checkBlock(fn.body);
+      if (fn.returnType.kind != TypeKind::Void && !blockReturns(fn.body))
+        error(fn.line, fn.col, "function '" + fn.name + "' must ret a " +
+              fn.returnType.str() + " on every path");
+      scopes.clear();
+    }
+    // Start block.
+    currentFunc = nullptr;
+    inStart = true;
+    startLocals.clear();
+    localsSink = &startLocals;
+    scopes.clear();
+    scopes.push_back({});
+    checkBlock(prog.startBody);
+    scopes.clear();
+    localsSink = nullptr;
+  }
+  std::vector<std::shared_ptr<Symbol>> startLocals;
+
+  bool blockReturns(const std::vector<StmtPtr>& body) {
+    if (body.empty()) return false;
+    const Stmt& last = *body.back();
+    if (last.kind == Stmt::Ret) return true;
+    if (last.kind == Stmt::If && last.hasElse) {
+      if (!blockReturns(last.body) || !blockReturns(last.elseBody)) return false;
+      for (auto& ei : last.elseIfs) if (!blockReturns(ei.second)) return false;
+      return true;
+    }
+    return false;
+  }
+
+  void checkBlock(std::vector<StmtPtr>& body) {
+    for (auto& s : body) checkStmt(s);
+  }
+  void checkScopedBlock(std::vector<StmtPtr>& body) {
+    scopes.push_back({});
+    checkBlock(body);
+    scopes.pop_back();
+  }
+
+  void checkStmt(StmtPtr s) {
+    switch (s->kind) {
+      case Stmt::VarDecl: {
+        validateType(s->declaredType, s->line, s->col);
+        Type varType = s->declaredType;
+        if (s->expr) {
+          Type initType = checkExpr(s->expr, varType);
+          if (varType.kind == TypeKind::Unknown) {
+            if (initType.kind == TypeKind::Unknown)
+              errorAt(*s, "cannot tell the type of '" + s->name + "'; write it like: var " + s->name + " list int = []");
+            varType = initType;
+          } else if (!assignable(varType, initType)) {
+            errorAt(*s, "'" + s->name + "' is " + varType.str() +
+                    " but the value is " + initType.str());
+          }
+        }
+        if (varType.kind == TypeKind::Void)
+          errorAt(*s, "'" + s->name + "' cannot hold nothing");
+        auto sym = std::make_shared<Symbol>();
+        sym->name = s->name; sym->type = varType; sym->fix = s->isFix;
+        sym->kind = Symbol::Local;
+        s->symbol = sym;
+        declareLocal(*s, sym);
+        break;
+      }
+      case Stmt::Assign:
+      case Stmt::CompoundAssign: {
+        Type targetType = checkLvalue(s->target, s->kind == Stmt::CompoundAssign);
+        Type valueType = checkExpr(s->expr, targetType);
+        if (s->kind == Stmt::Assign) {
+          if (!assignable(targetType, valueType))
+            errorAt(*s, "cannot put " + valueType.str() + " into " + targetType.str());
+        } else {
+          checkBinaryOp(*s, s->op, targetType, valueType);
+        }
+        break;
+      }
+      case Stmt::Out: {
+        if (s->expr) {
+          Type t = checkExpr(s->expr, Type());
+          if (t.kind == TypeKind::Void) errorAt(*s, "out cannot print nothing");
+          if (t.kind == TypeKind::List || t.kind == TypeKind::Record)
+            errorAt(*s, "out cannot print a " + t.str() + " directly; print its parts");
+        }
+        break;
+      }
+      case Stmt::ExprStmt: {
+        checkExpr(s->expr, Type());
+        break;
+      }
+      case Stmt::If: {
+        Type c = checkExpr(s->expr, Type());
+        if (c.kind != TypeKind::Bool) errorAt(*s, "if condition must be bool, got " + c.str());
+        checkScopedBlock(s->body);
+        for (auto& ei : s->elseIfs) {
+          Type ec = checkExpr(ei.first, Type());
+          if (ec.kind != TypeKind::Bool) errorAt(*s, "else if condition must be bool, got " + ec.str());
+          checkScopedBlock(ei.second);
+        }
+        if (s->hasElse) checkScopedBlock(s->elseBody);
+        break;
+      }
+      case Stmt::While: {
+        Type c = checkExpr(s->expr, Type());
+        if (c.kind != TypeKind::Bool) errorAt(*s, "while condition must be bool, got " + c.str());
+        loopDepth++;
+        checkScopedBlock(s->body);
+        loopDepth--;
+        break;
+      }
+      case Stmt::ForRange: {
+        Type a = checkExpr(s->expr, Type());
+        Type b = checkExpr(s->expr2, Type());
+        if (a.kind != TypeKind::Int || b.kind != TypeKind::Int)
+          errorAt(*s, "for range bounds must be int");
+        auto sym = std::make_shared<Symbol>();
+        sym->name = s->name; sym->type = Type::simple(TypeKind::Int);
+        sym->fix = true; sym->kind = Symbol::Local;
+        s->symbol = sym;
+        auto hidden = std::make_shared<Symbol>();
+        hidden->name = "$end"; hidden->type = Type::simple(TypeKind::Int);
+        hidden->kind = Symbol::Local;
+        s->hidden = hidden;
+        scopes.push_back({});
+        declareLocal(*s, sym);
+        if (localsSink) { hidden->index = (int)localsSink->size(); localsSink->push_back(hidden); }
+        loopDepth++;
+        checkBlock(s->body);
+        loopDepth--;
+        scopes.pop_back();
+        break;
+      }
+      case Stmt::ForList: {
+        Type listType = checkExpr(s->expr, Type());
+        if (listType.kind != TypeKind::List)
+          errorAt(*s, "for can only loop over a range or a list, got " + listType.str());
+        auto sym = std::make_shared<Symbol>();
+        sym->name = s->name; sym->type = *listType.elem;
+        sym->fix = true; sym->kind = Symbol::Local;
+        s->symbol = sym;
+        auto hiddenList = std::make_shared<Symbol>();
+        hiddenList->name = "$list"; hiddenList->type = listType;
+        hiddenList->kind = Symbol::Local;
+        s->hidden2 = hiddenList;
+        auto hiddenIdx = std::make_shared<Symbol>();
+        hiddenIdx->name = "$index"; hiddenIdx->type = Type::simple(TypeKind::Int);
+        hiddenIdx->kind = Symbol::Local;
+        s->hidden = hiddenIdx;
+        scopes.push_back({});
+        declareLocal(*s, sym);
+        if (localsSink) {
+          hiddenList->index = (int)localsSink->size(); localsSink->push_back(hiddenList);
+          hiddenIdx->index = (int)localsSink->size(); localsSink->push_back(hiddenIdx);
+        }
+        loopDepth++;
+        checkBlock(s->body);
+        loopDepth--;
+        scopes.pop_back();
+        break;
+      }
+      case Stmt::Break:
+        if (loopDepth == 0) errorAt(*s, "break is only allowed inside a loop");
+        break;
+      case Stmt::Continue:
+        if (loopDepth == 0) errorAt(*s, "continue is only allowed inside a loop");
+        break;
+      case Stmt::Ret: {
+        if (inStart) {
+          if (s->expr) {
+            Type t = checkExpr(s->expr, Type());
+            if (t.kind != TypeKind::Int)
+              errorAt(*s, "ret in start sets the exit code, so it must be int");
+          }
+        } else {
+          Type want = currentFunc->returnType;
+          if (want.kind == TypeKind::Void) {
+            if (s->expr) errorAt(*s, "function '" + currentFunc->name + "' returns nothing, so ret cannot have a value");
+          } else {
+            if (!s->expr) errorAt(*s, "function '" + currentFunc->name + "' must ret a " + want.str());
+            Type t = checkExpr(s->expr, want);
+            if (!assignable(want, t))
+              errorAt(*s, "function '" + currentFunc->name + "' must ret " + want.str() + ", got " + t.str());
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  // Returns target type; verifies the target can be assigned.
+  Type checkLvalue(ExprPtr e, bool compound) {
+    if (e->kind == Expr::Ident) {
+      auto sym = lookup(e->text);
+      if (!sym) unknownName(*e);
+      if (sym->fix) errorAt(*e, "'" + e->text + "' is fix and cannot be changed");
+      e->symbol = sym;
+      e->type = sym->type;
+      return sym->type;
+    }
+    if (e->kind == Expr::Field) {
+      Type obj = checkExpr(e->args[0], Type());
+      if (obj.kind != TypeKind::Record)
+        errorAt(*e, "cannot set a field on " + obj.str());
+      const RecordDecl& rec = prog.records[obj.record];
+      int idx = rec.fieldIndex(e->text);
+      if (idx < 0) errorAt(*e, "type " + obj.record + " has no field '" + e->text + "'");
+      e->type = rec.fields[idx].second;
+      return e->type;
+    }
+    if (e->kind == Expr::Index) {
+      Type obj = checkExpr(e->args[0], Type());
+      Type idx = checkExpr(e->args[1], Type());
+      if (idx.kind != TypeKind::Int) errorAt(*e, "index must be int");
+      if (obj.kind == TypeKind::Str)
+        errorAt(*e, "strings cannot be changed by index; build a new string");
+      if (obj.kind != TypeKind::List)
+        errorAt(*e, "cannot index " + obj.str());
+      e->type = *obj.elem;
+      return e->type;
+    }
+    (void)compound;
+    errorAt(*e, "left side of = must be a variable, field, or list item");
+  }
+
+  [[noreturn]] void unknownName(const Expr& e) {
+    std::string msg = "unknown name '" + e.text + "'";
+    std::string sug = suggestion(e.text);
+    if (!sug.empty()) msg += " (did you mean '" + sug + "'?)";
+    errorAt(e, msg);
+  }
+
+  Type checkBinaryOp(const Stmt& s, const std::string& op, Type a, Type b) {
+    return checkBinaryOpImpl(s.line, s.col, op, a, b);
+  }
+  Type checkBinaryOpImpl(int line, int col, const std::string& op, Type a, Type b) {
+    if (op == "+" && a.kind == TypeKind::Str && b.kind == TypeKind::Str)
+      return Type::simple(TypeKind::Str);
+    if (a.isNumeric() && b.isNumeric()) {
+      if (op == "%" && (a.kind == TypeKind::Float || b.kind == TypeKind::Float))
+        error(line, col, "% works on int values; use math functions for float");
+      if (a.kind == TypeKind::Float || b.kind == TypeKind::Float)
+        return Type::simple(TypeKind::Float);
+      return Type::simple(TypeKind::Int);
+    }
+    error(line, col, "cannot use '" + op + "' on " + a.str() + " and " + b.str());
+  }
+
+  static const std::map<std::string, ModuleSig>& moduleSigs() {
+    static std::map<std::string, ModuleSig> sigs;
+    if (sigs.empty()) {
+      auto T = [](TypeKind k) { return Type::simple(k); };
+      auto listStr = Type::listOf(T(TypeKind::Str));
+      sigs["fs.read"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["fs.write"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["fs.append"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["fs.exists"] = {{T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["fs.remove"] = {{T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["fs.list"] = {{T(TypeKind::Str)}, listStr};
+      sigs["math.sqrt"] = {{T(TypeKind::Float)}, T(TypeKind::Float)};
+      sigs["math.pow"] = {{T(TypeKind::Float), T(TypeKind::Float)}, T(TypeKind::Float)};
+      sigs["math.sin"] = {{T(TypeKind::Float)}, T(TypeKind::Float)};
+      sigs["math.cos"] = {{T(TypeKind::Float)}, T(TypeKind::Float)};
+      sigs["math.floor"] = {{T(TypeKind::Float)}, T(TypeKind::Int)};
+      sigs["math.ceil"] = {{T(TypeKind::Float)}, T(TypeKind::Int)};
+      sigs["math.round"] = {{T(TypeKind::Float)}, T(TypeKind::Int)};
+      sigs["time.now"] = {{}, T(TypeKind::Int)};
+      sigs["time.millis"] = {{}, T(TypeKind::Int)};
+      sigs["time.sleep"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["time.date"] = {{}, T(TypeKind::Str)};
+      sigs["json.valid"] = {{T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["json.get"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["json.getInt"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["json.getFloat"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Float)};
+      sigs["json.getBool"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["json.escape"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["json.quote"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["net.get"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["net.post"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+    }
+    return sigs;
+  }
+
+  Type checkExpr(ExprPtr e, Type expected) {
+    Type result;
+    switch (e->kind) {
+      case Expr::IntLit: result = Type::simple(TypeKind::Int); break;
+      case Expr::FloatLit: result = Type::simple(TypeKind::Float); break;
+      case Expr::BoolLit: result = Type::simple(TypeKind::Bool); break;
+      case Expr::StrLit: result = Type::simple(TypeKind::Str); break;
+      case Expr::Interp: {
+        for (auto& part : e->args) {
+          Type t = checkExpr(part, Type());
+          if (t.kind == TypeKind::List || t.kind == TypeKind::Record ||
+              t.kind == TypeKind::Void)
+            errorAt(*part, "cannot put a " + t.str() + " inside a string");
+        }
+        result = Type::simple(TypeKind::Str);
+        break;
+      }
+      case Expr::Ident: {
+        auto sym = lookup(e->text);
+        if (!sym) unknownName(*e);
+        e->symbol = sym;
+        result = sym->type;
+        break;
+      }
+      case Expr::Ask: {
+        if (!e->args.empty()) {
+          Type t = checkExpr(e->args[0], Type());
+          if (t.kind != TypeKind::Str) errorAt(*e, "ask prompt must be str");
+        }
+        result = Type::simple(TypeKind::Str);
+        break;
+      }
+      case Expr::ListLit: {
+        if (e->args.empty()) {
+          if (expected.kind == TypeKind::List) result = expected;
+          else result = Type::simple(TypeKind::Unknown);
+          break;
+        }
+        Type elemExpected = expected.kind == TypeKind::List && expected.elem
+                                ? *expected.elem : Type();
+        Type elem = checkExpr(e->args[0], elemExpected);
+        for (size_t i = 1; i < e->args.size(); i++) {
+          Type t = checkExpr(e->args[i], elem);
+          if (assignable(elem, t)) continue;
+          if (assignable(t, elem)) { elem = t; continue; }
+          errorAt(*e->args[i], "list items must all have the same type; first is " +
+                  elem.str() + ", this one is " + t.str());
+        }
+        result = Type::listOf(elem);
+        break;
+      }
+      case Expr::RecordLit: {
+        auto it = prog.records.find(e->text);
+        if (it == prog.records.end())
+          errorAt(*e, "unknown type '" + e->text + "'");
+        const RecordDecl& rec = it->second;
+        std::set<std::string> seen;
+        for (auto& f : e->fields) {
+          int idx = rec.fieldIndex(f.first);
+          if (idx < 0) errorAt(*e, "type " + rec.name + " has no field '" + f.first + "'");
+          if (!seen.insert(f.first).second)
+            errorAt(*e, "field '" + f.first + "' is given twice");
+          Type want = rec.fields[idx].second;
+          Type got = checkExpr(f.second, want);
+          if (!assignable(want, got))
+            errorAt(*f.second, "field '" + f.first + "' is " + want.str() +
+                    " but the value is " + got.str());
+        }
+        for (auto& f : rec.fields)
+          if (!seen.count(f.first))
+            errorAt(*e, "missing field '" + f.first + "' for type " + rec.name);
+        result = Type::recordOf(rec.name);
+        break;
+      }
+      case Expr::Field: {
+        Type obj = checkExpr(e->args[0], Type());
+        if (obj.kind != TypeKind::Record)
+          errorAt(*e, "cannot read a field from " + obj.str());
+        const RecordDecl& rec = prog.records[obj.record];
+        int idx = rec.fieldIndex(e->text);
+        if (idx < 0) errorAt(*e, "type " + obj.record + " has no field '" + e->text + "'");
+        result = rec.fields[idx].second;
+        break;
+      }
+      case Expr::Index: {
+        Type obj = checkExpr(e->args[0], Type());
+        Type idx = checkExpr(e->args[1], Type());
+        if (idx.kind != TypeKind::Int) errorAt(*e, "index must be int");
+        if (obj.kind == TypeKind::List) result = *obj.elem;
+        else if (obj.kind == TypeKind::Str) result = Type::simple(TypeKind::Str);
+        else errorAt(*e, "cannot index " + obj.str());
+        break;
+      }
+      case Expr::Unary: {
+        Type t = checkExpr(e->args[0], Type());
+        if (e->text == "not") {
+          if (t.kind != TypeKind::Bool) errorAt(*e, "not needs a bool, got " + t.str());
+          result = Type::simple(TypeKind::Bool);
+        } else {
+          if (!t.isNumeric()) errorAt(*e, "cannot negate " + t.str());
+          result = t;
+        }
+        break;
+      }
+      case Expr::Binary: {
+        const std::string& op = e->text;
+        if (op == "and" || op == "or") {
+          Type a = checkExpr(e->args[0], Type());
+          Type b = checkExpr(e->args[1], Type());
+          if (a.kind != TypeKind::Bool || b.kind != TypeKind::Bool)
+            errorAt(*e, op + " needs bool values, got " + a.str() + " and " + b.str());
+          result = Type::simple(TypeKind::Bool);
+          break;
+        }
+        Type a = checkExpr(e->args[0], Type());
+        Type b = checkExpr(e->args[1], Type());
+        if (op == "==" || op == "!=" || op == "<" || op == ">" ||
+            op == "<=" || op == ">=") {
+          bool ok = (a.isNumeric() && b.isNumeric()) ||
+                    (a.kind == TypeKind::Str && b.kind == TypeKind::Str) ||
+                    (a.kind == TypeKind::Bool && b.kind == TypeKind::Bool &&
+                     (op == "==" || op == "!="));
+          if (!ok) errorAt(*e, "cannot compare " + a.str() + " and " + b.str() + " with " + op);
+          result = Type::simple(TypeKind::Bool);
+          break;
+        }
+        result = checkBinaryOpImpl(e->line, e->col, op, a, b);
+        break;
+      }
+      case Expr::Call: {
+        result = checkCall(e);
+        break;
+      }
+      case Expr::ModuleCall: {
+        if (!prog.imports.count(e->text))
+          errorAt(*e, "module '" + e->text + "' is not imported; add: import " + e->text);
+        std::string key = e->text + "." + e->text2;
+        // Numeric-generic math functions.
+        if (key == "math.abs" || key == "math.min" || key == "math.max") {
+          size_t want = key == "math.abs" ? 1 : 2;
+          if (e->args.size() != want)
+            errorAt(*e, key + " takes " + std::to_string(want) + " argument(s)");
+          Type a = checkExpr(e->args[0], Type());
+          if (!a.isNumeric()) errorAt(*e, key + " needs a number");
+          result = a;
+          if (want == 2) {
+            Type b = checkExpr(e->args[1], Type());
+            if (!b.isNumeric()) errorAt(*e, key + " needs numbers");
+            if (a.kind == TypeKind::Float || b.kind == TypeKind::Float)
+              result = Type::simple(TypeKind::Float);
+          }
+          break;
+        }
+        auto it = moduleSigs().find(key);
+        if (it == moduleSigs().end())
+          errorAt(*e, "module '" + e->text + "' has no function '" + e->text2 + "'");
+        const ModuleSig& sig = it->second;
+        if (e->args.size() != sig.params.size())
+          errorAt(*e, key + " takes " + std::to_string(sig.params.size()) +
+                  " argument(s), got " + std::to_string(e->args.size()));
+        for (size_t i = 0; i < e->args.size(); i++) {
+          Type got = checkExpr(e->args[i], sig.params[i]);
+          if (!assignable(sig.params[i], got))
+            errorAt(*e->args[i], key + " argument " + std::to_string(i + 1) +
+                    " must be " + sig.params[i].str() + ", got " + got.str());
+        }
+        result = sig.ret;
+        break;
+      }
+      case Expr::ModuleConst: {
+        if (!prog.imports.count(e->text))
+          errorAt(*e, "module '" + e->text + "' is not imported; add: import " + e->text);
+        if (e->text == "math" && (e->text2 == "PI" || e->text2 == "E"))
+          result = Type::simple(TypeKind::Float);
+        else
+          errorAt(*e, "module '" + e->text + "' has no constant '" + e->text2 + "'");
+        break;
+      }
+    }
+    e->type = result;
+    return result;
+  }
+
+  Type checkCall(ExprPtr e) {
+    const std::string& name = e->text;
+    // Built-in functions.
+    if (name == "len") {
+      if (e->args.size() != 1) errorAt(*e, "len takes 1 argument");
+      Type t = checkExpr(e->args[0], Type());
+      if (t.kind != TypeKind::Str && t.kind != TypeKind::List)
+        errorAt(*e, "len works on str and list, got " + t.str());
+      return Type::simple(TypeKind::Int);
+    }
+    if (name == "push") {
+      if (e->args.size() != 2) errorAt(*e, "push takes 2 arguments: push(list, value)");
+      Type t = checkExpr(e->args[0], Type());
+      if (t.kind != TypeKind::List) errorAt(*e, "push needs a list first");
+      Type v = checkExpr(e->args[1], *t.elem);
+      if (!assignable(*t.elem, v))
+        errorAt(*e->args[1], "list holds " + t.elem->str() + ", cannot push " + v.str());
+      return Type::simple(TypeKind::Void);
+    }
+    if (name == "int" || name == "float" || name == "str") {
+      if (e->args.size() != 1) errorAt(*e, name + " takes 1 argument");
+      Type t = checkExpr(e->args[0], Type());
+      if (t.kind == TypeKind::List || t.kind == TypeKind::Record ||
+          t.kind == TypeKind::Void)
+        errorAt(*e, "cannot convert " + t.str() + " with " + name + "()");
+      if (name == "int") return Type::simple(TypeKind::Int);
+      if (name == "float") return Type::simple(TypeKind::Float);
+      return Type::simple(TypeKind::Str);
+    }
+    auto it = prog.functions.find(name);
+    if (it == prog.functions.end()) {
+      if (lookup(name))
+        errorAt(*e, "'" + name + "' is a variable, not a function");
+      unknownName(*e);
+    }
+    FuncDecl& fn = it->second;
+    if (e->args.size() != fn.params.size())
+      errorAt(*e, "function '" + name + "' takes " +
+              std::to_string(fn.params.size()) + " argument(s), got " +
+              std::to_string(e->args.size()));
+    for (size_t i = 0; i < e->args.size(); i++) {
+      Type got = checkExpr(e->args[i], fn.params[i].type);
+      if (!assignable(fn.params[i].type, got))
+        errorAt(*e->args[i], "argument " + std::to_string(i + 1) + " of '" + name +
+                "' must be " + fn.params[i].type.str() + ", got " + got.str());
+    }
+    return fn.returnType;
+  }
+};
+
+// ------------------------------------------------------------------ assembler
+
+// Register numbers: rax0 rcx1 rdx2 rbx3 rsp4 rbp5 rsi6 rdi7 r8..r15
+enum Reg { RAX = 0, RCX = 1, RDX = 2, RBX = 3, RSP = 4, RBP = 5, RSI = 6, RDI = 7 };
+
+struct Fixup {
+  size_t offset;       // offset of the 32-bit field in code
+  enum Kind { CodeLabel, DataLabel, Import, RuntimeSym } kind;
+  std::string name;
+  int64_t addend = 0;
+};
+
+struct Asm {
+  std::vector<uint8_t> code;
+  std::map<std::string, size_t> labels;
+  std::vector<Fixup> fixups;
+
+  void byte(uint8_t b) { code.push_back(b); }
+  void bytes(std::initializer_list<int> bs) { for (int b : bs) code.push_back((uint8_t)b); }
+  void imm32(int32_t v) { for (int i = 0; i < 4; i++) code.push_back((uint8_t)(v >> (8 * i))); }
+  void imm64(uint64_t v) { for (int i = 0; i < 8; i++) code.push_back((uint8_t)(v >> (8 * i))); }
+  void label(const std::string& name) { labels[name] = code.size(); }
+  size_t here() const { return code.size(); }
+
+  void rex(bool w, int reg, int index, int rm) {
+    uint8_t r = 0x40 | (w ? 8 : 0) | ((reg & 8) ? 4 : 0) |
+                ((index & 8) ? 2 : 0) | ((rm & 8) ? 1 : 0);
+    byte(r);
+  }
+  void modrm(int mod, int reg, int rm) {
+    byte((uint8_t)((mod << 6) | ((reg & 7) << 3) | (rm & 7)));
+  }
+  // op reg, rm (register direct), 64-bit
+  void rr(int opcode, int reg, int rm) {
+    rex(true, reg, 0, rm); byte((uint8_t)opcode); modrm(3, reg, rm);
+  }
+  void pushReg(int r) { if (r >= 8) byte(0x41); byte((uint8_t)(0x50 + (r & 7))); }
+  void popReg(int r) { if (r >= 8) byte(0x41); byte((uint8_t)(0x58 + (r & 7))); }
+  void movRegReg(int dst, int src) { rr(0x89, src, dst); }
+  void movRegImm64(int dst, uint64_t v) {
+    if (v <= 0x7FFFFFFFULL) {
+      if (dst >= 8) byte(0x41);
+      byte((uint8_t)(0xB8 + (dst & 7))); imm32((int32_t)v);
+    } else if ((int64_t)v >= -2147483648LL && (int64_t)v < 0) {
+      rex(true, 0, 0, dst); byte(0xC7); modrm(3, 0, dst); imm32((int32_t)v);
+    } else {
+      rex(true, 0, 0, dst); byte((uint8_t)(0xB8 + (dst & 7))); imm64(v);
+    }
+  }
+  void aluRegImm(int ext, int reg, int32_t imm) {  // /0 add /5 sub /7 cmp /4 and /1 or /6 xor
+    rex(true, 0, 0, reg);
+    if (imm >= -128 && imm <= 127) { byte(0x83); modrm(3, ext, reg); byte((uint8_t)imm); }
+    else { byte(0x81); modrm(3, ext, reg); imm32(imm); }
+  }
+  void addRegImm(int reg, int32_t imm) { aluRegImm(0, reg, imm); }
+  void subRegImm(int reg, int32_t imm) { aluRegImm(5, reg, imm); }
+  void cmpRegImm(int reg, int32_t imm) { aluRegImm(7, reg, imm); }
+  void addRegReg(int dst, int src) { rr(0x01, src, dst); }
+  void subRegReg(int dst, int src) { rr(0x29, src, dst); }
+  void cmpRegReg(int a, int b) { rr(0x39, b, a); }       // cmp a, b
+  void testRegReg(int a, int b) { rr(0x85, b, a); }
+  void xorRegReg(int dst, int src) { rr(0x31, src, dst); }
+  void andRegReg(int dst, int src) { rr(0x21, src, dst); }
+  void orRegReg(int dst, int src) { rr(0x09, src, dst); }
+  void imulRegReg(int dst, int src) {
+    rex(true, dst, 0, src); byte(0x0F); byte(0xAF); modrm(3, dst, src);
+  }
+  void negReg(int r) { rex(true, 0, 0, r); byte(0xF7); modrm(3, 3, r); }
+  void cmov(int cond, int dst, int src) {
+    rex(true, dst, 0, src); byte(0x0F); byte((uint8_t)(0x40 + cond)); modrm(3, dst, src);
+  }
+  // mov dst, [base + disp]
+  void load(int dst, int base, int32_t disp) {
+    rex(true, dst, 0, base); byte(0x8B);
+    if (disp == 0 && (base & 7) != 5) modrm(0, dst, base);
+    else if (disp >= -128 && disp <= 127) { modrm(1, dst, base); byte((uint8_t)disp); }
+    else { modrm(2, dst, base); imm32(disp); }
+  }
+  // rsp-relative accesses use these dedicated forms (SIB byte required).
+  void loadRsp(int dst, int32_t disp) {
+    rex(true, dst, 0, 4); byte(0x8B);
+    if (disp >= -128 && disp <= 127) { modrm(1, dst, 4); byte(0x24); byte((uint8_t)disp); }
+    else { modrm(2, dst, 4); byte(0x24); imm32(disp); }
+  }
+  void store(int base, int32_t disp, int src) {
+    rex(true, src, 0, base); byte(0x89);
+    if (disp == 0 && (base & 7) != 5) modrm(0, src, base);
+    else if (disp >= -128 && disp <= 127) { modrm(1, src, base); byte((uint8_t)disp); }
+    else { modrm(2, src, base); imm32(disp); }
+  }
+  void storeImm(int base, int32_t disp, int32_t imm) {
+    rex(true, 0, 0, base); byte(0xC7);
+    if (disp == 0 && (base & 7) != 5) modrm(0, 0, base);
+    else if (disp >= -128 && disp <= 127) { modrm(1, 0, base); byte((uint8_t)disp); }
+    else { modrm(2, 0, base); imm32(disp); }
+    imm32(imm);
+  }
+  // mov dst, [base + index*8]
+  void loadSIB(int dst, int base, int index) {
+    rex(true, dst, index, base); byte(0x8B); modrm(0, dst, 4);
+    byte((uint8_t)((3 << 6) | ((index & 7) << 3) | (base & 7)));
+  }
+  void storeSIB(int base, int index, int src) {
+    rex(true, src, index, base); byte(0x89); modrm(0, src, 4);
+    byte((uint8_t)((3 << 6) | ((index & 7) << 3) | (base & 7)));
+  }
+  void leaRip(int dst, const std::string& dataLabel, int64_t addend = 0) {
+    rex(true, dst, 0, 0); byte(0x8D); modrm(0, dst, 5);
+    fixups.push_back({code.size(), Fixup::DataLabel, dataLabel, addend});
+    imm32(0);
+  }
+  void loadRip(int dst, const std::string& dataLabel, int64_t addend = 0) {
+    rex(true, dst, 0, 0); byte(0x8B); modrm(0, dst, 5);
+    fixups.push_back({code.size(), Fixup::DataLabel, dataLabel, addend});
+    imm32(0);
+  }
+  void storeRip(const std::string& dataLabel, int64_t addend, int src) {
+    rex(true, src, 0, 0); byte(0x89); modrm(0, src, 5);
+    fixups.push_back({code.size(), Fixup::DataLabel, dataLabel, addend});
+    imm32(0);
+  }
+  void callLabel(const std::string& name) {
+    byte(0xE8);
+    fixups.push_back({code.size(), Fixup::CodeLabel, name, 0});
+    imm32(0);
+  }
+  void callRuntime(const std::string& name) {
+    byte(0xE8);
+    fixups.push_back({code.size(), Fixup::RuntimeSym, name, 0});
+    imm32(0);
+  }
+  void callImport(const std::string& name) {
+    byte(0xFF); byte(0x15);
+    fixups.push_back({code.size(), Fixup::Import, name, 0});
+    imm32(0);
+  }
+  void jmpLabel(const std::string& name) {
+    byte(0xE9);
+    fixups.push_back({code.size(), Fixup::CodeLabel, name, 0});
+    imm32(0);
+  }
+  // cond: 0x4 eq, 0x5 ne, 0xC lt, 0xD ge, 0xE le, 0xF gt, 0x2 below, 0x3 ae, 0x6 be, 0x7 above
+  void jcc(int cond, const std::string& name) {
+    byte(0x0F); byte((uint8_t)(0x80 + cond));
+    fixups.push_back({code.size(), Fixup::CodeLabel, name, 0});
+    imm32(0);
+  }
+  void setcc(int cond) {  // setcc al; movzx eax, al
+    byte(0x0F); byte((uint8_t)(0x90 + cond)); byte(0xC0);
+    byte(0x0F); byte(0xB6); byte(0xC0);
+  }
+  void leaRspDisp(int32_t disp) {  // lea rsp, [rbp + disp]
+    rex(true, RSP, 0, RBP); byte(0x8D);
+    if (disp >= -128 && disp <= 127) { modrm(1, RSP, RBP); byte((uint8_t)disp); }
+    else { modrm(2, RSP, RBP); imm32(disp); }
+  }
+  void ret() { byte(0xC3); }
+  // SSE helpers (xmm0/xmm1 only)
+  void movqXmmReg(int xmm, int reg) {
+    byte(0x66); rex(true, xmm, 0, reg); byte(0x0F); byte(0x6E); modrm(3, xmm, reg);
+  }
+  void movqRegXmm(int reg, int xmm) {
+    byte(0x66); rex(true, xmm, 0, reg); byte(0x0F); byte(0x7E); modrm(3, xmm, reg);
+  }
+  void movqXmmRsp(int xmm, int32_t disp) {  // movq xmm, [rsp+disp]
+    byte(0xF3); rex(false, xmm, 0, 4); byte(0x0F); byte(0x7E);
+    if (disp >= -128 && disp <= 127) { modrm(1, xmm, 4); byte(0x24); byte((uint8_t)disp); }
+    else { modrm(2, xmm, 4); byte(0x24); imm32(disp); }
+  }
+  void sseOp(int opcode, int dst, int src) {  // addsd/subsd/mulsd/divsd/minsd/maxsd
+    byte(0xF2); byte(0x0F); byte((uint8_t)opcode); modrm(3, dst, src);
+  }
+  void cvtsi2sd(int xmm, int reg) {
+    byte(0xF2); rex(true, xmm, 0, reg); byte(0x0F); byte(0x2A); modrm(3, xmm, reg);
+  }
+  void cvttsd2si(int reg, int xmm) {
+    byte(0xF2); rex(true, reg, 0, xmm); byte(0x0F); byte(0x2C); modrm(3, reg, xmm);
+  }
+  void ucomisd(int a, int b) {
+    byte(0x66); byte(0x0F); byte(0x2E); modrm(3, a, b);
+  }
+  void sqrtsd(int dst, int src) {
+    byte(0xF2); byte(0x0F); byte(0x51); modrm(3, dst, src);
+  }
+  void roundsd(int dst, int src, int mode) {  // 0 nearest, 1 floor, 2 ceil
+    byte(0x66); byte(0x0F); byte(0x3A); byte(0x0B); modrm(3, dst, src); byte((uint8_t)mode);
+  }
+};
+
+// ------------------------------------------------------------------ codegen
+
+enum class Target { Linux, Windows };
+
+struct CodeGen {
+  Program& prog;
+  Checker& checker;
+  Target target;
+  Asm a;
+  std::vector<uint8_t> data;
+  std::map<std::string, size_t> dataLabels;
+  std::map<std::string, std::string> stringLiterals;
+  int labelCounter = 0;
+  int depth = 0;  // pushes beyond frame base; frame base rsp is 16-aligned
+  std::vector<std::pair<std::string, std::string>> loopLabels;  // break, continue
+  std::string returnLabel;
+  Type currentReturn = Type::simple(TypeKind::Void);
+  bool inStart = false;
+  int savedCount = 0;
+
+  CodeGen(Program& p, Checker& c, Target t) : prog(p), checker(c), target(t) {}
+
+  std::string newLabel(const std::string& hint) {
+    return hint + std::to_string(labelCounter++);
+  }
+  std::string addData(const void* bytes, size_t len, size_t alignment = 8) {
+    while (data.size() % alignment) data.push_back(0);
+    std::string name = "data" + std::to_string(dataLabels.size());
+    dataLabels[name] = data.size();
+    const uint8_t* p = (const uint8_t*)bytes;
+    data.insert(data.end(), p, p + len);
+    return name;
+  }
+  std::string stringLiteral(const std::string& s) {
+    auto it = stringLiterals.find(s);
+    if (it != stringLiterals.end()) return it->second;
+    std::vector<uint8_t> obj(8 + s.size() + 1, 0);
+    int64_t len = (int64_t)s.size();
+    memcpy(obj.data(), &len, 8);
+    memcpy(obj.data() + 8, s.data(), s.size());
+    std::string name = addData(obj.data(), obj.size());
+    stringLiterals[s] = name;
+    return name;
+  }
+  std::string cstrData(const std::string& s) {
+    return addData(s.c_str(), s.size() + 1, 1);
+  }
+
+  void push(int reg) { a.pushReg(reg); depth++; }
+  void pop(int reg) { a.popReg(reg); depth--; }
+
+  // Call a runtime function. Arguments have been pushed left-to-right
+  // (first argument deepest). argIsFloat marks float arguments.
+  // Result in rax (float results converted from xmm0 to bits in rax).
+  void callRuntime(const std::string& name, const std::vector<bool>& argIsFloat,
+                   bool retFloat) {
+    int argc = (int)argIsFloat.size();
+    static const int linuxIntRegs[4] = {RDI, RSI, RDX, RCX};
+    static const int winIntRegs[4] = {RCX, RDX, 8, 9};
+    if (target == Target::Linux) {
+      int intIdx = 0, xmmIdx = 0;
+      for (int i = 0; i < argc; i++) {
+        int32_t off = (argc - 1 - i) * 8;
+        if (argIsFloat[i]) a.movqXmmRsp(xmmIdx++, off);
+        else a.loadRsp(linuxIntRegs[intIdx++], off);
+      }
+    } else {
+      for (int i = 0; i < argc; i++) {
+        int32_t off = (argc - 1 - i) * 8;
+        if (argIsFloat[i]) a.movqXmmRsp(i, off);
+        else a.loadRsp(winIntRegs[i], off);
+      }
+    }
+    int depthBeforeArgs = depth - argc;
+    int pad = (depthBeforeArgs % 2 != 0) ? 8 : 0;
+    if (argc > 0) a.addRegImm(RSP, argc * 8);
+    if (pad) a.subRegImm(RSP, pad);  // alignment pad below saved values
+    if (target == Target::Windows) a.subRegImm(RSP, 32);  // shadow space
+    a.callRuntime(name);
+    if (target == Target::Windows) a.addRegImm(RSP, 32);
+    if (pad) a.addRegImm(RSP, pad);
+    depth = depthBeforeArgs;
+    if (retFloat) a.movqRegXmm(RAX, 0);
+  }
+
+  // Evaluate argument expressions, push them, call runtime function.
+  void genRuntimeCall(const std::string& name, const std::vector<ExprPtr>& args,
+                      const std::vector<Type>& paramTypes, Type retType) {
+    std::vector<bool> isFloat;
+    for (size_t i = 0; i < args.size(); i++) {
+      genExpr(args[i]);
+      if (paramTypes[i].kind == TypeKind::Float &&
+          args[i]->type.kind == TypeKind::Int)
+        convertIntToFloat();
+      isFloat.push_back(paramTypes[i].kind == TypeKind::Float);
+      push(RAX);
+    }
+    callRuntime(name, isFloat, retType.kind == TypeKind::Float);
+  }
+
+  void convertIntToFloat() {  // rax int -> rax float bits
+    a.cvtsi2sd(0, RAX);
+    a.movqRegXmm(RAX, 0);
+  }
+  void genConvert(const Type& from, const Type& to) {
+    if (from.kind == TypeKind::Int && to.kind == TypeKind::Float)
+      convertIntToFloat();
+  }
+
+  [[noreturn]] void internalError(const std::string& msg) {
+    throw CompileError{"<compiler>", 0, 0, "internal error: " + msg, ""};
+  }
+
+  void genRuntimeError(const std::string& msg) {
+    std::string label = cstrData(msg);
+    a.leaRip(RAX, label);
+    push(RAX);
+    callRuntime("rt_error", {false}, false);
+  }
+
+  int localDisp(const std::shared_ptr<Symbol>& sym) {
+    return -(savedCount + 1 + sym->slot) * 8;
+  }
+  void loadSymbol(const std::shared_ptr<Symbol>& sym) {
+    if (sym->kind == Symbol::Global) {
+      a.loadRip(RAX, "globals", sym->index * 8);
+    } else if (sym->reg >= 0) {
+      a.movRegReg(RAX, sym->reg);
+    } else {
+      a.load(RAX, RBP, localDisp(sym));
+    }
+  }
+  void storeSymbol(const std::shared_ptr<Symbol>& sym) {  // value in rax
+    if (sym->kind == Symbol::Global) {
+      a.storeRip("globals", sym->index * 8, RAX);
+    } else if (sym->reg >= 0) {
+      a.movRegReg(sym->reg, RAX);
+    } else {
+      a.store(RBP, localDisp(sym), RAX);
+    }
+  }
+
+  // Assign registers/stack slots to a function's locals; returns frame info.
+  struct FrameInfo {
+    std::vector<int> savedRegs;
+    int alloc = 0;
+    int slotCount = 0;
+  };
+  FrameInfo assignLocals(std::vector<std::shared_ptr<Symbol>>& locals) {
+    static const int pool[5] = {RBX, 12, 13, 14, 15};
+    FrameInfo fi;
+    int slot = 0;
+    for (size_t i = 0; i < locals.size(); i++) {
+      if (i < 5) {
+        locals[i]->reg = pool[i];
+        locals[i]->slot = -1;
+        fi.savedRegs.push_back(pool[i]);
+      } else {
+        locals[i]->reg = -1;
+        locals[i]->slot = slot++;
+      }
+    }
+    fi.slotCount = slot;
+    int k = (int)fi.savedRegs.size();
+    fi.alloc = ((slot * 8 + 15) / 16) * 16 + (k % 2 ? 8 : 0);
+    return fi;
+  }
+  void genPrologue(const FrameInfo& fi) {
+    a.pushReg(RBP);
+    a.movRegReg(RBP, RSP);
+    for (int r : fi.savedRegs) a.pushReg(r);
+    savedCount = (int)fi.savedRegs.size();
+    if (fi.alloc > 0) a.subRegImm(RSP, fi.alloc);
+    depth = 0;
+  }
+  void genEpilogue(const FrameInfo& fi) {
+    // rax holds the return value and is preserved across the pops.
+    if (fi.savedRegs.empty()) {
+      a.movRegReg(RSP, RBP);
+    } else {
+      a.leaRspDisp(-(int)fi.savedRegs.size() * 8);
+    }
+    for (int i = (int)fi.savedRegs.size() - 1; i >= 0; i--) a.popReg(fi.savedRegs[i]);
+    a.popReg(RBP);
+  }
+
+  void genProgram() {
+    // Globals data area (zero-initialized).
+    {
+      while (data.size() % 8) data.push_back(0);
+      dataLabels["globals"] = data.size();
+      data.resize(data.size() + std::max<size_t>(prog.globals.size(), 1) * 8, 0);
+    }
+    // Entry point.
+    a.label("_entry");
+    a.bytes({0x48, 0x83, 0xE4, 0xF0});  // and rsp, -16
+    depth = 0;
+    callRuntime("rt_init", {}, false);
+    // Simulate the return-address slot a normal function entry would have,
+    // so frame prologues land on the alignment invariant (body rsp % 16 == 0).
+    a.subRegImm(RSP, 8);
+    // Global initializers, in order. No locals are in scope; functions and
+    // other globals are accessible. A minimal frame keeps alignment rules.
+    {
+      FrameInfo empty;
+      genPrologue(empty);
+      inStart = false;
+      currentReturn = Type::simple(TypeKind::Void);
+      returnLabel = "";
+      for (auto& g : prog.globals) {
+        genExpr(g.init);
+        genConvert(g.init->type, g.symbol->type);
+        storeSymbol(g.symbol);
+      }
+      genEpilogue(empty);
+    }
+    // Start block.
+    {
+      FrameInfo fi = assignLocals(checker.startLocals);
+      genPrologue(fi);
+      inStart = true;
+      currentReturn = Type::simple(TypeKind::Int);
+      returnLabel = newLabel("start_exit");
+      for (auto& s : prog.startBody) genStmt(s);
+      a.movRegImm64(RAX, 0);
+      a.label(returnLabel);
+      genEpilogue(fi);
+      // Exit with code in rax.
+      if (target == Target::Linux) {
+        a.movRegReg(RDI, RAX);
+        a.movRegImm64(RAX, 231);  // exit_group
+        a.bytes({0x0F, 0x05});    // syscall
+      } else {
+        a.movRegReg(RCX, RAX);
+        a.subRegImm(RSP, 40);  // shadow space + alignment
+        a.callImport("ExitProcess");
+      }
+    }
+    // Functions.
+    for (auto& name : prog.functionOrder) {
+      FuncDecl& fn = prog.functions[name];
+      a.label("fun:" + name);
+      FrameInfo fi = assignLocals(fn.localsInOrder);
+      genPrologue(fi);
+      static const int paramRegs[8] = {RDI, RSI, RDX, RCX, 8, 9, 10, 11};
+      for (size_t i = 0; i < fn.params.size(); i++) {
+        auto sym = fn.localsInOrder[i];
+        if (sym->reg >= 0) a.movRegReg(sym->reg, paramRegs[i]);
+        else a.store(RBP, localDisp(sym), paramRegs[i]);
+      }
+      inStart = false;
+      currentReturn = fn.returnType;
+      returnLabel = newLabel("ret");
+      for (auto& s : fn.body) genStmt(s);
+      a.movRegImm64(RAX, 0);
+      a.label(returnLabel);
+      genEpilogue(fi);
+      a.ret();
+    }
+  }
+
+  // ---------------------------------------------------------- expressions
+  // Result is always in rax (float as bits). Caller converts if needed.
+
+  void genStrValue(ExprPtr e) {
+    genExpr(e);
+    switch (e->type.kind) {
+      case TypeKind::Str: break;
+      case TypeKind::Int:
+        push(RAX); callRuntime("rt_int_str", {false}, false); break;
+      case TypeKind::Float:
+        push(RAX); callRuntime("rt_float_str", {true}, false); break;
+      case TypeKind::Bool:
+        push(RAX); callRuntime("rt_bool_str", {false}, false); break;
+      default: internalError("genStrValue on non-scalar");
+    }
+  }
+
+  void genExpr(ExprPtr e) {
+    switch (e->kind) {
+      case Expr::IntLit: a.movRegImm64(RAX, (uint64_t)e->intVal); break;
+      case Expr::FloatLit: {
+        uint64_t bits;
+        memcpy(&bits, &e->floatVal, 8);
+        a.movRegImm64(RAX, bits);
+        break;
+      }
+      case Expr::BoolLit: a.movRegImm64(RAX, e->boolVal ? 1 : 0); break;
+      case Expr::StrLit: a.leaRip(RAX, stringLiteral(e->text)); break;
+      case Expr::Interp: {
+        genStrValue(e->args[0]);
+        for (size_t i = 1; i < e->args.size(); i++) {
+          push(RAX);
+          genStrValue(e->args[i]);
+          a.movRegReg(RCX, RAX);
+          pop(RAX);
+          push(RAX); push(RCX);
+          callRuntime("rt_str_concat", {false, false}, false);
+        }
+        break;
+      }
+      case Expr::Ident: loadSymbol(e->symbol); break;
+      case Expr::Ask: {
+        if (e->args.empty()) {
+          a.movRegImm64(RAX, 0);
+          push(RAX);
+        } else {
+          genExpr(e->args[0]);
+          push(RAX);
+        }
+        callRuntime("rt_ask", {false}, false);
+        break;
+      }
+      case Expr::ListLit: {
+        a.movRegImm64(RAX, (uint64_t)std::max<size_t>(e->args.size(), 4));
+        push(RAX);
+        callRuntime("rt_list_new", {false}, false);
+        push(RAX);  // list
+        Type elem = e->type.elem ? *e->type.elem : Type::simple(TypeKind::Int);
+        for (auto& item : e->args) {
+          genExpr(item);
+          genConvert(item->type, elem);
+          a.movRegReg(RCX, RAX);
+          a.loadRsp(RAX, 0);
+          push(RAX); push(RCX);
+          callRuntime("rt_list_push", {false, false}, false);
+        }
+        pop(RAX);
+        break;
+      }
+      case Expr::RecordLit: {
+        const RecordDecl& rec = prog.records[e->text];
+        a.movRegImm64(RAX, (uint64_t)rec.fields.size() * 8);
+        push(RAX);
+        callRuntime("rt_alloc", {false}, false);
+        push(RAX);  // record
+        // Zero all fields first.
+        for (size_t i = 0; i < rec.fields.size(); i++) {
+          a.loadRsp(RCX, 0);
+          a.storeImm(RCX, (int32_t)i * 8, 0);
+        }
+        for (auto& f : e->fields) {
+          int idx = rec.fieldIndex(f.first);
+          genExpr(f.second);
+          genConvert(f.second->type, rec.fields[idx].second);
+          a.loadRsp(RCX, 0);
+          a.store(RCX, idx * 8, RAX);
+        }
+        pop(RAX);
+        break;
+      }
+      case Expr::Field: {
+        genExpr(e->args[0]);
+        const RecordDecl& rec = prog.records[e->args[0]->type.record];
+        int idx = rec.fieldIndex(e->text);
+        a.load(RAX, RAX, idx * 8);
+        break;
+      }
+      case Expr::Index: {
+        if (e->args[0]->type.kind == TypeKind::Str) {
+          genExpr(e->args[0]); push(RAX);
+          genExpr(e->args[1]); push(RAX);
+          callRuntime("rt_str_index", {false, false}, false);
+          break;
+        }
+        genExpr(e->args[0]); push(RAX);
+        genExpr(e->args[1]);
+        pop(RCX);  // list in rcx, index in rax
+        std::string ok = newLabel("idx_ok");
+        a.cmpRegReg(RAX, RCX);  // placeholder, replaced below
+        // cmp rax, [rcx]  (unsigned: catches negative too)
+        a.code.resize(a.code.size() - 3);
+        a.rex(true, RAX, 0, RCX); a.byte(0x3B); a.modrm(0, RAX, RCX);
+        a.jcc(0x2, ok);  // below = in bounds
+        genRuntimeError("list index out of bounds");
+        a.label(ok);
+        a.load(RCX, RCX, 16);        // elems
+        a.loadSIB(RAX, RCX, RAX);
+        break;
+      }
+      case Expr::Unary: {
+        genExpr(e->args[0]);
+        if (e->text == "not") {
+          a.aluRegImm(6, RAX, 1);  // xor rax, 1
+        } else if (e->type.kind == TypeKind::Float) {
+          a.movRegImm64(RCX, 0x8000000000000000ULL);
+          a.xorRegReg(RAX, RCX);
+        } else {
+          a.negReg(RAX);
+        }
+        break;
+      }
+      case Expr::Binary: genBinary(e); break;
+      case Expr::Call: genCall(e); break;
+      case Expr::ModuleCall: genModuleCall(e); break;
+      case Expr::ModuleConst: {
+        double v = e->text2 == "PI" ? 3.141592653589793 : 2.718281828459045;
+        uint64_t bits; memcpy(&bits, &v, 8);
+        a.movRegImm64(RAX, bits);
+        break;
+      }
+    }
+  }
+
+  void genBinary(ExprPtr e) {
+    const std::string& op = e->text;
+    if (op == "and" || op == "or") {
+      std::string done = newLabel("logic_done");
+      genExpr(e->args[0]);
+      a.testRegReg(RAX, RAX);
+      if (op == "and") {
+        std::string isFalse = newLabel("logic_false");
+        a.jcc(0x4, isFalse);
+        genExpr(e->args[1]);
+        a.jmpLabel(done);
+        a.label(isFalse);
+        a.movRegImm64(RAX, 0);
+        a.label(done);
+      } else {
+        std::string isTrue = newLabel("logic_true");
+        a.jcc(0x5, isTrue);
+        genExpr(e->args[1]);
+        a.jmpLabel(done);
+        a.label(isTrue);
+        a.movRegImm64(RAX, 1);
+        a.label(done);
+      }
+      return;
+    }
+    Type lt = e->args[0]->type, rt = e->args[1]->type;
+    bool isCompare = op == "==" || op == "!=" || op == "<" || op == ">" ||
+                     op == "<=" || op == ">=";
+    if (lt.kind == TypeKind::Str && rt.kind == TypeKind::Str) {
+      genExpr(e->args[0]); push(RAX);
+      genExpr(e->args[1]); push(RAX);
+      if (op == "+") {
+        callRuntime("rt_str_concat", {false, false}, false);
+      } else {
+        callRuntime("rt_str_cmp", {false, false}, false);
+        a.cmpRegImm(RAX, 0);
+        a.setcc(op == "==" ? 0x4 : op == "!=" ? 0x5 : op == "<" ? 0xC
+                : op == ">" ? 0xF : op == "<=" ? 0xE : 0xD);
+      }
+      return;
+    }
+    genExpr(e->args[0]);
+    push(RAX);
+    genExpr(e->args[1]);
+    a.movRegReg(RCX, RAX);
+    pop(RAX);
+    bool floatOp = lt.kind == TypeKind::Float || rt.kind == TypeKind::Float;
+    if (floatOp) {
+      if (lt.kind == TypeKind::Int) { a.cvtsi2sd(0, RAX); }
+      else a.movqXmmReg(0, RAX);
+      if (rt.kind == TypeKind::Int) { a.cvtsi2sd(1, RCX); }
+      else a.movqXmmReg(1, RCX);
+      if (isCompare) {
+        a.ucomisd(0, 1);
+        if (op == "==") {
+          a.setcc(0x4);
+          // NaN must compare unequal: also require not-parity.
+          a.movRegReg(RCX, RAX);
+          a.bytes({0x0F, 0x9B, 0xC0, 0x0F, 0xB6, 0xC0});  // setnp al; movzx eax,al
+          a.andRegReg(RAX, RCX);
+        } else if (op == "!=") {
+          a.setcc(0x5);
+          a.movRegReg(RCX, RAX);
+          a.bytes({0x0F, 0x9A, 0xC0, 0x0F, 0xB6, 0xC0});  // setp al; movzx eax,al
+          a.orRegReg(RAX, RCX);
+        } else {
+          a.setcc(op == "<" ? 0x2 : op == ">" ? 0x7 : op == "<=" ? 0x6 : 0x3);
+        }
+        return;
+      }
+      if (op == "/") {
+        std::string ok = newLabel("div_ok");
+        a.movqRegXmm(RAX, 1);
+        a.testRegReg(RAX, RAX);
+        a.jcc(0x5, ok);
+        genRuntimeError("division by zero");
+        a.label(ok);
+      }
+      int opcode = op == "+" ? 0x58 : op == "-" ? 0x5C : op == "*" ? 0x59 : 0x5E;
+      a.sseOp(opcode, 0, 1);
+      a.movqRegXmm(RAX, 0);
+      return;
+    }
+    // Integer operations: rax = left, rcx = right.
+    if (isCompare) {
+      a.cmpRegReg(RAX, RCX);
+      a.setcc(op == "==" ? 0x4 : op == "!=" ? 0x5 : op == "<" ? 0xC
+              : op == ">" ? 0xF : op == "<=" ? 0xE : 0xD);
+      return;
+    }
+    if (op == "+") a.addRegReg(RAX, RCX);
+    else if (op == "-") a.subRegReg(RAX, RCX);
+    else if (op == "*") a.imulRegReg(RAX, RCX);
+    else if (op == "/" || op == "%") {
+      std::string ok = newLabel("div_ok");
+      a.testRegReg(RCX, RCX);
+      a.jcc(0x5, ok);
+      genRuntimeError("division by zero");
+      a.label(ok);
+      a.bytes({0x48, 0x99});              // cqo
+      a.bytes({0x48, 0xF7, 0xF9});        // idiv rcx
+      if (op == "%") a.movRegReg(RAX, RDX);
+    }
+  }
+
+  void genCall(ExprPtr e) {
+    const std::string& name = e->text;
+    if (name == "len") {
+      genExpr(e->args[0]);
+      a.load(RAX, RAX, 0);  // len is the first field of both str and list
+      return;
+    }
+    if (name == "push") {
+      genExpr(e->args[0]); push(RAX);
+      genExpr(e->args[1]);
+      genConvert(e->args[1]->type, *e->args[0]->type.elem);
+      push(RAX);
+      callRuntime("rt_list_push", {false, false}, false);
+      a.movRegImm64(RAX, 0);
+      return;
+    }
+    if (name == "int" || name == "float" || name == "str") {
+      Type from = e->args[0]->type;
+      genExpr(e->args[0]);
+      if (name == "int") {
+        if (from.kind == TypeKind::Float) {
+          a.movqXmmReg(0, RAX);
+          a.cvttsd2si(RAX, 0);
+        } else if (from.kind == TypeKind::Str) {
+          push(RAX);
+          callRuntime("rt_parse_int", {false}, false);
+        }
+      } else if (name == "float") {
+        if (from.kind == TypeKind::Int) convertIntToFloat();
+        else if (from.kind == TypeKind::Str) {
+          push(RAX);
+          callRuntime("rt_parse_float", {false}, true);
+        }
+      } else {
+        if (from.kind == TypeKind::Int) {
+          push(RAX); callRuntime("rt_int_str", {false}, false);
+        } else if (from.kind == TypeKind::Float) {
+          push(RAX); callRuntime("rt_float_str", {true}, false);
+        } else if (from.kind == TypeKind::Bool) {
+          push(RAX); callRuntime("rt_bool_str", {false}, false);
+        }
+      }
+      return;
+    }
+    FuncDecl& fn = prog.functions[name];
+    for (size_t i = 0; i < e->args.size(); i++) {
+      genExpr(e->args[i]);
+      genConvert(e->args[i]->type, fn.params[i].type);
+      push(RAX);
+    }
+    int argc = (int)e->args.size();
+    static const int paramRegs[8] = {RDI, RSI, RDX, RCX, 8, 9, 10, 11};
+    for (int i = 0; i < argc; i++)
+      a.loadRsp(paramRegs[i], (argc - 1 - i) * 8);
+    int depthBeforeArgs = depth - argc;
+    int pad = (depthBeforeArgs % 2 != 0) ? 8 : 0;
+    if (argc > 0) a.addRegImm(RSP, argc * 8);
+    if (pad) a.subRegImm(RSP, pad);
+    a.callLabel("fun:" + name);
+    if (pad) a.addRegImm(RSP, pad);
+    depth = depthBeforeArgs;
+  }
+
+  void genModuleCall(ExprPtr e) {
+    std::string key = e->text + "." + e->text2;
+    auto F = Type::simple(TypeKind::Float);
+    auto I = Type::simple(TypeKind::Int);
+    auto S = Type::simple(TypeKind::Str);
+    auto B = Type::simple(TypeKind::Bool);
+    if (key == "math.sqrt") {
+      genExpr(e->args[0]);
+      genConvert(e->args[0]->type, F);
+      a.movqXmmReg(0, RAX);
+      a.sqrtsd(0, 0);
+      a.movqRegXmm(RAX, 0);
+      return;
+    }
+    if (key == "math.abs") {
+      genExpr(e->args[0]);
+      if (e->type.kind == TypeKind::Float) {
+        a.movRegImm64(RCX, 0x7FFFFFFFFFFFFFFFULL);
+        a.andRegReg(RAX, RCX);
+      } else {
+        std::string done = newLabel("abs_done");
+        a.testRegReg(RAX, RAX);
+        a.jcc(0x9, done);  // jns
+        a.negReg(RAX);
+        a.label(done);
+      }
+      return;
+    }
+    if (key == "math.min" || key == "math.max") {
+      genExpr(e->args[0]);
+      genConvert(e->args[0]->type, e->type);
+      push(RAX);
+      genExpr(e->args[1]);
+      genConvert(e->args[1]->type, e->type);
+      a.movRegReg(RCX, RAX);
+      pop(RAX);
+      if (e->type.kind == TypeKind::Float) {
+        a.movqXmmReg(0, RAX);
+        a.movqXmmReg(1, RCX);
+        a.sseOp(key == "math.min" ? 0x5D : 0x5F, 0, 1);  // minsd/maxsd (F2 prefix ok)
+        a.movqRegXmm(RAX, 0);
+      } else {
+        a.cmpRegReg(RAX, RCX);
+        a.cmov(key == "math.min" ? 0xF : 0xC, RAX, RCX);  // cmovg / cmovl
+      }
+      return;
+    }
+    if (key == "math.floor" || key == "math.ceil" || key == "math.round") {
+      genExpr(e->args[0]);
+      genConvert(e->args[0]->type, F);
+      a.movqXmmReg(0, RAX);
+      a.roundsd(0, 0, key == "math.floor" ? 1 : key == "math.ceil" ? 2 : 0);
+      a.cvttsd2si(RAX, 0);
+      return;
+    }
+    struct RtMap { const char* key; const char* fn; std::vector<Type> params; Type ret; };
+    static const std::vector<RtMap> table = {
+        {"fs.read", "rt_fs_read", {S}, S},
+        {"fs.write", "rt_fs_write", {S, S}, B},
+        {"fs.append", "rt_fs_append", {S, S}, B},
+        {"fs.exists", "rt_fs_exists", {S}, B},
+        {"fs.remove", "rt_fs_remove", {S}, B},
+        {"fs.list", "rt_fs_list", {S}, Type::listOf(S)},
+        {"math.pow", "rt_pow", {F, F}, F},
+        {"math.sin", "rt_sin", {F}, F},
+        {"math.cos", "rt_cos", {F}, F},
+        {"time.now", "rt_time_now", {}, I},
+        {"time.millis", "rt_time_millis", {}, I},
+        {"time.sleep", "rt_time_sleep", {I}, Type::simple(TypeKind::Void)},
+        {"time.date", "rt_time_date", {}, S},
+        {"json.valid", "rt_json_valid", {S}, B},
+        {"json.get", "rt_json_get", {S, S}, S},
+        {"json.getInt", "rt_json_get_int", {S, S}, I},
+        {"json.getFloat", "rt_json_get_float", {S, S}, F},
+        {"json.getBool", "rt_json_get_bool", {S, S}, B},
+        {"json.escape", "rt_json_escape", {S}, S},
+        {"json.quote", "rt_json_quote", {S}, S},
+        {"net.get", "rt_net_get", {S}, S},
+        {"net.post", "rt_net_post", {S, S}, S},
+    };
+    for (auto& row : table) {
+      if (key == row.key) {
+        genRuntimeCall(row.fn, e->args, row.params, row.ret);
+        return;
+      }
+    }
+    internalError("unmapped module call " + key);
+  }
+
+  // ---------------------------------------------------------- statements
+
+  void genDefaultValue(const Type& t) {
+    switch (t.kind) {
+      case TypeKind::Str:
+        a.leaRip(RAX, stringLiteral(""));
+        break;
+      case TypeKind::List: {
+        a.movRegImm64(RAX, 4);
+        push(RAX);
+        callRuntime("rt_list_new", {false}, false);
+        break;
+      }
+      case TypeKind::Record: {
+        const RecordDecl& rec = prog.records[t.record];
+        a.movRegImm64(RAX, (uint64_t)rec.fields.size() * 8);
+        push(RAX);
+        callRuntime("rt_alloc", {false}, false);
+        for (size_t i = 0; i < rec.fields.size(); i++)
+          a.storeImm(RAX, (int32_t)i * 8, 0);
+        break;
+      }
+      default:
+        a.movRegImm64(RAX, 0);
+        break;
+    }
+  }
+
+  // Apply compound operator: rax = old, rcx = rhs -> rax = result.
+  void genCompoundOp(const std::string& op, const Type& targetType,
+                     const Type& rhsType) {
+    if (targetType.kind == TypeKind::Str) {  // += concatenation
+      push(RAX); push(RCX);
+      callRuntime("rt_str_concat", {false, false}, false);
+      return;
+    }
+    if (targetType.kind == TypeKind::Float) {
+      a.movqXmmReg(0, RAX);
+      if (rhsType.kind == TypeKind::Int) a.cvtsi2sd(1, RCX);
+      else a.movqXmmReg(1, RCX);
+      if (op == "/") {
+        std::string ok = newLabel("div_ok");
+        a.testRegReg(RCX, RCX);
+        // Note: rcx holds float bits or int; zero check works for both.
+        a.jcc(0x5, ok);
+        genRuntimeError("division by zero");
+        a.label(ok);
+      }
+      int opcode = op == "+" ? 0x58 : op == "-" ? 0x5C : op == "*" ? 0x59 : 0x5E;
+      a.sseOp(opcode, 0, 1);
+      a.movqRegXmm(RAX, 0);
+      return;
+    }
+    if (op == "+") a.addRegReg(RAX, RCX);
+    else if (op == "-") a.subRegReg(RAX, RCX);
+    else if (op == "*") a.imulRegReg(RAX, RCX);
+    else if (op == "/") {
+      std::string ok = newLabel("div_ok");
+      a.testRegReg(RCX, RCX);
+      a.jcc(0x5, ok);
+      genRuntimeError("division by zero");
+      a.label(ok);
+      a.bytes({0x48, 0x99});
+      a.bytes({0x48, 0xF7, 0xF9});
+    }
+  }
+
+  void genStmt(StmtPtr s) {
+    switch (s->kind) {
+      case Stmt::VarDecl: {
+        if (s->expr) {
+          genExpr(s->expr);
+          genConvert(s->expr->type, s->symbol->type);
+        } else {
+          genDefaultValue(s->symbol->type);
+        }
+        storeSymbol(s->symbol);
+        break;
+      }
+      case Stmt::Assign: {
+        ExprPtr t = s->target;
+        if (t->kind == Expr::Ident) {
+          genExpr(s->expr);
+          genConvert(s->expr->type, t->type);
+          storeSymbol(t->symbol);
+        } else if (t->kind == Expr::Field) {
+          genExpr(t->args[0]);
+          push(RAX);
+          genExpr(s->expr);
+          genConvert(s->expr->type, t->type);
+          pop(RCX);
+          const RecordDecl& rec = prog.records[t->args[0]->type.record];
+          a.store(RCX, rec.fieldIndex(t->text) * 8, RAX);
+        } else if (t->kind == Expr::Index) {
+          genExpr(t->args[0]); push(RAX);
+          genExpr(t->args[1]); push(RAX);
+          genExpr(s->expr);
+          genConvert(s->expr->type, t->type);
+          a.movRegReg(RDX, RAX);   // value
+          pop(RAX);                // index
+          pop(RCX);                // list
+          std::string ok = newLabel("idx_ok");
+          a.rex(true, RAX, 0, RCX); a.byte(0x3B); a.modrm(0, RAX, RCX);
+          a.jcc(0x2, ok);
+          genRuntimeError("list index out of bounds");
+          a.label(ok);
+          a.load(RCX, RCX, 16);
+          a.storeSIB(RCX, RAX, RDX);
+        }
+        break;
+      }
+      case Stmt::CompoundAssign: {
+        ExprPtr t = s->target;
+        if (t->kind == Expr::Ident) {
+          // Fast path: local register op= immediate / register.
+          auto sym = t->symbol;
+          if (sym->kind == Symbol::Local && sym->reg >= 0 &&
+              t->type.kind == TypeKind::Int) {
+            if (s->expr->kind == Expr::IntLit) {
+              int64_t v = s->expr->intVal;
+              if (v >= -2147483648LL && v <= 2147483647LL) {
+                if (s->op == "+") a.addRegImm(sym->reg, (int32_t)v);
+                else if (s->op == "-") a.subRegImm(sym->reg, (int32_t)v);
+                else goto general;
+                break;
+              }
+            }
+            if (s->expr->kind == Expr::Ident && s->expr->symbol &&
+                s->expr->symbol->kind == Symbol::Local &&
+                s->expr->symbol->reg >= 0 &&
+                s->expr->type.kind == TypeKind::Int) {
+              int src = s->expr->symbol->reg;
+              if (s->op == "+") a.addRegReg(sym->reg, src);
+              else if (s->op == "-") a.subRegReg(sym->reg, src);
+              else if (s->op == "*") a.imulRegReg(sym->reg, src);
+              else goto general;
+              break;
+            }
+          }
+        general:
+          genExpr(s->expr);
+          a.movRegReg(RCX, RAX);
+          loadSymbol(t->symbol);
+          genCompoundOp(s->op, t->type, s->expr->type);
+          storeSymbol(t->symbol);
+        } else if (t->kind == Expr::Field) {
+          genExpr(t->args[0]);
+          push(RAX);
+          genExpr(s->expr);
+          a.movRegReg(RCX, RAX);
+          a.loadRsp(RAX, 0);
+          const RecordDecl& rec = prog.records[t->args[0]->type.record];
+          int off = rec.fieldIndex(t->text) * 8;
+          a.load(RAX, RAX, off);
+          genCompoundOp(s->op, t->type, s->expr->type);
+          pop(RCX);
+          a.store(RCX, off, RAX);
+        } else if (t->kind == Expr::Index) {
+          genExpr(t->args[0]); push(RAX);
+          genExpr(t->args[1]); push(RAX);
+          genExpr(s->expr);
+          a.movRegReg(RDX, RAX);   // rhs
+          a.loadRsp(RAX, 0);       // index
+          a.loadRsp(RCX, 8);       // list
+          std::string ok = newLabel("idx_ok");
+          a.rex(true, RAX, 0, RCX); a.byte(0x3B); a.modrm(0, RAX, RCX);
+          a.jcc(0x2, ok);
+          genRuntimeError("list index out of bounds");
+          a.label(ok);
+          a.load(RCX, RCX, 16);    // elems
+          push(RCX);               // save elems
+          push(RAX);               // save index
+          a.loadSIB(RAX, RCX, RAX);  // old value
+          a.movRegReg(RCX, RDX);
+          genCompoundOp(s->op, t->type, s->expr->type);
+          pop(RDX);                // index into rdx
+          pop(RCX);                // elems
+          a.storeSIB(RCX, RDX, RAX);
+          // Discard saved list/index pushes.
+          a.addRegImm(RSP, 16);
+          depth -= 2;
+        }
+        break;
+      }
+      case Stmt::Out: {
+        if (!s->expr) {
+          callRuntime("rt_out_nl", {}, false);
+          break;
+        }
+        genExpr(s->expr);
+        push(RAX);
+        switch (s->expr->type.kind) {
+          case TypeKind::Int: callRuntime("rt_out_int", {false}, false); break;
+          case TypeKind::Float: callRuntime("rt_out_float", {true}, false); break;
+          case TypeKind::Bool: callRuntime("rt_out_bool", {false}, false); break;
+          case TypeKind::Str: callRuntime("rt_out_str", {false}, false); break;
+          default: internalError("out of unsupported type");
+        }
+        break;
+      }
+      case Stmt::ExprStmt:
+        genExpr(s->expr);
+        break;
+      case Stmt::If: {
+        std::string done = newLabel("if_done");
+        std::string next = newLabel("if_next");
+        genJumpIfFalse(s->expr, next);
+        for (auto& st : s->body) genStmt(st);
+        a.jmpLabel(done);
+        a.label(next);
+        for (auto& ei : s->elseIfs) {
+          std::string next2 = newLabel("if_next");
+          genJumpIfFalse(ei.first, next2);
+          for (auto& st : ei.second) genStmt(st);
+          a.jmpLabel(done);
+          a.label(next2);
+        }
+        if (s->hasElse)
+          for (auto& st : s->elseBody) genStmt(st);
+        a.label(done);
+        break;
+      }
+      case Stmt::While: {
+        std::string top = newLabel("while_top");
+        std::string done = newLabel("while_done");
+        a.label(top);
+        genJumpIfFalse(s->expr, done);
+        loopLabels.push_back({done, top});
+        for (auto& st : s->body) genStmt(st);
+        loopLabels.pop_back();
+        a.jmpLabel(top);
+        a.label(done);
+        break;
+      }
+      case Stmt::ForRange: {
+        genExpr(s->expr);
+        storeSymbol(s->symbol);
+        genExpr(s->expr2);
+        storeSymbol(s->hidden);
+        std::string top = newLabel("for_top");
+        std::string inc = newLabel("for_inc");
+        std::string done = newLabel("for_done");
+        a.label(top);
+        if (s->symbol->reg >= 0 && s->hidden->reg >= 0) {
+          a.cmpRegReg(s->symbol->reg, s->hidden->reg);
+        } else {
+          loadSymbol(s->symbol);
+          if (s->hidden->reg >= 0) a.cmpRegReg(RAX, s->hidden->reg);
+          else { a.movRegReg(RCX, RAX); loadSymbol(s->hidden); a.cmpRegReg(RCX, RAX); }
+        }
+        a.jcc(s->inclusive ? 0xF : 0xD, done);  // jg / jge
+        loopLabels.push_back({done, inc});
+        for (auto& st : s->body) genStmt(st);
+        loopLabels.pop_back();
+        a.label(inc);
+        if (s->symbol->reg >= 0) a.addRegImm(s->symbol->reg, 1);
+        else {
+          loadSymbol(s->symbol);
+          a.addRegImm(RAX, 1);
+          storeSymbol(s->symbol);
+        }
+        a.jmpLabel(top);
+        a.label(done);
+        break;
+      }
+      case Stmt::ForList: {
+        genExpr(s->expr);
+        storeSymbol(s->hidden2);
+        a.movRegImm64(RAX, 0);
+        storeSymbol(s->hidden);
+        std::string top = newLabel("for_top");
+        std::string inc = newLabel("for_inc");
+        std::string done = newLabel("for_done");
+        a.label(top);
+        loadSymbol(s->hidden);       // index
+        if (s->hidden2->reg >= 0) {
+          // Load len via load() so r12/r13 bases encode correctly
+          // (mod=0 rm=100/101 would mean SIB / RIP-relative).
+          a.load(RCX, s->hidden2->reg, 0);
+          a.cmpRegReg(RAX, RCX);
+        } else {
+          a.movRegReg(RCX, RAX);
+          loadSymbol(s->hidden2);
+          a.rex(true, RCX, 0, RAX); a.byte(0x3B); a.modrm(0, RCX, RAX);
+        }
+        a.jcc(0x3, done);  // jae: index >= len (unsigned)
+        // Load element into loop variable.
+        loadSymbol(s->hidden2);
+        a.load(RAX, RAX, 16);        // elems
+        if (s->hidden->reg >= 0) {
+          a.loadSIB(RAX, RAX, s->hidden->reg);
+        } else {
+          a.movRegReg(RCX, RAX);
+          loadSymbol(s->hidden);
+          a.loadSIB(RAX, RCX, RAX);
+        }
+        storeSymbol(s->symbol);
+        loopLabels.push_back({done, inc});
+        for (auto& st : s->body) genStmt(st);
+        loopLabels.pop_back();
+        a.label(inc);
+        if (s->hidden->reg >= 0) a.addRegImm(s->hidden->reg, 1);
+        else {
+          loadSymbol(s->hidden);
+          a.addRegImm(RAX, 1);
+          storeSymbol(s->hidden);
+        }
+        a.jmpLabel(top);
+        a.label(done);
+        break;
+      }
+      case Stmt::Break:
+        a.jmpLabel(loopLabels.back().first);
+        break;
+      case Stmt::Continue:
+        a.jmpLabel(loopLabels.back().second);
+        break;
+      case Stmt::Ret: {
+        if (s->expr) {
+          genExpr(s->expr);
+          genConvert(s->expr->type, currentReturn);
+        } else {
+          a.movRegImm64(RAX, 0);
+        }
+        a.jmpLabel(returnLabel);
+        break;
+      }
+    }
+  }
+
+  // Jump to label if expr is false. Handles comparisons and logic
+  // directly where profitable; falls back to materializing the bool.
+  void genJumpIfFalse(ExprPtr e, const std::string& label) {
+    if (e->kind == Expr::Binary && e->text == "and") {
+      genJumpIfFalse(e->args[0], label);
+      genJumpIfFalse(e->args[1], label);
+      return;
+    }
+    if (e->kind == Expr::Binary && e->text == "or") {
+      std::string isTrue = newLabel("or_true");
+      genJumpIfTrue(e->args[0], isTrue);
+      genJumpIfFalse(e->args[1], label);
+      a.label(isTrue);
+      return;
+    }
+    if (e->kind == Expr::Unary && e->text == "not") {
+      genJumpIfTrue(e->args[0], label);
+      return;
+    }
+    if (e->kind == Expr::Binary && isComparison(e->text) &&
+        e->args[0]->type.kind == TypeKind::Int &&
+        e->args[1]->type.kind == TypeKind::Int) {
+      // Fast path: local register compared with immediate/register.
+      ExprPtr l = e->args[0], r = e->args[1];
+      bool emitted = false;
+      if (l->kind == Expr::Ident && l->symbol &&
+          l->symbol->kind == Symbol::Local && l->symbol->reg >= 0) {
+        if (r->kind == Expr::IntLit && r->intVal >= -2147483648LL &&
+            r->intVal <= 2147483647LL) {
+          a.cmpRegImm(l->symbol->reg, (int32_t)r->intVal);
+          emitted = true;
+        } else if (r->kind == Expr::Ident && r->symbol &&
+                   r->symbol->kind == Symbol::Local && r->symbol->reg >= 0) {
+          a.cmpRegReg(l->symbol->reg, r->symbol->reg);
+          emitted = true;
+        }
+      }
+      if (!emitted) {
+        genExpr(l);
+        push(RAX);
+        genExpr(r);
+        a.movRegReg(RCX, RAX);
+        pop(RAX);
+        a.cmpRegReg(RAX, RCX);
+      }
+      a.jcc(inverseCond(e->text), label);
+      return;
+    }
+    genExpr(e);
+    a.testRegReg(RAX, RAX);
+    a.jcc(0x4, label);
+  }
+  void genJumpIfTrue(ExprPtr e, const std::string& label) {
+    if (e->kind == Expr::Binary && e->text == "or") {
+      genJumpIfTrue(e->args[0], label);
+      genJumpIfTrue(e->args[1], label);
+      return;
+    }
+    if (e->kind == Expr::Binary && e->text == "and") {
+      std::string isFalse = newLabel("and_false");
+      genJumpIfFalse(e->args[0], isFalse);
+      genJumpIfTrue(e->args[1], label);
+      a.label(isFalse);
+      return;
+    }
+    if (e->kind == Expr::Unary && e->text == "not") {
+      genJumpIfFalse(e->args[0], label);
+      return;
+    }
+    std::string done = newLabel("jt_done");
+    genJumpIfFalse(e, done);
+    a.jmpLabel(label);
+    a.label(done);
+  }
+  static bool isComparison(const std::string& op) {
+    return op == "==" || op == "!=" || op == "<" || op == ">" ||
+           op == "<=" || op == ">=";
+  }
+  static int inverseCond(const std::string& op) {
+    // Jump when comparison is false (signed).
+    if (op == "==") return 0x5;
+    if (op == "!=") return 0x4;
+    if (op == "<") return 0xD;   // jge
+    if (op == ">") return 0xE;   // jle
+    if (op == "<=") return 0xF;  // jg
+    return 0xC;                  // jl
+  }
+
+  // ---------------------------------------------------------- image output
+
+  static void put16(std::vector<uint8_t>& b, size_t off, uint16_t v) {
+    b[off] = (uint8_t)v; b[off + 1] = (uint8_t)(v >> 8);
+  }
+  static void put32(std::vector<uint8_t>& b, size_t off, uint32_t v) {
+    for (int i = 0; i < 4; i++) b[off + i] = (uint8_t)(v >> (8 * i));
+  }
+  static void put64(std::vector<uint8_t>& b, size_t off, uint64_t v) {
+    for (int i = 0; i < 8; i++) b[off + i] = (uint8_t)(v >> (8 * i));
+  }
+  static size_t alignUp(size_t n, size_t a) { return (n + a - 1) / a * a; }
+
+  std::vector<uint8_t> buildImage() {
+    genProgram();
+    const RtBlob& rt = target == Target::Linux ? kRtLinuxBlob : kRtWindowsBlob;
+    std::map<std::string, uint32_t> rtSymbols;
+    for (size_t i = 0; i < rt.symbolCount; i++)
+      rtSymbols[rt.symbols[i].name] = rt.symbols[i].offset;
+
+    std::vector<uint8_t> code = a.code;
+    size_t rtCodeOff = alignUp(code.size(), 16);
+    code.resize(rtCodeOff, 0x90);
+    code.insert(code.end(), rt.code, rt.code + rt.codeLen);
+
+    std::vector<uint8_t> imgData = data;
+    size_t rtDataOff = alignUp(imgData.size(), 16);
+    imgData.resize(rtDataOff, 0);
+    imgData.insert(imgData.end(), rt.data, rt.data + rt.dataLen);
+
+    // Windows imports are appended to the data area.
+    std::map<std::string, uint64_t> importSlotVA;  // filled below for PE
+    std::vector<uint8_t> importBlob;
+    size_t importOff = 0;      // offset within data area
+    uint32_t importDirRVA = 0, importDirSize = 0;
+    std::map<std::string, size_t> importSlotOff;  // offset within data area
+
+    const uint64_t imageBase = target == Target::Linux ? 0x400000ULL : 0x140000000ULL;
+    const size_t codeFileOff = target == Target::Linux ? 0x1000 : 0x200;
+    const uint64_t codeVA = target == Target::Linux
+                                ? imageBase + codeFileOff
+                                : imageBase + 0x1000;
+    size_t dataOffInImage;  // offset from code start to data start
+    if (target == Target::Linux) {
+      dataOffInImage = alignUp(code.size(), 0x1000);
+    } else {
+      dataOffInImage = alignUp(code.size(), 16);
+    }
+    const uint64_t dataVA = codeVA + dataOffInImage;
+
+    if (target == Target::Windows) {
+      std::set<std::string> importNames;
+      importNames.insert("ExitProcess");
+      for (size_t i = 0; i < rt.relocCount; i++)
+        if (rt.relocs[i].targetSection == 2)
+          importNames.insert(rt.relocs[i].importName);
+      static const std::set<std::string> ws2 = {
+          "WSAStartup", "socket", "connect", "send", "recv",
+          "closesocket", "getaddrinfo", "freeaddrinfo"};
+      std::map<std::string, std::vector<std::string>> byDll;
+      for (auto& n : importNames)
+        byDll[ws2.count(n) ? "ws2_32.dll" : "kernel32.dll"].push_back(n);
+      importOff = alignUp(imgData.size(), 16);
+      // Layout: descriptors, then per-dll ILT, IAT, hint/name entries, dll names.
+      size_t descSize = (byDll.size() + 1) * 20;
+      size_t cursor = descSize;
+      struct DllLayout { size_t ilt, iat; std::map<std::string, size_t> names; size_t dllName; };
+      std::map<std::string, DllLayout> layouts;
+      for (auto& kv : byDll) {
+        DllLayout lay;
+        lay.ilt = cursor; cursor += (kv.second.size() + 1) * 8;
+        lay.iat = cursor; cursor += (kv.second.size() + 1) * 8;
+        for (auto& fn : kv.second) {
+          cursor = alignUp(cursor, 2);
+          lay.names[fn] = cursor;
+          cursor += 2 + fn.size() + 1;
+        }
+        lay.dllName = cursor;
+        cursor += kv.first.size() + 1;
+        layouts[kv.first] = lay;
+      }
+      importBlob.assign(cursor, 0);
+      auto rvaOf = [&](size_t offInBlob) -> uint32_t {
+        return (uint32_t)(0x1000 + dataOffInImage + importOff + offInBlob);
+      };
+      size_t di = 0;
+      for (auto& kv : byDll) {
+        const DllLayout& lay = layouts[kv.first];
+        size_t desc = di * 20;
+        put32(importBlob, desc + 0, rvaOf(lay.ilt));
+        put32(importBlob, desc + 12, rvaOf(lay.dllName));
+        put32(importBlob, desc + 16, rvaOf(lay.iat));
+        memcpy(importBlob.data() + lay.dllName, kv.first.c_str(), kv.first.size() + 1);
+        for (size_t i = 0; i < kv.second.size(); i++) {
+          const std::string& fn = kv.second[i];
+          size_t nameOff = lay.names.at(fn);
+          memcpy(importBlob.data() + nameOff + 2, fn.c_str(), fn.size() + 1);
+          uint64_t entry = rvaOf(nameOff);
+          put64(importBlob, lay.ilt + i * 8, entry);
+          put64(importBlob, lay.iat + i * 8, entry);
+          importSlotOff[fn] = importOff + lay.iat + i * 8;
+        }
+        di++;
+      }
+      importDirRVA = rvaOf(0);
+      importDirSize = (uint32_t)descSize;
+      imgData.resize(importOff, 0);
+      imgData.insert(imgData.end(), importBlob.begin(), importBlob.end());
+      for (auto& kv : importSlotOff)
+        importSlotVA[kv.first] = dataVA + kv.second;
+    }
+
+    // Patch compiler fixups (all in code).
+    for (auto& fx : a.fixups) {
+      uint64_t targetVA = 0;
+      switch (fx.kind) {
+        case Fixup::CodeLabel: targetVA = codeVA + a.labels[fx.name]; break;
+        case Fixup::DataLabel: targetVA = dataVA + dataLabels[fx.name]; break;
+        case Fixup::Import: targetVA = importSlotVA[fx.name]; break;
+        case Fixup::RuntimeSym: {
+          auto it = rtSymbols.find(fx.name);
+          if (it == rtSymbols.end()) internalError("missing runtime symbol " + fx.name);
+          targetVA = codeVA + rtCodeOff + it->second;
+          break;
+        }
+      }
+      uint64_t patchVA = codeVA + fx.offset;
+      int32_t disp = (int32_t)(targetVA + fx.addend - (patchVA + 4));
+      memcpy(code.data() + fx.offset, &disp, 4);
+    }
+    // Patch runtime relocations.
+    for (size_t i = 0; i < rt.relocCount; i++) {
+      const RtReloc& r = rt.relocs[i];
+      uint64_t targetVA;
+      if (r.targetSection == 0) targetVA = codeVA + rtCodeOff + r.targetOffset;
+      else if (r.targetSection == 1) targetVA = dataVA + rtDataOff + r.targetOffset;
+      else targetVA = importSlotVA[r.importName];
+      std::vector<uint8_t>& patchBuf = r.patchSection == 0 ? code : imgData;
+      size_t patchOff = (r.patchSection == 0 ? rtCodeOff : rtDataOff) + r.patchOffset;
+      uint64_t patchVA = (r.patchSection == 0 ? codeVA : dataVA) + patchOff;
+      if (r.kind == 0) {  // REL32: target + addend - patchVA
+        int32_t v = (int32_t)(targetVA + r.addend - patchVA);
+        memcpy(patchBuf.data() + patchOff, &v, 4);
+      } else if (r.kind == 1) {  // ADDR64
+        uint64_t v = targetVA + (uint64_t)r.addend;
+        memcpy(patchBuf.data() + patchOff, &v, 8);
+      } else {  // ADDR32 (RVA on Windows, absolute on Linux)
+        uint64_t base = target == Target::Windows ? imageBase : 0;
+        uint32_t v = (uint32_t)(targetVA - base + (uint64_t)r.addend);
+        memcpy(patchBuf.data() + patchOff, &v, 4);
+      }
+    }
+
+    if (target == Target::Linux) return buildElf(code, imgData, dataOffInImage);
+    return buildPe(code, imgData, dataOffInImage, importDirRVA, importDirSize);
+  }
+
+  std::vector<uint8_t> buildElf(const std::vector<uint8_t>& code,
+                                const std::vector<uint8_t>& imgData,
+                                size_t dataOffInImage) {
+    size_t codeOff = 0x1000;
+    size_t dataOff = codeOff + dataOffInImage;
+    size_t total = dataOff + imgData.size();
+    std::vector<uint8_t> img(total, 0);
+    // ELF header.
+    memcpy(img.data(), "\x7f" "ELF", 4);
+    img[4] = 2;  // 64-bit
+    img[5] = 1;  // little endian
+    img[6] = 1;  // version
+    put16(img, 16, 2);        // ET_EXEC
+    put16(img, 18, 0x3E);     // x86-64
+    put32(img, 20, 1);
+    put64(img, 24, 0x400000 + codeOff);  // entry
+    put64(img, 32, 64);       // program header offset
+    put16(img, 52, 64);       // ehsize
+    put16(img, 54, 56);       // phentsize
+    put16(img, 56, 1);        // phnum
+    // Program header: one PT_LOAD covering the whole file, RWX.
+    size_t ph = 64;
+    put32(img, ph + 0, 1);    // PT_LOAD
+    put32(img, ph + 4, 7);    // R|W|X
+    put64(img, ph + 8, 0);    // offset
+    put64(img, ph + 16, 0x400000);
+    put64(img, ph + 24, 0x400000);
+    put64(img, ph + 32, total);
+    put64(img, ph + 40, total);
+    put64(img, ph + 48, 0x1000);
+    memcpy(img.data() + codeOff, code.data(), code.size());
+    memcpy(img.data() + dataOff, imgData.data(), imgData.size());
+    return img;
+  }
+
+  std::vector<uint8_t> buildPe(const std::vector<uint8_t>& code,
+                               const std::vector<uint8_t>& imgData,
+                               size_t dataOffInImage,
+                               uint32_t importDirRVA, uint32_t importDirSize) {
+    size_t sectionSize = dataOffInImage + imgData.size();
+    size_t rawSize = alignUp(sectionSize, 0x200);
+    size_t headersSize = 0x200;
+    std::vector<uint8_t> img(headersSize + rawSize, 0);
+    // DOS header + stub.
+    img[0] = 'M'; img[1] = 'Z';
+    put32(img, 0x3C, 0x80);  // PE header offset
+    size_t pe = 0x80;
+    memcpy(img.data() + pe, "PE\0\0", 4);
+    size_t coff = pe + 4;
+    put16(img, coff + 0, 0x8664);          // machine x86-64
+    put16(img, coff + 2, 1);               // one section
+    put16(img, coff + 16, 240);            // optional header size
+    put16(img, coff + 18, 0x0022);         // executable, large address aware
+    size_t opt = coff + 20;
+    put16(img, opt + 0, 0x20B);            // PE32+
+    put32(img, opt + 4, (uint32_t)rawSize);          // SizeOfCode
+    put32(img, opt + 16, 0x1000);                    // entry point RVA
+    put32(img, opt + 20, 0x1000);                    // base of code
+    put64(img, opt + 24, 0x140000000ULL);            // image base
+    put32(img, opt + 32, 0x1000);                    // section alignment
+    put32(img, opt + 36, 0x200);                     // file alignment
+    put16(img, opt + 40, 6);                         // OS version
+    put16(img, opt + 48, 6);                         // subsystem version
+    put32(img, opt + 56, (uint32_t)(0x1000 + alignUp(sectionSize, 0x1000)));  // SizeOfImage
+    put32(img, opt + 60, (uint32_t)headersSize);     // SizeOfHeaders
+    put16(img, opt + 68, 3);                         // console subsystem
+    put16(img, opt + 70, 0x0100);                    // NX compatible
+    put64(img, opt + 72, 0x100000);                  // stack reserve
+    put64(img, opt + 80, 0x1000);                    // stack commit
+    put64(img, opt + 88, 0x100000);                  // heap reserve
+    put64(img, opt + 96, 0x1000);                    // heap commit
+    put32(img, opt + 108, 16);                       // number of data directories
+    // Import directory (index 1).
+    put32(img, opt + 112 + 8, importDirRVA);
+    put32(img, opt + 112 + 12, importDirSize);
+    // Section header.
+    size_t sec = opt + 240;
+    memcpy(img.data() + sec, ".text", 5);
+    put32(img, sec + 8, (uint32_t)sectionSize);      // virtual size
+    put32(img, sec + 12, 0x1000);                    // virtual address
+    put32(img, sec + 16, (uint32_t)rawSize);         // raw size
+    put32(img, sec + 20, (uint32_t)headersSize);     // raw pointer
+    put32(img, sec + 36, 0xE0000060);                // code|init data|execute|read|write
+    memcpy(img.data() + headersSize, code.data(), code.size());
+    memcpy(img.data() + headersSize + dataOffInImage, imgData.data(), imgData.size());
+    return img;
+  }
+};
+
+// ------------------------------------------------------------------ CLI
+
+static void printError(const CompileError& e) {
+  if (e.line > 0) {
+    fprintf(stderr, "%s:%d:%d: error: %s\n", e.file.c_str(), e.line, e.col,
+            e.message.c_str());
+    if (!e.sourceLine.empty()) {
+      fprintf(stderr, "  %s\n", e.sourceLine.c_str());
+      fprintf(stderr, "  %*s^\n", e.col > 0 ? e.col - 1 : 0, "");
+    }
+  } else {
+    fprintf(stderr, "%s: error: %s\n", e.file.c_str(), e.message.c_str());
+  }
+}
+
+static void printUsage() {
+  printf("%s\n\n", kVersion);
+  printf("Usage:\n");
+  printf("  born build <file.born> [-o <output>] [--target windows|linux]\n");
+  printf("  born check <file.born>\n");
+  printf("  born --version\n\n");
+  printf("build compiles a Born program directly to a native executable:\n");
+  printf("a Windows .exe with --target windows, a Linux ELF with --target linux.\n");
+  printf("The default target is the operating system the compiler runs on.\n");
+}
+
+int main(int argc, char** argv) {
+  if (argc < 2) { printUsage(); return 2; }
+  std::string cmd = argv[1];
+  if (cmd == "--version" || cmd == "version") { printf("%s\n", kVersion); return 0; }
+  if (cmd == "--help" || cmd == "help" || cmd == "-h") { printUsage(); return 0; }
+  if (cmd != "build" && cmd != "check") {
+    fprintf(stderr, "unknown command '%s'\n\n", cmd.c_str());
+    printUsage();
+    return 2;
+  }
+  if (argc < 3) {
+    fprintf(stderr, "missing source file\n\n");
+    printUsage();
+    return 2;
+  }
+  std::string sourcePath = argv[2];
+  std::string outputPath;
+#ifdef _WIN32
+  Target target = Target::Windows;
+#else
+  Target target = Target::Linux;
+#endif
+  for (int i = 3; i < argc; i++) {
+    std::string arg = argv[i];
+    if (arg == "-o" && i + 1 < argc) outputPath = argv[++i];
+    else if (arg == "--target" && i + 1 < argc) {
+      std::string t = argv[++i];
+      if (t == "windows") target = Target::Windows;
+      else if (t == "linux") target = Target::Linux;
+      else {
+        fprintf(stderr, "unknown target '%s' (use windows or linux)\n", t.c_str());
+        return 2;
+      }
+    } else {
+      fprintf(stderr, "unknown option '%s'\n", arg.c_str());
+      return 2;
+    }
+  }
+
+  std::ifstream in(sourcePath, std::ios::binary);
+  if (!in) {
+    fprintf(stderr, "cannot open %s\n", sourcePath.c_str());
+    return 1;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  std::string source = ss.str();
+
+  try {
+    Lexer lexer(sourcePath, source);
+    Parser parser(sourcePath, lexer, lexer.run());
+    Program prog = parser.parseProgram();
+    Checker checker(sourcePath, lexer, prog);
+    checker.run();
+    if (cmd == "check") {
+      printf("%s: ok\n", sourcePath.c_str());
+      return 0;
+    }
+    CodeGen gen(prog, checker, target);
+    std::vector<uint8_t> image = gen.buildImage();
+    if (outputPath.empty()) {
+      std::filesystem::path p(sourcePath);
+      std::string stem = p.stem().string();
+      std::filesystem::path out = p.parent_path() / stem;
+      if (target == Target::Windows) out += ".exe";
+      outputPath = out.string();
+    }
+    std::ofstream out(outputPath, std::ios::binary);
+    if (!out) {
+      fprintf(stderr, "cannot write %s\n", outputPath.c_str());
+      return 1;
+    }
+    out.write((const char*)image.data(), (std::streamsize)image.size());
+    out.close();
+#ifndef _WIN32
+    std::error_code ec;
+    std::filesystem::permissions(
+        outputPath,
+        std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
+            std::filesystem::perms::others_exec,
+        std::filesystem::perm_options::add, ec);
+#endif
+    return 0;
+  } catch (const CompileError& e) {
+    printError(e);
+    return 1;
+  }
+}

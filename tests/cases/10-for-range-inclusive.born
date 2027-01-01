@@ -1,0 +1,12 @@
+start
+  var total = 0
+  for i in 1..=5
+    out i
+    total += i
+  end
+  out total
+  for i in 3..3
+    out "never"
+  end
+  out "done"
+end

@@ -1,0 +1,6 @@
+import net
+start
+  var page = net.get("http://127.0.0.1:18791/")
+  out page
+  out len(page)
+end

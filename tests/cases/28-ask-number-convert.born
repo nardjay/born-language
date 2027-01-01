@@ -1,0 +1,6 @@
+start
+  var age = int(ask "age? ")
+  var price = float(ask "price? ")
+  out age + 1
+  out price * 2.0
+end

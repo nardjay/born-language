@@ -1,0 +1,7 @@
+start
+  var x = 5
+  out -x
+  out -(3 + 4)
+  out -2 * 3
+  out 10 - -3
+end

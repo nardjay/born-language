@@ -1,0 +1,11 @@
+type Player
+  name str
+  hp int
+end
+start
+  var team = [Player { name: "A", hp: 10 }, Player { name: "B", hp: 20 }]
+  out team[1].name
+  out team[0].hp + team[1].hp
+  team[0].hp = 99
+  out team[0].hp
+end

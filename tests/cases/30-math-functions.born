@@ -1,0 +1,16 @@
+import math
+start
+  out math.sqrt(16.0)
+  out math.pow(2.0, 10.0)
+  out math.abs(-7)
+  out math.abs(-2.5)
+  out math.min(3, 7)
+  out math.max(3, 7)
+  out math.min(3.5, 2.5)
+  out math.floor(3.9)
+  out math.ceil(3.1)
+  out math.round(3.5)
+  out math.round(3.4)
+  out math.sin(0.0)
+  out math.cos(0.0)
+end

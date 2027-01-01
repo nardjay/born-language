@@ -1,0 +1,14 @@
+start
+  var word = "Born"
+  out len(word)
+  out word[0]
+  out word[3]
+  out len("")
+  var reversed = ""
+  var i = len(word) - 1
+  while i >= 0
+    reversed = reversed + word[i]
+    i -= 1
+  end
+  out reversed
+end

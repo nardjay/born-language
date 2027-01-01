@@ -1,0 +1,9 @@
+import json
+start
+  var doc = "\{\"name\": \"Xay\", \"age\": 20\}"
+  out json.valid(doc)
+  out json.valid("\{bad\}")
+  out json.valid("[1, 2, 3]")
+  out json.valid("")
+  out json.get(doc, "name")
+end

@@ -1,0 +1,28 @@
+# Born compiler binary
+/born
+/born.exe
+
+# Compiled Born programs and build output
+*.exe
+*.o
+*.obj
+*.out
+!/tests/cases/*.out
+/main
+/app
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+*.pdb
+
+# Local cross-tooling downloads (not part of the repo)
+/tools/zig-*/
+/tools/wine-*/
+/tools/wineprefix/
+/tools/.rt-tmp/
+/windows-proof/

@@ -1,0 +1,11 @@
+// Input with ask: read a name and an age from the keyboard.
+// Build and run:
+//   born build input.born
+//   ./input
+start
+  var name = ask "what is your name? "
+  var age = int(ask "how old are you? ")
+
+  out "hello {name}"
+  out "next year you are {age + 1}"
+end

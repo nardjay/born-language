@@ -1,0 +1,27 @@
+// Lists and records: a small party of players with items.
+// Build and run:
+//   born build lists-records.born
+//   ./lists-records
+type Player
+  name str
+  hp int
+end
+
+start
+  var party = [Player { name: "Xay", hp: 100 }, Player { name: "Kathlea", hp: 90 }]
+  var items = ["sword", "shield"]
+  push(items, "potion")
+
+  for i in 0..len(party)
+    out "{party[i].name} has {party[i].hp} hp"
+  end
+
+  party[0].hp -= 25
+  out "{party[0].name} took damage, hp is now {party[0].hp}"
+
+  out "items:"
+  for i in 0..len(items)
+    out "- {items[i]}"
+  end
+  out "{len(items)} items total"
+end

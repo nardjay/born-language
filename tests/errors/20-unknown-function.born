@@ -1,0 +1,3 @@
+start
+  out nosuch(1)
+end

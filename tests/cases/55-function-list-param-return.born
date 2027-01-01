@@ -1,0 +1,19 @@
+fun sum(xs list int) int
+  var total = 0
+  for i in 0..len(xs)
+    total += xs[i]
+  end
+  ret total
+end
+fun make() list int
+  var xs list int = []
+  push(xs, 1)
+  push(xs, 2)
+  ret xs
+end
+start
+  out sum([10, 20, 30])
+  var ys = make()
+  out len(ys)
+  out ys[1]
+end

@@ -1,0 +1,4 @@
+start
+  var name = "Xay"
+  out nme
+end

@@ -1,0 +1,14 @@
+start
+  var x = 10
+  x += 5
+  out x
+  x -= 3
+  out x
+  x *= 2
+  out x
+  x /= 4
+  out x
+  var y = 10.0
+  y /= 4.0
+  out y
+end

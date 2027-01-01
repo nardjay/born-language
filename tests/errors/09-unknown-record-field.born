@@ -1,0 +1,7 @@
+type Player
+  name str
+  hp int
+end
+start
+  var p = Player { name: "Xay", hp: 100, mp: 50 }
+end

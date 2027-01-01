@@ -1,0 +1,10 @@
+start
+  var name = "Xay"
+  out "hello " + name + "!"
+  out "apple" < "banana"
+  out "banana" < "apple"
+  out "abc" == "abc"
+  out "abc" != "abd"
+  out "b" > "a"
+  out "" == ""
+end

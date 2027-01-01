@@ -1,0 +1,16 @@
+var counter = 10
+var doubled = counter * 2
+fix LIMIT = 3
+fix GREETING = "hello"
+fun bump() int
+  counter += LIMIT
+  ret counter
+end
+start
+  out doubled
+  out bump()
+  out bump()
+  out counter
+  out LIMIT
+  out GREETING
+end

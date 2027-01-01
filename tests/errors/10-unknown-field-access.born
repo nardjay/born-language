@@ -1,0 +1,7 @@
+type Player
+  name str
+end
+start
+  var p = Player { name: "Xay" }
+  out p.mp
+end

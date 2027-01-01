@@ -1,0 +1,13 @@
+type Player
+  name str
+  hp int
+end
+start
+  var p = Player { name: "Xay", hp: 100 }
+  out p.name
+  out p.hp
+  p.hp = 90
+  p.name = "Born"
+  out p.name
+  out p.hp
+end

@@ -1,0 +1,6 @@
+fun add(a int, b int) int
+  ret a + b
+end
+start
+  out add(1)
+end

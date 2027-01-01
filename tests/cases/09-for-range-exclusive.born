@@ -1,0 +1,8 @@
+start
+  var total = 0
+  for i in 1..5
+    out i
+    total += i
+  end
+  out total
+end

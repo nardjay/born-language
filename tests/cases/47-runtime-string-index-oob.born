@@ -1,0 +1,4 @@
+start
+  var word = "abc"
+  out word[9]
+end

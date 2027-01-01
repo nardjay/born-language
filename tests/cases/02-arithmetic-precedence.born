@@ -1,0 +1,9 @@
+start
+  out 2 + 3 * 4
+  out (2 + 3) * 4
+  out 10 - 2 - 3
+  out 2 * 3 % 4
+  out 1 + 2 < 4
+  out not true and false
+  out true or false and false
+end

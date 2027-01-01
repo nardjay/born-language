@@ -1,0 +1,3 @@
+start
+  var xs = [1, "two"]
+end

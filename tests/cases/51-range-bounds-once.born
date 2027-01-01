@@ -1,0 +1,9 @@
+fun bound() int
+  out "bound"
+  ret 3
+end
+start
+  for i in 0..bound()
+    out i
+  end
+end

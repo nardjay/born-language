@@ -1,0 +1,1172 @@
+// Born runtime library.
+//
+// This file is compiled ahead of time into position-independent x86-64
+// machine code (one blob for Linux, one for Windows) and embedded into the
+// Born compiler. When the compiler builds a Born program it places this
+// machine code into the output executable and patches its relocations.
+// Generated Born programs are native executables: no interpreter, no
+// transpiled code, no C library dependency.
+//
+// Value model shared with the compiler:
+//   int / bool   64-bit integer in a register or slot
+//   float        IEEE-754 double bits in a 64-bit slot
+//   str          pointer to Str { i64 len; char bytes[len]; char nul; }
+//   list         pointer to List { i64 len; i64 cap; u64* elems; }
+//   record       pointer to a block of 64-bit fields
+//
+// Memory is arena allocated: one large region obtained from the OS at
+// startup, bump allocated, never individually freed. Born has no garbage
+// collector by design.
+
+typedef long long i64;
+typedef unsigned long long u64;
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+typedef struct { i64 len; char bytes[1]; } Str;
+typedef struct { i64 len; i64 cap; u64* elems; } List;
+
+// ---------------------------------------------------------------- utilities
+
+void* memcpy(void* dst, const void* src, u64 n) {
+  u8* d = (u8*)dst; const u8* s = (const u8*)src;
+  for (u64 i = 0; i < n; i++) d[i] = s[i];
+  return dst;
+}
+void* memset(void* dst, int v, u64 n) {
+  u8* d = (u8*)dst;
+  for (u64 i = 0; i < n; i++) d[i] = (u8)v;
+  return dst;
+}
+static u64 cstr_len(const char* s) { u64 n = 0; while (s[n]) n++; return n; }
+static int bytes_eq(const char* a, const char* b, u64 n) {
+  for (u64 i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+  return 1;
+}
+
+// ---------------------------------------------------------------- platform
+
+#ifdef _WIN32
+typedef void* HANDLE;
+typedef unsigned int DWORD;
+typedef int BOOL;
+#define WINAPI __stdcall
+__declspec(dllimport) HANDLE WINAPI GetStdHandle(int n);
+__declspec(dllimport) BOOL WINAPI WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
+__declspec(dllimport) BOOL WINAPI ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
+__declspec(dllimport) void* WINAPI VirtualAlloc(void*, u64, DWORD, DWORD);
+__declspec(dllimport) void WINAPI ExitProcess(unsigned int);
+__declspec(dllimport) HANDLE WINAPI CreateFileA(const char*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
+__declspec(dllimport) BOOL WINAPI CloseHandle(HANDLE);
+__declspec(dllimport) DWORD WINAPI GetFileAttributesA(const char*);
+__declspec(dllimport) BOOL WINAPI DeleteFileA(const char*);
+__declspec(dllimport) HANDLE WINAPI FindFirstFileA(const char*, void*);
+__declspec(dllimport) BOOL WINAPI FindNextFileA(HANDLE, void*);
+__declspec(dllimport) BOOL WINAPI FindClose(HANDLE);
+__declspec(dllimport) void WINAPI GetSystemTimeAsFileTime(void*);
+__declspec(dllimport) u64 WINAPI GetTickCount64(void);
+__declspec(dllimport) void WINAPI Sleep(DWORD);
+__declspec(dllimport) DWORD WINAPI SetFilePointer(HANDLE, long, long*, DWORD);
+
+static HANDLE g_stdout;
+static HANDLE g_stdin;
+
+static void plat_write(int fd, const char* buf, u64 len) {
+  HANDLE h = fd == 1 ? g_stdout : GetStdHandle(-12);
+  while (len > 0) {
+    DWORD chunk = len > 0x40000000ULL ? 0x40000000U : (DWORD)len;
+    DWORD written = 0;
+    if (!WriteFile(h, buf, chunk, &written, 0) || written == 0) break;
+    buf += written; len -= written;
+  }
+}
+static i64 plat_read_stdin(char* buf, u64 cap) {
+  DWORD got = 0;
+  if (!ReadFile(g_stdin, buf, (DWORD)cap, &got, 0)) return -1;
+  return (i64)got;
+}
+static void plat_exit(int code) { ExitProcess((unsigned int)code); }
+static void* plat_arena(u64 size) {
+  // MEM_COMMIT | MEM_RESERVE = 0x3000, PAGE_READWRITE = 0x04
+  return VirtualAlloc(0, size, 0x3000, 0x04);
+}
+#else
+static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+  i64 ret;
+  register i64 r10 __asm__("r10") = d;
+  register i64 r8 __asm__("r8") = e;
+  register i64 r9 __asm__("r9") = f;
+  __asm__ volatile("syscall" : "=a"(ret)
+                   : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                   : "rcx", "r11", "memory");
+  return ret;
+}
+static void plat_write(int fd, const char* buf, u64 len) {
+  while (len > 0) {
+    i64 w = sys6(1, fd, (i64)buf, (i64)len, 0, 0, 0);
+    if (w <= 0) break;
+    buf += w; len -= (u64)w;
+  }
+}
+static i64 plat_read_stdin(char* buf, u64 cap) {
+  return sys6(0, 0, (i64)buf, (i64)cap, 0, 0, 0);
+}
+static void plat_exit(int code) { sys6(231, code, 0, 0, 0, 0, 0); }
+static void* plat_arena(u64 size) {
+  // mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0)
+  i64 r = sys6(9, 0, (i64)size, 3, 0x4022, -1, 0);
+  if (r < 0 && r > -4096) return 0;
+  return (void*)r;
+}
+#endif
+
+// ---------------------------------------------------------------- arena
+
+static u8* g_heap;
+static u8* g_heap_end;
+
+void rt_error(const char* msg) {
+  plat_write(2, "runtime error: ", 15);
+  plat_write(2, msg, cstr_len(msg));
+  plat_write(2, "\n", 1);
+  plat_exit(1);
+}
+
+void rt_init(void) {
+#ifdef _WIN32
+  g_stdout = GetStdHandle(-11);
+  g_stdin = GetStdHandle(-10);
+#endif
+  u64 size = 512ULL * 1024 * 1024;
+  g_heap = (u8*)plat_arena(size);
+  if (!g_heap) { plat_write(2, "runtime error: cannot allocate memory\n", 38); plat_exit(1); }
+  g_heap_end = g_heap + size;
+}
+
+void* rt_alloc(u64 size) {
+  size = (size + 15) & ~15ULL;
+  if (size == 0) size = 16;
+  u8* p = g_heap;
+  if (p + size > g_heap_end) rt_error("out of memory");
+  g_heap = p + size;
+  return p;
+}
+
+// ---------------------------------------------------------------- strings
+
+Str* rt_str_new(const char* bytes, i64 len) {
+  Str* s = (Str*)rt_alloc(8 + (u64)len + 1);
+  s->len = len;
+  memcpy(s->bytes, bytes, (u64)len);
+  s->bytes[len] = 0;
+  return s;
+}
+static Str* str_from_cstr(const char* c) { return rt_str_new(c, (i64)cstr_len(c)); }
+
+Str* rt_str_concat(Str* a, Str* b) {
+  Str* s = (Str*)rt_alloc(8 + (u64)(a->len + b->len) + 1);
+  s->len = a->len + b->len;
+  memcpy(s->bytes, a->bytes, (u64)a->len);
+  memcpy(s->bytes + a->len, b->bytes, (u64)b->len);
+  s->bytes[s->len] = 0;
+  return s;
+}
+
+i64 rt_str_cmp(Str* a, Str* b) {
+  i64 n = a->len < b->len ? a->len : b->len;
+  for (i64 i = 0; i < n; i++) {
+    unsigned char ca = (unsigned char)a->bytes[i];
+    unsigned char cb = (unsigned char)b->bytes[i];
+    if (ca != cb) return ca < cb ? -1 : 1;
+  }
+  if (a->len == b->len) return 0;
+  return a->len < b->len ? -1 : 1;
+}
+
+Str* rt_str_index(Str* s, i64 i) {
+  if (i < 0 || i >= s->len) rt_error("string index out of bounds");
+  return rt_str_new(s->bytes + i, 1);
+}
+
+// Format an integer into buf (at least 32 bytes). Returns length.
+static i64 fmt_int(char* buf, i64 v) {
+  char tmp[32]; i64 n = 0; int neg = 0;
+  u64 u;
+  if (v < 0) { neg = 1; u = (u64)(-(v + 1)) + 1; } else u = (u64)v;
+  if (u == 0) tmp[n++] = '0';
+  while (u > 0) { tmp[n++] = (char)('0' + (u % 10)); u /= 10; }
+  i64 out = 0;
+  if (neg) buf[out++] = '-';
+  while (n > 0) buf[out++] = tmp[--n];
+  buf[out] = 0;
+  return out;
+}
+
+// Format a double. Plain decimal in [1e-4, 1e16), scientific outside.
+// Up to 15 significant digits, trailing zeros trimmed.
+static i64 fmt_float(char* buf, double v) {
+  u64 bits; memcpy(&bits, &v, 8);
+  int neg = (bits >> 63) != 0;
+  u64 exp = (bits >> 52) & 0x7ff;
+  u64 frac = bits & ((1ULL << 52) - 1);
+  i64 out = 0;
+  if (exp == 0x7ff) {
+    const char* w = frac ? "nan" : (neg ? "-inf" : "inf");
+    while (*w) buf[out++] = *w++;
+    buf[out] = 0; return out;
+  }
+  if (v == 0.0) { buf[out++] = '0'; buf[out] = 0; return out; }
+  if (neg) { buf[out++] = '-'; v = -v; }
+  // Normalize to mantissa in [1,10) and decimal exponent.
+  int e = 0;
+  while (v >= 10.0) { v /= 10.0; e++; }
+  while (v < 1.0) { v *= 10.0; e--; }
+  // Extract 16 digits, round on the last.
+  char dig[20]; int nd = 0;
+  double m = v;
+  for (int i = 0; i < 16; i++) {
+    int d = (int)m;
+    if (d > 9) d = 9;
+    dig[nd++] = (char)('0' + d);
+    m = (m - d) * 10.0;
+  }
+  if (dig[15] >= '5') {
+    int i = 14;
+    while (i >= 0 && dig[i] == '9') { dig[i] = '0'; i--; }
+    if (i < 0) { dig[0] = '1'; e++; }
+    else dig[i]++;
+  }
+  nd = 15;
+  while (nd > 1 && dig[nd - 1] == '0') nd--;
+  if (e >= -4 && e < 16) {
+    if (e >= 0) {
+      int intpart = e + 1;
+      for (int i = 0; i < intpart; i++) buf[out++] = i < nd ? dig[i] : '0';
+      if (nd > intpart) {
+        buf[out++] = '.';
+        for (int i = intpart; i < nd; i++) buf[out++] = dig[i];
+      }
+    } else {
+      buf[out++] = '0'; buf[out++] = '.';
+      for (int i = 0; i < -e - 1; i++) buf[out++] = '0';
+      for (int i = 0; i < nd; i++) buf[out++] = dig[i];
+    }
+  } else {
+    buf[out++] = dig[0];
+    if (nd > 1) {
+      buf[out++] = '.';
+      for (int i = 1; i < nd; i++) buf[out++] = dig[i];
+    }
+    buf[out++] = 'e';
+    if (e < 0) { buf[out++] = '-'; e = -e; } else buf[out++] = '+';
+    if (e < 10) buf[out++] = '0';
+    out += fmt_int(buf + out, e);
+  }
+  buf[out] = 0;
+  return out;
+}
+
+Str* rt_int_str(i64 v) { char buf[40]; i64 n = fmt_int(buf, v); return rt_str_new(buf, n); }
+Str* rt_float_str(double v) { char buf[64]; i64 n = fmt_float(buf, v); return rt_str_new(buf, n); }
+Str* rt_bool_str(i64 v) { return str_from_cstr(v ? "true" : "false"); }
+
+i64 rt_parse_int(Str* s) {
+  i64 i = 0; int neg = 0;
+  while (i < s->len && (s->bytes[i] == ' ' || s->bytes[i] == '\t')) i++;
+  if (i < s->len && (s->bytes[i] == '-' || s->bytes[i] == '+')) { neg = s->bytes[i] == '-'; i++; }
+  i64 v = 0; int any = 0;
+  while (i < s->len && s->bytes[i] >= '0' && s->bytes[i] <= '9') {
+    v = v * 10 + (s->bytes[i] - '0'); i++; any = 1;
+  }
+  if (!any) return 0;
+  return neg ? -v : v;
+}
+
+double rt_parse_float(Str* s) {
+  i64 i = 0; int neg = 0;
+  while (i < s->len && (s->bytes[i] == ' ' || s->bytes[i] == '\t')) i++;
+  if (i < s->len && (s->bytes[i] == '-' || s->bytes[i] == '+')) { neg = s->bytes[i] == '-'; i++; }
+  double v = 0; int any = 0;
+  while (i < s->len && s->bytes[i] >= '0' && s->bytes[i] <= '9') {
+    v = v * 10 + (s->bytes[i] - '0'); i++; any = 1;
+  }
+  if (i < s->len && s->bytes[i] == '.') {
+    i++; double scale = 0.1;
+    while (i < s->len && s->bytes[i] >= '0' && s->bytes[i] <= '9') {
+      v += (s->bytes[i] - '0') * scale; scale /= 10; i++; any = 1;
+    }
+  }
+  if (!any) return 0.0;
+  if (i < s->len && (s->bytes[i] == 'e' || s->bytes[i] == 'E')) {
+    i++; int eneg = 0;
+    if (i < s->len && (s->bytes[i] == '-' || s->bytes[i] == '+')) { eneg = s->bytes[i] == '-'; i++; }
+    int e = 0;
+    while (i < s->len && s->bytes[i] >= '0' && s->bytes[i] <= '9') { e = e * 10 + (s->bytes[i] - '0'); i++; }
+    while (e-- > 0) v = eneg ? v / 10 : v * 10;
+  }
+  return neg ? -v : v;
+}
+
+// ---------------------------------------------------------------- output/input
+
+void rt_out_str(Str* s) { plat_write(1, s->bytes, (u64)s->len); plat_write(1, "\n", 1); }
+void rt_out_int(i64 v) { char buf[40]; i64 n = fmt_int(buf, v); plat_write(1, buf, (u64)n); plat_write(1, "\n", 1); }
+void rt_out_float(double v) { char buf[64]; i64 n = fmt_float(buf, v); plat_write(1, buf, (u64)n); plat_write(1, "\n", 1); }
+void rt_out_bool(i64 v) { plat_write(1, v ? "true\n" : "false\n", v ? 5 : 6); }
+void rt_out_nl(void) { plat_write(1, "\n", 1); }
+void rt_write_str(Str* s) { plat_write(1, s->bytes, (u64)s->len); }
+
+static char g_inbuf[8192];
+static i64 g_inpos;
+static i64 g_inlen;
+
+Str* rt_ask(Str* prompt) {
+  if (prompt) plat_write(1, prompt->bytes, (u64)prompt->len);
+  u64 cap = 256, len = 0;
+  char* buf = (char*)rt_alloc(cap);
+  for (;;) {
+    if (g_inpos >= g_inlen) {
+      g_inlen = plat_read_stdin(g_inbuf, sizeof(g_inbuf));
+      g_inpos = 0;
+      if (g_inlen <= 0) break;
+    }
+    char c = g_inbuf[g_inpos++];
+    if (c == '\n') break;
+    if (len + 1 >= cap) {
+      char* nb = (char*)rt_alloc(cap * 2);
+      memcpy(nb, buf, len); buf = nb; cap *= 2;
+    }
+    buf[len++] = c;
+  }
+  if (len > 0 && buf[len - 1] == '\r') len--;
+  return rt_str_new(buf, (i64)len);
+}
+
+// ---------------------------------------------------------------- lists
+
+List* rt_list_new(i64 cap) {
+  List* l = (List*)rt_alloc(sizeof(List));
+  if (cap < 4) cap = 4;
+  l->len = 0; l->cap = cap;
+  l->elems = (u64*)rt_alloc((u64)cap * 8);
+  return l;
+}
+void rt_list_push(List* l, u64 v) {
+  if (l->len >= l->cap) {
+    i64 ncap = l->cap * 2;
+    u64* ne = (u64*)rt_alloc((u64)ncap * 8);
+    memcpy(ne, l->elems, (u64)l->len * 8);
+    l->elems = ne; l->cap = ncap;
+  }
+  l->elems[l->len++] = v;
+}
+
+// ---------------------------------------------------------------- math
+
+double rt_pow(double x, double y) {
+  if (y == 0) return 1.0;
+  if (x == 0) return y > 0 ? 0.0 : 1.0 / 0.0;
+  int neg = 0;
+  if (x < 0) {
+    // Only integer exponents are real for negative bases.
+    i64 iy = (i64)y;
+    if ((double)iy != y) { u64 nan = 0x7ff8000000000000ULL; double d; memcpy(&d, &nan, 8); return d; }
+    neg = (iy & 1) != 0;
+    x = -x;
+  }
+  double r;
+  // r = 2^(y*log2(x)) via x87.
+  __asm__ volatile(
+    "fldl %2\n\t"          // y
+    "fldl %1\n\t"          // x, y
+    "fyl2x\n\t"           // t = y*log2(x)
+    "fld %%st(0)\n\t"     // t, t
+    "frndint\n\t"         // round(t), t
+    "fxch\n\t"            // t, round(t)
+    "fsub %%st(1)\n\t"    // frac, round(t)
+    "f2xm1\n\t"           // 2^frac-1, round(t)
+    "fld1\n\t"
+    "faddp\n\t"           // 2^frac, round(t)
+    "fscale\n\t"          // result, round(t)
+    "fstp %%st(1)\n\t"
+    "fstpl %0\n\t"
+    : "=m"(r) : "m"(x), "m"(y) : "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)");
+  return neg ? -r : r;
+}
+double rt_sin(double x) {
+  double r;
+  __asm__ volatile("fldl %1\n\tfsin\n\tfstpl %0" : "=m"(r) : "m"(x) : "st", "st(1)");
+  return r;
+}
+double rt_cos(double x) {
+  double r;
+  __asm__ volatile("fldl %1\n\tfcos\n\tfstpl %0" : "=m"(r) : "m"(x) : "st", "st(1)");
+  return r;
+}
+
+// ---------------------------------------------------------------- time
+
+#ifdef _WIN32
+i64 rt_time_now(void) {
+  u64 ft = 0;
+  GetSystemTimeAsFileTime(&ft);
+  // FILETIME: 100ns ticks since 1601-01-01.
+  return (i64)(ft / 10000000ULL) - 11644473600LL;
+}
+i64 rt_time_millis(void) { return (i64)GetTickCount64(); }
+void rt_time_sleep(i64 ms) { if (ms > 0) Sleep((DWORD)ms); }
+#else
+i64 rt_time_now(void) {
+  i64 ts[2] = {0, 0};
+  sys6(228, 0, (i64)ts, 0, 0, 0, 0); // clock_gettime(CLOCK_REALTIME)
+  return ts[0];
+}
+i64 rt_time_millis(void) {
+  i64 ts[2] = {0, 0};
+  sys6(228, 1, (i64)ts, 0, 0, 0, 0); // CLOCK_MONOTONIC
+  return ts[0] * 1000 + ts[1] / 1000000;
+}
+void rt_time_sleep(i64 ms) {
+  if (ms <= 0) return;
+  i64 ts[2] = {ms / 1000, (ms % 1000) * 1000000};
+  sys6(35, (i64)ts, 0, 0, 0, 0, 0); // nanosleep
+}
+#endif
+
+Str* rt_time_date(void) {
+  i64 days = rt_time_now() / 86400;
+  // Civil-from-days algorithm (Howard Hinnant), UTC.
+  i64 z = days + 719468;
+  i64 era = (z >= 0 ? z : z - 146096) / 146097;
+  i64 doe = z - era * 146097;
+  i64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  i64 y = yoe + era * 400;
+  i64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  i64 mp = (5 * doy + 2) / 153;
+  i64 d = doy - (153 * mp + 2) / 5 + 1;
+  i64 m = mp + (mp < 10 ? 3 : -9);
+  y += (m <= 2);
+  char buf[32]; i64 n = 0;
+  char ybuf[24]; i64 yn = fmt_int(ybuf, y);
+  for (i64 i = yn; i < 4; i++) buf[n++] = '0';
+  memcpy(buf + n, ybuf, (u64)yn); n += yn;
+  buf[n++] = '-';
+  buf[n++] = (char)('0' + m / 10); buf[n++] = (char)('0' + m % 10);
+  buf[n++] = '-';
+  buf[n++] = (char)('0' + d / 10); buf[n++] = (char)('0' + d % 10);
+  return rt_str_new(buf, n);
+}
+
+// ---------------------------------------------------------------- fs
+
+#ifdef _WIN32
+// WIN32_FIND_DATAA layout: DWORD attrs; FILETIME x3 (24 bytes); DWORD sizeHi, sizeLo;
+// DWORD reserved0, reserved1; char fileName[260]; char altName[14];
+typedef struct {
+  DWORD attrs; u32 ft1[2]; u32 ft2[2]; u32 ft3[2];
+  DWORD size_hi; DWORD size_lo; DWORD r0; DWORD r1;
+  char name[260]; char alt[14];
+} FindData;
+
+Str* rt_fs_read(Str* path) {
+  // GENERIC_READ=0x80000000, FILE_SHARE_READ=1, OPEN_EXISTING=3
+  HANDLE h = CreateFileA(path->bytes, 0x80000000U, 1, 0, 3, 0x80, 0);
+  if (h == (HANDLE)-1) return rt_str_new("", 0);
+  u64 cap = 65536, len = 0;
+  char* buf = (char*)rt_alloc(cap);
+  for (;;) {
+    if (len + 32768 > cap) {
+      char* nb = (char*)rt_alloc(cap * 2);
+      memcpy(nb, buf, len); buf = nb; cap *= 2;
+    }
+    DWORD got = 0;
+    if (!ReadFile(h, buf + len, 32768, &got, 0) || got == 0) break;
+    len += got;
+  }
+  CloseHandle(h);
+  return rt_str_new(buf, (i64)len);
+}
+static i64 fs_write_mode(Str* path, Str* text, int append) {
+  // GENERIC_WRITE=0x40000000, CREATE_ALWAYS=2, OPEN_ALWAYS=4
+  HANDLE h = CreateFileA(path->bytes, 0x40000000U, 0, 0, append ? 4 : 2, 0x80, 0);
+  if (h == (HANDLE)-1) return 0;
+  if (append) SetFilePointer(h, 0, 0, 2); // FILE_END
+  u64 len = (u64)text->len; const char* p = text->bytes;
+  int ok = 1;
+  while (len > 0) {
+    DWORD chunk = len > 0x40000000ULL ? 0x40000000U : (DWORD)len;
+    DWORD written = 0;
+    if (!WriteFile(h, p, chunk, &written, 0) || written == 0) { ok = 0; break; }
+    p += written; len -= written;
+  }
+  CloseHandle(h);
+  return ok;
+}
+i64 rt_fs_write(Str* path, Str* text) { return fs_write_mode(path, text, 0); }
+i64 rt_fs_append(Str* path, Str* text) { return fs_write_mode(path, text, 1); }
+i64 rt_fs_exists(Str* path) { return GetFileAttributesA(path->bytes) != 0xFFFFFFFFU; }
+i64 rt_fs_remove(Str* path) { return DeleteFileA(path->bytes) != 0; }
+List* rt_fs_list(Str* dir) {
+  List* out = rt_list_new(16);
+  // Build "dir\\*" pattern.
+  u64 dlen = (u64)dir->len;
+  char* pat = (char*)rt_alloc(dlen + 4);
+  memcpy(pat, dir->bytes, dlen);
+  u64 n = dlen;
+  if (n > 0 && pat[n - 1] != '\\' && pat[n - 1] != '/') pat[n++] = '\\';
+  pat[n++] = '*'; pat[n] = 0;
+  FindData fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == (HANDLE)-1) return out;
+  do {
+    if (!(fd.name[0] == '.' && (fd.name[1] == 0 || (fd.name[1] == '.' && fd.name[2] == 0))))
+      rt_list_push(out, (u64)str_from_cstr(fd.name));
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+  return out;
+}
+#else
+Str* rt_fs_read(Str* path) {
+  i64 fd = sys6(2, (i64)path->bytes, 0, 0, 0, 0, 0); // open O_RDONLY
+  if (fd < 0) return rt_str_new("", 0);
+  u64 cap = 65536, len = 0;
+  char* buf = (char*)rt_alloc(cap);
+  for (;;) {
+    if (len + 32768 > cap) {
+      char* nb = (char*)rt_alloc(cap * 2);
+      memcpy(nb, buf, len); buf = nb; cap *= 2;
+    }
+    i64 got = sys6(0, fd, (i64)(buf + len), 32768, 0, 0, 0);
+    if (got <= 0) break;
+    len += (u64)got;
+  }
+  sys6(3, fd, 0, 0, 0, 0, 0);
+  return rt_str_new(buf, (i64)len);
+}
+static i64 fs_write_mode(Str* path, Str* text, int append) {
+  // O_WRONLY|O_CREAT|(O_TRUNC|O_APPEND) = 01|0100|(01000|02000), mode 0644
+  i64 flags = 01 | 0100 | (append ? 02000 : 01000);
+  i64 fd = sys6(2, (i64)path->bytes, flags, 0644, 0, 0, 0);
+  if (fd < 0) return 0;
+  u64 len = (u64)text->len; const char* p = text->bytes;
+  int ok = 1;
+  while (len > 0) {
+    i64 w = sys6(1, fd, (i64)p, (i64)len, 0, 0, 0);
+    if (w <= 0) { ok = 0; break; }
+    p += w; len -= (u64)w;
+  }
+  sys6(3, fd, 0, 0, 0, 0, 0);
+  return ok;
+}
+i64 rt_fs_write(Str* path, Str* text) { return fs_write_mode(path, text, 0); }
+i64 rt_fs_append(Str* path, Str* text) { return fs_write_mode(path, text, 1); }
+i64 rt_fs_exists(Str* path) { return sys6(21, (i64)path->bytes, 0, 0, 0, 0, 0) == 0; } // access F_OK
+i64 rt_fs_remove(Str* path) { return sys6(87, (i64)path->bytes, 0, 0, 0, 0, 0) == 0; } // unlink
+List* rt_fs_list(Str* dir) {
+  List* out = rt_list_new(16);
+  // open with O_RDONLY|O_DIRECTORY
+  i64 fd = sys6(2, (i64)dir->bytes, 0200000, 0, 0, 0, 0);
+  if (fd < 0) return out;
+  static char buf[32768];
+  for (;;) {
+    i64 n = sys6(217, fd, (i64)buf, sizeof(buf), 0, 0, 0); // getdents64
+    if (n <= 0) break;
+    i64 off = 0;
+    while (off < n) {
+      // struct linux_dirent64 { u64 ino; i64 off; u16 reclen; u8 type; char name[]; }
+      u16 reclen; memcpy(&reclen, buf + off + 16, 2);
+      const char* name = buf + off + 19;
+      if (!(name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0))))
+        rt_list_push(out, (u64)str_from_cstr(name));
+      off += reclen;
+    }
+  }
+  sys6(3, fd, 0, 0, 0, 0, 0);
+  return out;
+}
+#endif
+
+// ---------------------------------------------------------------- json
+//
+// A small strict JSON reader. json.get searches the top-level object for a
+// key and returns its value: unescaped text for strings, the literal token
+// for numbers/booleans/null, and the raw slice for objects/arrays.
+
+typedef struct { const char* p; const char* end; } Json;
+
+static void json_ws(Json* j) {
+  while (j->p < j->end && (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r')) j->p++;
+}
+// Parse a JSON string at j->p (must point at '"'). If out != NULL, writes the
+// unescaped text (up to cap) and sets *outlen. Returns 1 on success.
+static int json_string(Json* j, char* out, u64 cap, u64* outlen) {
+  if (j->p >= j->end || *j->p != '"') return 0;
+  j->p++;
+  u64 n = 0;
+  while (j->p < j->end) {
+    char c = *j->p++;
+    if (c == '"') { if (outlen) *outlen = n; return 1; }
+    if ((unsigned char)c < 0x20) return 0;
+    char emit[4]; int en = 1; emit[0] = c;
+    if (c == '\\') {
+      if (j->p >= j->end) return 0;
+      char e = *j->p++;
+      switch (e) {
+        case '"': emit[0] = '"'; break;
+        case '\\': emit[0] = '\\'; break;
+        case '/': emit[0] = '/'; break;
+        case 'b': emit[0] = '\b'; break;
+        case 'f': emit[0] = '\f'; break;
+        case 'n': emit[0] = '\n'; break;
+        case 'r': emit[0] = '\r'; break;
+        case 't': emit[0] = '\t'; break;
+        case 'u': {
+          if (j->end - j->p < 4) return 0;
+          unsigned cp = 0;
+          for (int i = 0; i < 4; i++) {
+            char h = *j->p++; cp <<= 4;
+            if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+            else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+            else return 0;
+          }
+          // Surrogate pair.
+          if (cp >= 0xD800 && cp <= 0xDBFF && j->end - j->p >= 6 &&
+              j->p[0] == '\\' && j->p[1] == 'u') {
+            const char* save = j->p;
+            j->p += 2; unsigned lo = 0; int ok = 1;
+            for (int i = 0; i < 4; i++) {
+              char h = *j->p++; lo <<= 4;
+              if (h >= '0' && h <= '9') lo |= (unsigned)(h - '0');
+              else if (h >= 'a' && h <= 'f') lo |= (unsigned)(h - 'a' + 10);
+              else if (h >= 'A' && h <= 'F') lo |= (unsigned)(h - 'A' + 10);
+              else { ok = 0; break; }
+            }
+            if (ok && lo >= 0xDC00 && lo <= 0xDFFF)
+              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            else j->p = save;
+          }
+          if (cp < 0x80) { emit[0] = (char)cp; en = 1; }
+          else if (cp < 0x800) {
+            emit[0] = (char)(0xC0 | (cp >> 6)); emit[1] = (char)(0x80 | (cp & 0x3F)); en = 2;
+          } else if (cp < 0x10000) {
+            emit[0] = (char)(0xE0 | (cp >> 12)); emit[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            emit[2] = (char)(0x80 | (cp & 0x3F)); en = 3;
+          } else {
+            emit[0] = (char)(0xF0 | (cp >> 18)); emit[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            emit[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); emit[3] = (char)(0x80 | (cp & 0x3F)); en = 4;
+          }
+          break;
+        }
+        default: return 0;
+      }
+    }
+    for (int i = 0; i < en; i++) {
+      if (out && n + 1 < cap) out[n] = emit[i];
+      n++;
+    }
+  }
+  return 0;
+}
+static int json_value(Json* j, int depth);
+static int json_number(Json* j) {
+  const char* p = j->p;
+  if (p < j->end && *p == '-') p++;
+  if (p >= j->end) return 0;
+  if (*p == '0') p++;
+  else if (*p >= '1' && *p <= '9') { while (p < j->end && *p >= '0' && *p <= '9') p++; }
+  else return 0;
+  if (p < j->end && *p == '.') {
+    p++;
+    if (p >= j->end || *p < '0' || *p > '9') return 0;
+    while (p < j->end && *p >= '0' && *p <= '9') p++;
+  }
+  if (p < j->end && (*p == 'e' || *p == 'E')) {
+    p++;
+    if (p < j->end && (*p == '+' || *p == '-')) p++;
+    if (p >= j->end || *p < '0' || *p > '9') return 0;
+    while (p < j->end && *p >= '0' && *p <= '9') p++;
+  }
+  j->p = p;
+  return 1;
+}
+static int json_value(Json* j, int depth) {
+  if (depth > 200) return 0;
+  json_ws(j);
+  if (j->p >= j->end) return 0;
+  char c = *j->p;
+  if (c == '"') return json_string(j, 0, 0, 0);
+  if (c == '{') {
+    j->p++; json_ws(j);
+    if (j->p < j->end && *j->p == '}') { j->p++; return 1; }
+    for (;;) {
+      json_ws(j);
+      if (!json_string(j, 0, 0, 0)) return 0;
+      json_ws(j);
+      if (j->p >= j->end || *j->p != ':') return 0;
+      j->p++;
+      if (!json_value(j, depth + 1)) return 0;
+      json_ws(j);
+      if (j->p < j->end && *j->p == ',') { j->p++; continue; }
+      if (j->p < j->end && *j->p == '}') { j->p++; return 1; }
+      return 0;
+    }
+  }
+  if (c == '[') {
+    j->p++; json_ws(j);
+    if (j->p < j->end && *j->p == ']') { j->p++; return 1; }
+    for (;;) {
+      if (!json_value(j, depth + 1)) return 0;
+      json_ws(j);
+      if (j->p < j->end && *j->p == ',') { j->p++; continue; }
+      if (j->p < j->end && *j->p == ']') { j->p++; return 1; }
+      return 0;
+    }
+  }
+  if (c == 't') {
+    if (j->end - j->p >= 4 && bytes_eq(j->p, "true", 4)) { j->p += 4; return 1; }
+    return 0;
+  }
+  if (c == 'f') {
+    if (j->end - j->p >= 5 && bytes_eq(j->p, "false", 5)) { j->p += 5; return 1; }
+    return 0;
+  }
+  if (c == 'n') {
+    if (j->end - j->p >= 4 && bytes_eq(j->p, "null", 4)) { j->p += 4; return 1; }
+    return 0;
+  }
+  return json_number(j);
+}
+
+i64 rt_json_valid(Str* text) {
+  Json j = {text->bytes, text->bytes + text->len};
+  if (!json_value(&j, 0)) return 0;
+  json_ws(&j);
+  return j.p == j.end;
+}
+
+// Find key in top-level object. On success returns 1 and sets val start/end
+// and kind: 's' string (raw, still escaped), 'n' number, 'b' bool, 'o' other.
+static int json_find(Str* text, Str* key, const char** vstart, const char** vend, char* kind) {
+  Json j = {text->bytes, text->bytes + text->len};
+  json_ws(&j);
+  if (j.p >= j.end || *j.p != '{') return 0;
+  j.p++; json_ws(&j);
+  if (j.p < j.end && *j.p == '}') return 0;
+  char kbuf[1024];
+  for (;;) {
+    json_ws(&j);
+    u64 klen = 0;
+    if (!json_string(&j, kbuf, sizeof(kbuf), &klen)) return 0;
+    json_ws(&j);
+    if (j.p >= j.end || *j.p != ':') return 0;
+    j.p++; json_ws(&j);
+    const char* vs = j.p;
+    Json probe = j;
+    if (!json_value(&probe, 0)) return 0;
+    if ((i64)klen == key->len && bytes_eq(kbuf, key->bytes, klen)) {
+      *vstart = vs; *vend = probe.p;
+      *kind = *vs == '"' ? 's' : (*vs == 't' || *vs == 'f') ? 'b'
+              : (*vs == '{' || *vs == '[' || *vs == 'n') ? 'o' : 'n';
+      return 1;
+    }
+    j = probe;
+    json_ws(&j);
+    if (j.p < j.end && *j.p == ',') { j.p++; continue; }
+    return 0;
+  }
+}
+
+Str* rt_json_get(Str* text, Str* key) {
+  const char *vs, *ve; char kind;
+  if (!json_find(text, key, &vs, &ve, &kind)) return rt_str_new("", 0);
+  if (kind == 's') {
+    Json j = {vs, ve};
+    u64 cap = (u64)(ve - vs) + 1;
+    char* buf = (char*)rt_alloc(cap);
+    u64 n = 0;
+    if (!json_string(&j, buf, cap, &n)) return rt_str_new("", 0);
+    return rt_str_new(buf, (i64)n);
+  }
+  return rt_str_new(vs, (i64)(ve - vs));
+}
+i64 rt_json_get_int(Str* text, Str* key) {
+  const char *vs, *ve; char kind;
+  if (!json_find(text, key, &vs, &ve, &kind)) return 0;
+  if (kind == 'b') return *vs == 't' ? 1 : 0;
+  Str tmp; tmp.len = ve - vs;
+  // Parse in place without allocating a Str header copy of bytes.
+  i64 i = 0; int neg = 0;
+  if (i < tmp.len && vs[i] == '-') { neg = 1; i++; }
+  i64 v = 0;
+  while (i < tmp.len && vs[i] >= '0' && vs[i] <= '9') { v = v * 10 + (vs[i] - '0'); i++; }
+  return neg ? -v : v;
+}
+double rt_json_get_float(Str* text, Str* key) {
+  const char *vs, *ve; char kind;
+  if (!json_find(text, key, &vs, &ve, &kind)) return 0.0;
+  Str* tmp = rt_str_new(vs, (i64)(ve - vs));
+  return rt_parse_float(tmp);
+}
+i64 rt_json_get_bool(Str* text, Str* key) {
+  const char *vs, *ve; char kind;
+  if (!json_find(text, key, &vs, &ve, &kind)) return 0;
+  if (kind == 'b') return *vs == 't';
+  if (kind == 'n') return rt_json_get_int(text, key) != 0;
+  return 0;
+}
+Str* rt_json_escape(Str* s) {
+  u64 cap = (u64)s->len * 6 + 1;
+  char* buf = (char*)rt_alloc(cap);
+  u64 n = 0;
+  const char* hex = "0123456789abcdef";
+  for (i64 i = 0; i < s->len; i++) {
+    unsigned char c = (unsigned char)s->bytes[i];
+    switch (c) {
+      case '"': buf[n++] = '\\'; buf[n++] = '"'; break;
+      case '\\': buf[n++] = '\\'; buf[n++] = '\\'; break;
+      case '\n': buf[n++] = '\\'; buf[n++] = 'n'; break;
+      case '\r': buf[n++] = '\\'; buf[n++] = 'r'; break;
+      case '\t': buf[n++] = '\\'; buf[n++] = 't'; break;
+      case '\b': buf[n++] = '\\'; buf[n++] = 'b'; break;
+      case '\f': buf[n++] = '\\'; buf[n++] = 'f'; break;
+      default:
+        if (c < 0x20) {
+          buf[n++] = '\\'; buf[n++] = 'u'; buf[n++] = '0'; buf[n++] = '0';
+          buf[n++] = hex[c >> 4]; buf[n++] = hex[c & 15];
+        } else buf[n++] = (char)c;
+    }
+  }
+  return rt_str_new(buf, (i64)n);
+}
+Str* rt_json_quote(Str* s) {
+  Str* e = rt_json_escape(s);
+  Str* out = (Str*)rt_alloc(8 + (u64)e->len + 3);
+  out->len = e->len + 2;
+  out->bytes[0] = '"';
+  memcpy(out->bytes + 1, e->bytes, (u64)e->len);
+  out->bytes[e->len + 1] = '"';
+  out->bytes[out->len] = 0;
+  return out;
+}
+
+// ---------------------------------------------------------------- net
+//
+// HTTP/1.0 client. net.get / net.post return the response body, or "" on
+// any failure. https is not supported (no TLS stack is linked in).
+
+typedef struct {
+  char host[256];
+  char path[2048];
+  int port;
+} Url;
+
+static int parse_url(Str* url, Url* out) {
+  const char* p = url->bytes;
+  const char* end = p + url->len;
+  if (end - p < 7 || !bytes_eq(p, "http://", 7)) return 0;
+  p += 7;
+  const char* hstart = p;
+  while (p < end && *p != '/' && *p != ':') p++;
+  u64 hlen = (u64)(p - hstart);
+  if (hlen == 0 || hlen >= sizeof(out->host)) return 0;
+  memcpy(out->host, hstart, hlen);
+  out->host[hlen] = 0;
+  out->port = 80;
+  if (p < end && *p == ':') {
+    p++; int port = 0; int any = 0;
+    while (p < end && *p >= '0' && *p <= '9') { port = port * 10 + (*p - '0'); p++; any = 1; }
+    if (!any || port <= 0 || port > 65535) return 0;
+    out->port = port;
+  }
+  if (p >= end) { out->path[0] = '/'; out->path[1] = 0; }
+  else {
+    u64 plen = (u64)(end - p);
+    if (plen >= sizeof(out->path)) return 0;
+    memcpy(out->path, p, plen);
+    out->path[plen] = 0;
+  }
+  return 1;
+}
+
+static int parse_ipv4(const char* s, u8 ip[4]) {
+  int part = 0; int val = 0; int digits = 0;
+  for (const char* p = s;; p++) {
+    if (*p >= '0' && *p <= '9') { val = val * 10 + (*p - '0'); digits++; if (val > 255) return 0; }
+    else if (*p == '.' || *p == 0) {
+      if (!digits || part > 3) return 0;
+      ip[part++] = (u8)val; val = 0; digits = 0;
+      if (*p == 0) break;
+    } else return 0;
+  }
+  return part == 4;
+}
+
+#ifdef _WIN32
+typedef u64 SOCKET;
+__declspec(dllimport) int WINAPI WSAStartup(u16, void*);
+__declspec(dllimport) SOCKET WINAPI socket(int, int, int);
+__declspec(dllimport) int WINAPI connect(SOCKET, const void*, int);
+__declspec(dllimport) int WINAPI send(SOCKET, const char*, int, int);
+__declspec(dllimport) int WINAPI recv(SOCKET, char*, int, int);
+__declspec(dllimport) int WINAPI closesocket(SOCKET);
+__declspec(dllimport) int WINAPI getaddrinfo(const char*, const char*, const void*, void**);
+__declspec(dllimport) void WINAPI freeaddrinfo(void*);
+
+int _fltused = 0;
+typedef struct AddrInfo {
+  int flags; int family; int socktype; int protocol;
+  u64 addrlen; char* canonname; void* addr; struct AddrInfo* next;
+} AddrInfo;
+
+static int g_wsa_started;
+static SOCKET net_connect(const Url* u) {
+  if (!g_wsa_started) {
+    static char wsadata[512];
+    if (WSAStartup(0x0202, wsadata) != 0) return (SOCKET)-1;
+    g_wsa_started = 1;
+  }
+  char portbuf[16]; fmt_int(portbuf, u->port);
+  AddrInfo hints; memset(&hints, 0, sizeof(hints));
+  hints.family = 2;      // AF_INET
+  hints.socktype = 1;    // SOCK_STREAM
+  AddrInfo* res = 0;
+  if (getaddrinfo(u->host, portbuf, &hints, (void**)&res) != 0 || !res) return (SOCKET)-1;
+  SOCKET s = socket(2, 1, 6);
+  if (s == (SOCKET)-1) { freeaddrinfo(res); return s; }
+  int rc = connect(s, res->addr, (int)res->addrlen);
+  freeaddrinfo(res);
+  if (rc != 0) { closesocket(s); return (SOCKET)-1; }
+  return s;
+}
+static int net_send_all(SOCKET s, const char* buf, u64 len) {
+  while (len > 0) {
+    int chunk = len > 0x100000 ? 0x100000 : (int)len;
+    int w = send(s, buf, chunk, 0);
+    if (w <= 0) return 0;
+    buf += w; len -= (u64)w;
+  }
+  return 1;
+}
+static i64 net_recv(SOCKET s, char* buf, u64 cap) {
+  int r = recv(s, buf, (int)cap, 0);
+  return r < 0 ? -1 : r;
+}
+static void net_close(SOCKET s) { closesocket(s); }
+#else
+typedef i64 SOCKET;
+static int dns_resolve(const char* host, u8 ip[4]) {
+  if (parse_ipv4(host, ip)) return 1;
+  if (bytes_eq(host, "localhost", 9) && host[9] == 0) {
+    ip[0] = 127; ip[1] = 0; ip[2] = 0; ip[3] = 1; return 1;
+  }
+  // Find a nameserver in /etc/resolv.conf.
+  u8 ns[4] = {8, 8, 8, 8};
+  {
+    Str* path = str_from_cstr("/etc/resolv.conf");
+    Str* conf = rt_fs_read(path);
+    const char* p = conf->bytes;
+    const char* end = p + conf->len;
+    while (p < end) {
+      if (end - p >= 10 && bytes_eq(p, "nameserver", 10)) {
+        p += 10;
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+        char buf[64]; int n = 0;
+        while (p < end && *p != '\n' && *p != ' ' && *p != '\t' && n < 63) buf[n++] = *p++;
+        buf[n] = 0;
+        u8 parsed[4];
+        if (parse_ipv4(buf, parsed)) { memcpy(ns, parsed, 4); break; }
+      }
+      while (p < end && *p != '\n') p++;
+      if (p < end) p++;
+    }
+  }
+  // Build a DNS A query.
+  u8 query[512]; int qn = 0;
+  query[qn++] = 0x42; query[qn++] = 0x4f; // id
+  query[qn++] = 0x01; query[qn++] = 0x00; // rd
+  query[qn++] = 0; query[qn++] = 1;       // qdcount
+  query[qn++] = 0; query[qn++] = 0;
+  query[qn++] = 0; query[qn++] = 0;
+  query[qn++] = 0; query[qn++] = 0;
+  const char* p = host;
+  while (*p) {
+    const char* dot = p;
+    while (*dot && *dot != '.') dot++;
+    int lab = (int)(dot - p);
+    if (lab == 0 || lab > 63 || qn + lab + 6 > 512) return 0;
+    query[qn++] = (u8)lab;
+    memcpy(query + qn, p, (u64)lab); qn += lab;
+    p = *dot ? dot + 1 : dot;
+  }
+  query[qn++] = 0;
+  query[qn++] = 0; query[qn++] = 1; // A
+  query[qn++] = 0; query[qn++] = 1; // IN
+  i64 s = sys6(41, 2, 2, 17, 0, 0, 0); // socket AF_INET SOCK_DGRAM UDP
+  if (s < 0) return 0;
+  // Receive timeout 5s: setsockopt SO_RCVTIMEO (20) level SOL_SOCKET (1).
+  i64 tv[2] = {5, 0};
+  sys6(54, s, 1, 20, (i64)tv, 16, 0);
+  u8 addr[16]; memset(addr, 0, 16);
+  addr[0] = 2; addr[1] = 0;               // AF_INET
+  addr[2] = 0; addr[3] = 53;              // port 53
+  memcpy(addr + 4, ns, 4);
+  if (sys6(44, s, (i64)query, qn, 0, (i64)addr, 16) < 0) { sys6(3, s, 0, 0, 0, 0, 0); return 0; }
+  static u8 resp[2048];
+  i64 rn = sys6(45, s, (i64)resp, sizeof(resp), 0, 0, 0);
+  sys6(3, s, 0, 0, 0, 0, 0);
+  if (rn < 12) return 0;
+  int qd = (resp[4] << 8) | resp[5];
+  int an = (resp[6] << 8) | resp[7];
+  int off = 12;
+  for (int i = 0; i < qd; i++) {
+    while (off < rn && resp[off] != 0) {
+      if ((resp[off] & 0xC0) == 0xC0) { off += 2; goto qdone; }
+      off += resp[off] + 1;
+    }
+    off++;
+  qdone:
+    off += 4;
+    if (off > rn) return 0;
+  }
+  for (int i = 0; i < an; i++) {
+    if (off + 12 > rn) return 0;
+    if ((resp[off] & 0xC0) == 0xC0) off += 2;
+    else { while (off < rn && resp[off] != 0) off += resp[off] + 1; off++; }
+    if (off + 10 > rn) return 0;
+    int type = (resp[off] << 8) | resp[off + 1];
+    int rdlen = (resp[off + 8] << 8) | resp[off + 9];
+    off += 10;
+    if (off + rdlen > rn) return 0;
+    if (type == 1 && rdlen == 4) { memcpy(ip, resp + off, 4); return 1; }
+    off += rdlen;
+  }
+  return 0;
+}
+static SOCKET net_connect(const Url* u) {
+  u8 ip[4];
+  if (!dns_resolve(u->host, ip)) return -1;
+  i64 s = sys6(41, 2, 1, 6, 0, 0, 0); // AF_INET SOCK_STREAM TCP
+  if (s < 0) return -1;
+  i64 tv[2] = {15, 0};
+  sys6(54, s, 1, 20, (i64)tv, 16, 0); // SO_RCVTIMEO
+  sys6(54, s, 1, 21, (i64)tv, 16, 0); // SO_SNDTIMEO
+  u8 addr[16]; memset(addr, 0, 16);
+  addr[0] = 2; addr[1] = 0;
+  addr[2] = (u8)(u->port >> 8); addr[3] = (u8)u->port;
+  memcpy(addr + 4, ip, 4);
+  if (sys6(42, s, (i64)addr, 16, 0, 0, 0) < 0) { sys6(3, s, 0, 0, 0, 0, 0); return -1; }
+  return s;
+}
+static int net_send_all(SOCKET s, const char* buf, u64 len) {
+  while (len > 0) {
+    i64 w = sys6(44, s, (i64)buf, (i64)len, 0x4000, 0, 0); // sendto MSG_NOSIGNAL
+    if (w <= 0) return 0;
+    buf += w; len -= (u64)w;
+  }
+  return 1;
+}
+static i64 net_recv(SOCKET s, char* buf, u64 cap) {
+  return sys6(45, s, (i64)buf, (i64)cap, 0, 0, 0);
+}
+static void net_close(SOCKET s) { sys6(3, s, 0, 0, 0, 0, 0); }
+#endif
+
+static Str* http_request(Str* url, Str* body, int is_post) {
+  Url u;
+  if (!parse_url(url, &u)) return rt_str_new("", 0);
+  SOCKET s = net_connect(&u);
+  if ((i64)s < 0) return rt_str_new("", 0);
+  // Build request head.
+  u64 hcap = 4096;
+  char* head = (char*)rt_alloc(hcap);
+  u64 hn = 0;
+  const char* method = is_post ? "POST " : "GET ";
+  u64 ml = cstr_len(method); memcpy(head + hn, method, ml); hn += ml;
+  u64 pl = cstr_len(u.path); memcpy(head + hn, u.path, pl); hn += pl;
+  const char* tail1 = " HTTP/1.0\r\nHost: ";
+  u64 t1 = cstr_len(tail1); memcpy(head + hn, tail1, t1); hn += t1;
+  u64 hl = cstr_len(u.host); memcpy(head + hn, u.host, hl); hn += hl;
+  if (u.port != 80) {
+    head[hn++] = ':';
+    hn += (u64)fmt_int(head + hn, u.port);
+  }
+  const char* tail2 = "\r\nUser-Agent: Born\r\nConnection: close\r\n";
+  u64 t2 = cstr_len(tail2); memcpy(head + hn, tail2, t2); hn += t2;
+  if (is_post) {
+    const char* ct = "Content-Type: text/plain\r\nContent-Length: ";
+    u64 ctl = cstr_len(ct); memcpy(head + hn, ct, ctl); hn += ctl;
+    hn += (u64)fmt_int(head + hn, body ? body->len : 0);
+    head[hn++] = '\r'; head[hn++] = '\n';
+  }
+  head[hn++] = '\r'; head[hn++] = '\n';
+  if (!net_send_all(s, head, hn)) { net_close(s); return rt_str_new("", 0); }
+  if (is_post && body && body->len > 0) {
+    if (!net_send_all(s, body->bytes, (u64)body->len)) { net_close(s); return rt_str_new("", 0); }
+  }
+  u64 cap = 65536, len = 0;
+  char* buf = (char*)rt_alloc(cap);
+  for (;;) {
+    if (len + 32768 > cap) {
+      char* nb = (char*)rt_alloc(cap * 2);
+      memcpy(nb, buf, len); buf = nb; cap *= 2;
+    }
+    i64 got = net_recv(s, buf + len, 32768);
+    if (got < 0) { net_close(s); return rt_str_new("", 0); }
+    if (got == 0) break;
+    len += (u64)got;
+  }
+  net_close(s);
+  // Split headers and body.
+  u64 split = 0; int found = 0;
+  for (u64 i = 0; i + 3 < len; i++) {
+    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+      split = i + 4; found = 1; break;
+    }
+  }
+  if (!found) return rt_str_new("", 0);
+  // Detect chunked transfer encoding in headers (case-insensitive scan).
+  int chunked = 0;
+  const char* needle = "chunked";
+  for (u64 i = 0; i + 7 <= split; i++) {
+    int match = 1;
+    for (int k = 0; k < 7; k++) {
+      char c = buf[i + k];
+      if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+      if (c != needle[k]) { match = 0; break; }
+    }
+    if (match) { chunked = 1; break; }
+  }
+  const char* body_p = buf + split;
+  u64 body_len = len - split;
+  if (!chunked) return rt_str_new(body_p, (i64)body_len);
+  // Decode chunks.
+  char* out = (char*)rt_alloc(body_len + 1);
+  u64 on = 0; u64 pos = 0;
+  while (pos < body_len) {
+    u64 size = 0; int any = 0;
+    while (pos < body_len) {
+      char c = body_p[pos];
+      int digit = -1;
+      if (c >= '0' && c <= '9') digit = c - '0';
+      else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+      else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+      if (digit < 0) break;
+      size = size * 16 + (u64)digit; pos++; any = 1;
+    }
+    if (!any) break;
+    while (pos < body_len && body_p[pos] != '\n') pos++;
+    if (pos < body_len) pos++;
+    if (size == 0) break;
+    if (pos + size > body_len) size = body_len - pos;
+    memcpy(out + on, body_p + pos, size);
+    on += size; pos += size;
+    if (pos + 1 < body_len && body_p[pos] == '\r' && body_p[pos + 1] == '\n') pos += 2;
+    else if (pos < body_len && body_p[pos] == '\n') pos++;
+  }
+  return rt_str_new(out, (i64)on);
+}
+
+Str* rt_net_get(Str* url) { return http_request(url, 0, 0); }
+Str* rt_net_post(Str* url, Str* body) { return http_request(url, body, 1); }

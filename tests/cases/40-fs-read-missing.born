@@ -1,0 +1,5 @@
+import fs
+start
+  out fs.read("missing.txt") == ""
+  out fs.exists("missing.txt")
+end

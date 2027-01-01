@@ -1,0 +1,11 @@
+start
+  var items = ["sword", "shield", "potion"]
+  for item in items
+    out item
+  end
+  var total = 0
+  for n in [10, 20, 30]
+    total += n
+  end
+  out total
+end

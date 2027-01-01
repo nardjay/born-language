@@ -1,0 +1,12 @@
+var limit int = 3
+start
+  var age int = 20
+  var price float = 2
+  var name str = "Xay"
+  var ready bool = true
+  out age
+  out price
+  out name
+  out ready
+  out limit
+end

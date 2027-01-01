@@ -1,0 +1,6 @@
+fun f() int
+  ret "hello"
+end
+start
+  out f()
+end

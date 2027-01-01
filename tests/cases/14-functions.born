@@ -1,0 +1,16 @@
+fun add(a int, b int) int
+  ret a + b
+end
+fun greet(name str)
+  out "hello {name}"
+end
+fun early()
+  out "before"
+  ret
+  out "never"
+end
+start
+  out add(2, 3)
+  greet("Xay")
+  early()
+end

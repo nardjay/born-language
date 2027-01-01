@@ -1,0 +1,5 @@
+import net
+start
+  out net.post("http://127.0.0.1:18791/echo", "ping")
+  out net.post("http://127.0.0.1:18791/echo", "")
+end

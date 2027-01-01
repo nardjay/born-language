@@ -1,0 +1,13 @@
+// Hello: the start/end block, variables, and output.
+// Build and run:
+//   born build hello.born
+//   ./hello
+start
+  var name = "Xay"
+  var age = 20
+
+  out "hello {name}"
+  out "age {age}, next year {age + 1}"
+  out
+  out "Born is ready"
+end

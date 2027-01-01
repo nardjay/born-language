@@ -1,0 +1,17 @@
+fun fib(n int) int
+  if n < 2
+    ret n
+  end
+  ret fib(n - 1) + fib(n - 2)
+end
+fun factorial(n int) int
+  if n <= 1
+    ret 1
+  end
+  ret n * factorial(n - 1)
+end
+start
+  out fib(10)
+  out fib(15)
+  out factorial(5)
+end

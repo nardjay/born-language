@@ -1,0 +1,6 @@
+import fs
+start
+  out fs.write("notes.txt", "hello Born\n")
+  out fs.read("notes.txt")
+  out fs.read("notes.txt") == "hello Born\n"
+end

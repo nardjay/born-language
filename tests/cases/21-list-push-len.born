@@ -1,0 +1,8 @@
+start
+  var items = ["sword", "shield"]
+  out len(items)
+  push(items, "potion")
+  out len(items)
+  out items[0]
+  out items[2]
+end

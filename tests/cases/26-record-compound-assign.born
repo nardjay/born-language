@@ -1,0 +1,12 @@
+type Player
+  name str
+  hp int
+end
+start
+  var p = Player { name: "Xay", hp: 100 }
+  p.hp -= 30
+  p.hp += 5
+  p.hp *= 2
+  p.hp /= 3
+  out p.hp
+end

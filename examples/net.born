@@ -1,0 +1,22 @@
+// HTTP with the net module: fetch a page from a local server.
+// Build and run:
+//   born build net.born
+//   ./net
+// First serve something on port 8791, for example from a folder
+// that contains an index.html:
+//   python3 -m http.server 8791
+// Then run ./net in another terminal. It fetches
+// http://127.0.0.1:8791/ and prints the response body.
+// net speaks plain HTTP; HTTPS URLs are not supported.
+import net
+
+start
+  var page = net.get("http://127.0.0.1:8791/")
+  if page == ""
+    out "no answer from http://127.0.0.1:8791/"
+    out "start a local server first: python3 -m http.server 8791"
+  else
+    out "received {len(page)} characters:"
+    out page
+  end
+end

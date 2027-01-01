@@ -1,0 +1,21 @@
+// Mathematics and time with the math and time modules.
+// Build and run:
+//   born build math-time.born
+//   ./math-time
+import math
+import time
+
+start
+  out "sqrt(16) = {math.sqrt(16.0)}"
+  out "2^10 = {math.pow(2.0, 10.0)}"
+  out "abs(-7) = {math.abs(-7)}"
+  out "floor(3.9) = {math.floor(3.9)}"
+  out "ceil(3.1) = {math.ceil(3.1)}"
+  out "max(3, 7) = {math.max(3, 7)}"
+  out "PI is about {math.floor(math.PI * 100.0)} hundredths"
+
+  out "today (UTC): {time.date()}"
+  var t0 = time.millis()
+  time.sleep(50)
+  out "slept at least 40 ms: {time.millis() - t0 >= 40}"
+end

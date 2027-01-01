@@ -1,0 +1,6 @@
+start
+  out "a"
+  out
+  out true
+  out false
+end

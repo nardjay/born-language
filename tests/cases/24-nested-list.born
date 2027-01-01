@@ -1,0 +1,9 @@
+start
+  var grid list list int = [[1, 2], [3, 4, 5]]
+  out grid[0][1]
+  out grid[1][2]
+  out len(grid)
+  out len(grid[1])
+  grid[0][0] = 9
+  out grid[0][0]
+end

@@ -1,0 +1,6 @@
+start
+  out "before"
+  var zero = 0
+  out 1 / zero
+  out "after"
+end

@@ -1,0 +1,4 @@
+start
+  out "bye"
+  ret 3
+end

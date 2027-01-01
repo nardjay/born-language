@@ -1,0 +1,11 @@
+start
+  out int("42")
+  out int("abc")
+  out int(3.9)
+  out int(-3.9)
+  out float("2.5")
+  out float(3)
+  out str(42) + "!"
+  out str(2.5)
+  out str(true)
+end

@@ -1,0 +1,11 @@
+start
+  var xs list int = []
+  out len(xs)
+  push(xs, 7)
+  push(xs, 8)
+  out len(xs)
+  out xs[0] + xs[1]
+  var names list str = []
+  push(names, "Xay")
+  out names[0]
+end

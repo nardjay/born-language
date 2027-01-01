@@ -1,0 +1,9 @@
+start
+  out true and true
+  out true and false
+  out false or true
+  out false or false
+  out not true
+  out not false
+  out not (1 < 2)
+end

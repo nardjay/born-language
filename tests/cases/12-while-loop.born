@@ -1,0 +1,10 @@
+start
+  var count = 0
+  var total = 0
+  while count < 3
+    out count
+    total += count
+    count += 1
+  end
+  out total
+end

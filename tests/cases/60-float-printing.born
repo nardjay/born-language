@@ -1,0 +1,8 @@
+start
+  out 39.0
+  out 2.50
+  out 100.0
+  out 0.5
+  out -0.25
+  out 1.0 / 3.0
+end

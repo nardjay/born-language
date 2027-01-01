@@ -1,0 +1,7 @@
+start
+  var names = ["Xay", "Kathlea"]
+  push(names, "Born")
+  out len(names)
+  out names[2]
+  out names[0] + " and " + names[1]
+end

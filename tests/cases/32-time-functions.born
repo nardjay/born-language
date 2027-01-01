@@ -1,0 +1,10 @@
+import time
+start
+  out time.now() > 0
+  out len(time.date()) == 10
+  out time.date()[4] == "-"
+  out time.date()[7] == "-"
+  var t0 = time.millis()
+  time.sleep(50)
+  out time.millis() - t0 >= 40
+end

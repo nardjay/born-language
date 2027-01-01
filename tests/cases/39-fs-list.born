@@ -1,0 +1,21 @@
+import fs
+start
+  fs.write("b.txt", "b")
+  fs.write("a.txt", "a")
+  var names = fs.list(".")
+  out len(names)
+  var foundA = false
+  var foundB = false
+  for i in 0..len(names)
+    if names[i] == "a.txt"
+      foundA = true
+    end
+    if names[i] == "b.txt"
+      foundB = true
+    end
+  end
+  out foundA
+  out foundB
+  fs.remove("a.txt")
+  fs.remove("b.txt")
+end

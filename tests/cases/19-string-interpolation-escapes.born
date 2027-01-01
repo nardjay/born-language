@@ -1,0 +1,11 @@
+start
+  var name = "Xay"
+  var age = 20
+  out "hello {name}, age {age}"
+  out "next year: {age + 1}"
+  out "literal brace: \{name\}"
+  out "tab\there"
+  out "quote \"hi\""
+  out "back\\slash"
+  out "one\ntwo"
+end

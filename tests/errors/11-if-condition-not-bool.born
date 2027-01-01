@@ -1,0 +1,5 @@
+start
+  if 1
+    out "x"
+  end
+end

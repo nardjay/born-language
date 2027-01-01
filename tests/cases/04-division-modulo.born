@@ -1,0 +1,9 @@
+start
+  out 7 / 2
+  out -7 / 2
+  out 7 % 3
+  out -7 % 3
+  out 10 / 5
+  out 5 % 5
+  out 9.0 / 2
+end

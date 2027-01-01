@@ -1,0 +1,7 @@
+import json
+start
+  out json.escape("a\"b")
+  out json.escape("a\nb")
+  out json.quote("hi")
+  out json.quote("he said \"hi\"")
+end

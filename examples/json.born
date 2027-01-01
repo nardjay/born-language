@@ -1,0 +1,22 @@
+// JSON with the json module: read values out of a JSON object and
+// build JSON text safely with quote.
+// Build and run:
+//   born build json.born
+//   ./json
+// Note: literal braces inside a string are written \{ and \}.
+import json
+
+start
+  var doc = "\{\"name\": \"Xay\", \"age\": 20, \"score\": 9.5, \"active\": true\}"
+
+  out "valid: {json.valid(doc)}"
+  out "name: {json.get(doc, "name")}"
+  out "age: {json.getInt(doc, "age")}"
+  out "score: {json.getFloat(doc, "score")}"
+  out "active: {json.getBool(doc, "active")}"
+  out "missing key gives: [{json.get(doc, "city")}]"
+
+  var reply = "\{\"message\": " + json.quote("he said \"hello\"") + "\}"
+  out reply
+  out "reply is valid JSON: {json.valid(reply)}"
+end

@@ -1,0 +1,11 @@
+// fib30: recursive Fibonacci
+fun fib(n int) int
+  if n < 2
+    ret n
+  end
+  ret fib(n - 1) + fib(n - 2)
+end
+
+start
+  out fib(30)
+end

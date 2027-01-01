@@ -1,0 +1,17 @@
+fun grade(score int) str
+  if score >= 90
+    ret "A"
+  else if score >= 80
+    ret "B"
+  else if score >= 70
+    ret "C"
+  else
+    ret "F"
+  end
+end
+start
+  out grade(95)
+  out grade(85)
+  out grade(75)
+  out grade(10)
+end

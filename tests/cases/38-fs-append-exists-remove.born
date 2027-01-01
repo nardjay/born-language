@@ -1,0 +1,11 @@
+import fs
+start
+  out fs.exists("log.txt")
+  out fs.write("log.txt", "one\n")
+  out fs.append("log.txt", "two\n")
+  out fs.exists("log.txt")
+  out fs.read("log.txt") == "one\ntwo\n"
+  out fs.remove("log.txt")
+  out fs.exists("log.txt")
+  out fs.remove("log.txt")
+end

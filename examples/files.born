@@ -1,0 +1,28 @@
+// File tools with the fs module: write, append, read, list, remove.
+// Build and run:
+//   born build files.born
+//   ./files
+// The program creates notes.txt in the current directory, reads it
+// back, then removes it.
+import fs
+
+start
+  fs.write("notes.txt", "Born notes\n")
+  fs.append("notes.txt", "written with fs\n")
+
+  out "notes.txt exists: {fs.exists("notes.txt")}"
+  out "contents:"
+  out fs.read("notes.txt")
+
+  var found = false
+  var names = fs.list(".")
+  for i in 0..len(names)
+    if names[i] == "notes.txt"
+      found = true
+    end
+  end
+  out "listed by fs.list: {found}"
+
+  fs.remove("notes.txt")
+  out "after remove, exists: {fs.exists("notes.txt")}"
+end

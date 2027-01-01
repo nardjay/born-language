@@ -1,0 +1,4 @@
+start
+  var xs = [1, 2]
+  out xs["a"]
+end
