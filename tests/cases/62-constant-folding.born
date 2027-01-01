@@ -1,0 +1,19 @@
+start
+  out 2 + 3 * 4
+  out (2 + 3) * 4
+  out 9223372036854775807 + 1
+  out 1000000 * 1000000 * 1000000
+  out 17 % 5
+  out -5 + 3
+  out 1.5 + 2.25
+  out 2 * 3.5
+  out "born" + "lang"
+  out "abc" < "abd"
+  out 3 > 2 and 1 == 1
+  out len("hello")
+  var x = 41
+  out x + 0
+  out x * 1
+  out 0 + x
+  out x - 0
+end

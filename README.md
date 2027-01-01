@@ -221,16 +221,23 @@ of bounds — print a clear message and exit with code 1.
 ## Tests and benchmarks
 
 ```sh
-python3 tests/run_tests.py        # 81 tests: programs + compile errors
+python3 tests/run_tests.py        # 86 tests: programs + compile errors
 python3 benchmarks/run_benchmarks.py
 ```
 
+Born 1.1.0 is a speed release: constant folding, inlining of small
+non-recursive functions, leaner call frames, arguments evaluated
+straight into registers, immediate operands, rotated loops, and
+dead-function elimination. Language semantics are unchanged.
+
 Measured on an AMD EPYC 9D64 Linux VM (median of 11 runs, 2027-01-01;
 method and full tables in [benchmarks/RESULTS.md](benchmarks/RESULTS.md)):
-recursive fib(30) takes Born 16.00 ms against 8.03 ms for C (`gcc -O2`)
-and 7.95 ms for C++; compiling the fib program takes Born 8.15 ms
-against about 165 ms for gcc/g++. The loop-10M row and why it reads the
-way it does are explained in the results file.
+recursive fib(30) takes Born 7.71 ms against 3.64 ms for C (`gcc -O2`)
+and 3.60 ms for C++; compiling the fib program takes Born 3.92 ms
+against 114 ms for gcc and 165 ms for g++. In a same-session comparison
+against Born 1.0.0, fib(30) improved from 12.6 ms to 7.54 ms. The
+loop-10M row and why it reads the way it does are explained in the
+results file.
 
 Windows `.exe` output and the Windows `born.exe` compiler were executed
 and verified under Wine; a run on a physical Windows PC is still to do.

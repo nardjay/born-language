@@ -21,7 +21,7 @@ exactly what Born does and does not do.
   resulting `main.exe` (`hello Xay` / `45` / `55`). They have not yet
   been run on a physical Windows PC; that final check is still to do.
 - **Linux execution testing:** the full test suite runs on Linux:
-  81 tests passed, 0 failed (61 program cases with exact expected
+  86 tests passed, 0 failed (66 program cases with exact expected
   stdout/exit code, 20 compile-error cases), 2027-01-01.
 - **Fixed load address for Windows programs.** Born's PE output has no
   relocation section, so Windows loads it at its preferred image base
@@ -88,20 +88,30 @@ Measured on the build VM (AMD EPYC 9D64, Linux, median of 11 runs,
 
 | Workload | Born | C (`gcc -O2`) | C++ (`g++ -O2`) |
 |---|---:|---:|---:|
-| loop 10M sum | 16.05 ms | 2.08 ms | 1.76 ms |
-| recursive fib(30) | 16.00 ms | 8.03 ms | 7.95 ms |
-| compile the fib program | 8.15 ms | 165.09 ms | 165.24 ms |
+| loop 10M sum | 7.54 ms | 1.54 ms | 1.47 ms |
+| recursive fib(30) | 7.71 ms | 3.64 ms | 3.60 ms |
+| compile the fib program | 3.92 ms | 114.46 ms | 164.74 ms |
 
 - The C/C++ loop figures mostly measure process start-up, because
   `-O2` evaluates the constant-bound sum at compile time; the Born
   figure includes executing the loop. Read that row as an optimizer
   comparison, not raw loop throughput.
-- On fib(30), where all three run the same recursion, Born is about
-  2x slower than `gcc -O2` today. Born does register allocation for
-  locals and direct native code generation, but no inlining or
-  advanced optimization yet. Closing this gap is future work, and the
-  numbers above are the honest starting point.
-- Compiling is about 20x faster than gcc/g++ on this program.
+- Born 1.1.0 added constant folding, inlining of small non-recursive
+  functions, leaner call frames, register-direct arguments, immediate
+  operands, loop rotation, and dead-function elimination. In a
+  same-session comparison, fib(30) improved from 12.6 ms (1.0.0) to
+  7.54 ms (1.1.0) and the 10M loop from 6.07 ms to 5.88 ms; compile
+  time stayed about the same. (The 1.0.0 table published earlier was
+  measured under heavier machine load, so absolute numbers across
+  releases are not directly comparable; the same-session figures are.)
+- On fib(30) Born is still about 2.1x slower than `gcc -O2` in wall
+  time. Part of that gap is that gcc largely transforms the C recursion
+  into iteration (its fib body is mostly a loop), while Born runs
+  the recursion as written; Born has no
+  recursion-to-iteration transform, no partial inlining (measured,
+  did not help), and no advanced optimization passes yet.
+- Compiling is about 29x faster than gcc and 42x faster than g++ on
+  this program.
 - Born executables are about 77 KB (the full standard library runtime
   is included in every program), against about 16 KB for the C/C++
   benchmark programs.

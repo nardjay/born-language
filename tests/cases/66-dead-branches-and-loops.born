@@ -1,0 +1,44 @@
+start
+  if 1 > 2
+    out "never"
+  else
+    out "else"
+  end
+  if 2 > 1
+    out "then"
+  else
+    out "never"
+  end
+  while false
+    out "never"
+  end
+  var total = 0
+  for i in 0..10
+    if i == 3
+      continue
+    end
+    if i == 7
+      break
+    end
+    total += i
+  end
+  out total
+  var n = 0
+  while n < 5
+    n += 1
+    if n == 3
+      continue
+    end
+    total += 100
+  end
+  out total
+  var items = [10, 20, 30, 40]
+  var sum = 0
+  for item in items
+    if item == 30
+      continue
+    end
+    sum += item
+  end
+  out sum
+end

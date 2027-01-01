@@ -1,0 +1,29 @@
+var counter = 0
+
+fun bump() int
+  counter += 1
+  ret counter
+end
+
+fun twice(x int) int
+  ret x + x
+end
+
+fun plusOne(x int) int
+  ret x + 1
+end
+
+fun square(x int) int
+  ret x * x
+end
+
+start
+  out twice(bump())
+  out counter
+  out plusOne(bump())
+  out counter
+  out square(9)
+  out twice(21)
+  var v = 6
+  out square(v + 1)
+end

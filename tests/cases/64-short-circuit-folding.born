@@ -1,0 +1,11 @@
+fun boom() bool
+  out "boom"
+  ret true
+end
+
+start
+  out false and boom()
+  out true or boom()
+  out true and boom()
+  out false or boom()
+end

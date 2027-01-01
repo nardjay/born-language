@@ -1,6 +1,6 @@
 # Born benchmark results
 
-Measured 2027-01-01 07:38 UTC by `run_benchmarks.py` in this directory.
+Measured 2027-01-01 07:49 UTC by `run_benchmarks.py` in this directory.
 Every number below comes from that run; re-run the script to reproduce.
 
 ## Results
@@ -9,17 +9,17 @@ Median wall time over 11 timed runs per program (plus 1 discarded warm-up run ea
 
 | Workload | Born (ms) | C (ms) | C++ (ms) | Born / C |
 |---|---:|---:|---:|---:|
-| loop10m (sum 0..9,999,999) | 16.05 | 2.08 | 1.76 | 7.70x |
-| fib30 (recursive fib(30)) | 16.00 | 8.03 | 7.95 | 1.99x |
-| compile fib program | 8.15 | 165.09 | 165.24 | 0.05x |
+| loop10m (sum 0..9,999,999) | 7.54 | 1.54 | 1.47 | 4.90x |
+| fib30 (recursive fib(30)) | 7.71 | 3.64 | 3.60 | 2.12x |
+| compile fib program | 3.92 | 114.46 | 164.74 | 0.03x |
 
 Spread of the timed runs (min - max, ms):
 
 | Workload | Born | C | C++ |
 |---|---|---|---|
-| loop10m (sum 0..9,999,999) | 15.93 - 32.24 | 1.84 - 4.13 | 1.67 - 3.88 |
-| fib30 (recursive fib(30)) | 15.85 - 16.12 | 7.83 - 8.21 | 7.88 - 8.57 |
-| compile fib program | 6.21 - 8.26 | 164.77 - 215.03 | 165.02 - 224.97 |
+| loop10m (sum 0..9,999,999) | 7.50 - 7.73 | 1.38 - 1.66 | 1.33 - 2.56 |
+| fib30 (recursive fib(30)) | 7.49 - 15.77 | 3.53 - 7.58 | 3.44 - 7.73 |
+| compile fib program | 3.71 - 8.15 | 114.24 - 114.62 | 114.49 - 164.95 |
 
 Binary sizes (bytes):
 
@@ -65,10 +65,10 @@ The fib row runs the same recursive computation in all three languages.
 
 ## Machine
 
-- Date: 2027-01-01 07:38 UTC
+- Date: 2027-01-01 07:49 UTC
 - System: Linux htch-runtime 7.0.0-58-generic x86_64
-- CPU: AMD EPYC 9D64 88-Core Processor
-- Born compiler: Born 1.0.0
+- CPU: AMD EPYC 9D25 126-Core Processor
+- Born compiler: Born 1.1.0
 - gcc: gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
 - g++: g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
 - Python (timing harness): 3.12.3
