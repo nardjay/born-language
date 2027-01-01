@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Build the Born language website into website/dist/.
+
+Static, no dependencies (Python stdlib only). Tutorial, spec,
+limitations and changelog pages are rendered from the markdown docs
+in the repo root, so the site stays in sync with the docs: edit the
+.md file, re-run this script, redeploy.
+
+    python3 website/build.py
+"""
+import html
+import os
+import re
+import shutil
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SITE = os.path.join(ROOT, "website")
+DIST = os.path.join(SITE, "dist")
+GITHUB = "https://github.com/nardjay/born-language"
+VERSION = "2.2.0"
+
+# ---------------------------------------------------------------- css/js
+
+CSS = """
+:root{color-scheme:dark;--bg:#0b0d16;--bg2:#10131f;--card:#141828;--line:#232842;
+--text:#e8ebf5;--muted:#9aa3c0;--accent:#8ab4ff;--accent2:#b79cff;--green:#7ee2a8;
+--code:#0e1120;--radius:14px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);
+font:16px/1.65 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:1060px;margin:0 auto;padding:0 20px}
+header{position:sticky;top:0;z-index:20;background:rgba(11,13,22,.92);
+backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.nav{display:flex;align-items:center;gap:18px;height:58px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:19px;color:var(--text)}
+.brand:hover{text-decoration:none}.brand img{height:32px;width:auto}
+.ver{font-size:12px;color:var(--muted);border:1px solid var(--line);
+border-radius:99px;padding:1px 9px;font-weight:600}
+.links{display:flex;gap:16px;margin-left:auto;align-items:center}
+.links a{color:var(--muted);font-weight:600;font-size:15px}
+.links a.on,.links a:hover{color:var(--text);text-decoration:none}
+.burger{display:none;margin-left:auto;background:none;border:1px solid var(--line);
+border-radius:9px;color:var(--text);width:40px;height:36px;cursor:pointer}
+@media(max-width:760px){.burger{display:block}
+.links{display:none;position:absolute;top:58px;left:0;right:0;flex-direction:column;
+align-items:flex-start;gap:0;background:var(--bg2);border-bottom:1px solid var(--line);padding:8px 20px}
+.links.open{display:flex}.links a{padding:10px 0;width:100%}}
+.hero{padding:64px 0 40px;text-align:center;
+background:radial-gradient(700px 320px at 50% -60px,#26306b55,transparent)}
+.hero h1{font-size:clamp(38px,7vw,62px);line-height:1.08;margin:0 0 14px;letter-spacing:-.5px}
+.hero h1 .grad{background:linear-gradient(90deg,var(--accent),var(--accent2));
+-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p.lead{font-size:clamp(17px,2.6vw,20px);color:var(--muted);max-width:680px;margin:0 auto 26px}
+.btns{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-bottom:38px}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:11px 22px;border-radius:11px;
+font-weight:700;border:1px solid var(--line);color:var(--text);background:var(--card)}
+.btn:hover{text-decoration:none;border-color:var(--accent)}
+.btn.primary{background:linear-gradient(90deg,#3b6fe0,#7a5ce0);border:none;color:#fff}
+.btn svg{width:17px;height:17px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px;text-align:left}
+@media(max-width:820px){.grid2{grid-template-columns:1fr}}
+section{padding:38px 0}section h2{font-size:29px;margin:0 0 8px;letter-spacing:-.3px}
+section .sub{color:var(--muted);margin:0 0 22px;max-width:720px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:20px}
+.card h3{margin:0 0 8px;font-size:17px}.card p{margin:0;color:var(--muted);font-size:15px}
+.card svg{width:26px;height:26px;color:var(--accent);margin-bottom:10px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin:26px 0}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+padding:18px;text-align:center}.stat b{display:block;font-size:27px;color:var(--accent)}
+.stat span{color:var(--muted);font-size:13.5px}
+.codebox{position:relative;background:var(--code);border:1px solid var(--line);
+border-radius:var(--radius);overflow:hidden;margin:16px 0}
+.codebox .bar{display:flex;align-items:center;gap:8px;padding:8px 14px;
+border-bottom:1px solid var(--line);color:var(--muted);font-size:13px;font-weight:600}
+.copy{margin-left:auto;background:none;border:1px solid var(--line);color:var(--muted);
+border-radius:7px;padding:3px 10px;font-size:12.5px;cursor:pointer;font-weight:600}
+.copy:hover{color:var(--text);border-color:var(--accent)}
+pre{margin:0;padding:16px;overflow-x:auto;font:14px/1.6 ui-monospace,Consolas,Menlo,monospace}
+code{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:.92em}
+p code,li code,td code{background:#1a1f38;border-radius:5px;padding:1px 6px}
+.tok-k{color:#b79cff;font-weight:600}.tok-s{color:#7ee2a8}.tok-n{color:#ffb86b}
+.tok-c{color:#5f6b8f;font-style:italic}.tok-t{color:#8ab4ff}.tok-f{color:#ffd479}
+table{border-collapse:collapse;width:100%;margin:16px 0;font-size:15px;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:9px 13px;text-align:left;white-space:nowrap}
+th{background:var(--card)}td.win{color:var(--green);font-weight:700}
+.doc{display:grid;grid-template-columns:230px 1fr;gap:36px;padding:34px 0 60px;align-items:start}
+@media(max-width:860px){.doc{grid-template-columns:1fr}.toc{position:static!important}}
+.toc{position:sticky;top:78px;font-size:14.5px;max-height:calc(100vh - 100px);overflow:auto}
+.toc b{display:block;margin-bottom:8px;color:var(--muted);text-transform:uppercase;
+font-size:12px;letter-spacing:.08em}
+.toc a{display:block;color:var(--muted);padding:4px 0}.toc a:hover{color:var(--text);text-decoration:none}
+.toc a.l3{padding-left:14px;font-size:13.5px}
+article{min-width:0}article h1{font-size:34px;margin:0 0 14px}
+article h2{font-size:24px;margin:36px 0 10px;padding-top:8px}
+article h3{font-size:18.5px;margin:26px 0 8px}
+article h2,article h3{scroll-margin-top:76px}
+article p,article li{color:#d5daec}article ul,article ol{padding-left:24px}
+blockquote{border-left:3px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
+.search{width:100%;padding:12px 16px;border-radius:11px;border:1px solid var(--line);
+background:var(--card);color:var(--text);font-size:16px;margin:6px 0 10px}
+.search:focus{outline:2px solid var(--accent)}
+.note{background:#182038;border:1px solid #2b3a6b;border-radius:var(--radius);padding:16px 20px;margin:18px 0}
+footer{border-top:1px solid var(--line);padding:30px 0 44px;color:var(--muted);font-size:14.5px}
+footer .wrap{display:flex;gap:18px;flex-wrap:wrap;align-items:center}
+footer nav{display:flex;gap:16px;margin-left:auto;flex-wrap:wrap}
+footer a{color:var(--muted)}
+"""
+
+JS = """
+document.querySelector('.burger')?.addEventListener('click',()=>{
+ document.querySelector('.links').classList.toggle('open')});
+document.querySelectorAll('.copy').forEach(b=>b.addEventListener('click',async()=>{
+ const t=b.closest('.codebox').querySelector('pre').innerText;
+ try{await navigator.clipboard.writeText(t);b.textContent='Copied';
+ setTimeout(()=>b.textContent='Copy',1400)}catch(e){b.textContent='Select + copy'}}));
+const q=document.getElementById('docsearch');
+if(q){const secs=[...document.querySelectorAll('article h2')].map(h=>{
+ let els=[h],n=h.nextElementSibling;
+ while(n&&n.tagName!=='H2'){els.push(n);n=n.nextElementSibling}
+ return{els,text:els.map(e=>e.innerText).join(' ').toLowerCase()}});
+ q.addEventListener('input',()=>{const v=q.value.trim().toLowerCase();
+  secs.forEach(s=>{const show=!v||s.text.includes(v);
+   s.els.forEach(e=>e.style.display=show?'':'none')})});}
+"""
+
+ICONS = {
+ "bolt": '<path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z" fill="currentColor"/>',
+ "book": '<path d="M4 3h13a3 3 0 0 1 3 3v15H7a3 3 0 0 1-3-3V3zm3 15h13" fill="none" stroke="currentColor" stroke-width="2"/>',
+ "code": '<path d="m8 6-6 6 6 6M16 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>',
+ "shield": '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z" fill="none" stroke="currentColor" stroke-width="2"/>',
+ "layers": '<path d="m12 3 9 5-9 5-9-5 9-5zm-9 9 9 5 9-5M3 17l9 5 9-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
+ "chip": '<rect x="7" y="7" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 2v3M14 2v3M10 19v3M14 19v3M2 10h3M2 14h3M19 10h3M19 14h3" stroke="currentColor" stroke-width="2"/>',
+ "dl": '<path d="M12 3v12m0 0 5-5m-5 5-5-5M4 21h16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>',
+ "gh": '<path d="M12 2a10 10 0 0 0-3.2 19.5c.5.1.7-.2.7-.5v-1.7c-2.8.6-3.4-1.2-3.4-1.2-.4-1.2-1.1-1.5-1.1-1.5-.9-.6.1-.6.1-.6 1 .1 1.5 1 1.5 1 .9 1.6 2.4 1.1 3 .9.1-.7.4-1.1.6-1.4-2.2-.2-4.6-1.1-4.6-4.9 0-1.1.4-2 1-2.7-.1-.2-.4-1.2.1-2.6 0 0 .8-.3 2.7 1a9.4 9.4 0 0 1 5 0c1.9-1.3 2.7-1 2.7-1 .5 1.4.2 2.4.1 2.6.6.7 1 1.6 1 2.7 0 3.8-2.4 4.7-4.6 4.9.4.3.7.9.7 1.9V21c0 .3.2.6.7.5A10 10 0 0 0 12 2z" fill="currentColor"/>',
+}
+def icon(name):
+    return f'<svg viewBox="0 0 24 24" aria-hidden="true">{ICONS[name]}</svg>'
+
+# ------------------------------------------------------- born highlighting
+
+KEYWORDS = {"start","end","fun","ret","var","fix","out","ask","if","else",
+ "for","in","while","break","continue","import","type","try","fail",
+ "and","or","not","true","false"}
+TYPES = {"int","float","bool","str","list","map"}
+
+def highlight_born(code):
+    out, i, n = [], 0, len(code)
+    while i < n:
+        c = code[i]
+        if code.startswith("//", i):
+            j = code.find("\n", i); j = n if j < 0 else j
+            out.append(f'<span class="tok-c">{html.escape(code[i:j])}</span>'); i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and code[j] != '"':
+                j += 2 if code[j] == "\\" else 1
+            j = min(j + 1, n)
+            out.append(f'<span class="tok-s">{html.escape(code[i:j])}</span>'); i = j
+        elif c.isdigit():
+            m = re.match(r"\d[\d_]*(\.\d+)?", code[i:])
+            out.append(f'<span class="tok-n">{m.group(0)}</span>'); i += len(m.group(0))
+        elif c.isalpha() or c == "_":
+            m = re.match(r"[A-Za-z_]\w*", code[i:]); w = m.group(0)
+            nxt = code[i + len(w):i + len(w) + 1]
+            if w in KEYWORDS: cls = "tok-k"
+            elif w in TYPES: cls = "tok-t"
+            elif nxt == "(": cls = "tok-f"
+            else: cls = ""
+            out.append(f'<span class="{cls}">{w}</span>' if cls else w)
+            i += len(w)
+        else:
+            out.append(html.escape(c)); i += 1
+    return "".join(out)
+
+def codebox(code, label="Born", lang="born"):
+    body = highlight_born(code.rstrip("\n")) if lang == "born" else html.escape(code.rstrip("\n"))
+    return (f'<div class="codebox"><div class="bar">{html.escape(label)}'
+            f'<button class="copy" type="button">Copy</button></div>'
+            f"<pre>{body}</pre></div>")
+
+# ---------------------------------------------------------- markdown (lite)
+
+LINK_MAP = {
+ "README.md": "index.html", "TUTORIAL.md": "tutorial.html",
+ "SPEC.md": "docs.html", "LIMITATIONS.md": "limitations.html",
+ "CHANGELOG.md": "changelog.html", "SECURITY.md": "limitations.html#security",
+ "ROADMAP.md": f"{GITHUB}/blob/main/ROADMAP.md",
+ "CONTRIBUTING.md": f"{GITHUB}/blob/main/CONTRIBUTING.md",
+ "benchmarks/RESULTS.md": f"{GITHUB}/blob/main/benchmarks/RESULTS.md",
+ "examples/": "examples.html", "examples": "examples.html",
+ "LICENSE": f"{GITHUB}/blob/main/LICENSE",
+}
+def fix_link(url):
+    if url.startswith(("http://", "https://", "#", "mailto:")):
+        return url
+    base, _, frag = url.partition("#")
+    base = base.lstrip("./")
+    if base in LINK_MAP:
+        return LINK_MAP[base] + (("#" + frag) if frag and "#" not in LINK_MAP[base] else "")
+    if base.startswith("examples/"):
+        return "examples.html"
+    return f"{GITHUB}/blob/main/{base}" + (("#" + frag) if frag else "")
+
+def inline(s):
+    s = html.escape(s)
+    s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+    s = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", "", s)  # images: logo already in header
+    s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)",
+               lambda m: f'<a href="{fix_link(html.unescape(m.group(2)))}">{m.group(1)}</a>', s)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"<em>\1</em>", s)
+    return s
+
+def slug(s):
+    s = re.sub(r"`([^`]*)`", r"\1", s)
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+
+def render_md(text):
+    """Returns (html, toc[(level, title, slug)])."""
+    lines, out, toc, i = text.split("\n"), [], [], 0
+    def is_table_row(l): return l.strip().startswith("|") and l.strip().endswith("|")
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("```"):
+            lang = line[3:].strip() or "text"; buf = []; i += 1
+            while i < len(lines) and not lines[i].startswith("```"):
+                buf.append(lines[i]); i += 1
+            i += 1
+            code = "\n".join(buf)
+            born = lang in ("text", "born") and re.search(
+                r"^(start|import|fun|var|fix|out|type|try)\b", code, re.M)
+            label = {"sh": "Shell", "bat": "Windows", "text": "Born" if born else "Output"}.get(lang, lang)
+            out.append(codebox(code, label, "born" if born else "text"))
+        elif re.match(r"^#{1,4} ", line):
+            lvl = len(line) - len(line.lstrip("#")); title = line[lvl + 1:].strip()
+            sl = slug(title)
+            if lvl in (2, 3): toc.append((lvl, re.sub(r"`", "", title), sl))
+            out.append(f'<h{lvl} id="{sl}">{inline(title)}</h{lvl}>'); i += 1
+        elif is_table_row(line) and i + 1 < len(lines) and re.match(r"^\|[\s:|-]+\|$", lines[i + 1].strip()):
+            head = [c.strip() for c in line.strip().strip("|").split("|")]; i += 2; rows = []
+            while i < len(lines) and is_table_row(lines[i]):
+                rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")]); i += 1
+            th = "".join(f"<th>{inline(c)}</th>" for c in head)
+            trs = "".join("<tr>" + "".join(f"<td>{inline(c)}</td>" for c in r) + "</tr>" for r in rows)
+            out.append(f"<table><tr>{th}</tr>{trs}</table>")
+        elif re.match(r"^\s*[-*] ", line) or re.match(r"^\s*\d+\. ", line):
+            ordered = bool(re.match(r"^\s*\d+\. ", line)); items = []
+            while i < len(lines) and (re.match(r"^\s*[-*] ", lines[i]) or
+                                      re.match(r"^\s*\d+\. ", lines[i]) or
+                                      (lines[i].startswith("  ") and lines[i].strip())):
+                if re.match(r"^\s*([-*]|\d+\.) ", lines[i]):
+                    items.append(re.sub(r"^\s*([-*]|\d+\.) ", "", lines[i]))
+                else:
+                    items[-1] += " " + lines[i].strip()
+                i += 1
+            tag = "ol" if ordered else "ul"
+            out.append(f"<{tag}>" + "".join(f"<li>{inline(x)}</li>" for x in items) + f"</{tag}>")
+        elif line.startswith("> "):
+            buf = []
+            while i < len(lines) and lines[i].startswith(">"):
+                buf.append(lines[i].lstrip("> ").strip()); i += 1
+            out.append(f"<blockquote>{inline(' '.join(buf))}</blockquote>")
+        elif re.match(r"^---+$", line.strip()):
+            out.append("<hr>"); i += 1
+        elif not line.strip():
+            i += 1
+        else:
+            buf = [line.strip()]; i += 1
+            while i < len(lines) and lines[i].strip() and not re.match(
+                    r"^(#{1,4} |```|\||> |\s*[-*] |\s*\d+\. |---+$)", lines[i]):
+                buf.append(lines[i].strip()); i += 1
+            out.append(f"<p>{inline(' '.join(buf))}</p>")
+    return "\n".join(out), toc
+
+# ------------------------------------------------------------------ pages
+
+NAV = [("index.html", "Home"), ("tutorial.html", "Tutorial"),
+       ("docs.html", "Docs"), ("examples.html", "Examples"),
+       ("download.html", "Download"), ("limitations.html", "Limitations")]
+
+def page(title, desc, body, active):
+    links = "".join(
+        f'<a href="{u}"{" class=on" if u == active else ""}>{t}</a>' for u, t in NAV)
+    links += f'<a href="{GITHUB}">GitHub</a>'
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>{title}</title><meta name="description" content="{desc}">
+<link rel="icon" href="born-icon.svg"><link rel="stylesheet" href="style.css">
+</head><body>
+<header><div class="wrap nav">
+<a class="brand" href="index.html"><img src="born-logo.svg" alt="Born">Born</a>
+<span class="ver">v{VERSION}</span>
+<button class="burger" aria-label="Menu">{icon('code')}</button>
+<nav class="links">{links}</nav></div></header>
+{body}
+<footer><div class="wrap"><span>Born {VERSION} — MIT license. Windows + Linux, x86-64.</span>
+<nav><a href="tutorial.html">Tutorial</a><a href="docs.html">Docs</a>
+<a href="examples.html">Examples</a><a href="download.html">Download</a>
+<a href="limitations.html">Limitations</a><a href="changelog.html">Changelog</a>
+<a href="{GITHUB}">GitHub</a></nav></div></footer>
+<script src="site.js"></script></body></html>"""
+
+HELLO = '''start
+  var name = "Xay"
+  var total = 0
+  out "hello {name}"
+  for i in 1..10
+    total += i
+  end
+  out total
+end'''
+
+FIB = '''fun fib(n int) int
+  if n < 2
+    ret n
+  end
+  ret fib(n - 1) + fib(n - 2)
+end
+
+start
+  out fib(10)
+  try
+    out fs.read("notes.txt")
+  else err
+    out "no notes yet: {err}"
+  end
+end'''
+
+BENCH = [  # verified 2.2.0, median of 11, AMD EPYC VM, size from stdin
+ ("Loop sum 50M", "11.58 ms", "29.04 ms", "0.40x"),
+ ("List push/sum 2M", "16.10 ms", "30.45 ms", "0.53x"),
+ ("Record access 1M", "32.26 ms", "52.59 ms", "0.61x"),
+ ("String building", "129.79 ms", "131.75 ms", "0.99x"),
+ ("Startup", "0.36 ms", "0.90 ms", "0.40x"),
+ ("Recursive fib(32)", "8.40 ms", "6.20 ms", "1.35x"),
+]
+
+def home():
+    rows = "".join(
+        f'<tr><td>{n}</td><td>{b}</td><td>{c}</td>'
+        f'<td class="{"win" if float(r[:-1]) < 1 else ""}">{r}</td></tr>'
+        for n, b, c, r in BENCH)
+    cards = [
+        ("bolt", "Direct native code",
+         "No interpreter, no transpiler, no VM. Born compiles straight to "
+         "x86-64 machine code: a Windows .exe or a Linux executable."),
+        ("book", "Easy to read and write",
+         "23 keywords, no semicolons, no braces. Every block closes with "
+         "end. Types are inferred where possible, for humans and AI."),
+        ("shield", "Errors are explicit",
+         "try / else / fail handles failures where they happen. Library "
+         "failures are never silent, and compile errors point at the exact spot."),
+        ("layers", "Full standard library",
+         "Files with byte-exact IO, HTTP and HTTPS with certificate "
+         "verification, JSON, strings, maps, math, time, OS and bit tools."),
+        ("chip", "Self-hosted, zero C",
+         "The compiler and the runtime are both written in Born. Stage 2 "
+         "and stage 3 builds are byte-identical. No C in shipped programs."),
+        ("code", "One-binary tooling",
+         "born build, born check, born fmt, and --json diagnostics for "
+         "editors, CI and AI. Small programs are about 9 KB."),
+    ]
+    card_html = "".join(
+        f'<div class="card">{icon(i)}<h3>{t}</h3><p>{d}</p></div>' for i, t, d in cards)
+    body = f"""
+<div class="hero"><div class="wrap">
+<h1>Readable code.<br><span class="grad">Stupidly fast native.</span></h1>
+<p class="lead">Born is a programming language that is easy for humans and AI
+to write, and compiles directly to native x86-64 machine code for
+Windows and Linux.</p>
+<div class="btns">
+<a class="btn primary" href="tutorial.html">{icon('book')}Start the tutorial</a>
+<a class="btn" href="download.html">{icon('dl')}Get Born</a>
+<a class="btn" href="{GITHUB}">{icon('gh')}GitHub</a></div>
+<div class="grid2"><div>{codebox(HELLO, "hello.born")}</div>
+<div>{codebox("import fs\n\n" + FIB, "fib.born")}</div></div>
+<div class="stats">
+<div class="stat"><b>0.40x</b><span>loop time vs C (gcc -O2)</span></div>
+<div class="stat"><b>168/168</b><span>tests, both compilers</span></div>
+<div class="stat"><b>4.71 ms</b><span>compile a small program</span></div>
+<div class="stat"><b>~9 KB</b><span>small native program</span></div>
+<div class="stat"><b>Zero C</b><span>compiler + runtime in Born</span></div>
+</div></div></div>
+<section><div class="wrap"><h2>Why Born</h2>
+<p class="sub">One clean way to do each thing, direct machine code,
+and honest limits stated plainly.</p>
+<div class="cards">{card_html}</div></div></section>
+<section><div class="wrap"><h2>Benchmarks vs C</h2>
+<p class="sub">Median of 11 runs on an AMD EPYC Linux VM, workload size from
+stdin so nothing is pre-computed. Lower is faster. Born beats C on every
+fair workload here except recursive fib, where gcc largely turns the
+recursion into iteration; that gap is stated, not hidden.</p>
+<table><tr><th>Workload</th><th>Born {VERSION}</th><th>C (gcc -O2)</th><th>Born / C</th></tr>
+{rows}</table>
+<p class="sub">Compiling the whole Born compiler with itself takes 932 ms.
+Method and full tables are in the repository.</p></div></section>
+<section><div class="wrap"><h2>Self-hosted proof</h2>
+<p class="sub">The Born compiler compiles itself, and the result compiles
+itself again to a byte-identical binary. The runtime inside every Born
+program is also written in Born. A C++ bootstrap remains only to build
+the Born compiler the very first time.</p>
+{codebox("./build.sh                                        # stage 0: C++ bootstrap\n./born build src-born/main.born -o born-born      # stage 1\n./born-born build src-born/main.born -o born-born2   # stage 2\n./born-born2 build src-born/main.born -o born-born3  # stage 3\ncmp born-born2 born-born3                         # identical", "Bootstrap", "text")}
+<div class="note"><strong>Honest status:</strong> Windows output is verified
+under Wine; a run on a physical Windows PC is still to do. There is no
+published GitHub Release or CI yet. See
+<a href="limitations.html">Limitations</a> for the full list.</div>
+</div></section>"""
+    return page("Born — readable code, stupidly fast native",
+                "Born is a self-hosted programming language that compiles "
+                "directly to native x86-64 code for Windows and Linux.",
+                body, "index.html")
+
+def doc_page(md_file, title, desc, active, search=False, extra=""):
+    with open(os.path.join(ROOT, md_file), encoding="utf-8") as f:
+        body_html, toc = render_md(f.read())
+    toc_html = "".join(
+        f'<a class="{"l3" if lvl == 3 else ""}" href="#{sl}">{html.escape(t)}</a>'
+        for lvl, t, sl in toc)
+    search_html = ('<input class="search" id="docsearch" type="search" '
+                   'placeholder="Search this page (try: net, map, try, fs.read)">'
+                   if search else "")
+    body = (f'<div class="wrap doc"><aside class="toc"><b>On this page</b>'
+            f'{toc_html}</aside><article>{search_html}{body_html}{extra}'
+            f"</article></div>")
+    return page(title, desc, body, active)
+
+EXAMPLES = [
+ ("hello.born", "Hello: start/end, variables, output"),
+ ("main.born", "The complete first example: fib, loops, interpolation"),
+ ("fib.born", "Recursion and functions"),
+ ("input.born", "Reading input with ask"),
+ ("lists-records.born", "Lists and type records"),
+ ("strings.born", "String tools (import str)"),
+ ("errors.born", "try / else / fail error handling"),
+ ("files.born", "Reading and writing files (import fs)"),
+ ("json.born", "JSON text (import json)"),
+ ("math-time.born", "Math and time"),
+ ("net.born", "HTTP requests (import net)"),
+ ("https.born", "HTTPS with certificate verification"),
+ ("selfhost-ready.born", "Maps, args, bits and byte IO — the compiler toolkit"),
+]
+
+def examples_page():
+    parts = ['<section><div class="wrap"><h2>Examples</h2>'
+             '<p class="sub">Real programs from the repository. Build any of '
+             'them with <code>born build name.born</code>, then run it.</p>']
+    for fname, desc in EXAMPLES:
+        path = os.path.join(ROOT, "examples", fname)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            code = f.read()
+        parts.append(f"<h3>{fname}</h3><p class='sub'>{desc}</p>"
+                     + codebox(code, fname))
+    api = os.path.join(ROOT, "examples", "apps", "api-client", "main.born")
+    if os.path.exists(api):
+        with open(api, encoding="utf-8") as f:
+            code = f.read()
+        parts.append("<h3>Sample app: API client</h3><p class='sub'>A real "
+                     "console app in Born: weather, currency conversion and "
+                     "generic JSON fetch over HTTPS, no API key needed. "
+                     f'<a href="{GITHUB}/tree/main/examples/apps/api-client">'
+                     "Source and README on GitHub</a>.</p>"
+                     + codebox(code, "examples/apps/api-client/main.born"))
+    parts.append("</div></section>")
+    return page("Examples — Born", "Runnable Born example programs.",
+                "".join(parts), "examples.html")
+
+def download_page():
+    body = f"""
+<section><div class="wrap"><h2>Get Born</h2>
+<p class="sub">Born {VERSION} for Windows and Linux, x86-64 only.
+There is no published GitHub Release yet and no official binary
+download, so for now you build the compiler from source. It is one
+command, and the result is one binary with no other installs needed
+to write Born programs.</p>
+<div class="note"><strong>Honest status:</strong> Windows builds are
+verified under Wine; a run on a physical Windows PC is still to do.
+On Linux, programs that use the <code>net</code> module also use the
+system OpenSSL (<code>libssl.so.3</code>, present on most systems).</div>
+<h3>1. Get the source</h3>
+{codebox(f"git clone {GITHUB}.git\ncd born-language", "Shell", "text")}
+<h3>2. Build the compiler</h3>
+<p class="sub">Needs a C++17 compiler. This builds the bootstrap compiler;
+the Born compiler itself is in <code>src-born/</code> and can then
+build itself (see the self-hosting proof on the home page).</p>
+{codebox("g++ -O2 -std=c++17 src/born.cpp -o born        # Linux\n./build.sh                                      # same thing", "Linux", "text")}
+{codebox("g++ -O2 -std=c++17 src\\born.cpp -o born.exe    # Windows, MinGW\ncl /O2 /std:c++17 src\\born.cpp /Fe:born.exe    # Windows, MSVC\nbuild.bat                                       # same thing", "Windows", "text")}
+<h3>3. Write and run your first program</h3>
+{codebox(HELLO, "hello.born")}
+{codebox("born build hello.born\n./hello          # Linux\nhello.exe        # Windows", "Shell", "text")}
+<h3>Compiler commands</h3>
+{codebox("born build main.born                 compile main.born\nborn build main.born -o app          name the output executable\nborn build main.born --target windows\nborn build main.born --target linux\nborn check main.born                 check only, no executable\nborn fmt main.born                   format in the canonical style\nborn check --json main.born          machine-readable diagnostics\nborn --version", "CLI", "text")}
+<p class="sub">Next: the <a href="tutorial.html">tutorial</a> teaches the
+whole language, and the <a href="docs.html">spec</a> is the complete
+reference. Source, issues and releases live on
+<a href="{GITHUB}">GitHub</a>.</p>
+</div></section>"""
+    return page("Download — Born", "Build the Born compiler from source "
+                "for Windows or Linux.", body, "download.html")
+
+FAQ = """
+<h2 id="faq">FAQ</h2>
+<h3>Is Born production-ready?</h3>
+<p>For your own tools and small apps, yes: self-hosted, 168/168 tests,
+fuzz-tested, HTTPS with verification, explicit errors. For large
+long-running systems, read the limits above first: arena memory with
+no garbage collector, byte strings, IPv4-only networking, and no
+physical-Windows-PC verification yet.</p>
+<h3>Why is there no download button?</h3>
+<p>There is no published GitHub Release yet, so a download button would
+be a dead end. Building from source is one command; see
+<a href="download.html">Download</a>.</p>
+<h3>Does Born need C or C++ to run my programs?</h3>
+<p>No. The compiler and runtime are written in Born, and shipped
+programs contain no C-compiled code. A C++ compiler is only needed to
+build the bootstrap compiler the first time.</p>
+<h3>macOS, Android, ARM?</h3>
+<p>Not supported, by decision for now. Born targets Windows and Linux
+on x86-64 only.</p>
+<h3>Is there a GUI toolkit or package manager?</h3>
+<p>No, both are stated non-goals for now. Born is a focused native
+console language with a full standard library.</p>
+"""
+
+def main():
+    if os.path.isdir(DIST):
+        shutil.rmtree(DIST)
+    os.makedirs(DIST)
+    pages = {
+        "index.html": home(),
+        "tutorial.html": doc_page("TUTORIAL.md", "Tutorial — Born",
+            "Learn the whole Born language, end to end.", "tutorial.html"),
+        "docs.html": doc_page("SPEC.md", "Language spec — Born",
+            "The complete Born language reference.", "docs.html", search=True),
+        "examples.html": examples_page(),
+        "download.html": download_page(),
+        "limitations.html": doc_page("LIMITATIONS.md", "Limitations — Born",
+            "Born's known limits, stated plainly.", "limitations.html",
+            extra=FAQ),
+        "changelog.html": doc_page("CHANGELOG.md", "Changelog — Born",
+            "Born release history.", "changelog.html"),
+    }
+    for name, content in pages.items():
+        with open(os.path.join(DIST, name), "w", encoding="utf-8") as f:
+            f.write(content)
+    with open(os.path.join(DIST, "style.css"), "w") as f:
+        f.write(CSS)
+    with open(os.path.join(DIST, "site.js"), "w") as f:
+        f.write(JS)
+    for asset in ("born-logo.svg", "born-icon.svg"):
+        src = os.path.join(ROOT, "assets", asset)
+        if os.path.exists(src):
+            shutil.copy(src, os.path.join(DIST, asset))
+    total = sum(os.path.getsize(os.path.join(DIST, f)) for f in os.listdir(DIST))
+    print(f"built {len(pages)} pages, {total} bytes -> {DIST}")
+    for f in sorted(os.listdir(DIST)):
+        print(" ", f, os.path.getsize(os.path.join(DIST, f)))
+
+if __name__ == "__main__":
+    main()
