@@ -131,7 +131,7 @@ def run_one(born, args, **kw):
 
 def main():
     parser = argparse.ArgumentParser(description="Fuzz the Born compiler.")
-    parser.add_argument("--born", default=str(ROOT / "born"))
+    parser.add_argument("--born", default=str(ROOT / ("born.exe" if os.name == "nt" else "born")))
     parser.add_argument("--cases", type=int, default=600)
     parser.add_argument("--seed", type=int, default=20270101)
     args = parser.parse_args()
