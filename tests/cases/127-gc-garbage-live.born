@@ -1,0 +1,38 @@
+// Garbage is collected while live data stays intact: strings,
+// records, and lists kept in a list survive many collections
+// triggered by a garbage-producing loop.
+import gc
+
+type Item
+  name str
+  value int
+end
+
+start
+  var live list Item = []
+  for i in 0..500
+    push(live, Item { name: "item-{i}", value: i * 3 })
+  end
+  var total = 0
+  for i in 0..300000
+    var s = "garbage-{i}-xxxxxxxxxxxxxxxxxxxxxxxx"
+    total += len(s)
+    var l list int = [i, i + 1, i + 2, i + 3]
+    total += l[3]
+    var m map str int = map()
+    m["k"] = i
+    total += m["k"]
+  end
+  gc.collect()
+  var check = 0
+  for item in live
+    check += item.value + len(item.name)
+  end
+  out total
+  out check
+  out live[0].name
+  out live[499].name
+  out gc.collections() > 1
+  out gc.liveBytes() < gc.heapUsed()
+  out gc.allocations() > 300000
+end

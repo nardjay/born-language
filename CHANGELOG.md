@@ -4,6 +4,76 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 2.4.0 — garbage collection
+
+- **Conservative mark-sweep GC.** The 512 MiB bump arena that never
+  freed is replaced by a non-moving collector in the Born runtime:
+  16-byte block headers, segregated free lists (exact classes to
+  512 bytes, 1.5x steps above) with splitting and sweep
+  coalescing, bump allocation for fresh space, and zero-filled
+  reused blocks where the caller does not overwrite (audited per
+  call site), so allocation semantics are unchanged. Roots are
+  all registers, the stack, user globals, and runtime globals;
+  interior pointers (string bytes, list elements) mark their
+  containing block via a block-start bitmap. Cycles are collected;
+  marking is iterative, so deep structures and deep recursion are
+  safe. Blocks whose contents provably hold no heap pointers
+  (strings, scalar lists/records, OS buffers) are marked no-scan.
+  Collection triggers when bytes allocated since the last
+  collection exceed max(8 MiB, twice the live bytes), and on
+  allocation failure (collect, retry, then the existing clean,
+  catchable out-of-memory error).
+- **`import gc`** exposes `gc.collect()`, `gc.liveBytes()`,
+  `gc.heapUsed()`, `gc.collections()`, and `gc.allocations()`.
+  `raw.gcCollect` is the runtime-only intrinsic behind it.
+- **Optimization pass (general, measured).** The first GC build
+  regressed allocation-heavy workloads (record creation 2.70x the
+  arena time, list push/sum 1.81x, self-compile about 1.4x). The
+  final build recovers most of it: inline record-allocation fast
+  path in generated code (both compilers; exact size-class pop or
+  bounded bump against the collector state, `rt_alloc2` fallback),
+  exact-class pop and bounded bump preference in the allocator
+  (bump only while heap in use stays within max(8 MiB, 4x live
+  bytes), so garbage churn reuses free space and stays bounded),
+  deferred block-start bitmap (set in bulk at collection instead
+  of a read-modify-write per allocation), list/map/buffer growth
+  extending in place when the block is newest or has a free
+  neighbor, audited zero-fill removal (record fields, strings,
+  scalar list elements, map slots/entries, sort scratch), and
+  mark/sweep micro-optimizations (bitmap-word caching, single
+  flag tests, no clear-range call for single-block dead runs).
+  Threshold experiments were measured and rejected: a 4x-live
+  trigger and a 16 MiB floor did not help record access, and a
+  tighter 2x bump bound made record access and self-compile
+  slower, so the trigger stays max(8 MiB, 2x live).
+- **Proof:** 176/176 tests under both compilers (7 new GC tests:
+  garbage with live data, cycles, deep structure/recursion,
+  try/OOM across collection, global/input roots, mark-epoch
+  regression, map/string pressure), fuzz 1,200 clean against
+  stage 2, stage 2 == stage 3 byte-identical
+  (`0cd062c3485c3f04b209fa0bbbe9e45b6524569248540f998324aa2aa727fea1`),
+  runtime chunks byte-identical between compilers. A stress
+  program making 42M allocations (strings, lists, maps, cyclic
+  records) with about 82 KB live completes with heap flat at
+  about 8.5 MiB and 8.1 MiB RSS; the 2.3.0 arena dies
+  out-of-memory at 512 MiB RSS on the same program.
+- **Honest costs:** against the arena on the same VM, record
+  access 1M is about 1.6x the arena time (about 48 ms vs about
+  30 ms dedicated medians) while staying ahead of C (about
+  49 ms); list push/sum 2M is back at arena speed (about 15 ms,
+  about 0.5x C); string building is much faster than the arena
+  (32 ms vs 165 ms in the median-of-11 suite; reuse beats fresh
+  pages); fib/loop/call-heavy are unchanged. Compiler
+  self-compile is about 1.3 s vs about 0.9 s for the arena build
+  at higher peak RSS (about 413 vs 394 MiB) because the compiler
+  keeps a large live graph. Small programs grow from about
+  9-13 KB to about 21-29 KB (the collector). Conservative
+  scanning can retain some garbage through stale stack/heap
+  words, pauses are stop-the-world and proportional to live
+  data, fragmentation can make a large allocation fail while
+  free bytes remain, and the 512 MiB heap is a hard cap.
+  Windows cross-builds; not yet verified on physical Windows.
+
 ## 2.3.0 — win the fib benchmark
 
 - **Full recursive expansion.** A small pure self-recursive

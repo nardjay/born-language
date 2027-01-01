@@ -1,0 +1,33 @@
+// Maps, list growth, and string tools under GC pressure: keys,
+// values, split/join/replace results stay correct while garbage
+// collections run.
+import gc
+import str
+
+start
+  var m map str str = map()
+  for i in 0..5000
+    m["key{i}"] = "value-{i}-padding"
+  end
+  var parts list str = []
+  for i in 0..2000
+    push(parts, "part{i}")
+  end
+  var joined = str.join(parts, ",")
+  var total = 0
+  for i in 0..100000
+    var pieces = str.split("a,b,c,d,e,f", ",")
+    total += len(pieces)
+    var r = str.replace("hello world hello", "hello", "bye")
+    total += len(r)
+    var up = str.upper("mixed Case text")
+    total += len(up)
+  end
+  gc.collect()
+  out len(m)
+  out m["key0"]
+  out m["key4999"]
+  out len(joined)
+  out total
+  out gc.collections() > 1
+end

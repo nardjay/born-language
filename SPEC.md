@@ -23,7 +23,7 @@ A reader who follows this specification can write correct Born programs.
   interpreter in the way.
 - **Small core, tools by import.** The core language is deliberately
   small. Heavier tools live in importable standard library modules
-  (`fs`, `net`, `json`, `math`, `time`, `str`, `os`, `bit`) and are only present
+  (`fs`, `net`, `json`, `math`, `time`, `str`, `os`, `bit`, `gc`) and are only present
   when imported. A program can also be split across files with
   `import "helper.born"` (section 3.1).
 - **Clear errors.** Compile errors point at the exact position and
@@ -32,7 +32,8 @@ A reader who follows this specification can write correct Born programs.
   them, and library failures are never silent (section 11).
 
 Non-goals: Born has no package manager, no GUI toolkit, no classes or
-OOP, no garbage collector, and no English-sentence syntax.
+OOP, and no English-sentence syntax. Memory is garbage-collected
+(section 12); there is no manual free.
 
 ## 2. Lexical structure
 
@@ -685,6 +686,7 @@ import time
 import str
 import os
 import bit
+import gc
 ```
 
 ### 10.1 `fs` — files
@@ -992,6 +994,20 @@ Bit operations are functions, not operators, so the logical words
 Shift counts must be 0..63. A count outside that range is a
 catchable runtime error, never silently masked.
 
+### 10.9 `gc` — garbage collector control and statistics
+
+Memory is managed automatically (section 12); importing `gc` is
+never required. The module exists for programs that want to force a
+collection at a quiet moment or observe the heap.
+
+| Function            | Returns | Meaning                                       |
+|---------------------|---------|-----------------------------------------------|
+| `gc.collect()`      | —       | Run a full collection now.                    |
+| `gc.liveBytes()`    | `int`   | Live heap bytes measured at the last collection (before any collection, heap bytes in use). |
+| `gc.heapUsed()`     | `int`   | Heap bytes ever bump-allocated (the high-water region collections manage; flat in a garbage-churning program once reuse starts). |
+| `gc.collections()`  | `int`   | Collections run so far.                       |
+| `gc.allocations()`  | `int`   | Heap allocations so far (including list/map growth extensions). |
+
 ## 11. Errors
 
 ### 11.1 Compile errors
@@ -1039,12 +1055,29 @@ large, infinite, or NaN float `x` gives `-9223372036854775808`;
 
 ## 12. Memory model
 
-Born allocates memory from an arena. There is no garbage collector;
-that is a stated non-goal. Memory allocated during a run is reclaimed
-when the process exits. Programs are expected to be reasonable about
-allocation: a program that allocates without bound in a long-running
-loop will use growing memory. In exchange, Born programs carry no
-collector pauses and no reference-counting overhead.
+Born memory is garbage-collected. Strings, lists, maps, and records
+live on a heap managed by a conservative, non-moving mark-sweep
+collector in the runtime (since 2.4.0; earlier versions used a
+never-freed arena). Unreachable objects — including reference
+cycles — are reclaimed automatically; there is no manual free and
+no finalizer. Objects never move, so a value's identity is stable
+for its whole life.
+
+Collection runs when the bytes allocated since the last collection
+exceed max(8 MiB, twice the live bytes measured at that
+collection), when an allocation cannot otherwise be satisfied
+(collect, retry, then a clean catchable `out of memory` error), or
+when the program calls `gc.collect()` (section 10.9). The heap
+region is 512 MiB; a program whose live data plus fragmentation
+exceeds it fails with that same out-of-memory error. Because
+scanning is conservative, a stale word that merely looks like a
+heap pointer can retain some garbage longer than strictly
+necessary; it can never free live data. Collection pauses are
+proportional to the live heap. A long-running program that keeps
+only a small live set therefore runs in bounded memory: the
+reference stress program (42M allocations of strings, lists, maps,
+and cyclic records with about 82 KB live) holds its heap flat at
+about 8.5 MiB. See LIMITATIONS.md for the stated costs.
 
 ## 13. Compiler CLI
 
@@ -1111,7 +1144,9 @@ a pointer value), `raw.toStr(ptr)`, `raw.floatBits(f)` /
 `raw.bitsFloat(bits)`, `raw.funcAddr("name")`,
 `raw.band/bor/bxor/bnot/shl/shr/ushr` (unchecked bit operations),
 `raw.sinX87/cosX87/powX87` (x87 math, matching the historical
-runtime exactly), and `raw.tryEnter(frame)` / `raw.throw(frame)`
+runtime exactly), `raw.gcCollect()` (run the collector with all
+registers pushed as roots; the runtime's allocation path and
+`gc.collect()` go through it), and `raw.tryEnter(frame)` / `raw.throw(frame)`
 (try-frame capture and unwinding), plus `raw.sigRestorer()` and
 `raw.vehHandler()` (addresses of the two compiler-emitted stubs:
 the 9-byte Linux signal restorer and the 111-byte Windows

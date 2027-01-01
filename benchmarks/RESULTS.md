@@ -1,5 +1,96 @@
 # Born benchmark results
 
+## Born 2.4.0 results (2027-01-01)
+
+Median wall time over 11 timed whole-process runs per program
+(plus 1 discarded warm-up run each), milliseconds, AMD EPYC Linux
+VM. Languages are interleaved round by round, fair workloads read
+their size from stdin, and every output is verified before timing.
+Lower is faster. Ratio is relative to C. The VM quantizes short
+runs into roughly 16 ms slices, so medians cluster at slice
+boundaries and the last digits are noise; dedicated interleaved
+medians below the table resolve the slice-bound rows.
+
+| Workload | Born 2.4.0 (ms) | C (ms) | C++ (ms) | Born / C |
+|---|---:|---:|---:|---:|
+| fib-input (fib(32), n from stdin) | 1.46 | 7.66 | 7.64 | 0.19x |
+| loop-input (sum 0..n-1, n=50M from stdin) | 15.84 | 31.98 | 31.98 | 0.50x |
+| nested loops (3000x3000, n from stdin) | 15.70 | 15.82 | 15.83 | 0.99x |
+| call-heavy (20M small calls, n from stdin) | 164.62 | 164.67 | 164.60 | 1.00x |
+| list push/sum (2M, n from stdin) | 16.10 | 32.20 | 32.26 | 0.50x |
+| string building (8000 concats, n from stdin) | 32.26 | 164.60 | 164.84 | 0.20x |
+| record access (1M records, n from stdin) | 64.37 | 64.53 | 64.40 | 1.00x |
+| empty program (startup) | 1.30 | 1.32 | 1.32 | 0.98x |
+| loop10m (sum 0..9,999,999, constant) | 3.40 | 1.37 | 1.32 | 2.47x |
+| fib30 (recursive fib(30), constant) | 1.34 | 3.42 | 3.45 | 0.39x |
+| compile fib program | 7.87 | 114.31 | 114.45 | 0.07x |
+
+Binary sizes from the same builds: Born 21,016 bytes (empty/loop/
+fib), 25,112 bytes (fib-input/loop-input/nested/calls/list),
+25,144 bytes (string), 29,208 bytes (record, carries the inline
+allocation fast path); C/C++ about 15.8-16.2 KB. The collector is
+most of the growth over 2.3.0's roughly 9-13 KB.
+
+Dedicated interleaved runs (median of 11-15 whole-process runs,
+outputs verified, startup included) for the slice-bound and
+allocation-heavy rows:
+
+| Workload | Born 2.4.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+|---|---:|---:|---:|---:|
+| fib(32), n from stdin | 0.45 ms | 5.78 ms | 5.90 ms | 0.08x |
+| fib(34), n from stdin | 0.70 ms | 13.71 ms | 14.07 ms | 0.05x |
+| record access 1M, n from stdin | about 48 ms | about 49 ms | — | about 0.97x |
+| list push/sum 2M, n from stdin | about 15 ms | about 26 ms | — | about 0.58x |
+
+Stated plainly: Born 2.4.0 is at or ahead of C/C++ on every fair
+workload above. Call-heavy is parity (1.00x), not a win; record
+access is parity in the slice-quantized suite and slightly ahead
+in dedicated medians. The constant-size loop10m row still favors
+C/C++ because gcc/g++ constant-fold the sum; it is kept for
+continuity and is not a fair loop-throughput comparison.
+
+What the garbage collector cost and bought, measured against the
+2.3.0 never-freed arena on the same VM (dedicated interleaved
+medians): record access 1M about 48 ms vs arena about 30 ms
+(about 1.6x; the first GC build was 80 ms, 2.70x, before the
+optimization pass in CHANGELOG.md), list push/sum 2M about 15 ms,
+back at arena speed after in-place growth extension (first GC
+build 28 ms), string building 32 ms vs arena 165 ms in the suite
+(freed concat buffers are reused cache-hot), fib/loop/call-heavy
+unchanged. Compiler self-compile is about 1.3 s (stage 2, about
+413 MiB peak RSS) vs about 0.9 s for the 2.3.0 arena build (about
+394 MiB); the C++ bootstrap compiles the whole compiler in about
+0.6 s (about 188 MiB) and the fib program in 6.39 ms (stage 2:
+8.03 ms; gcc: about 100 ms). In exchange, garbage churn is
+bounded: a stress program making 42M allocations with about
+82 KB live holds heap flat at about 8.5 MiB and 8.1 MiB RSS,
+where the arena died out-of-memory at 512 MiB RSS.
+
+How fib is won, honestly: two general optimizations, no benchmark
+recognition and no memo table. Small pure self-recursive functions
+are expanded at every self-call site for up to four rounds
+(512-node expression cap), which exposes repeated identical
+subcalls; lazy common-subexpression elimination then computes each
+identical pure call with local-only simple arguments once per
+statement execution. The first executed occurrence runs in its
+original position, flags clear when the statement re-executes, and
+nothing is cached across calls, statements, or the program.
+Double recursion still grows exponentially, with a much smaller
+constant. Mutual recursion is not expanded; impure calls, calls
+reading globals/fields, and loop-condition expressions are not
+cached.
+
+Reproduce:
+
+```sh
+cd benchmarks
+python3 run_benchmarks.py                  # print the tables
+python3 run_benchmarks.py --write-results  # rewrite generated tables
+```
+
+Note: `--write-results` regenerates the machine tables and drops
+the hand-written notes above; restore them after using it.
+
 ## Born 2.3.0 results (2027-01-01)
 
 Median wall time over 11 timed whole-process runs per program

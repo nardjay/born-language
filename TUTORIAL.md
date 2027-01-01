@@ -24,7 +24,7 @@ born --version
 ```
 
 ```text
-Born 2.3.0
+Born 2.4.0
 ```
 
 Create a file `hello.born`:
@@ -469,6 +469,13 @@ exactly, and `fs.join/dirname/basename/isDir/mkdir` handle paths.
 String extras: `str.byte`, `str.char`, `str.slice`, `str.indexOf`,
 `str.repeat`. The full combined demo is
 `examples/selfhost-ready.born`.
+
+Memory is garbage-collected: unreachable strings, lists, maps, and
+records (including cycles) are reclaimed automatically, so a
+long-running loop that keeps allocating runs in bounded memory.
+You never need to do anything; `import gc` only adds optional
+control and statistics (`gc.collect()`, `gc.liveBytes()`,
+`gc.heapUsed()`, `gc.collections()`, `gc.allocations()`).
 
 ## 11. Formatting and machine-readable errors
 

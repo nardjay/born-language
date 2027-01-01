@@ -19,14 +19,14 @@ fun rt_fs_read(path int) int
     platCloseHandle(h)
     oomThrow()
   end
-  var buf int = rt_alloc(cap)
+  var buf int = gcAllocCommon(cap, 8, 1)
   while true
     if len + 32768 > cap
       if allocWouldOom(cap * 2)
         platCloseHandle(h)
         oomThrow()
       end
-      var nb int = rt_alloc(cap * 2)
+      var nb int = gcAllocCommon(cap * 2, 8, 1)
       memCopy(nb, buf, len)
       buf = nb
       cap = cap * 2
@@ -111,12 +111,12 @@ end
 fun rt_fs_list(dir int) int
   if strHasNul(dir)
     signalError(strFromCstr(litBytes("fs.list: invalid path (embedded NUL)")))
-    ret rt_list_new(4)
+    ret listNew(4, false)
   end
   var res int = platListDir(dir)
   if res == 0
     signalError(errQuoted("fs.list: cannot open directory '", dir))
-    ret rt_list_new(16)
+    ret listNew(16, false)
   end
   clearError()
   ret res
@@ -128,7 +128,7 @@ fun rt_fs_read_bytes(path int) int
   if cap < 4
     cap = 4
   end
-  var res int = rt_list_new(cap)
+  var res int = listNew(cap, true)
   if gLastError != 0
     ret res
   end
@@ -142,7 +142,7 @@ fun rt_fs_read_bytes(path int) int
 end
 
 fun bytesToStr(bytes int, who str) int
-  var s int = rt_alloc(8 + listLen(bytes) + 1)
+  var s int = gcAllocCommon(8 + listLen(bytes) + 1, 8, 1)
   raw.store64(s, listLen(bytes))
   var i int = 0
   while i < listLen(bytes)
@@ -255,7 +255,7 @@ fun rt_fs_join(a int, b int) int
   if need
     extra = 1
   end
-  var res int = rt_alloc(8 + strLen(a) + strLen(b) + 2)
+  var res int = gcAllocCommon(8 + strLen(a) + strLen(b) + 2, 8, 1)
   raw.store64(res, strLen(a) + strLen(b) + extra)
   memCopy(res + 8, strBytes(a), strLen(a))
   if need

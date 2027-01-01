@@ -56,7 +56,7 @@
 // and INT64_MIN cases included) with magic constants hoisted into
 // r10/r11 across call-free loops and restored after inlined push,
 // (x % 2^k) == 0 as a low-bits test in branches, inline list push
-// fast path (arena-extend growth itself lives in the runtime blob's
+// fast path (growth itself lives in the runtime blob's
 // rt_list_push), shrink-wrapped int base cases, self/general tail
 // calls, loop unrolling by 4 (peel-remainder) for small for-range
 // and hoisted for-list bodies, for-list length/elements hoisting,
@@ -199,6 +199,23 @@ fun cgElemType(t str) str
     ret str.slice(t, 8, len(t))
   end
   ret ""
+end
+
+// Scalar values never hold heap pointers, so lists of them and
+// records with only scalar fields can use no-scan allocation.
+fun cgIsScalarType(t str) bool
+  ret t == "int" or t == "float" or t == "bool"
+end
+
+// GC no-scan flag for a record allocation: 8 when every field is
+// scalar, else 0 (see runtime-born/core.born header flags).
+fun cgRecordNoscanFlag(rec Node) int
+  for f in rec.kids
+    if not cgIsScalarType(f.decl)
+      ret 0
+    end
+  end
+  ret 8
 end
 
 fun cgIsListType(t str) bool
@@ -2225,7 +2242,7 @@ fun cgGenConstListLit(e Node)
   end
   asmMovRegImm64(ASM_RAX, cap)
   cgPush(ASM_RAX)
-  cgCallRuntime("rt_list_new", [false], false)
+  cgCallRuntime("rt_list_new_noscan", [false], false)
   cgPush(ASM_RAX)
   asmLoadRsp(ASM_RCX, 0)
   asmStoreImm(ASM_RCX, 0, len(e.kids))
@@ -2334,7 +2351,11 @@ fun cgGenExprInner(e Node)
     end
     asmMovRegImm64(ASM_RAX, cap)
     cgPush(ASM_RAX)
-    cgCallRuntime("rt_list_new", [false], false)
+    if cgIsScalarType(cgElemType(e.typ))
+      cgCallRuntime("rt_list_new_noscan", [false], false)
+    else
+      cgCallRuntime("rt_list_new", [false], false)
+    end
     cgPush(ASM_RAX)
     var elem = cgElemType(e.typ)
     if elem == ""
@@ -2357,9 +2378,7 @@ fun cgGenExprInner(e Node)
       cgInternal("unknown record " + e.name)
     end
     var rec = cgProg.records[cgRecordIndex[e.name]]
-    asmMovRegImm64(ASM_RAX, len(rec.kids) * 8)
-    cgPush(ASM_RAX)
-    cgCallRuntime("rt_alloc", [false], false)
+    cgGenRecordAlloc(len(rec.kids) * 8, cgRecordNoscanFlag(rec))
     cgPush(ASM_RAX)
     var i = 0
     while i < len(rec.kids)
@@ -3286,6 +3305,42 @@ fun cgGenRawCall(e Node)
     asmBytes([72, 247, 208])
     ret
   end
+  if fn == "gcCollect"
+    // Conservative GC root capture (runtime only): push every
+    // general register so gcCollectFrom can scan them plus the
+    // whole stack above them, then restore. Arguments (Born ABI):
+    // rdi = saved-register stack pointer, rsi = runtime globals
+    // address, rdx = runtime globals count (both known here, in
+    // emit-runtime mode, so the runtime needs no hardcoded count).
+    if not has(cgFuncIndex, "gcCollectFrom")
+      cgInternal("raw.gcCollect needs runtime helper gcCollectFrom")
+    end
+    var regs = [0, 1, 2, 6, 7, 3, 5, 8, 9, 10, 11, 12, 13, 14, 15]
+    for r in regs
+      cgPush(r)
+    end
+    asmMovRegReg(ASM_RDI, ASM_RSP)
+    asmLeaRip(ASM_RSI, "globals", 0)
+    asmMovRegImm64(ASM_RDX, len(cgProg.globals))
+    var pad = 0
+    if cgDepth % 2 != 0
+      pad = 8
+    end
+    if pad != 0
+      asmSubRegImm(ASM_RSP, pad)
+    end
+    asmCallLabel("fun:gcCollectFrom")
+    if pad != 0
+      asmAddRegImm(ASM_RSP, pad)
+    end
+    var i = 14
+    while i >= 0
+      cgPop(regs[i])
+      i -= 1
+    end
+    asmMovRegImm64(ASM_RAX, 0)
+    ret
+  end
   cgInternal("unmapped raw intrinsic " + fn)
 end
 
@@ -3505,6 +3560,16 @@ fun cgGenModuleCall(e Node)
     cgModRt(e, "rt_bit_shr", "int", "int", "", "int")
   else if key == "bit.ushr"
     cgModRt(e, "rt_bit_ushr", "int", "int", "", "int")
+  else if key == "gc.collect"
+    cgModRt(e, "rt_gc_collect", "", "", "", "void")
+  else if key == "gc.liveBytes"
+    cgModRt(e, "rt_gc_live_bytes", "", "", "", "int")
+  else if key == "gc.heapUsed"
+    cgModRt(e, "rt_gc_heap_used", "", "", "", "int")
+  else if key == "gc.collections"
+    cgModRt(e, "rt_gc_collections", "", "", "", "int")
+  else if key == "gc.allocations"
+    cgModRt(e, "rt_gc_allocations", "", "", "", "int")
   else
     cgInternal("unmapped module call " + key)
   end
@@ -3522,20 +3587,109 @@ fun cgBodyFrom(s Node, startIdx int) list Node
   ret body
 end
 
+// Allocate a record block of sizeBytes (noscanFlag is 8 for
+// all-scalar fields, else 0); result in rax, clobbers rcx/rdx.
+// The GC fast path (exact size-class pop, or bounded bump) is
+// inlined against the runtime globals, mirroring rt_alloc2 in
+// runtime-born/core.born -- keep the conditions in sync. Record
+// literals are the hottest allocation site in Born programs and
+// the call layer cost more than the allocation itself. Anything
+// else (collection due, large record, heap bound hit, runtime
+// not initialized, emit-runtime mode) falls back to rt_alloc2
+// before any accounting, so the paths cannot double-count.
+// Generated code zeroes every field after this returns.
+fun cgGenRecordAlloc(sizeBytes int, noscanFlag int)
+  var need = bit.and(sizeBytes + 31, 0 - 16)
+  if need < 32
+    need = 32
+  end
+  if cgEmitRuntime or need > 512
+    asmMovRegImm64(ASM_RAX, sizeBytes)
+    cgPush(ASM_RAX)
+    asmMovRegImm64(ASM_RAX, noscanFlag)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_alloc2", [false, false], false)
+    ret
+  end
+  var cls = need / 16 - 2
+  var slow = cgNewLabel("alloc_slow")
+  var bump = cgNewLabel("alloc_bump")
+  var bumpOk = cgNewLabel("alloc_bump_ok")
+  var popped = cgNewLabel("alloc_popped")
+  var common = cgNewLabel("alloc_common")
+  var done = cgNewLabel("alloc_done")
+  asmLoadRipRuntime(ASM_RAX, "gGcBytesSince")
+  asmLeaRegDisp(ASM_RCX, ASM_RAX, need)
+  asmCmpRegRipRuntime(ASM_RCX, "gGcThreshold")
+  asmJcc(15, slow)
+  asmLoadRipRuntime(ASM_RAX, "gGcMeta")
+  asmTestRegReg(ASM_RAX, ASM_RAX)
+  asmJcc(4, slow)
+  asmLoad(ASM_RDX, ASM_RAX, cls * 8)
+  asmTestRegReg(ASM_RDX, ASM_RDX)
+  asmJcc(4, bump)
+  asmLoad(ASM_RCX, ASM_RDX, 8)
+  asmStore(ASM_RAX, cls * 8, ASM_RCX)
+  asmTestRegReg(ASM_RCX, ASM_RCX)
+  asmJcc(5, popped)
+  asmLoad(ASM_RCX, ASM_RAX, 1024)
+  asmAndRegImm(ASM_RCX, 0 - bit.shl(1, cls) - 1)
+  asmStore(ASM_RAX, 1024, ASM_RCX)
+  asmLabel(popped)
+  asmAluRipImmRuntime(5, "gGcFreeBytes", need)
+  asmJmpLabel(common)
+  asmLabel(bump)
+  asmLoadRipRuntime(ASM_RDX, "gHeap")
+  asmLoadRipRuntime(ASM_RCX, "gHeapEnd")
+  asmLeaRegDisp(ASM_RAX, ASM_RDX, need)
+  asmCmpRegReg(ASM_RAX, ASM_RCX)
+  asmJcc(7, slow)
+  asmMovRegReg(ASM_RAX, ASM_RDX)
+  asmSubRegReg(ASM_RAX, ASM_RCX)
+  asmAddRegImm(ASM_RAX, 536870912)
+  asmCmpRegImm(ASM_RAX, 8388608)
+  asmJcc(14, bumpOk)
+  asmLoadRipRuntime(ASM_RCX, "gGcLiveBytes")
+  asmShlRegImm(ASM_RCX, 2)
+  asmCmpRegReg(ASM_RAX, ASM_RCX)
+  asmJcc(15, slow)
+  asmLabel(bumpOk)
+  asmLeaRegDisp(ASM_RAX, ASM_RDX, need)
+  asmStoreRipRuntime("gHeap", ASM_RAX)
+  asmLabel(common)
+  asmAluRipImmRuntime(0, "gGcBytesSince", need)
+  asmAluRipImmRuntime(0, "gGcAllocations", 1)
+  asmLoadRipRuntime(ASM_RCX, "gGcAllocFlags")
+  asmAluRegImm(1, ASM_RCX, bit.or(need, noscanFlag))
+  asmStore(ASM_RDX, 0, ASM_RCX)
+  asmLeaRegDisp(ASM_RAX, ASM_RDX, 16)
+  asmJmpLabel(done)
+  asmLabel(slow)
+  asmMovRegImm64(ASM_RAX, sizeBytes)
+  cgPush(ASM_RAX)
+  asmMovRegImm64(ASM_RAX, noscanFlag)
+  cgPush(ASM_RAX)
+  cgCallRuntime("rt_alloc2", [false, false], false)
+  cgRestoreMagic()
+  asmLabel(done)
+end
+
 fun cgGenDefaultValue(t str)
   if t == "str"
     asmLeaRip(ASM_RAX, cgStringLiteral(""), 0)
   else if cgIsListType(t)
     asmMovRegImm64(ASM_RAX, 4)
     cgPush(ASM_RAX)
-    cgCallRuntime("rt_list_new", [false], false)
+    if cgIsScalarType(cgElemType(t))
+      cgCallRuntime("rt_list_new_noscan", [false], false)
+    else
+      cgCallRuntime("rt_list_new", [false], false)
+    end
   else if cgIsMapType(t)
     cgCallRuntime("rt_map_new", [], false)
   else if has(cgRecordIndex, t)
     var rec = cgProg.records[cgRecordIndex[t]]
-    asmMovRegImm64(ASM_RAX, len(rec.kids) * 8)
-    cgPush(ASM_RAX)
-    cgCallRuntime("rt_alloc", [false], false)
+    cgGenRecordAlloc(len(rec.kids) * 8, cgRecordNoscanFlag(rec))
     var i = 0
     while i < len(rec.kids)
       asmStoreImm(ASM_RAX, i * 8, 0)
@@ -5116,7 +5270,12 @@ fun cgGenProgram()
   asmBytes([72, 131, 228, 240])
   cgDepth = 0
   cgPush(ASM_RAX)
-  cgCallRuntime("rt_init", [false], false)
+  // User globals are GC roots: pass their address and count.
+  asmLeaRip(ASM_RAX, "globals", 0)
+  cgPush(ASM_RAX)
+  asmMovRegImm64(ASM_RAX, len(cgProg.globals))
+  cgPush(ASM_RAX)
+  cgCallRuntime("rt_init", [false, false, false], false)
   asmSubRegImm(ASM_RSP, 8)
   cgSetupLocals([], [], [], [], "$none")
   cgAssignLocals([], 0)
@@ -5415,6 +5574,15 @@ fun cgRuntimeJson() str
     push(parts, "[\"" + cgProg.funcs[i].name + "\"," + str(chunkIdx[cgProg.funcs[i].name]) + ",0]")
     i += 1
   end
+  // Runtime globals are exported as data symbols so generated
+  // code can inline the GC allocation fast path (cgGenRecordAlloc)
+  // against the collector state. They live in the "globals" data
+  // chunk, one 8-byte slot each, in declaration order.
+  i = 0
+  while i < len(cgProg.globals)
+    push(parts, ",[\"" + cgProg.globals[i].name + "\"," + str(chunkIdx["globals"]) + "," + str(i * 8) + "]")
+    i += 1
+  end
   push(parts, "],\"relocs\":[")
   var first = true
   var fi = 0
@@ -5536,7 +5704,7 @@ end
 fun cgBuildImage() list int
   // code/imgData below alias asmCode/cgData instead of copying them:
   // for a self-compile the code list is millions of ints and the
-  // arena has no GC, so copies would exhaust it. cgGenProgram
+  // copies would churn the GC heap for nothing. cgGenProgram
   // resets both on the next cgGenerate call.
   cgGenProgram()
   if len(asmCode) > 2113929216 or len(cgData) > 2113929216 or len(asmCode) + len(cgData) > 2113929216

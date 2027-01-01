@@ -1,0 +1,24 @@
+// User globals and the runtime input buffer are GC roots: global
+// data and buffered stdin survive collections between asks.
+import gc
+
+var gList list str = ["alpha", "beta"]
+var gText = "global text"
+
+start
+  var first = ask "first? "
+  for i in 0..100000
+    var s = "junk-{i}-wwwwwwwwwwwwwwwwwwww"
+    if len(s) == 0
+      out s
+    end
+  end
+  gc.collect()
+  push(gList, first)
+  var second = ask "second? "
+  gc.collect()
+  out gText
+  out len(gList)
+  out gList[2]
+  out second
+end

@@ -1,0 +1,35 @@
+// try/fail and out-of-memory behave across collections: a huge
+// allocation fails cleanly (catchable), live data survives, and
+// the program keeps running afterwards.
+import gc
+import str
+
+start
+  var live list str = []
+  for i in 0..100
+    push(live, "keep-{i}")
+  end
+  try
+    for i in 0..50000
+      var s = "trash-{i}-zzzzzzzzzzzzzzzzzzzz"
+      if len(s) == 0
+        out s
+      end
+    end
+    gc.collect()
+    fail "boom"
+  else err
+    out err
+  end
+  try
+    var huge = str.repeat("x", 600000000)
+    out len(huge)
+  else err2
+    out err2
+  end
+  gc.collect()
+  out len(live)
+  out live[99]
+  var s2 = "still alive"
+  out s2
+end

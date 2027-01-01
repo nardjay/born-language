@@ -12,7 +12,7 @@ import raw
 // ---------------------------------------------------------------- parser
 
 fun jsonNewState(p int, endPtr int) int
-  var j int = rt_alloc(16)
+  var j int = gcAllocCommon(16, 0, 1)
   raw.store64(j, p)
   raw.store64(j + 8, endPtr)
   ret j
@@ -64,7 +64,7 @@ fun jsonString(j int, outBuf int, cap int, outlenPtr int) int
   end
   p += 1
   var n int = 0
-  var emit int = rt_alloc(16)
+  var emit int = gcAllocCommon(16, 8, 1)
   while p < endPtr
     var c int = raw.load8(p)
     p += 1
@@ -370,9 +370,9 @@ fun jsonFind(text int, key int, found int) int
   if jsonP(j) < textEnd and raw.load8(jsonP(j)) == 125
     ret 0
   end
-  var kbuf int = rt_alloc(1024)
-  var klenPtr int = rt_alloc(16)
-  var blenPtr int = rt_alloc(16)
+  var kbuf int = gcAllocCommon(1024, 8, 1)
+  var klenPtr int = gcAllocCommon(16, 8, 1)
+  var blenPtr int = gcAllocCommon(16, 8, 1)
   var probe int = jsonNewState(0, textEnd)
   var kj int = jsonNewState(0, textEnd)
   while true
@@ -395,7 +395,7 @@ fun jsonFind(text int, key int, found int) int
     end
     // kbuf only holds the first 1023 bytes of a longer key; comparing
     // klen bytes from it would read past the buffer. Long keys that
-    // could match are re-decoded into an arena buffer instead.
+    // could match are re-decoded into a heap buffer instead.
     var keyMatch int = 0
     if klen == strLen(key)
       if klen < 1024
@@ -403,7 +403,7 @@ fun jsonFind(text int, key int, found int) int
           keyMatch = 1
         end
       else
-        var big int = rt_alloc(klen + 1)
+        var big int = gcAllocCommon(klen + 1, 8, 1)
         jsonSetP(kj, kstart)
         if jsonString(kj, big, klen + 1, blenPtr) != 0 and raw.load64(blenPtr) == klen and bytesEq(big, strBytes(key), klen)
           keyMatch = 1
@@ -441,7 +441,7 @@ fun jsonSignal(key int)
 end
 
 fun rt_json_get(text int, key int) int
-  var found int = rt_alloc(24)
+  var found int = gcAllocCommon(24, 0, 1)
   if jsonFind(text, key, found) == 0
     jsonSignal(key)
     ret rt_str_new(litBytes(""), 0)
@@ -453,8 +453,8 @@ fun rt_json_get(text int, key int) int
   if kind == 115
     var j int = jsonNewState(vs, ve)
     var cap int = ve - vs + 1
-    var buf int = rt_alloc(cap)
-    var nPtr int = rt_alloc(16)
+    var buf int = gcAllocCommon(cap, 8, 1)
+    var nPtr int = gcAllocCommon(16, 8, 1)
     if jsonString(j, buf, cap, nPtr) == 0
       ret rt_str_new(litBytes(""), 0)
     end
@@ -464,7 +464,7 @@ fun rt_json_get(text int, key int) int
 end
 
 fun rt_json_get_int(text int, key int) int
-  var found int = rt_alloc(24)
+  var found int = gcAllocCommon(24, 0, 1)
   if jsonFind(text, key, found) == 0
     jsonSignal(key)
     ret 0
@@ -499,7 +499,7 @@ fun rt_json_get_int(text int, key int) int
 end
 
 fun rt_json_get_float(text int, key int) float
-  var found int = rt_alloc(24)
+  var found int = gcAllocCommon(24, 0, 1)
   if jsonFind(text, key, found) == 0
     jsonSignal(key)
     ret 0.0
@@ -512,7 +512,7 @@ fun rt_json_get_float(text int, key int) float
 end
 
 fun rt_json_get_bool(text int, key int) int
-  var found int = rt_alloc(24)
+  var found int = gcAllocCommon(24, 0, 1)
   if jsonFind(text, key, found) == 0
     jsonSignal(key)
     ret 0
@@ -544,7 +544,7 @@ end
 
 fun rt_json_escape(s int) int
   var cap int = strLen(s) * 6 + 1
-  var buf int = rt_alloc(cap)
+  var buf int = gcAllocCommon(cap, 8, 1)
   var n int = 0
   var hex int = litBytes("0123456789abcdef")
   var i int = 0
@@ -611,7 +611,7 @@ end
 
 fun rt_json_quote(s int) int
   var e int = rt_json_escape(s)
-  var outStr int = rt_alloc(8 + strLen(e) + 3)
+  var outStr int = gcAllocCommon(8 + strLen(e) + 3, 8, 1)
   raw.store64(outStr, strLen(e) + 2)
   raw.store8(outStr + 8, 34)
   memCopy(outStr + 8 + 1, strBytes(e), strLen(e))

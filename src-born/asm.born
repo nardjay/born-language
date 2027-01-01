@@ -544,6 +544,38 @@ fun asmCallRuntime(name str)
   asmAddFixup(ASM_FIX_RUNTIME, name, 0)
 end
 
+// RIP-relative access to a runtime global (exported as a data
+// symbol by emit-runtime; see cgGenRecordAlloc in codegen.born).
+fun asmLoadRipRuntime(dst int, name str)
+  asmRex(true, dst, 0, 0)
+  asmByte(139)
+  asmModrm(0, dst, 5)
+  asmAddFixup(ASM_FIX_RUNTIME, name, 0)
+end
+
+fun asmStoreRipRuntime(name str, src int)
+  asmRex(true, src, 0, 0)
+  asmByte(137)
+  asmModrm(0, src, 5)
+  asmAddFixup(ASM_FIX_RUNTIME, name, 0)
+end
+
+fun asmCmpRegRipRuntime(reg int, name str)
+  asmRex(true, reg, 0, 0)
+  asmByte(59)
+  asmModrm(0, reg, 5)
+  asmAddFixup(ASM_FIX_RUNTIME, name, 0)
+end
+
+// Addend -4: the imm32 follows the displacement field.
+fun asmAluRipImmRuntime(ext int, name str, imm int)
+  asmRex(true, 0, 0, 0)
+  asmByte(129)
+  asmModrm(0, ext, 5)
+  asmAddFixup(ASM_FIX_RUNTIME, name, 0 - 4)
+  asmImm32(imm)
+end
+
 fun asmCallImport(name str)
   asmByte(255)
   asmByte(21)

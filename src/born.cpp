@@ -32,7 +32,7 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 2.3.0";
+static const char* kVersion = "Born 2.4.0";
 // The raw module (raw memory / syscall / OS-call intrinsics) exists
 // only so the Born-written runtime (runtime-born/) can be compiled.
 // It is enabled solely by `born emit-runtime`; normal programs that
@@ -645,14 +645,14 @@ struct Parser {
           continue;
         }
         std::string mod = expectName("module");
-        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit", "raw"};
+        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "raw"};
         if (mod == "raw" && !gAllowRaw)
           error(t, "module 'raw' is runtime-only (it exists so the Born "
                    "runtime itself can be written in Born); normal "
                    "programs cannot import it");
         if (!known.count(mod))
           error(t, "unknown module '" + mod +
-                       "' (modules are: fs, net, json, math, time, str, os, bit; "
+                       "' (modules are: fs, net, json, math, time, str, os, bit, gc; "
                        "for your own file write: import \"helper.born\")");
         prog.imports.insert(mod);
         prog.importsByFile[file].insert(mod);
@@ -1147,7 +1147,7 @@ struct Parser {
       take();
       std::string name = t.text;
       // Module call or constant: fs.read(...), math.PI
-      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit", "raw"};
+      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "raw"};
       if (modules.count(name) && cur().kind == Tok::Dot &&
           peekAt(1).kind == Tok::Ident) {
         take();  // dot
@@ -1730,6 +1730,11 @@ struct Checker {
       for (const char* f : {"and", "or", "xor", "shl", "shr", "ushr"})
         sigs[std::string("bit.") + f] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
       sigs["bit.not"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gc.collect"] = {{}, T(TypeKind::Void)};
+      sigs["gc.liveBytes"] = {{}, T(TypeKind::Int)};
+      sigs["gc.heapUsed"] = {{}, T(TypeKind::Int)};
+      sigs["gc.collections"] = {{}, T(TypeKind::Int)};
+      sigs["gc.allocations"] = {{}, T(TypeKind::Int)};
       // Runtime-only raw intrinsics (see gAllowRaw). raw.call and
       // raw.addr are variadic / generic and checked specially below.
       for (const char* f : {"load8", "load16", "load32", "load64"})
@@ -1757,6 +1762,7 @@ struct Checker {
         sigs[std::string("raw.") + f] = {
             {T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
       sigs["raw.bnot"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["raw.gcCollect"] = {{}, T(TypeKind::Void)};
     }
     return sigs;
   }
@@ -2396,6 +2402,30 @@ struct Asm {
     byte(0xE8);
     fixups.push_back({code.size(), Fixup::RuntimeSym, name, 0});
     imm32(0);
+  }
+  // RIP-relative access to a runtime global (exported as a data
+  // symbol by emit-runtime; see genRecordAlloc).
+  void loadRipRuntime(int dst, const std::string& name) {
+    rex(true, dst, 0, 0); byte(0x8B); modrm(0, dst, 5);
+    fixups.push_back({code.size(), Fixup::RuntimeSym, name, 0});
+    imm32(0);
+  }
+  void storeRipRuntime(const std::string& name, int src) {
+    rex(true, src, 0, 0); byte(0x89); modrm(0, src, 5);
+    fixups.push_back({code.size(), Fixup::RuntimeSym, name, 0});
+    imm32(0);
+  }
+  void cmpRegRipRuntime(int reg, const std::string& name) {
+    rex(true, reg, 0, 0); byte(0x3B); modrm(0, reg, 5);
+    fixups.push_back({code.size(), Fixup::RuntimeSym, name, 0});
+    imm32(0);
+  }
+  void aluRipImmRuntime(int ext, const std::string& name, int32_t imm) {
+    rex(true, 0, 0, 0); byte(0x81); modrm(0, ext, 5);
+    // Addend -4: the imm32 follows the displacement field, so RIP
+    // at the next instruction is 4 bytes past the usual point.
+    fixups.push_back({code.size(), Fixup::RuntimeSym, name, -4});
+    imm32(0); imm32(imm);
   }
   void callImport(const std::string& name) {
     byte(0xFF); byte(0x15);
@@ -4678,7 +4708,12 @@ struct CodeGen {
     a.bytes({0x48, 0x83, 0xE4, 0xF0});  // and rsp, -16
     depth = 0;
     push(RAX);
-    callRuntime("rt_init", {false}, false);
+    // User globals are GC roots: pass their address and count.
+    a.leaRip(RAX, "globals", 0);
+    push(RAX);
+    a.movRegImm64(RAX, (uint64_t)prog.globals.size());
+    push(RAX);
+    callRuntime("rt_init", {false, false, false}, false);
     // Simulate the return-address slot a normal function entry would have,
     // so frame prologues land on the alignment invariant (body rsp % 16 == 0).
     a.subRegImm(RSP, 8);
@@ -4990,6 +5025,17 @@ struct CodeGen {
       first = false;
       out += "[\"" + name + "\"," + std::to_string(chunkIdx[name]) + ",0]";
     }
+    // Runtime globals are exported as data symbols so generated
+    // code can inline the GC allocation fast path (genRecordAlloc)
+    // against the collector state. They live in the "globals" data
+    // chunk, one 8-byte slot each, in declaration order.
+    for (size_t i = 0; i < prog.globals.size(); i++) {
+      if (!first) out += ",";
+      first = false;
+      out += "[\"" + prog.globals[i].name + "\"," +
+             std::to_string(chunkIdx["globals"]) + "," +
+             std::to_string(i * 8) + "]";
+    }
     out += "],\"relocs\":[";
     first = true;
     for (auto& fx : a.fixups) {
@@ -5299,7 +5345,13 @@ struct CodeGen {
       case Expr::ListLit: {
         a.movRegImm64(RAX, (uint64_t)std::max<size_t>(e->args.size(), 4));
         push(RAX);
-        callRuntime("rt_list_new", {false}, false);
+        // Scalar elements never hold heap pointers: no-scan elems.
+        bool scalarElem = e->type.elem &&
+            (e->type.elem->kind == TypeKind::Int ||
+             e->type.elem->kind == TypeKind::Float ||
+             e->type.elem->kind == TypeKind::Bool);
+        callRuntime(scalarElem ? "rt_list_new_noscan" : "rt_list_new",
+                    {false}, false);
         push(RAX);  // list
         Type elem = e->type.elem ? *e->type.elem : Type::simple(TypeKind::Int);
         for (auto& item : e->args) {
@@ -5315,9 +5367,13 @@ struct CodeGen {
       }
       case Expr::RecordLit: {
         const RecordDecl& rec = prog.records[e->text];
-        a.movRegImm64(RAX, (uint64_t)rec.fields.size() * 8);
-        push(RAX);
-        callRuntime("rt_alloc", {false}, false);
+        bool scalarRec = true;
+        for (auto& f : rec.fields)
+          if (f.second.kind != TypeKind::Int &&
+              f.second.kind != TypeKind::Float &&
+              f.second.kind != TypeKind::Bool)
+            scalarRec = false;
+        genRecordAlloc(rec.fields.size() * 8, scalarRec ? 8 : 0);
         push(RAX);  // record
         // Zero all fields first.
         for (size_t i = 0; i < rec.fields.size(); i++) {
@@ -6212,6 +6268,30 @@ struct CodeGen {
       a.bytes({0x48, 0xF7, 0xD0});  // not rax
       return;
     }
+    if (fn == "gcCollect") {
+      // Conservative GC root capture (runtime only): push every
+      // general register so gcCollectFrom can scan them plus the
+      // whole stack above them, then restore. Arguments (Born ABI):
+      // rdi = saved-register stack pointer, rsi = runtime globals
+      // address, rdx = runtime globals count (both known here, in
+      // emit-runtime mode, so the runtime needs no hardcoded count).
+      bool haveHelper = prog.functions.count("gcCollectFrom") > 0;
+      if (!haveHelper)
+        internalError("raw.gcCollect needs runtime helper gcCollectFrom");
+      static const int regs[15] = {RAX, RCX, RDX, RSI, RDI, RBX, RBP,
+                                   8, 9, 10, 11, 12, 13, 14, 15};
+      for (int r : regs) push(r);
+      a.movRegReg(RDI, RSP);
+      a.leaRip(RSI, "globals", 0);
+      a.movRegImm64(RDX, (uint64_t)prog.globals.size());
+      int pad = (depth % 2 != 0) ? 8 : 0;
+      if (pad) a.subRegImm(RSP, pad);
+      a.callLabel("fun:gcCollectFrom");
+      if (pad) a.addRegImm(RSP, pad);
+      for (int i = 14; i >= 0; i--) pop(regs[i]);
+      a.movRegImm64(RAX, 0);
+      return;
+    }
     internalError("unmapped raw intrinsic " + fn);
   }
 
@@ -6336,6 +6416,11 @@ struct CodeGen {
         {"bit.shl", "rt_bit_shl", {I, I}, I},
         {"bit.shr", "rt_bit_shr", {I, I}, I},
         {"bit.ushr", "rt_bit_ushr", {I, I}, I},
+        {"gc.collect", "rt_gc_collect", {}, Type::simple(TypeKind::Void)},
+        {"gc.liveBytes", "rt_gc_live_bytes", {}, I},
+        {"gc.heapUsed", "rt_gc_heap_used", {}, I},
+        {"gc.collections", "rt_gc_collections", {}, I},
+        {"gc.allocations", "rt_gc_allocations", {}, I},
     };
     for (auto& row : table) {
       if (key == row.key) {
@@ -6348,6 +6433,91 @@ struct CodeGen {
 
   // ---------------------------------------------------------- statements
 
+  // Allocate a record block of sizeBytes (noscanFlag is 8 for
+  // all-scalar fields, else 0); result in rax, clobbers rcx/rdx.
+  // The GC fast path (exact size-class pop, or bounded bump) is
+  // inlined against the runtime globals, mirroring rt_alloc2 in
+  // runtime-born/core.born -- keep the conditions in sync. Record
+  // literals are the hottest allocation site in Born programs and
+  // the call layer cost more than the allocation itself. Anything
+  // else (collection due, large record, heap bound hit, runtime
+  // not initialized, emit-runtime mode) falls back to rt_alloc2
+  // before any accounting, so the paths cannot double-count.
+  // Generated code zeroes every field after this returns.
+  void genRecordAlloc(size_t sizeBytes, int noscanFlag) {
+    size_t need = (sizeBytes + 31) & ~(size_t)15;
+    if (need < 32) need = 32;
+    if (emitRuntime || need > 512) {
+      a.movRegImm64(RAX, (uint64_t)sizeBytes);
+      push(RAX);
+      a.movRegImm64(RAX, (uint64_t)noscanFlag);
+      push(RAX);
+      callRuntime("rt_alloc2", {false, false}, false);
+      return;
+    }
+    int cls = (int)(need / 16) - 2;
+    std::string slow = newLabel("alloc_slow");
+    std::string bump = newLabel("alloc_bump");
+    std::string bumpOk = newLabel("alloc_bump_ok");
+    std::string popped = newLabel("alloc_popped");
+    std::string common = newLabel("alloc_common");
+    std::string done = newLabel("alloc_done");
+    a.loadRipRuntime(RAX, "gGcBytesSince");
+    a.leaRegDisp(RCX, RAX, (int32_t)need);
+    a.cmpRegRipRuntime(RCX, "gGcThreshold");
+    a.jcc(0xF, slow);  // bytesSince + need > threshold: collect first
+    a.loadRipRuntime(RAX, "gGcMeta");
+    a.testRegReg(RAX, RAX);
+    a.jcc(0x4, slow);
+    a.load(RDX, RAX, cls * 8);  // exact-class free-list head
+    a.testRegReg(RDX, RDX);
+    a.jcc(0x4, bump);
+    a.load(RCX, RDX, 8);  // next free block
+    a.store(RAX, cls * 8, RCX);
+    a.testRegReg(RCX, RCX);
+    a.jcc(0x5, popped);
+    a.load(RCX, RAX, 1024);  // nonempty-class bitmap (cls <= 30)
+    a.andRegImm(RCX, (int32_t)~(1u << cls));
+    a.store(RAX, 1024, RCX);
+    a.label(popped);
+    a.aluRipImmRuntime(5, "gGcFreeBytes", (int32_t)need);
+    a.jmpLabel(common);
+    a.label(bump);
+    a.loadRipRuntime(RDX, "gHeap");
+    a.loadRipRuntime(RCX, "gHeapEnd");
+    a.leaRegDisp(RAX, RDX, (int32_t)need);
+    a.cmpRegReg(RAX, RCX);
+    a.jcc(0x7, slow);  // bump space exhausted (unsigned above)
+    a.movRegReg(RAX, RDX);
+    a.subRegReg(RAX, RCX);
+    a.addRegImm(RAX, 536870912);  // heapUsed = heap - base
+    a.cmpRegImm(RAX, 8388608);
+    a.jcc(0xE, bumpOk);  // heapUsed <= 8 MiB
+    a.loadRipRuntime(RCX, "gGcLiveBytes");
+    a.shlRegImm(RCX, 2);
+    a.cmpRegReg(RAX, RCX);
+    a.jcc(0xF, slow);  // heapUsed > 4x live: reuse free space first
+    a.label(bumpOk);
+    a.leaRegDisp(RAX, RDX, (int32_t)need);
+    a.storeRipRuntime("gHeap", RAX);
+    a.label(common);
+    a.aluRipImmRuntime(0, "gGcBytesSince", (int32_t)need);
+    a.aluRipImmRuntime(0, "gGcAllocations", 1);
+    a.loadRipRuntime(RCX, "gGcAllocFlags");
+    a.aluRegImm(1, RCX, (int32_t)(need | (size_t)noscanFlag));
+    a.store(RDX, 0, RCX);  // header: size | noscan | epoch bit
+    a.leaRegDisp(RAX, RDX, 16);
+    a.jmpLabel(done);
+    a.label(slow);
+    a.movRegImm64(RAX, (uint64_t)sizeBytes);
+    push(RAX);
+    a.movRegImm64(RAX, (uint64_t)noscanFlag);
+    push(RAX);
+    callRuntime("rt_alloc2", {false, false}, false);
+    for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
+    a.label(done);
+  }
+
   void genDefaultValue(const Type& t) {
     switch (t.kind) {
       case TypeKind::Str:
@@ -6356,7 +6526,12 @@ struct CodeGen {
       case TypeKind::List: {
         a.movRegImm64(RAX, 4);
         push(RAX);
-        callRuntime("rt_list_new", {false}, false);
+        bool scalarElem = t.elem &&
+            (t.elem->kind == TypeKind::Int ||
+             t.elem->kind == TypeKind::Float ||
+             t.elem->kind == TypeKind::Bool);
+        callRuntime(scalarElem ? "rt_list_new_noscan" : "rt_list_new",
+                    {false}, false);
         break;
       }
       case TypeKind::Map:
@@ -6364,9 +6539,13 @@ struct CodeGen {
         break;
       case TypeKind::Record: {
         const RecordDecl& rec = prog.records[t.record];
-        a.movRegImm64(RAX, (uint64_t)rec.fields.size() * 8);
-        push(RAX);
-        callRuntime("rt_alloc", {false}, false);
+        bool scalarRec = true;
+        for (auto& f : rec.fields)
+          if (f.second.kind != TypeKind::Int &&
+              f.second.kind != TypeKind::Float &&
+              f.second.kind != TypeKind::Bool)
+            scalarRec = false;
+        genRecordAlloc(rec.fields.size() * 8, scalarRec ? 8 : 0);
         for (size_t i = 0; i < rec.fields.size(); i++)
           a.storeImm(RAX, (int32_t)i * 8, 0);
         break;
@@ -7204,7 +7383,7 @@ struct CodeGen {
         int depthAtEntry = depth;
         // Allocate the 72-byte TryFrame on the stack (80 with
         // padding, preserving alignment parity) instead of the
-        // arena: a try inside a long loop must not consume memory
+        // heap: a try inside a long loop must not consume memory
         // per iteration. The frame sits at [rsp, rsp+72) while the
         // body runs; pushes and calls go below it.
         a.subRegImm(RSP, 80);
@@ -7583,11 +7762,12 @@ struct CodeGen {
     auto remapRt = [&](int chunk, uint32_t oldOff) -> uint32_t {
       return chunkNewOff[chunk] + (oldOff - rt.chunks[chunk].offset);
     };
-    std::map<std::string, uint32_t> rtSymbols;
+    std::map<std::string, std::pair<int, uint32_t>> rtSymbols;
     for (size_t i = 0; i < rt.symbolCount; i++)
       if (chunkUsed[rt.symbols[i].chunk])
-        rtSymbols[rt.symbols[i].name] =
-            remapRt(rt.symbols[i].chunk, rt.symbols[i].offset);
+        rtSymbols[rt.symbols[i].name] = {
+            rt.symbols[i].section,
+            remapRt(rt.symbols[i].chunk, rt.symbols[i].offset)};
 
     std::vector<uint8_t> code = a.code;
     size_t rtCodeOff = alignUp(code.size(), 16);
@@ -7854,7 +8034,9 @@ struct CodeGen {
         case Fixup::RuntimeSym: {
           auto it = rtSymbols.find(fx.name);
           if (it == rtSymbols.end()) internalError("missing runtime symbol " + fx.name);
-          targetVA = codeVA + rtCodeOff + it->second;
+          targetVA = it->second.first == 0
+              ? codeVA + rtCodeOff + it->second.second
+              : dataVA + rtDataOff + it->second.second;
           break;
         }
       }

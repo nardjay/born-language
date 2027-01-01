@@ -200,7 +200,7 @@ fun errQuotedSuffix(prefix str, detail int, suffix str) int
   var pl int = strLen(litStr(prefix))
   var sl int = strLen(litStr(suffix))
   var dl int = strLen(detail)
-  var s int = rt_alloc(8 + pl + dl + 1 + sl + 1)
+  var s int = gcAllocCommon(8 + pl + dl + 1 + sl + 1, 8, 1)
   raw.store64(s, pl + dl + 1 + sl)
   memCopy(s + 8, litBytes(prefix), pl)
   memCopy(s + 8 + pl, strBytes(detail), dl)
@@ -274,7 +274,7 @@ fun headerValidate(m int, outPtr int) int
   if capItems < 1
     capItems = 1
   end
-  var items int = rt_alloc(capItems * 24)
+  var items int = gcAllocCommon(capItems * 24, 0, 1)
   var n int = 0
   var total int = 0
   e = 0
@@ -404,8 +404,8 @@ fun parseRespHeaders(buf int, len int, outPtr int) bool
   if lines > 512
     ret false
   end
-  var names int = rt_alloc(lines * 8)
-  var values int = rt_alloc(lines * 8)
+  var names int = gcAllocCommon(lines * 8, 0, 1)
+  var values int = gcAllocCommon(lines * 8, 0, 1)
   raw.store64(outPtr, names)
   raw.store64(outPtr + 8, values)
   raw.store64(outPtr + 16, 0)
@@ -486,7 +486,7 @@ fun appendBytes(bufState int, bytes int, len int)
     while ncap < need + 1
       ncap = ncap * 2
     end
-    var nb int = rt_alloc(ncap)
+    var nb int = gcAllocCommon(ncap, 8, 1)
     if buf != 0 and cur > 0
       memCopy(nb, buf, cur)
     end
@@ -574,7 +574,7 @@ fun respParse(url int, buf int, len int, hop int) bool
       parsing = false
     end
   end
-  var resp int = rt_alloc(24)
+  var resp int = gcAllocCommon(24, 0, 1)
   var headEnd int = split - 4
   if linesStart > headEnd or not parseRespHeaders(buf + linesStart, headEnd - linesStart, resp)
     ret respBad(url)
@@ -650,7 +650,7 @@ fun respParse(url int, buf int, len int, hop int) bool
               // Saturate instead of overflowing; a huge length
               // simply means the body is shorter than promised.
               // (C saturates near 2^60 in u64; any cap far above
-              // the arena gives the same bad-response outcome.)
+              // the heap gives the same bad-response outcome.)
               if v < 1152921504606846976 and v <= 115292150460684697
                 v = v * 10 + (cc - 48)
               end
@@ -683,7 +683,7 @@ fun respParse(url int, buf int, len int, hop int) bool
   if allocWouldOom(bodyLen + 1)
     oomThrow()
   end
-  var decoded int = rt_alloc(bodyLen + 1)
+  var decoded int = gcAllocCommon(bodyLen + 1, 8, 1)
   var on int = 0
   var pos int = 0
   var decoding bool = true
@@ -831,7 +831,7 @@ fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
     netCloseTransport(isTls, sock, handle)
     oomThrow()
   end
-  var head int = rt_alloc(hcap)
+  var head int = gcAllocCommon(hcap, 8, 1)
   var hn int = 0
   if isPost != 0
     hn = netAppendCstrRaw(head, hn, litBytes("POST "))
@@ -913,7 +913,7 @@ fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
     netCloseTransport(isTls, sock, handle)
     oomThrow()
   end
-  var buf int = rt_alloc(cap)
+  var buf int = gcAllocCommon(cap, 8, 1)
   var recvFailed bool = false
   var receiving bool = true
   while receiving
@@ -937,7 +937,7 @@ fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
           netCloseTransport(isTls, sock, handle)
           oomThrow()
         end
-        var nb int = rt_alloc(cap * 2)
+        var nb int = gcAllocCommon(cap * 2, 8, 1)
         memCopy(nb, buf, len)
         buf = nb
         cap = cap * 2
@@ -977,7 +977,7 @@ fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
     gNetErr = errQuoted("net: request failed for '", strFromCstr(host))
     ret 0
   end
-  var hop int = rt_alloc(40)
+  var hop int = gcAllocCommon(40, 0, 1)
   if not respParse(url, buf, len, hop)
     ret 0
   end
@@ -1053,7 +1053,7 @@ fun urlNormalizePath(u int) bool
   while qi < plen and raw.load8(path + qi) != 63
     qi += 1
   end
-  var tmp int = rt_alloc(2048)
+  var tmp int = gcAllocCommon(2048, 8, 1)
   var n int = urlRemoveDotSegments(path, qi, tmp)
   if n + (plen - qi) >= 2048
     ret false
@@ -1125,7 +1125,7 @@ fun urlResolveRedirect(cur int, loc int, outPtr int) int
   end
   // C allocated len + 512, which a long current path merged
   // with a short Location can overrun; size for the merge too.
-  var cand int = rt_alloc(len + 2560)
+  var cand int = gcAllocCommon(len + 2560, 8, 1)
   var cn int = 0
   var curTls bool = raw.load64(cur + 2312) != 0
   if colon > 0
@@ -1217,7 +1217,7 @@ end
 
 fun netHttpRequest(url int, body int, isPost int, headerMap int) int
   setRespState(0, 0, 0, 0)
-  var u int = rt_alloc(2320)
+  var u int = gcAllocCommon(2320, 8, 1)
   if strHasNul(url) or not urlParse(strBytes(url), strLen(url), u)
     // Do not echo a URL containing NUL/control bytes into the message.
     if strHasNul(url)
@@ -1227,7 +1227,7 @@ fun netHttpRequest(url int, body int, isPost int, headerMap int) int
     end
     ret emptyStr()
   end
-  var hdrs int = rt_alloc(16)
+  var hdrs int = gcAllocCommon(16, 8, 1)
   var err int = headerValidate(headerMap, hdrs)
   if err != 0
     signalError(err)
@@ -1289,7 +1289,7 @@ fun netHttpRequest(url int, body int, isPost int, headerMap int) int
       signalError(strFromCstr(litBytes("net: too many redirects (max 5)")))
       ret emptyStr()
     end
-    var nextUrl int = rt_alloc(2320)
+    var nextUrl int = gcAllocCommon(2320, 8, 1)
     err = urlResolveRedirect(u, location, nextUrl)
     if err != 0
       signalError(err)
@@ -1361,7 +1361,7 @@ fun rt_net_header(name int) int
   if found == 0
     ret emptyStr()
   end
-  var s int = rt_alloc(8 + total + 1)
+  var s int = gcAllocCommon(8 + total + 1, 8, 1)
   raw.store64(s, total)
   var n int = 0
   var first bool = true

@@ -18,7 +18,7 @@ fun platWrite(fd int, buf int, len int)
   end
   var p int = buf
   var left int = len
-  var written int = rt_alloc(16)
+  var written int = gcAllocCommon(16, 8, 1)
   while left > 0
     var chunk int = left
     if chunk > 1073741824
@@ -36,7 +36,7 @@ fun platWrite(fd int, buf int, len int)
 end
 
 fun platReadStdin(buf int, cap int) int
-  var got int = rt_alloc(16)
+  var got int = gcAllocCommon(16, 8, 1)
   raw.store32(got, 0)
   if raw.call("kernel32.dll", "ReadFile", gStdin, buf, cap, got, 0) == 0
     ret -1
@@ -57,7 +57,7 @@ fun installStackGuard()
 end
 
 fun platNowSec() int
-  var ft int = rt_alloc(16)
+  var ft int = gcAllocCommon(16, 8, 1)
   raw.store64(ft, 0)
   raw.call("kernel32.dll", "GetSystemTimeAsFileTime", ft)
   ret raw.load64(ft) / 10000000 - 11644473600
@@ -84,7 +84,7 @@ fun platOpenRead(path int) int
 end
 
 fun platRead(handle int, buf int, n int) int
-  var got int = rt_alloc(16)
+  var got int = gcAllocCommon(16, 8, 1)
   raw.store32(got, 0)
   if raw.call("kernel32.dll", "ReadFile", handle, buf, n, got, 0) == 0
     ret -1
@@ -114,7 +114,7 @@ end
 fun platWriteHandle(handle int, buf int, len int) bool
   var p int = buf
   var left int = len
-  var written int = rt_alloc(16)
+  var written int = gcAllocCommon(16, 8, 1)
   while left > 0
     var chunk int = left
     if chunk > 1073741824
@@ -141,9 +141,9 @@ fun platRemove(path int) bool
 end
 
 fun platListDir(dir int) int
-  var res int = rt_list_new(16)
+  var res int = listNew(16, false)
   var dlen int = strLen(dir)
-  var pat int = rt_alloc(dlen + 4)
+  var pat int = gcAllocCommon(dlen + 4, 8, 1)
   memCopy(pat, strBytes(dir), dlen)
   var n int = dlen
   if n > 0 and raw.load8(pat + n - 1) != 92 and raw.load8(pat + n - 1) != 47
@@ -153,7 +153,7 @@ fun platListDir(dir int) int
   raw.store8(pat + n, 42)
   n += 1
   raw.store8(pat + n, 0)
-  var fd int = rt_alloc(320)
+  var fd int = gcAllocCommon(320, 8, 1)
   var h int = raw.call("kernel32.dll", "FindFirstFileA", pat, fd)
   if h == -1
     if raw.call("kernel32.dll", "GetFileAttributesA", strBytes(dir)) == 4294967295
@@ -179,7 +179,7 @@ fun platFileSize(path int) int
   if h == -1
     ret -1
   end
-  var size int = rt_alloc(16)
+  var size int = gcAllocCommon(16, 8, 1)
   raw.store64(size, -1)
   var ok int = raw.call("kernel32.dll", "GetFileSizeEx", h, size)
   raw.call("kernel32.dll", "CloseHandle", h)
@@ -214,7 +214,7 @@ fun platChmod(path int, mode int) bool
 end
 
 fun platCwd() int
-  var buf int = rt_alloc(4096)
+  var buf int = gcAllocCommon(4096, 8, 1)
   var n int = raw.call("kernel32.dll", "GetCurrentDirectoryA", 4096, buf)
   if n == 0 or n >= 4096
     ret 0
@@ -223,7 +223,7 @@ fun platCwd() int
 end
 
 fun platArgs() int
-  var res int = rt_list_new(8)
+  var res int = listNew(8, false)
   var p int = raw.call("kernel32.dll", "GetCommandLineA")
   var first bool = true
   while raw.load8(p) != 0
@@ -233,7 +233,7 @@ fun platArgs() int
     if raw.load8(p) == 0
       break
     end
-    var buf int = rt_alloc(8192)
+    var buf int = gcAllocCommon(8192, 8, 1)
     var n int = 0
     var quoted bool = false
     while raw.load8(p) != 0 and (quoted or (raw.load8(p) != 32 and raw.load8(p) != 9))
@@ -307,7 +307,7 @@ fun wsaStart() bool
   if gWsaStarted != 0
     ret true
   end
-  var wsadata int = rt_alloc(512)
+  var wsadata int = gcAllocCommon(512, 8, 1)
   if raw.call("ws2_32.dll", "WSAStartup", 514, wsadata) != 0
     ret false
   end
@@ -319,13 +319,13 @@ fun netConnect(host int, port int) int
   if not wsaStart()
     ret -1
   end
-  var portbuf int = rt_alloc(16)
+  var portbuf int = gcAllocCommon(16, 8, 1)
   fmtInt(portbuf, port)
-  var hints int = rt_alloc(48)
+  var hints int = gcAllocCommon(48, 8, 1)
   memSet(hints, 0, 48)
   raw.store32(hints + 4, 2)
   raw.store32(hints + 8, 1)
-  var res int = rt_alloc(16)
+  var res int = gcAllocCommon(16, 8, 1)
   raw.store64(res, 0)
   if raw.call("ws2_32.dll", "getaddrinfo", host, portbuf, hints, res) != 0 or raw.load64(res) == 0
     ret -1
@@ -335,7 +335,7 @@ fun netConnect(host int, port int) int
     raw.call("ws2_32.dll", "freeaddrinfo", raw.load64(res))
     ret -1
   end
-  var tmo int = rt_alloc(16)
+  var tmo int = gcAllocCommon(16, 8, 1)
   raw.store32(tmo, 15000)
   raw.call("ws2_32.dll", "setsockopt", s, 65535, 4102, tmo, 4)
   raw.call("ws2_32.dll", "setsockopt", s, 65535, 4101, tmo, 4)
@@ -383,7 +383,7 @@ fun netSetRecvTimeout(sock int, ms int)
   if ms < 1
     ms = 1
   end
-  var tmo int = rt_alloc(16)
+  var tmo int = gcAllocCommon(16, 8, 1)
   raw.store32(tmo, ms)
   raw.call("ws2_32.dll", "setsockopt", sock, 65535, 4102, tmo, 4)
 end
@@ -411,7 +411,7 @@ end
 
 fun toWide(s int) int
   var n int = cstrLen(s)
-  var buf int = rt_alloc((n + 1) * 2 + 2)
+  var buf int = gcAllocCommon((n + 1) * 2 + 2, 8, 1)
   if raw.call("kernel32.dll", "MultiByteToWideChar", 65001, 0, s, -1, buf, n + 1) == 0
     var i int = 0
     while i < n
@@ -482,7 +482,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
     gHopErr = 2
     ret 0
   end
-  var disable int = rt_alloc(16)
+  var disable int = gcAllocCommon(16, 8, 1)
   raw.store32(disable, 7)
   if raw.call("winhttp.dll", "WinHttpSetOption", req, 63, disable, 4) == 0
     winClose3(req, conn, session)
@@ -501,7 +501,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
     end
     i += 1
   end
-  var hbuf int = rt_alloc(hcap)
+  var hbuf int = gcAllocCommon(hcap, 8, 1)
   var hn int = 0
   i = 0
   while i < count
@@ -554,9 +554,9 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
     gHopErr = 2
     ret 0
   end
-  var statusBuf int = rt_alloc(16)
+  var statusBuf int = gcAllocCommon(16, 8, 1)
   raw.store32(statusBuf, 0)
-  var slen int = rt_alloc(16)
+  var slen int = gcAllocCommon(16, 8, 1)
   raw.store32(slen, 4)
   if raw.call("winhttp.dll", "WinHttpQueryHeaders", req, 536870931, 0, statusBuf, slen, 0) == 0
     winClose3(req, conn, session)
@@ -569,7 +569,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
     gHopErr = 2
     ret 0
   end
-  var hlenBuf int = rt_alloc(16)
+  var hlenBuf int = gcAllocCommon(16, 8, 1)
   raw.store32(hlenBuf, 0)
   raw.call("winhttp.dll", "WinHttpQueryHeaders", req, 22, 0, 0, hlenBuf, 0)
   var hlen int = raw.load32(hlenBuf)
@@ -581,7 +581,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
     gHopErr = 2
     ret 0
   end
-  var wbuf int = rt_alloc(hlen + 2)
+  var wbuf int = gcAllocCommon(hlen + 2, 8, 1)
   if raw.call("winhttp.dll", "WinHttpQueryHeaders", req, 22, 0, wbuf, hlenBuf, 0) == 0
     winClose3(req, conn, session)
     gHopErr = 2
@@ -596,7 +596,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
     gHopErr = 2
     ret 0
   end
-  var rawBuf int = rt_alloc(need)
+  var rawBuf int = gcAllocCommon(need, 8, 1)
   if raw.call("kernel32.dll", "WideCharToMultiByte", 65001, 0, wbuf, -1, rawBuf, need, 0, 0) <= 0
     winClose3(req, conn, session)
     gHopErr = 2
@@ -612,7 +612,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
       hstart += 1
     end
   end
-  var resp int = rt_alloc(24)
+  var resp int = gcAllocCommon(24, 0, 1)
   if not parseRespHeaders(rawBuf + hstart, rawLen - hstart, resp)
     winClose3(req, conn, session)
     gHopErr = 4
@@ -624,14 +624,14 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
     winClose3(req, conn, session)
     oomThrow()
   end
-  var buf int = rt_alloc(capb)
+  var buf int = gcAllocCommon(capb, 8, 1)
   var readOk bool = true
   while readOk
     if rt_time_millis() > deadline
       readOk = false
       break
     end
-    var availBuf int = rt_alloc(16)
+    var availBuf int = gcAllocCommon(16, 8, 1)
     raw.store32(availBuf, 0)
     if raw.call("winhttp.dll", "WinHttpQueryDataAvailable", req, availBuf) == 0
       readOk = false
@@ -646,12 +646,12 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
         winClose3(req, conn, session)
         oomThrow()
       end
-      var nb int = rt_alloc(capb * 2 + avail)
+      var nb int = gcAllocCommon(capb * 2 + avail, 8, 1)
       memCopy(nb, buf, len)
       buf = nb
       capb = capb * 2 + avail
     end
-    var gotBuf int = rt_alloc(16)
+    var gotBuf int = gcAllocCommon(16, 8, 1)
     raw.store32(gotBuf, 0)
     if raw.call("winhttp.dll", "WinHttpReadData", req, buf + len, avail, gotBuf) == 0
       readOk = false
@@ -671,7 +671,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   if status == 204 or status == 304
     len = 0
   end
-  var hop int = rt_alloc(40)
+  var hop int = gcAllocCommon(40, 0, 1)
   raw.store64(hop, status)
   raw.store64(hop + 8, raw.load64(resp))
   raw.store64(hop + 16, raw.load64(resp + 8))

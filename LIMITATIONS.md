@@ -21,13 +21,20 @@ exactly what Born does and does not do.
   `born fmt`, `born check --json`, HTTP, and HTTPS against a local
   TLS server (trusted certificate accepted, untrusted rejected).
   They have not yet been run on a physical Windows PC; that final
-  check is still to do. Since 2.0.0 the Windows `born.exe` is
+  check is still to do. For 2.4.0, Wine ran `born.exe --version`
+  (`Born 2.4.0`), `main.exe` (`hello Xay` / `45` / `55`), and the
+  GC stress program (42M allocations, heap flat, checksum matching
+  Linux). `born.exe` *building* under Wine crashed inside Wine's
+  kernelbase in this environment — identically for the shipped
+  2.3.0 `born.exe`, so it is an environment issue, not a 2.4.0
+  regression — and the Wine self-compile byte-identity check
+  could not be repeated here. Since 2.0.0 the Windows `born.exe` is
   built by the Born compiler itself; under Wine it reported
   `Born 2.0.0`, compiled and ran `examples/main.born`, and
   compiled the whole Born compiler to a byte-identical binary.
 - **Linux execution testing:** the full test suite runs on Linux
   under both compilers (C++ bootstrap and self-hosted Born):
-  169 tests passed, 0 failed with each, 2027-01-01 (2.3.0). The Born
+  176 tests passed, 0 failed with each, 2027-01-01 (2.4.0). The Born
   compiler is also fuzz-tested (`tools/fuzz.py`, 1,200 cases
   clean): malformed source must produce a clean error, never a
   crash or hang.
@@ -65,13 +72,30 @@ exactly what Born does and does not do.
 
 ## Memory
 
-- **Arena allocation, no garbage collector.** Programs allocate from a
-  512 MiB arena; memory is reclaimed when the process exits. There is
-  no garbage collector and no manual free; this is a stated non-goal.
-  A program that allocates without bound in a long-running loop will
-  use growing memory, and a program that needs more than the arena
-  will fail. In exchange, Born programs have no collector pauses and
-  no reference-counting overhead.
+- **Garbage-collected heap (since 2.4.0).** Strings, lists, maps,
+  and records live on a 512 MiB heap managed by a conservative,
+  non-moving mark-sweep collector in the Born runtime. Unreachable
+  objects, including cycles, are reclaimed automatically; there is
+  no manual free and no finalizer. Collection triggers when bytes
+  allocated since the last collection exceed max(8 MiB, twice the
+  live bytes), on allocation failure (collect, retry, then the
+  clean catchable `out of memory` error), or via `gc.collect()`
+  (`import gc`, SPEC.md section 10.9).
+- **Collector costs, stated plainly.** Pauses are stop-the-world and
+  proportional to the live heap (marking plus sweep); there is no
+  incremental or generational collection. Conservative scanning can
+  retain garbage through stale stack/heap words that look like heap
+  pointers, and stale words past a list's length can do the same.
+  The collector never moves objects, so fragmentation is real: a
+  large allocation can fail while enough total free bytes remain
+  split across blocks. The 512 MiB heap is a hard cap — live data
+  beyond it is an out-of-memory error, and there is no option to
+  raise it. Allocation carries a 16-byte header per block, so a
+  million small live records cost about twice their field bytes.
+  In exchange, garbage churn is bounded: the reference stress
+  program (42M allocations, about 82 KB live) holds heap flat at
+  about 8.5 MiB and 8.1 MiB RSS, where the pre-2.4 arena died
+  out-of-memory at 512 MiB RSS on the same program.
 
 ## Language boundaries
 
@@ -96,7 +120,7 @@ exactly what Born does and does not do.
   live in one program-wide namespace: two files cannot each define
   the same name. There is no package manager and no versioned
   dependency system. The standard library modules (`fs`, `net`,
-  `json`, `math`, `time`, `str`, `os`, `bit`) are built in and brought in with
+  `json`, `math`, `time`, `str`, `os`, `bit`, `gc`) are built in and brought in with
   `import`; a file must import a module itself to use it.
 - **No package manager, no GUI toolkit, no classes or OOP, no
   English-sentence syntax.** These are stated non-goals. Born
@@ -137,26 +161,40 @@ in `benchmarks/RESULTS.md`). Fair workloads read their size from
 stdin, so no compiler can pre-compute the answer, and outputs are
 verified before timing:
 
-| Workload | Born 2.3.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+| Workload | Born 2.4.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
 |---|---:|---:|---:|---:|
-| fib(32), n from stdin | 1.58 ms | 7.77 ms | 7.85 ms | 0.20x |
-| loop sum 50M, n from stdin | 15.83 ms | 32.08 ms | 32.21 ms | 0.49x |
-| nested loops 3000x3000 | 16.03 ms | 32.05 ms | 32.13 ms | 0.50x |
-| call-heavy 20M small calls | 164.70 ms | 164.74 ms | 164.80 ms | 1.00x |
-| list push/sum 2M | 16.38 ms | 32.36 ms | 32.51 ms | 0.51x |
-| string building 8000 concats | 164.80 ms | 164.79 ms | 164.90 ms | 1.00x |
-| record access 1M | 32.21 ms | 64.36 ms | 64.44 ms | 0.50x |
-| empty program startup | 1.32 ms | 1.37 ms | 1.38 ms | 0.96x |
-| compile the fib program | 7.98 ms | 114.38 ms | 114.63 ms | 0.07x |
+| fib(32), n from stdin | 1.46 ms | 7.66 ms | 7.64 ms | 0.19x |
+| loop sum 50M, n from stdin | 15.84 ms | 31.98 ms | 31.98 ms | 0.50x |
+| nested loops 3000x3000 | 15.70 ms | 15.82 ms | 15.83 ms | 0.99x |
+| call-heavy 20M small calls | 164.62 ms | 164.67 ms | 164.60 ms | 1.00x |
+| list push/sum 2M | 16.10 ms | 32.20 ms | 32.26 ms | 0.50x |
+| string building 8000 concats | 32.26 ms | 164.60 ms | 164.84 ms | 0.20x |
+| record access 1M | 64.37 ms | 64.53 ms | 64.40 ms | 1.00x |
+| empty program startup | 1.30 ms | 1.32 ms | 1.32 ms | 0.98x |
+| compile the fib program | 7.87 ms | 114.31 ms | 114.45 ms | 0.07x |
 
-- The build VM quantizes short runs, so medians cluster and the
-  last digits are noise. A dedicated interleaved fib run (median
-  of 15, outputs verified, repeated twice) measured fib(32) at
-  0.50-0.55 ms for Born vs 5.77-6.03 ms for C and 5.82-6.05 ms
-  for C++, and fib(34) at 0.63-0.64 ms vs 13.54-13.60 ms for C
-  and 13.66-13.75 ms for C++. Whole-process startup is included in
-  every number.
-- Born 2.3.0 wins recursive fib, previously the only fair workload
+- The build VM quantizes short runs into roughly 16 ms slices, so
+  medians cluster and the last digits are noise; the nested-loop
+  and record rows above are slice-bound for both languages.
+  Dedicated interleaved runs (median of 11-15, outputs verified)
+  measured fib(32) at 0.45 ms for Born vs 5.78 ms for C and
+  5.90 ms for C++, fib(34) at 0.70 ms vs 13.71/14.07 ms, record
+  access 1M at about 48 ms vs C about 49 ms, and list push/sum 2M
+  at about 15 ms vs C about 26 ms. Whole-process startup is
+  included in every number.
+- The garbage collector's measured cost, honestly: against the
+  2.3.0 never-freed arena on the same VM, record access 1M is
+  about 1.6x the arena time (about 48 ms vs about 30 ms) while
+  staying ahead of C, list push/sum is back at arena speed (list
+  growth extends in place again), string building is about 5x
+  faster than the arena in the suite above (freed concat buffers
+  are reused cache-hot instead of faulting fresh pages), and the
+  compiler's self-compile is about 1.3 s vs about 0.9 s for the
+  arena build at higher peak RSS (about 413 vs 394 MiB) — the
+  compiler keeps a large live graph, so marking it is real work.
+  Allocation-heavy programs with a large live set pay the most;
+  garbage churn with a small live set is bounded and fast.
+- Born wins recursive fib, previously the only fair workload
   behind C, with two general optimizations: full expansion of
   small pure self-recursive functions at every self-call site (up
   to four rounds, 512-node expression cap), and lazy
@@ -177,31 +215,35 @@ verified before timing:
   Lazy evaluation preserves side-effect order and short-circuit
   behavior, pure functions cannot `fail`, and deep recursion still
   ends in the clean stack-overflow error.
-- Call-heavy and string building are at parity with C/C++ in this
-  suite (1.00x), not ahead. The constant-size loop10m row in
+- Call-heavy is at parity with C/C++ in this suite (1.00x), not
+  ahead; record access is parity in the slice-quantized suite and
+  slightly ahead in dedicated medians. The constant-size loop10m row in
   `benchmarks/RESULTS.md` still favors C/C++ because gcc/g++
   constant-fold the sum at compile time; that row is not a fair
   loop-throughput comparison.
 - Compiling the fib program is about 14x faster than gcc/g++ in
   this suite. The self-hosted compiler compiles small programs in
-  a few milliseconds and the whole compiler in about 0.9 s.
+  a few milliseconds and the whole compiler in about 1.3 s
+  (the C++ bootstrap in about 0.6 s).
 - Born executables include only the runtime parts they use: about
-  8.5 KB for an empty program and about 12.6 KB for the fib/loop/
-  list/record benchmark programs, against about 16 KB for the
-  C/C++ benchmark programs.
+  21 KB for an empty program and about 25 KB for the fib/loop/list
+  benchmark programs (29 KB for record, which carries the inline
+  allocation fast path), against about 16 KB for the C/C++
+  benchmark programs. The collector is most of that growth over
+  2.3.0's roughly 9-13 KB.
 
 ## Self-hosted compiler, stated plainly
 
 - The Born compiler (`src-born/`), the Born runtime
   (`runtime-born/`, since 2.2.0), and the C++ bootstrap compiler
-  accept the same language and pass the same 169 tests, and the
+  accept the same language and pass the same 176 tests, and the
   Born compiler compiles itself to a byte-identical fixed point
   (stage 2 == stage 3). Their generated code matches within
   measurement noise on the benchmarks, and for
   `benchmarks/fib-input.born` the two compilers emit a
   byte-identical executable. The Born compiler compiles more
-  slowly than the C++ bootstrap (whole compiler about 895 ms vs
-  473 ms; small programs a few milliseconds).
+  slowly than the C++ bootstrap (whole compiler about 1.3 s vs
+  about 0.6 s; small programs a few milliseconds).
 - `fs.chmod` on Windows only maps the owner-write bit to the
   read-only attribute; the other permission bits are accepted
   and ignored (Windows has no Unix permission bits).
@@ -221,17 +263,19 @@ verified before timing:
   `src-born/codegen.born` are not `fmt --check` clean. Both
   compilers format identically; this is a cosmetic quirk.
 
-## Production readiness (2.3.0), stated plainly
+## Production readiness (2.4.0), stated plainly
 
 Born is ready for its author's own tools and small production
 programs: self-hosted compiler and runtime (zero C in the shipped
-build path), 169 tests under both compilers,
+build path), 176 tests under both compilers,
 fuzz-clean, explicit error handling, HTTPS with verification,
-custom headers and bounded redirects, and generated code that is
-at or ahead of C/C++ on every fair benchmark workload measured,
+custom headers and bounded redirects, a garbage collector that
+bounds long-running allocating programs, and generated code that
+is at or ahead of C/C++ on every fair benchmark workload measured,
 including recursive fib. It is not yet a full production ecosystem:
 no physical Windows PC verification yet, no CI or published
-GitHub Release yet (maintainer steps), arena memory with no GC
-(long-running allocating programs grow), byte strings, IPv4-only
-networking with no proxy or cookie jar, no GUI or package
-manager, one maintainer, and no independent security audit.
+GitHub Release yet (maintainer steps), a 512 MiB heap cap with
+stop-the-world pauses proportional to live data, byte strings,
+IPv4-only networking with no proxy or cookie jar, no GUI or
+package manager, one maintainer, and no independent security
+audit.

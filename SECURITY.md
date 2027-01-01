@@ -81,15 +81,19 @@ not claim otherwise.
   are still bounds-checked), but it can silently produce wrong
   numbers. Be careful with money, sizes, and counters near
   `9223372036854775807`.
-- **Arena memory growth.** Programs allocate from a 512 MiB arena
-  with no garbage collector. A program that allocates without
-  bound grows until it hits the arena limit, then fails with a
-  catchable `out of memory` error. There is no per-program memory
-  limit option.
+- **Heap memory growth.** Programs allocate from a garbage-collected
+  512 MiB heap (section 12 of SPEC.md). Garbage is reclaimed
+  automatically, so allocation churn alone does not grow memory
+  without bound; a program whose *live* data grows without bound
+  still fills the heap, then fails with a catchable
+  `out of memory` error. Conservative scanning can retain some
+  garbage through stale pointer-shaped words, and fragmentation
+  can make a large allocation fail while free bytes remain. There
+  is no per-program memory limit option.
 - **No resource limits.** Born does not limit CPU time, file size,
   or network use of a running program. A program can loop forever
   (including tail recursion, which is optimized to a loop) or
-  read a huge file until the arena fills.
+  read a huge file until the heap fills.
 - **Paths are not confined.** `fs` paths and module imports can
   use `../` and absolute paths. Born does not restrict a program
   to its own directory.

@@ -1,0 +1,29 @@
+// Regression: an allocation that itself triggers a collection
+// must get the new mark-epoch bit. With the stale bit it looked
+// already-marked in the next collection, so objects reachable
+// only through it (here holder.text) could be freed and reused.
+import gc
+import str
+
+type Holder
+  text str
+  nums list int
+end
+
+start
+  var big = str.repeat("b", 9000000)
+  out len(big)
+  var holder = Holder { text: "precious-value-12345", nums: [1, 2, 3] }
+  big = "small"
+  for i in 0..200000
+    var s = "reuse-{i}-qqqqqqqqqqqqqqqqqqqqqq"
+    if len(s) == 0
+      out s
+    end
+  end
+  gc.collect()
+  gc.collect()
+  out holder.text
+  out holder.nums[2]
+  out big
+end

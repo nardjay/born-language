@@ -475,7 +475,7 @@ fun isModuleName(s str) bool
   if s == "fs" or s == "net" or s == "json" or s == "math"
     ret true
   end
-  ret s == "time" or s == "str" or s == "os" or s == "bit" or s == "raw"
+  ret s == "time" or s == "str" or s == "os" or s == "bit" or s == "gc" or s == "raw"
 end
 
 // ------------------------------------------------------------------ imports

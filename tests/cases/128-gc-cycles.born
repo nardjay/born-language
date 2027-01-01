@@ -1,0 +1,40 @@
+// Reference cycles are collected (mark-sweep, not refcounting),
+// and a reachable cycle stays intact across collections.
+import gc
+
+type Node
+  val int
+  kids list Node
+end
+
+fun makeCycle(n int) Node
+  var root = Node { val: n, kids: [] }
+  var cur = root
+  for i in 0..50
+    var next = Node { val: n + i, kids: [] }
+    push(cur.kids, next)
+    cur = next
+  end
+  push(cur.kids, root)
+  ret root
+end
+
+start
+  var keep = makeCycle(7)
+  push(keep.kids, keep)
+  for i in 0..20000
+    var junk = makeCycle(i)
+    junk.val += 1
+  end
+  gc.collect()
+  gc.collect()
+  out keep.val
+  out keep.kids[0].val
+  out keep.kids[1].val
+  var cur = keep
+  for i in 0..51
+    cur = cur.kids[0]
+  end
+  out cur.val
+  out gc.collections() > 2
+end

@@ -170,11 +170,37 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
 - Remaining production gaps: physical PC verification, CI/Release
   (maintainer steps), arena/no GC, byte strings, IPv4-only
 
+### Born 2.4.0 — garbage collection
+
+- Conservative non-moving mark-sweep GC in the Born runtime
+  replaces the never-freed 512 MiB arena: segregated free lists,
+  splitting/coalescing, no-scan classification, interior-pointer
+  resolution via block-start bitmap, cycles collected, iterative
+  marking. `import gc` exposes collect/statistics; `raw.gcCollect`
+  is the runtime-only intrinsic behind it
+- Optimization pass so the collector does not hand back benchmark
+  wins: inline record-allocation fast path in both compilers,
+  exact-class pop + bounded bump in the allocator, deferred
+  block-start bitmap, list/map/buffer growth extending in place,
+  audited zero-fill removal, mark/sweep micro-optimizations.
+  Record access stays ahead of C (about 48 vs 49 ms dedicated
+  medians; about 1.6x the arena time), list push/sum is back at
+  arena speed and about 0.5x C, string building is about 0.20x C
+  in the suite; self-compile is about 1.3 s vs about 0.9 s arena
+- 176/176 tests with each compiler (7 new GC tests), 1,200 fuzz
+  cases clean against stage 2, stage 2 == stage 3 byte-identical,
+  runtime chunks byte-identical between compilers. Stress: 42M
+  allocations, about 82 KB live, heap flat at about 8.5 MiB,
+  8.1 MiB RSS (arena: out-of-memory at 512 MiB RSS)
+- Remaining production gaps: physical PC verification, CI/Release
+  (maintainer steps), 512 MiB heap cap with stop-the-world pauses,
+  byte strings, IPv4-only
+
 ## Committed direction
 
 - **Speed stays a priority.** Future work must not regress runtime
   speed, compile time, or executable size without an explicit,
-  measured reason. As of 2.3.0 every fair benchmark workload is at
+  measured reason. As of 2.4.0 every fair benchmark workload is at
   or ahead of C/C++ on the build VM; keep it that way.
 - **Windows and Linux, x86-64 only for now.** No Mac and no Android
   until Xay changes that decision.
@@ -186,7 +212,7 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   additions. Self-hosting is done, in Xay's order: complete
   (1.4.0), recursion speed (1.5.0), then self-host (2.0.0),
   loop parity + production pack (2.1.0), runtime in Born (2.2.0),
-  fib benchmark win (2.3.0).
+  fib benchmark win (2.3.0), garbage collection (2.4.0).
 
 ## Ideas, not committed
 

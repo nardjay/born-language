@@ -58,8 +58,13 @@ fun rt_segv_handler(sig int, info int, uctx int) int
     platWrite(2, litBytes("runtime error: stack overflow\n"), 30)
     platExit(1)
   end
-  var act int = rt_alloc(32)
-  memSet(act, 0, 32)
+  // Signal context: never allocate from the GC heap here (the
+  // handler runs on an alternate stack and may interrupt a
+  // collection). A fresh OS page is zero-filled and safe.
+  var act int = platArena(4096)
+  if act == 0
+    platExit(1)
+  end
   sys6(13, 11, act, 0, 8, 0, 0)
   ret 0
 end
@@ -85,7 +90,7 @@ fun installStackGuard()
 end
 
 fun platNowSec() int
-  var ts int = rt_alloc(16)
+  var ts int = gcAllocCommon(16, 8, 1)
   raw.store64(ts, 0)
   raw.store64(ts + 8, 0)
   sys6(228, 0, ts, 0, 0, 0, 0)
@@ -93,7 +98,7 @@ fun platNowSec() int
 end
 
 fun platMillis() int
-  var ts int = rt_alloc(16)
+  var ts int = gcAllocCommon(16, 8, 1)
   raw.store64(ts, 0)
   raw.store64(ts + 8, 0)
   sys6(228, 1, ts, 0, 0, 0, 0)
@@ -104,7 +109,7 @@ fun platSleep(ms int)
   if ms <= 0
     ret
   end
-  var ts int = rt_alloc(16)
+  var ts int = gcAllocCommon(16, 8, 1)
   raw.store64(ts, ms / 1000)
   raw.store64(ts + 8, (ms % 1000) * 1000000)
   sys6(35, ts, 0, 0, 0, 0, 0)
@@ -173,12 +178,12 @@ fun platRemove(path int) bool
 end
 
 fun platListDir(dir int) int
-  var res int = rt_list_new(16)
+  var res int = listNew(16, false)
   var fd int = sys6(2, strBytes(dir), 65536, 0, 0, 0, 0)
   if fd < 0
     ret 0
   end
-  var buf int = rt_alloc(32768)
+  var buf int = gcAllocCommon(32768, 8, 1)
   while true
     var n int = sys6(217, fd, buf, 32768, 0, 0, 0)
     if n <= 0
@@ -218,7 +223,7 @@ fun platListDir(dir int) int
 end
 
 fun platFileSize(path int) int
-  var st int = rt_alloc(144)
+  var st int = gcAllocCommon(144, 8, 1)
   if sys6(262, -100, path, st, 0, 0, 0) != 0
     ret -1
   end
@@ -226,7 +231,7 @@ fun platFileSize(path int) int
 end
 
 fun platIsDir(path int) bool
-  var st int = rt_alloc(144)
+  var st int = gcAllocCommon(144, 8, 1)
   if sys6(262, -100, path, st, 0, 0, 0) != 0
     ret false
   end
@@ -243,7 +248,7 @@ fun platChmod(path int, mode int) bool
 end
 
 fun platCwd() int
-  var buf int = rt_alloc(4096)
+  var buf int = gcAllocCommon(4096, 8, 1)
   var r int = sys6(79, buf, 4096, 0, 0, 0, 0)
   if r <= 0
     ret 0
@@ -252,7 +257,7 @@ fun platCwd() int
 end
 
 fun platArgs() int
-  var res int = rt_list_new(8)
+  var res int = listNew(8, false)
   if gInitialStack == 0
     ret res
   end
@@ -354,7 +359,7 @@ fun dnsResolve(host int, ip int) bool
     raw.store8(ip + 3, 1)
     ret true
   end
-  var ns int = rt_alloc(16)
+  var ns int = gcAllocCommon(16, 8, 1)
   raw.store8(ns, 8)
   raw.store8(ns + 1, 8)
   raw.store8(ns + 2, 8)
@@ -372,7 +377,7 @@ fun dnsResolve(host int, ip int) bool
       while p < endPos and (raw.load8(p) == 32 or raw.load8(p) == 9)
         p += 1
       end
-      var buf int = rt_alloc(64)
+      var buf int = gcAllocCommon(64, 8, 1)
       var n int = 0
       while p < endPos and raw.load8(p) != 10 and raw.load8(p) != 32 and raw.load8(p) != 9 and n < 63
         raw.store8(buf + n, raw.load8(p))
@@ -380,7 +385,7 @@ fun dnsResolve(host int, ip int) bool
         p += 1
       end
       raw.store8(buf + n, 0)
-      var parsed int = rt_alloc(16)
+      var parsed int = gcAllocCommon(16, 8, 1)
       if parseIpv4(buf, parsed)
         memCopy(ns, parsed, 4)
         foundNs = true
@@ -399,7 +404,7 @@ fun dnsResolve(host int, ip int) bool
   mix = raw.bxor(mix, gDnsCounter * -7046029254386353131)
   mix = raw.bxor(mix, raw.ushr(mix, 29))
   var dnsId int = raw.band(mix, 65535)
-  var query int = rt_alloc(512)
+  var query int = gcAllocCommon(512, 8, 1)
   var qn int = 0
   raw.store8(query + qn, raw.ushr(dnsId, 8))
   qn += 1
@@ -456,11 +461,11 @@ fun dnsResolve(host int, ip int) bool
   if s < 0
     ret false
   end
-  var tv int = rt_alloc(16)
+  var tv int = gcAllocCommon(16, 8, 1)
   raw.store64(tv, 5)
   raw.store64(tv + 8, 0)
   sys6(54, s, 1, 20, tv, 16, 0)
-  var addr int = rt_alloc(16)
+  var addr int = gcAllocCommon(16, 8, 1)
   memSet(addr, 0, 16)
   raw.store8(addr, 2)
   raw.store8(addr + 3, 53)
@@ -469,7 +474,7 @@ fun dnsResolve(host int, ip int) bool
     sys6(3, s, 0, 0, 0, 0, 0)
     ret false
   end
-  var resp int = rt_alloc(2048)
+  var resp int = gcAllocCommon(2048, 8, 1)
   var rn int = -1
   var deadline int = rt_time_millis() + 5000
   while true
@@ -480,9 +485,9 @@ fun dnsResolve(host int, ip int) bool
     raw.store64(tv, remain / 1000)
     raw.store64(tv + 8, (remain % 1000) * 1000)
     sys6(54, s, 1, 20, tv, 16, 0)
-    var src int = rt_alloc(16)
+    var src int = gcAllocCommon(16, 8, 1)
     memSet(src, 0, 16)
-    var srcLen int = rt_alloc(16)
+    var srcLen int = gcAllocCommon(16, 8, 1)
     raw.store32(srcLen, 16)
     rn = sys6(45, s, resp, 2048, 0, src, srcLen)
     if rn < 0
@@ -570,7 +575,7 @@ fun dnsResolve(host int, ip int) bool
 end
 
 fun netConnect(host int, port int) int
-  var ip int = rt_alloc(16)
+  var ip int = gcAllocCommon(16, 8, 1)
   if not dnsResolve(host, ip)
     ret -1
   end
@@ -578,12 +583,12 @@ fun netConnect(host int, port int) int
   if s < 0
     ret -1
   end
-  var tv int = rt_alloc(16)
+  var tv int = gcAllocCommon(16, 8, 1)
   raw.store64(tv, 15)
   raw.store64(tv + 8, 0)
   sys6(54, s, 1, 20, tv, 16, 0)
   sys6(54, s, 1, 21, tv, 16, 0)
-  var addr int = rt_alloc(16)
+  var addr int = gcAllocCommon(16, 8, 1)
   memSet(addr, 0, 16)
   raw.store8(addr, 2)
   raw.store8(addr + 2, raw.ushr(port, 8))
@@ -622,7 +627,7 @@ fun netSetRecvTimeout(sock int, ms int)
   if ms < 1
     ms = 1
   end
-  var tv int = rt_alloc(16)
+  var tv int = gcAllocCommon(16, 8, 1)
   raw.store64(tv, ms / 1000)
   raw.store64(tv + 8, (ms % 1000) * 1000)
   sys6(54, sock, 1, 20, tv, 16, 0)
@@ -665,7 +670,7 @@ fun platTlsConnect(host int, port int) int
     gHopErr = 2
     ret 0
   end
-  var h int = rt_alloc(24)
+  var h int = gcAllocCommon(24, 8, 1)
   raw.store64(h, ssl)
   raw.store64(h + 8, ctx)
   raw.store64(h + 16, sock)

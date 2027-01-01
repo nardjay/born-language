@@ -377,6 +377,11 @@ fun chkInitModuleSigs()
   chkModuleSigs["bit.shr"] = "int,int>int"
   chkModuleSigs["bit.ushr"] = "int,int>int"
   chkModuleSigs["bit.not"] = "int>int"
+  chkModuleSigs["gc.collect"] = ">void"
+  chkModuleSigs["gc.liveBytes"] = ">int"
+  chkModuleSigs["gc.heapUsed"] = ">int"
+  chkModuleSigs["gc.collections"] = ">int"
+  chkModuleSigs["gc.allocations"] = ">int"
   // Runtime-only raw intrinsics (see gAllowRaw). raw.call and
   // raw.addr are variadic / generic and checked specially below.
   chkModuleSigs["raw.load8"] = "int>int"
@@ -405,6 +410,7 @@ fun chkInitModuleSigs()
   chkModuleSigs["raw.shr"] = "int,int>int"
   chkModuleSigs["raw.ushr"] = "int,int>int"
   chkModuleSigs["raw.bnot"] = "int>int"
+  chkModuleSigs["raw.gcCollect"] = ">void"
 end
 
 fun chkModuleImported(node Node) bool

@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SITE = os.path.join(ROOT, "website")
 DIST = os.path.join(SITE, "dist")
 GITHUB = "https://github.com/nardjay/born-language"
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 
 # ---------------------------------------------------------------- css/js
 
@@ -382,13 +382,13 @@ start
   end
 end"""
 
-BENCH = [  # verified 2.3.0, median of 11, AMD EPYC VM, size from stdin
- ("Recursive fib(32)", "1.58 ms", "7.77 ms", "0.20x"),
- ("Loop sum 50M", "15.83 ms", "32.08 ms", "0.49x"),
- ("List push/sum 2M", "16.38 ms", "32.36 ms", "0.51x"),
- ("Record access 1M", "32.21 ms", "64.36 ms", "0.50x"),
- ("String building", "164.80 ms", "164.79 ms", "1.00x"),
- ("Startup", "1.32 ms", "1.37 ms", "0.96x"),
+BENCH = [  # verified 2.4.0, median of 11, AMD EPYC VM, size from stdin
+ ("Recursive fib(32)", "1.46 ms", "7.66 ms", "0.19x"),
+ ("Loop sum 50M", "15.84 ms", "31.98 ms", "0.50x"),
+ ("List push/sum 2M", "16.10 ms", "32.20 ms", "0.50x"),
+ ("Record access 1M", "64.37 ms", "64.53 ms", "1.00x"),
+ ("String building", "32.26 ms", "164.60 ms", "0.20x"),
+ ("Startup", "1.30 ms", "1.32 ms", "0.98x"),
 ]
 
 
@@ -412,10 +412,10 @@ itself.</p>
 <a class="btn" href="{GITHUB}">{icon('gh')}GitHub</a></div>
 </div><div>{codebox(HELLO, "hello.born")}</div></div>
 <div class="facts">
-<div class="fact"><b>0.20x</b><span>fib(32) time vs C (gcc -O2)</span></div>
-<div class="fact"><b>169 / 169</b><span>tests pass, both compilers</span></div>
-<div class="fact"><b>5.25 ms</b><span>to compile a small program</span></div>
-<div class="fact"><b>~9 KB</b><span>size of a small program</span></div>
+<div class="fact"><b>0.19x</b><span>fib(32) time vs C (gcc -O2)</span></div>
+<div class="fact"><b>176 / 176</b><span>tests pass, both compilers</span></div>
+<div class="fact"><b>8.03 ms</b><span>to compile a small program</span></div>
+<div class="fact"><b>~21 KB</b><span>size of a small program</span></div>
 <div class="fact"><b>Zero C</b><span>in shipped compiler and programs</span></div>
 </div></div></div>
 
@@ -464,13 +464,18 @@ stdin so nothing is pre-computed, outputs verified. Lower is faster.
 Born is at or ahead of C on every workload here, including recursive
 fib — the last loss, closed in 2.3.0 by expanding small pure recursive
 functions and sharing identical pure subcalls within a statement.
-No memo table, no benchmark special-casing. String building is parity,
-and it says so in the table.</p>
+No memo table, no benchmark special-casing. Record access is parity
+in this slice-quantized table and slightly ahead in dedicated
+medians (about 48 ms vs C about 49 ms); string building got much
+faster in 2.4.0 because the garbage collector reuses freed buffers.</p>
 <table><tr><th>Workload</th><th>Born {VERSION}</th><th>C (gcc -O2)</th><th>Born / C</th></tr>
 {rows}</table>
 <p class="sub" style="margin:0">Compiling the entire Born compiler
-with itself takes 895 ms. Dedicated fib runs measured fib(34) at
-0.63-0.64 ms vs 13.54-13.60 ms for C.</p>
+with itself takes about 1.3 s (the collector marks the compiler's
+large live graph; the arena build took about 0.9 s). Dedicated fib
+runs measured fib(34) at 0.70 ms vs 13.71 ms for C. A stress program
+making 42M allocations with about 82 KB live holds its heap flat at
+about 8.5 MiB; the old arena died out-of-memory on it.</p>
 </div>
 
 <div class="why"><div class="split"><div>
@@ -496,6 +501,7 @@ for.</p>
 <div><code>math</code> / <code>time</code> — numbers, clocks, sleep</div>
 <div><code>os</code> — arguments, environment, exit codes</div>
 <div><code>bit</code> — bitwise operations</div>
+<div><code>gc</code> — garbage collector control and heap statistics</div>
 <div><code>born fmt</code> / <code>born check</code> — formatter and JSON diagnostics</div>
 </div>
 <p class="sub" style="margin:28px 0 0">See it in use:
@@ -503,8 +509,8 @@ for.</p>
 start with the <a href="tutorial.html">tutorial</a>.</p>
 <div class="note"><strong>Where Born stands:</strong> Windows output
 is verified under Wine; a run on a physical Windows PC is still to
-do. There is no GitHub Release or CI yet, memory is arena-based with
-no garbage collector, and strings are bytes. The full list is in
+do. There is no GitHub Release or CI yet, memory is garbage-collected
+with a 512 MiB heap cap, and strings are bytes. The full list is in
 <a href="limitations.html">Limitations</a>.</div>
 </div></section>"""
     return page("Born — readable code, native speed",
@@ -604,10 +610,11 @@ reference. Source, issues and releases live on
 FAQ = """
 <h2 id="faq">FAQ</h2>
 <h3>Is Born production-ready?</h3>
-<p>For your own tools and small apps, yes: self-hosted, 169/169 tests,
-fuzz-tested, HTTPS with verification, explicit errors. For large
-long-running systems, read the limits above first: arena memory with
-no garbage collector, byte strings, IPv4-only networking, and no
+<p>For your own tools and small apps, yes: self-hosted, 176/176 tests,
+fuzz-tested, HTTPS with verification, explicit errors, and a garbage
+collector that bounds long-running allocating programs. For large
+systems, read the limits above first: a 512 MiB heap cap with
+stop-the-world pauses, byte strings, IPv4-only networking, and no
 physical-Windows-PC verification yet.</p>
 <h3>Why is there no download button?</h3>
 <p>There is no published GitHub Release yet, so a download button would

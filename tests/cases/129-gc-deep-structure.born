@@ -1,0 +1,39 @@
+// A deep linked structure and deep recursion with a live string
+// local per frame both survive collection. Marking is iterative,
+// so depth does not overflow the collector.
+import gc
+
+type Link
+  val int
+  next list Link
+end
+
+fun deep(n int) int
+  var s = "frame-{n}-yyyyyyyyyyyyyyyy"
+  if n == 0
+    gc.collect()
+    ret len(s)
+  end
+  var below = deep(n - 1)
+  ret below + len(s)
+end
+
+start
+  var head = Link { val: 0, next: [] }
+  var cur = head
+  for i in 1..100000
+    var node = Link { val: i, next: [] }
+    push(cur.next, node)
+    cur = node
+  end
+  gc.collect()
+  var sum = 0
+  var walk = head
+  while len(walk.next) > 0
+    sum += walk.val
+    walk = walk.next[0]
+  end
+  sum += walk.val
+  out sum
+  out deep(20000)
+end

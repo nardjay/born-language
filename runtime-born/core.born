@@ -1,10 +1,10 @@
-// Born runtime, written in Born (2.2.0). This is the runtime that is
-// embedded into every Born program: arena allocation, strings, lists,
-// maps, sorting, formatting/parsing, output/input, math, time, and
-// the try/error machinery. Platform parts (syscalls / Win32 calls,
-// stack guard, fs/os/net transport) live in platform-linux.born and
-// platform-windows.born; fs/os in fs-os.born, JSON in json.born, and
-// net in net.born.
+// Born runtime, written in Born (2.4.0). This is the runtime that is
+// embedded into every Born program: garbage-collected allocation,
+// strings, lists, maps, sorting, formatting/parsing, output/input,
+// math, time, and the try/error machinery. Platform parts (syscalls /
+// Win32 calls, stack guard, fs/os/net transport) live in
+// platform-linux.born and platform-windows.born; fs/os in fs-os.born,
+// JSON in json.born, and net in net.born.
 //
 // The runtime uses the runtime-only `raw` intrinsics (raw memory,
 // syscall, OS calls) that normal Born programs cannot import. See
@@ -15,8 +15,11 @@
 //   list   { len, cap, elems }             elems at +16
 //   map    { len, cap, entryLen, entries, slots, slotCap, slotUsed }
 //   record block of 64-bit fields
-// Memory is arena allocated: one large OS region at startup, bump
-// allocated, never individually freed. No garbage collector by design.
+// Memory is managed by a conservative, non-moving mark-sweep garbage
+// collector over one 512 MiB OS region (see "init/gc" below). Every
+// allocation has a 16-byte header; user pointers stay valid for the
+// life of the object and cycles are collected. `import gc` exposes
+// gc.collect() and heap statistics to programs.
 
 import raw
 
@@ -43,6 +46,27 @@ var gRespCount int = 0
 var gWsaStarted int = 0
 var gDnsCounter int = 0
 var gHopErr int = 0
+// GC state. gHeap is the bump top, gHeapEnd the heap end; the heap
+// base is always gHeapEnd - 536870912 (fixed 512 MiB heap), so no
+// global ever holds the heap base itself (it would look like a root
+// pointer to the first block when runtime globals are scanned).
+// gGcMeta points at the GC metadata region outside the heap.
+var gGcMeta int = 0
+var gGcReady int = 0
+var gGcInProgress int = 0
+var gGcBytesSince int = 0
+var gGcThreshold int = 0
+var gGcLiveBytes int = 0
+var gGcFreeBytes int = 0
+var gGcCollections int = 0
+var gGcAllocations int = 0
+var gGcMarkTop int = 0
+var gGcOverflow int = 0
+var gGcMarkEpoch int = 0
+var gGcAllocFlags int = 0
+var gGcBitmapTop int = 0
+var gUserGlobals int = 0
+var gUserGlobalsCount int = 0
 
 // ---------------------------------------------------------------- memory
 
@@ -136,7 +160,7 @@ end
 fun errDetail(prefix str, detail int) int
   var pl int = strLen(litStr(prefix))
   var dl int = strLen(detail)
-  var s int = rt_alloc(8 + pl + dl + 2)
+  var s int = gcAllocCommon(8 + pl + dl + 2, 8, 0)
   raw.store64(s, pl + dl)
   memCopy(s + 8, litBytes(prefix), pl)
   memCopy(s + 8 + pl, strBytes(detail), dl)
@@ -147,7 +171,7 @@ end
 fun errDetailC(prefix str, detail int) int
   var pl int = strLen(litStr(prefix))
   var dl int = cstrLen(detail)
-  var s int = rt_alloc(8 + pl + dl + 2)
+  var s int = gcAllocCommon(8 + pl + dl + 2, 8, 0)
   raw.store64(s, pl + dl)
   memCopy(s + 8, litBytes(prefix), pl)
   memCopy(s + 8 + pl, detail, dl)
@@ -158,7 +182,7 @@ end
 fun errQuoted(prefix str, detail int) int
   var base int = errDetail(prefix, detail)
   var bl int = strLen(base)
-  var s int = rt_alloc(8 + bl + 2)
+  var s int = gcAllocCommon(8 + bl + 2, 8, 0)
   raw.store64(s, bl + 1)
   memCopy(s + 8, strBytes(base), bl)
   raw.store8(s + 8 + bl, 39)
@@ -221,7 +245,70 @@ fun rt_try_pop()
   end
 end
 
-// ---------------------------------------------------------------- init/arena
+// ---------------------------------------------------------------- init/gc
+//
+// Conservative, non-moving mark-sweep garbage collector (2.4.0).
+//
+// Heap: one 512 MiB OS region. Every allocation is a block with a
+// 16-byte header immediately before the user pointer:
+//   header word 0: total block size (multiple of 16, at least 32)
+//                  | flags (1 = free, 2 = mark epoch bit: a block
+//                  is marked when this bit equals gGcMarkEpoch,
+//                  which flips after every collection so sweep
+//                  never rewrites live headers; 8 = no-scan:
+//                  contents provably hold no heap
+//                  pointers, e.g. string bytes, byte buffers, and
+//                  int/float/bool list elements; set only where the
+//                  allocating code knows the contents' type)
+//   header word 1: next free block when free, else 0
+// Fresh space is bump allocated; freed space goes on segregated free
+// lists (exact classes for 32..512 byte blocks, 1.5x-step classes
+// above that, so list-growth blocks are reused at their own size)
+// with splitting, and sweep coalesces adjacent
+// free blocks. Reused blocks are zero-filled before hand-out (bump
+// space is fresh zero pages from the OS), so allocated memory always
+// reads as zero, exactly as the old arena guaranteed.
+//
+// Roots are scanned conservatively: every aligned word on the stack
+// from the saved registers up to the initial stack pointer, the user
+// program's globals (address/count passed to rt_init by the entry
+// code), and the runtime's own globals (address/count supplied by
+// the raw.gcCollect intrinsic, which knows them at emit-runtime
+// time). raw.gcCollect pushes all general registers first, so locals
+// in callee-saved registers, expression temps, try frames, and
+// runtime locals are all covered. Any word pointing into the heap
+// marks the containing block (interior pointers included: string
+// bytes, list elements, record fields); marked blocks are scanned
+// word by word the same way. Values that merely look like heap
+// pointers retain garbage, never the reverse. String literals and
+// other data-section pointers fall outside the heap range and are
+// ignored. Cycles are collected; nothing moves, so interior
+// pointers stay valid.
+//
+// Containing-block lookup uses a block-start bitmap (1 bit per
+// 16-byte heap unit) plus a summary bitmap (1 bit per bitmap word),
+// so interior-pointer resolution is a bounded bitmap search, not a
+// heap walk. The mark stack, bitmaps, and free-list heads live in a
+// separate metadata region, never in the GC heap, and collection
+// itself never allocates. Bump allocation does not set start bits
+// (a bitmap read-modify-write per allocation); instead collection
+// first walks the region allocated since the last collection
+// (gGcBitmapTop..bump) setting start bits in bulk, once per block
+// ever. Split remainders and absorbed neighbors below the bump top
+// maintain their bits immediately, as before.
+//
+// Collection triggers from allocation when bytes allocated since
+// the last collection exceed max(8 MiB, twice the live bytes after
+// the last collection), and on allocation failure (collect, retry,
+// then a clean out-of-memory error, catchable in try). Programs may
+// also call gc.collect() explicitly.
+//
+// Metadata region layout (21 MiB, outside the heap):
+//   +0        free-list heads, 128 entries (size classes)
+//   +1024     nonempty-class bitmap, 2 words
+//   +4096     summary bitmap, 65536 bytes
+//   +131072   block-start bitmap, 4194304 bytes
+//   +4325376  mark stack, 16777216 bytes (2097152 block addresses)
 
 fun oomThrow()
   if gBornTryTop != 0 and gSuppressError == 0
@@ -231,37 +318,858 @@ fun oomThrow()
   rt_error(litBytes("out of memory"))
 end
 
-fun rt_alloc(size int) int
-  var remaining int = gHeapEnd - gHeap
-  if size > remaining
-    oomThrow()
-  end
-  var rounded int = raw.band(size + 15, raw.bnot(15))
-  if rounded == 0
-    rounded = 16
-  end
-  if rounded > remaining
-    oomThrow()
-  end
-  var p int = gHeap
-  gHeap = p + rounded
-  ret p
+fun gcHeapBase() int
+  ret gHeapEnd - 536870912
 end
 
+fun gcBlockSize(block int) int
+  ret raw.band(raw.load64(block), raw.bnot(15))
+end
+
+// Size class of a block: exact 16-byte classes up to 512, then
+// 1.5x steps (768, 1152, 1728, ...) so large blocks (list element
+// arrays above all) find a same-size free block instead of carving
+// or bump-allocating. A free block sits in the class of its size;
+// allocation searches from the class of the request upward.
+fun gcClassOf(size int) int
+  if size <= 512
+    ret raw.ushr(size, 4) - 2
+  end
+  var c int = 31
+  var limit int = 768
+  while size > limit and c < 127
+    limit += raw.ushr(limit, 1)
+    c += 1
+  end
+  ret c
+end
+
+fun gcSetStartBit(block int)
+  var unit int = raw.ushr(block - gcHeapBase(), 4)
+  var wi int = raw.ushr(unit, 6)
+  var addr int = gGcMeta + 131072 + wi * 8
+  raw.store64(addr, raw.bor(raw.load64(addr), raw.shl(1, raw.band(unit, 63))))
+  var si int = raw.ushr(wi, 6)
+  var saddr int = gGcMeta + 4096 + si * 8
+  raw.store64(saddr, raw.bor(raw.load64(saddr), raw.shl(1, raw.band(wi, 63))))
+end
+
+fun gcClearStartBit(block int)
+  var unit int = raw.ushr(block - gcHeapBase(), 4)
+  var wi int = raw.ushr(unit, 6)
+  var addr int = gGcMeta + 131072 + wi * 8
+  var w int = raw.band(raw.load64(addr), raw.bnot(raw.shl(1, raw.band(unit, 63))))
+  raw.store64(addr, w)
+  if w == 0
+    var si int = raw.ushr(wi, 6)
+    var saddr int = gGcMeta + 4096 + si * 8
+    raw.store64(saddr, raw.band(raw.load64(saddr), raw.bnot(raw.shl(1, raw.band(wi, 63)))))
+  end
+end
+
+// Clear start bits for every unit strictly inside (from, upto):
+// sweep coalescing uses this to retire the starts of merged blocks
+// in bulk instead of one bitmap update per dead block.
+fun gcClearStartRange(from int, upto int)
+  var base int = gcHeapBase()
+  var firstUnit int = raw.ushr(from - base, 4) + 1
+  var endUnit int = raw.ushr(upto - base, 4)
+  if firstUnit >= endUnit
+    ret
+  end
+  var wi int = raw.ushr(firstUnit, 6)
+  var lastWi int = raw.ushr(endUnit - 1, 6)
+  while wi <= lastWi
+    var addr int = gGcMeta + 131072 + wi * 8
+    var w int = raw.load64(addr)
+    var keep int = 0
+    if wi == raw.ushr(firstUnit, 6)
+      var bit int = raw.band(firstUnit, 63)
+      if bit != 0
+        keep = raw.bor(keep, raw.shl(1, bit) - 1)
+      end
+    end
+    if wi == lastWi
+      var bit2 int = raw.band(endUnit, 63)
+      if bit2 != 0
+        keep = raw.bor(keep, raw.bnot(raw.shl(1, bit2) - 1))
+      end
+    end
+    w = raw.band(w, keep)
+    raw.store64(addr, w)
+    if w == 0
+      var si int = raw.ushr(wi, 6)
+      var saddr int = gGcMeta + 4096 + si * 8
+      raw.store64(saddr, raw.band(raw.load64(saddr), raw.bnot(raw.shl(1, raw.band(wi, 63)))))
+    end
+    wi += 1
+  end
+end
+
+fun gcStartBitAt(unit int) bool
+  var w int = raw.load64(gGcMeta + 131072 + raw.ushr(unit, 6) * 8)
+  ret raw.band(w, raw.shl(1, raw.band(unit, 63))) != 0
+end
+
+fun gcPushFree(block int)
+  var c int = gcClassOf(gcBlockSize(block))
+  var addr int = gGcMeta + c * 8
+  var head int = raw.load64(addr)
+  raw.store64(block + 8, head)
+  raw.store64(addr, block)
+  if head == 0
+    var baddr int = gGcMeta + 1024 + raw.ushr(c, 6) * 8
+    raw.store64(baddr, raw.bor(raw.load64(baddr), raw.shl(1, raw.band(c, 63))))
+  end
+end
+
+fun gcHighestBit(w int) int
+  var pos int = 0
+  if raw.ushr(w, 32) != 0
+    pos += 32
+    w = raw.ushr(w, 32)
+  end
+  if raw.ushr(w, 16) != 0
+    pos += 16
+    w = raw.ushr(w, 16)
+  end
+  if raw.ushr(w, 8) != 0
+    pos += 8
+    w = raw.ushr(w, 8)
+  end
+  if raw.ushr(w, 4) != 0
+    pos += 4
+    w = raw.ushr(w, 4)
+  end
+  if raw.ushr(w, 2) != 0
+    pos += 2
+    w = raw.ushr(w, 2)
+  end
+  if raw.ushr(w, 1) != 0
+    pos += 1
+  end
+  ret pos
+end
+
+// Block containing heap pointer p (base <= p < bump), or 0 when p
+// points into free space past a block end / no block contains it.
+fun gcFindBlock(p int, base int) int
+  var unit int = raw.ushr(p - base, 4)
+  // Fast paths: user pointers sit one unit past the block start,
+  // string bytes floor to the same unit; header pointers hit unit.
+  if unit > 0 and gcStartBitAt(unit - 1)
+    ret base + (unit - 1) * 16
+  end
+  if gcStartBitAt(unit)
+    ret base + unit * 16
+  end
+  var wi int = raw.ushr(unit, 6)
+  var bit int = raw.band(unit, 63)
+  var mask int = -1
+  if bit != 63
+    mask = raw.shl(1, bit + 1) - 1
+  end
+  var w int = raw.band(raw.load64(gGcMeta + 131072 + wi * 8), mask)
+  while w == 0
+    // Skip to the previous nonzero bitmap word via the summary.
+    var si int = raw.ushr(wi, 6)
+    var sbit int = raw.band(wi, 63)
+    var smask int = 0
+    if sbit != 0
+      smask = raw.shl(1, sbit) - 1
+    end
+    var sw int = raw.band(raw.load64(gGcMeta + 4096 + si * 8), smask)
+    while sw == 0
+      si -= 1
+      if si < 0
+        ret 0
+      end
+      sw = raw.load64(gGcMeta + 4096 + si * 8)
+    end
+    wi = si * 64 + gcHighestBit(sw)
+    w = raw.load64(gGcMeta + 131072 + wi * 8)
+  end
+  var block int = base + (wi * 64 + gcHighestBit(w)) * 16
+  if p >= block + gcBlockSize(block)
+    ret 0
+  end
+  ret block
+end
+
+fun gcConsider(p int, base int)
+  var block int = gcFindBlock(p, base)
+  if block == 0
+    ret
+  end
+  var hdr int = raw.load64(block)
+  if raw.band(hdr, 3) != gGcAllocFlags
+    ret
+  end
+  raw.store64(block, raw.bor(raw.band(hdr, raw.bnot(2)), gGcMarkEpoch))
+  if raw.band(hdr, 8) != 0
+    ret
+  end
+  if gGcMarkTop < 2097152
+    raw.store64(gGcMeta + 4325376 + gGcMarkTop * 8, block)
+    gGcMarkTop += 1
+  else
+    gGcOverflow = 1
+  end
+end
+
+// Scan aligned words in [from, upto) as potential pointers. The
+// common case (a user pointer one unit past its block start) is
+// resolved inline; anything else goes through gcConsider.
+fun gcScanRange(from int, upto int, base int, bump int)
+  var bitmap int = gGcMeta + 131072
+  var epoch int = gGcMarkEpoch
+  var unmarked int = gGcAllocFlags
+  var top int = gGcMarkTop
+  var lastWi int = -1
+  var lastBw int = 0
+  var p int = from
+  while p < upto
+    var w int = raw.load64(p)
+    if w >= base and w < bump
+      var unit int = raw.ushr(w - base, 4)
+      var block int = 0
+      if unit > 0
+        var wi int = raw.ushr(unit - 1, 6)
+        if wi != lastWi
+          lastWi = wi
+          lastBw = raw.load64(bitmap + wi * 8)
+        end
+        if raw.band(lastBw, raw.shl(1, raw.band(unit - 1, 63))) != 0
+          block = base + (unit - 1) * 16
+        end
+      end
+      if block == 0
+        gGcMarkTop = top
+        gcConsider(w, base)
+        top = gGcMarkTop
+      else
+        var hdr int = raw.load64(block)
+        if raw.band(hdr, 3) == unmarked
+          raw.store64(block, raw.bor(raw.band(hdr, raw.bnot(2)), epoch))
+          // No-scan blocks are marked but never pushed: there is
+          // nothing to drain from them.
+          if raw.band(hdr, 8) == 0
+            if top < 2097152
+              raw.store64(gGcMeta + 4325376 + top * 8, block)
+              top += 1
+            else
+              gGcOverflow = 1
+            end
+          end
+        end
+      end
+    end
+    p += 8
+  end
+  gGcMarkTop = top
+end
+
+// Drain the mark stack, scanning each marked block's words as
+// potential pointers (same inline fast path as gcScanRange; this
+// loop runs once per live block, so it does not call out per block).
+fun gcDrain(base int, bump int)
+  var bitmap int = gGcMeta + 131072
+  var epoch int = gGcMarkEpoch
+  var unmarked int = gGcAllocFlags
+  var top int = gGcMarkTop
+  var lastWi int = -1
+  var lastBw int = 0
+  while top > 0
+    top -= 1
+    var block int = raw.load64(gGcMeta + 4325376 + top * 8)
+    var hdr int = raw.load64(block)
+    // Only scan blocks are ever pushed (see gcScanRange/gcConsider).
+    var p int = block + 16
+    var upto int = block + raw.band(hdr, raw.bnot(15))
+    while p < upto
+      var w int = raw.load64(p)
+      if w >= base and w < bump
+        var unit int = raw.ushr(w - base, 4)
+        var target int = 0
+        if unit > 0
+          var wi int = raw.ushr(unit - 1, 6)
+          if wi != lastWi
+            lastWi = wi
+            lastBw = raw.load64(bitmap + wi * 8)
+          end
+          if raw.band(lastBw, raw.shl(1, raw.band(unit - 1, 63))) != 0
+            target = base + (unit - 1) * 16
+          end
+        end
+        if target == 0
+          gGcMarkTop = top
+          gcConsider(w, base)
+          top = gGcMarkTop
+        else
+          var thdr int = raw.load64(target)
+          if raw.band(thdr, 3) == unmarked
+              raw.store64(target, raw.bor(raw.band(thdr, raw.bnot(2)), epoch))
+            if raw.band(thdr, 8) == 0
+              if top < 2097152
+                raw.store64(gGcMeta + 4325376 + top * 8, target)
+                top += 1
+              else
+                gGcOverflow = 1
+              end
+            end
+          end
+        end
+      end
+      p += 8
+    end
+  end
+  gGcMarkTop = top
+end
+
+// Set start bits for every block in [gGcBitmapTop, upto) by
+// walking block headers. Called at collection start (upto is the
+// bump top) and before a bump-top extension in gcGrow (which must
+// not leave the bitmap top inside the extended block).
+fun gcBitmapCatchUp(upto int)
+  var p int = gGcBitmapTop
+  if p == 0 or p >= upto
+    ret
+  end
+  var base int = gcHeapBase()
+  var bitmap int = gGcMeta + 131072
+  var wi int = -1
+  var bw int = 0
+  while p < upto
+    var unit int = raw.ushr(p - base, 4)
+    var w2 int = raw.ushr(unit, 6)
+    if w2 != wi
+      if wi >= 0
+        raw.store64(bitmap + wi * 8, bw)
+        if bw != 0
+          var saddr int = gGcMeta + 4096 + raw.ushr(wi, 6) * 8
+          raw.store64(saddr, raw.bor(raw.load64(saddr), raw.shl(1, raw.band(wi, 63))))
+        end
+      end
+      wi = w2
+      bw = raw.load64(bitmap + wi * 8)
+    end
+    bw = raw.bor(bw, raw.shl(1, raw.band(unit, 63)))
+    p += raw.band(raw.load64(p), 0 - 16)
+  end
+  if wi >= 0
+    raw.store64(bitmap + wi * 8, bw)
+    if bw != 0
+      var saddr2 int = gGcMeta + 4096 + raw.ushr(wi, 6) * 8
+      raw.store64(saddr2, raw.bor(raw.load64(saddr2), raw.shl(1, raw.band(wi, 63))))
+    end
+  end
+  gGcBitmapTop = upto
+end
+
+// Collection entry point, called only by the raw.gcCollect
+// intrinsic with all registers pushed at sp. rtGlobals/rtGlobalsCount
+// describe the runtime's own globals (GC roots). Never allocates.
+fun gcCollectFrom(sp int, rtGlobals int, rtGlobalsCount int)
+  if gGcReady == 0 or gGcInProgress != 0
+    ret
+  end
+  gGcInProgress = 1
+  gGcCollections += 1
+  gcBitmapCatchUp(gHeap)
+  gGcMarkTop = 0
+  gGcOverflow = 0
+  var base int = gcHeapBase()
+  var bump int = gHeap
+  gcScanRange(sp, gInitialStack, base, bump)
+  gcScanRange(gUserGlobals, gUserGlobals + gUserGlobalsCount * 8, base, bump)
+  gcScanRange(rtGlobals, rtGlobals + rtGlobalsCount * 8, base, bump)
+  gcDrain(base, bump)
+  while gGcOverflow != 0
+    // Mark stack overflowed: rescan every marked block until a
+    // full pass marks nothing that overflows. Rare (the mark stack
+    // holds two million blocks); correctness over speed here.
+    gGcOverflow = 0
+    var p int = base
+    while p < bump
+      var hdr int = raw.load64(p)
+      var size int = raw.band(hdr, raw.bnot(15))
+      if raw.band(hdr, 3) == gGcMarkEpoch and raw.band(hdr, 8) == 0
+        gcScanRange(p + 16, p + size, base, bump)
+      end
+      p += size
+    end
+    gcDrain(base, bump)
+  end
+  // Sweep: count live blocks, coalesce dead/free runs,
+  // rebuild the free lists.
+  var i int = 0
+  while i < 128
+    raw.store64(gGcMeta + i * 8, 0)
+    i += 1
+  end
+  raw.store64(gGcMeta + 1024, 0)
+  raw.store64(gGcMeta + 1032, 0)
+  var live int = 0
+  var freeBytes int = 0
+  var q int = base
+  while q < bump
+    var hdr2 int = raw.load64(q)
+    var size2 int = raw.band(hdr2, raw.bnot(15))
+    if raw.band(hdr2, 3) == gGcMarkEpoch
+      live += size2
+      q += size2
+    else
+      var run int = q
+      var runSize int = 0
+      while q < bump
+        var h3 int = raw.load64(q)
+        var s3 int = raw.band(h3, raw.bnot(15))
+        if raw.band(h3, 3) == gGcMarkEpoch
+          break
+        end
+        runSize += s3
+        q += s3
+      end
+      if runSize > size2
+        gcClearStartRange(run, q)
+      end
+      raw.store64(run, raw.bor(runSize, 1))
+      gcPushFree(run)
+      freeBytes += runSize
+    end
+  end
+  gGcLiveBytes = live
+  gGcFreeBytes = freeBytes
+  gGcBytesSince = 0
+  gGcThreshold = live * 2
+  if gGcThreshold < 8388608
+    gGcThreshold = 8388608
+  end
+  gGcMarkEpoch = 2 - gGcMarkEpoch
+  gGcAllocFlags = 2 - gGcMarkEpoch
+  gGcInProgress = 0
+end
+
+// Allocate size bytes (noscan is 0 or the no-scan header flag 8;
+// zero is 1 to zero-fill reused memory, 0 only where the caller
+// overwrites every byte, e.g. list growth copying elements).
+// This is the hot path of every Born program, so it is deliberately
+// one flattened function: size class, free-list search, splitting,
+// zero-fill, and bump allocation are inlined here instead of helper
+// calls (the Born optimizer only inlines pure expressions).
+// Collection triggers when bytes allocated since the last
+// collection exceed max(8 MiB, twice the live bytes after the last
+// collection); on allocation failure it collects once and retries
+// before reporting out of memory.
+fun gcAllocCommon(size int, noscan int, zero int) int
+  gGcAllocations += 1
+  if size < 0 or size > 536870912 - 16
+    oomThrow()
+  end
+  var need int = raw.band(size + 31, raw.bnot(15))
+  if need < 32
+    need = 32
+  end
+  if gGcInProgress != 0
+    // Collection never allocates; reaching here is a runtime bug,
+    // and continuing would corrupt the heap. Fail loudly.
+    platWrite(2, litBytes("runtime error: allocation during garbage collection\n"), 52)
+    platExit(1)
+  end
+  var collected bool = false
+  var base int = gHeapEnd - 536870912
+  if gGcReady != 0
+    gGcBytesSince += need
+    if gGcBytesSince > gGcThreshold
+      raw.gcCollect()
+      collected = true
+    end
+    // Fast paths (the common cases; the search loop below handles
+    // everything else). Exact size classes up to 512 bytes hold
+    // only blocks of exactly that size, so a head block pops with
+    // no split. When the exact class is empty, bump allocation is
+    // preferred over carving a larger free block only while the
+    // heap in use stays within max(8 MiB, 4x live bytes): past
+    // that bound the search below reuses free space first, which
+    // keeps garbage-heavy programs' heap (and RSS) bounded by a
+    // small multiple of live data instead of growing to the full
+    // 512 MiB region before reusing anything.
+    if need <= 512 and gGcMeta != 0
+      var fc int = raw.ushr(need, 4) - 2
+      var fhead int = raw.load64(gGcMeta + fc * 8)
+      if fhead != 0
+        var fnext int = raw.load64(fhead + 8)
+        raw.store64(gGcMeta + fc * 8, fnext)
+        if fnext == 0
+          var fbaddr int = gGcMeta + 1024 + raw.ushr(fc, 6) * 8
+          raw.store64(fbaddr, raw.band(raw.load64(fbaddr), raw.bnot(raw.shl(1, raw.band(fc, 63)))))
+        end
+        gGcFreeBytes -= need
+        raw.store64(fhead, raw.bor(need, raw.bor(noscan, gGcAllocFlags)))
+        if zero != 0
+          var fzi int = 16
+          while fzi < need
+            raw.store64(fhead + fzi, 0)
+            fzi += 8
+          end
+        end
+        ret fhead + 16
+      end
+      var heapUsed int = gHeap - base
+      if need <= gHeapEnd - gHeap and (heapUsed <= 8388608 or heapUsed <= gGcLiveBytes * 4)
+        var fresh2 int = gHeap
+        gHeap = fresh2 + need
+        raw.store64(fresh2, raw.bor(need, raw.bor(noscan, gGcAllocFlags)))
+        ret fresh2 + 16
+      end
+    end
+  end
+  while true
+    // Header flags must be read after any collection above: a
+    // collection flips the mark epoch, and a block allocated with
+    // the stale epoch bit would look already-marked next cycle.
+    var hdrFlags int = raw.bor(noscan, gGcAllocFlags)
+    if gGcMeta == 0
+      // Before rt_init finished (only the cannot-allocate error
+      // path can allocate here): bump with a header, no bitmap yet.
+      if gHeap != 0 and need <= gHeapEnd - gHeap
+        var b0 int = gHeap
+        gHeap = b0 + need
+        raw.store64(b0, raw.bor(need, hdrFlags))
+        ret b0 + 16
+      end
+    else
+      // Size class of the request (see gcClassOf).
+      var c int = 0
+      if need <= 512
+        c = raw.ushr(need, 4) - 2
+      else
+        c = 31
+        var limit int = 768
+        while need > limit and c < 127
+          limit += raw.ushr(limit, 1)
+          c += 1
+        end
+      end
+      // Search free lists from that class upward, jumping between
+      // nonempty classes via the bitmap. Bounded steps per class,
+      // so a long list of slightly-too-small blocks cannot make
+      // allocation quadratic.
+      while c < 128
+        var wi int = raw.ushr(c, 6)
+        var bw int = raw.band(raw.load64(gGcMeta + 1024 + wi * 8), raw.bnot(raw.shl(1, raw.band(c, 63)) - 1))
+        if bw == 0 and wi == 0
+          bw = raw.load64(gGcMeta + 1032)
+          wi = 1
+        end
+        if bw == 0
+          c = 128
+          break
+        end
+        // Lowest set bit of bw.
+        var pos int = 0
+        var w int = bw
+        if raw.band(w, 4294967295) == 0
+          pos += 32
+          w = raw.ushr(w, 32)
+        end
+        if raw.band(w, 65535) == 0
+          pos += 16
+          w = raw.ushr(w, 16)
+        end
+        if raw.band(w, 255) == 0
+          pos += 8
+          w = raw.ushr(w, 8)
+        end
+        if raw.band(w, 15) == 0
+          pos += 4
+          w = raw.ushr(w, 4)
+        end
+        if raw.band(w, 3) == 0
+          pos += 2
+          w = raw.ushr(w, 2)
+        end
+        if raw.band(w, 1) == 0
+          pos += 1
+        end
+        c = wi * 64 + pos
+        var prev int = 0
+        var block int = raw.load64(gGcMeta + c * 8)
+        var steps int = 0
+        while block != 0 and steps < 32
+          var next int = raw.load64(block + 8)
+          var bsize int = raw.band(raw.load64(block), raw.bnot(15))
+          if bsize >= need
+            if prev == 0
+              raw.store64(gGcMeta + c * 8, next)
+              if next == 0
+                var baddr int = gGcMeta + 1024 + raw.ushr(c, 6) * 8
+                raw.store64(baddr, raw.band(raw.load64(baddr), raw.bnot(raw.shl(1, raw.band(c, 63)))))
+              end
+            else
+              raw.store64(prev + 8, next)
+            end
+            if bsize - need >= 32
+              // Split off the remainder as a free block.
+              var rem int = block + need
+              var remSize int = bsize - need
+              raw.store64(rem, raw.bor(remSize, 1))
+              var runit int = raw.ushr(rem - base, 4)
+              var rwi int = raw.ushr(runit, 6)
+              var raddr int = gGcMeta + 131072 + rwi * 8
+              var roldw int = raw.load64(raddr)
+              raw.store64(raddr, raw.bor(roldw, raw.shl(1, raw.band(runit, 63))))
+              if roldw == 0
+                var rsaddr int = gGcMeta + 4096 + raw.ushr(rwi, 6) * 8
+                raw.store64(rsaddr, raw.bor(raw.load64(rsaddr), raw.shl(1, raw.band(rwi, 63))))
+              end
+              var rc int = gcClassOf(remSize)
+              var rcaddr int = gGcMeta + rc * 8
+              var rhead int = raw.load64(rcaddr)
+              raw.store64(rem + 8, rhead)
+              raw.store64(rcaddr, rem)
+              if rhead == 0
+                var rbaddr int = gGcMeta + 1024 + raw.ushr(rc, 6) * 8
+                raw.store64(rbaddr, raw.bor(raw.load64(rbaddr), raw.shl(1, raw.band(rc, 63))))
+              end
+              raw.store64(block, raw.bor(need, hdrFlags))
+              gGcFreeBytes -= need
+            else
+              raw.store64(block, raw.bor(bsize, hdrFlags))
+              gGcFreeBytes -= bsize
+            end
+            if zero != 0
+              var zi int = 16
+              while zi + 32 <= need
+                raw.store64(block + zi, 0)
+                raw.store64(block + zi + 8, 0)
+                raw.store64(block + zi + 16, 0)
+                raw.store64(block + zi + 24, 0)
+                zi += 32
+              end
+              while zi < need
+                raw.store64(block + zi, 0)
+                zi += 8
+              end
+            end
+            ret block + 16
+          end
+          prev = block
+          block = next
+          steps += 1
+        end
+        c += 1
+      end
+      if need <= gHeapEnd - gHeap
+        var fresh int = gHeap
+        gHeap = fresh + need
+        raw.store64(fresh, raw.bor(need, hdrFlags))
+        ret fresh + 16
+      end
+    end
+    if collected or gGcReady == 0
+      break
+    end
+    raw.gcCollect()
+    collected = true
+  end
+  oomThrow()
+  ret 0
+end
+
+// Grow the block at user pointer `user` to hold newSize user
+// bytes, preserving the first copyBytes bytes. When the block is
+// the newest allocation it extends into bump space in place; when
+// the physically next block is free and large enough it absorbs
+// (part of) that block. Both avoid the allocate-copy-free cycle
+// that list growth otherwise pays on every doubling. Otherwise it
+// falls back to allocate + copy, and the old block becomes
+// garbage. The extension is not zero-filled: callers overwrite
+// before reading (list push, buffer append), and stale words in a
+// scan block can only retain garbage conservatively, exactly as
+// the allocate + copy path already allowed. Returns the (possibly
+// unchanged) user pointer; noscan must match the block's existing
+// no-scan classification.
+fun gcGrow(user int, copyBytes int, newSize int, noscan int) int
+  if newSize < 0 or newSize > 536870912 - 16
+    oomThrow()
+  end
+  var need int = raw.band(newSize + 31, raw.bnot(15))
+  if need < 32
+    need = 32
+  end
+  var block int = user - 16
+  var oldSize int = raw.band(raw.load64(block), raw.bnot(15))
+  if need <= oldSize
+    ret user
+  end
+  if gGcReady != 0 and gGcMeta != 0
+    var delta int = need - oldSize
+    var extendable bool = false
+    if block + oldSize == gHeap and delta <= gHeapEnd - gHeap
+      extendable = true
+    else if block + oldSize < gHeap
+      var nhdr int = raw.load64(block + oldSize)
+      if raw.band(nhdr, 1) != 0 and oldSize + raw.band(nhdr, raw.bnot(15)) >= need
+        extendable = true
+      end
+    end
+    if extendable
+      gGcAllocations += 1
+      gGcBytesSince += delta
+      if gGcBytesSince > gGcThreshold
+        // Collection is non-moving and this block is reachable
+        // from the caller's stack, so it stays put; adjacency is
+        // re-read below because sweep may coalesce the neighbor.
+        raw.gcCollect()
+        gGcBytesSince += delta
+      end
+      oldSize = raw.band(raw.load64(block), raw.bnot(15))
+      delta = need - oldSize
+      if block + oldSize == gHeap and delta <= gHeapEnd - gHeap
+        gcBitmapCatchUp(gHeap)
+        gHeap += delta
+        gGcBitmapTop = gHeap
+        raw.store64(block, raw.bor(need, raw.band(raw.load64(block), 10)))
+        ret user
+      end
+      if block + oldSize < gHeap
+        var nb int = block + oldSize
+        var nhdr2 int = raw.load64(nb)
+        var nsize int = raw.band(nhdr2, raw.bnot(15))
+        if raw.band(nhdr2, 1) != 0 and oldSize + nsize >= need
+          // Unlink nb from its size-class list (bounded search; a
+          // very long list falls back to allocate + copy instead
+          // of making growth quadratic).
+          var nc int = gcClassOf(nsize)
+          var prev int = 0
+          var cur int = raw.load64(gGcMeta + nc * 8)
+          var steps int = 0
+          while cur != 0 and cur != nb and steps < 256
+            prev = cur
+            cur = raw.load64(cur + 8)
+            steps += 1
+          end
+          if cur == nb
+            var nnext int = raw.load64(nb + 8)
+            if prev == 0
+              raw.store64(gGcMeta + nc * 8, nnext)
+              if nnext == 0
+                var nbaddr int = gGcMeta + 1024 + raw.ushr(nc, 6) * 8
+                raw.store64(nbaddr, raw.band(raw.load64(nbaddr), raw.bnot(raw.shl(1, raw.band(nc, 63)))))
+              end
+            else
+              raw.store64(prev + 8, nnext)
+            end
+            gcClearStartBit(nb)
+            if oldSize + nsize - need >= 32
+              var rem int = block + need
+              raw.store64(rem, raw.bor(oldSize + nsize - need, 1))
+              gcSetStartBit(rem)
+              gcPushFree(rem)
+              gGcFreeBytes -= delta
+              raw.store64(block, raw.bor(need, raw.band(raw.load64(block), 10)))
+            else
+              gGcFreeBytes -= nsize
+              raw.store64(block, raw.bor(oldSize + nsize, raw.band(raw.load64(block), 10)))
+            end
+            ret user
+          end
+        end
+      end
+      // Extension became impossible (or unlink search too long):
+      // fall through to allocate + copy. The delta accounting
+      // above stays: it is a small over-count of bytes allocated
+      // since the last collection, which only collects sooner.
+    end
+  end
+  var ne int = gcAllocCommon(newSize, noscan, 0)
+  memCopy(ne, user, copyBytes)
+  ret ne
+end
+
+// Platform-ABI allocation entry for generated code (record
+// literals and record defaults): noscan is 8 when every field is
+// scalar, else 0. Generated code zeroes every field itself before
+// evaluating field expressions, so the block is not zero-filled
+// here. Runtime-internal callers use gcAllocCommon directly
+// (Born ABI).
+fun rt_alloc2(size int, noscan int) int
+  // Fast path duplicated from gcAllocCommon (exact-class pop and
+  // bounded bump, no zero-fill): record literals are the hottest
+  // allocation site in Born programs, and this saves a call layer.
+  // Anything else -- collection due, large size, heap bound hit,
+  // not yet initialized -- delegates to gcAllocCommon before any
+  // accounting, so the two paths cannot double-count. Keep the
+  // conditions in sync with gcAllocCommon's fast path.
+  if gGcReady != 0 and gGcMeta != 0 and size >= 0 and size <= 496
+    var need int = raw.band(size + 31, 0 - 16)
+    if need < 32
+      need = 32
+    end
+    if gGcBytesSince + need <= gGcThreshold
+      var fc int = raw.ushr(need, 4) - 2
+      var fhead int = raw.load64(gGcMeta + fc * 8)
+      if fhead != 0
+        gGcAllocations += 1
+        gGcBytesSince += need
+        var fnext int = raw.load64(fhead + 8)
+        raw.store64(gGcMeta + fc * 8, fnext)
+        if fnext == 0
+          var fbaddr int = gGcMeta + 1024 + raw.ushr(fc, 6) * 8
+          raw.store64(fbaddr, raw.band(raw.load64(fbaddr), raw.bnot(raw.shl(1, raw.band(fc, 63)))))
+        end
+        gGcFreeBytes -= need
+        raw.store64(fhead, raw.bor(need, raw.bor(noscan, gGcAllocFlags)))
+        ret fhead + 16
+      end
+      var base int = gHeapEnd - 536870912
+      var heapUsed int = gHeap - base
+      if need <= gHeapEnd - gHeap and (heapUsed <= 8388608 or heapUsed <= gGcLiveBytes * 4)
+        gGcAllocations += 1
+        gGcBytesSince += need
+        var fresh int = gHeap
+        gHeap = fresh + need
+        raw.store64(fresh, raw.bor(need, raw.bor(noscan, gGcAllocFlags)))
+        ret fresh + 16
+      end
+    end
+  end
+  ret gcAllocCommon(size, noscan, 0)
+end
+
+// True when an allocation of size bytes cannot succeed even after a
+// collection. Approximate under fragmentation (free bytes may be
+// split across blocks); allocation itself collects and retries before
+// reporting out of memory, so this is only a pre-check for callers
+// that prefer a library error over an out-of-memory throw.
 fun allocWouldOom(size int) bool
-  var remaining int = gHeapEnd - gHeap
-  if size > remaining
+  if size < 0 or size > 536870912 - 16
     ret true
   end
-  var rounded int = raw.band(size + 15, raw.bnot(15))
-  if rounded == 0
-    rounded = 16
+  var need int = raw.band(size + 31, raw.bnot(15))
+  if need < 32
+    need = 32
   end
-  ret rounded > remaining
+  if gGcReady == 0
+    ret need > gHeapEnd - gHeap
+  end
+  if need <= gHeapEnd - gHeap + gGcFreeBytes
+    ret false
+  end
+  raw.gcCollect()
+  ret need > gHeapEnd - gHeap + gGcFreeBytes
 end
 
-fun rt_init(initialStack int)
+fun rt_init(initialStack int, userGlobals int, userGlobalsCount int)
+  // Runtime globals are zero-initialized (emit-runtime runs no
+  // initializer code), so GC state with a nonzero start value is
+  // set here, before the first allocation.
+  gGcThreshold = 8388608
+  gGcMarkEpoch = 2
   gInitialStack = initialStack
+  gUserGlobals = userGlobals
+  gUserGlobalsCount = userGlobalsCount
   platInit()
   installStackGuard()
   var size int = 536870912
@@ -271,14 +1179,51 @@ fun rt_init(initialStack int)
     platExit(1)
   end
   gHeapEnd = gHeap + size
+  gGcBitmapTop = gHeap
+  gGcMeta = platArena(22020096)
+  if gGcMeta == 0
+    platWrite(2, litBytes("runtime error: cannot allocate memory\n"), 38)
+    platExit(1)
+  end
+  gGcReady = 1
   gOomError = strFromCstr(litBytes("out of memory"))
-  gInbuf = rt_alloc(8192)
+  gInbuf = gcAllocCommon(8192, 8, 1)
+end
+
+// ---------------------------------------------------------------- gc module
+
+fun rt_gc_collect()
+  raw.gcCollect()
+  clearError()
+end
+
+fun rt_gc_live_bytes() int
+  clearError()
+  if gGcCollections == 0
+    ret gHeap - gcHeapBase() - gGcFreeBytes
+  end
+  ret gGcLiveBytes
+end
+
+fun rt_gc_heap_used() int
+  clearError()
+  ret gHeap - gcHeapBase()
+end
+
+fun rt_gc_collections() int
+  clearError()
+  ret gGcCollections
+end
+
+fun rt_gc_allocations() int
+  clearError()
+  ret gGcAllocations
 end
 
 // ---------------------------------------------------------------- strings
 
 fun rt_str_new(bytes int, len int) int
-  var s int = rt_alloc(8 + len + 1)
+  var s int = gcAllocCommon(8 + len + 1, 8, 0)
   raw.store64(s, len)
   memCopy(s + 8, bytes, len)
   raw.store8(s + 8 + len, 0)
@@ -296,7 +1241,7 @@ end
 fun rt_str_concat(a int, b int) int
   var al int = strLen(a)
   var bl int = strLen(b)
-  var s int = rt_alloc(8 + al + bl + 1)
+  var s int = gcAllocCommon(8 + al + bl + 1, 8, 0)
   raw.store64(s, al + bl)
   memCopy(s + 8, strBytes(a), al)
   memCopy(s + 8 + al, strBytes(b), bl)
@@ -341,7 +1286,7 @@ end
 
 // Format an integer into buf (at least 32 bytes). Returns length.
 fun fmtInt(buf int, v int) int
-  var tmp int = rt_alloc(32)
+  var tmp int = gcAllocCommon(32, 8, 0)
   var n int = 0
   var neg bool = false
   var u int = v
@@ -425,7 +1370,7 @@ fun fmtFloat(buf int, v float) int
     v = v * 10.0
     e -= 1
   end
-  var dig int = rt_alloc(20)
+  var dig int = gcAllocCommon(20, 8, 1)
   var nd int = 0
   var m float = v
   var i int = 0
@@ -531,13 +1476,13 @@ fun fmtFloat(buf int, v float) int
 end
 
 fun rt_int_str(v int) int
-  var buf int = rt_alloc(40)
+  var buf int = gcAllocCommon(40, 8, 1)
   var n int = fmtInt(buf, v)
   ret rt_str_new(buf, n)
 end
 
 fun rt_float_str(v float) int
-  var buf int = rt_alloc(64)
+  var buf int = gcAllocCommon(64, 8, 1)
   var n int = fmtFloat(buf, v)
   ret rt_str_new(buf, n)
 end
@@ -655,14 +1600,14 @@ fun rt_out_str(s int)
 end
 
 fun rt_out_int(v int)
-  var buf int = rt_alloc(40)
+  var buf int = gcAllocCommon(40, 8, 1)
   var n int = fmtInt(buf, v)
   platWrite(1, buf, n)
   platWrite(1, litBytes("\n"), 1)
 end
 
 fun rt_out_float(v float)
-  var buf int = rt_alloc(64)
+  var buf int = gcAllocCommon(64, 8, 1)
   var n int = fmtFloat(buf, v)
   platWrite(1, buf, n)
   platWrite(1, litBytes("\n"), 1)
@@ -690,7 +1635,7 @@ fun rt_ask(prompt int) int
   end
   var cap int = 256
   var len int = 0
-  var buf int = rt_alloc(cap)
+  var buf int = gcAllocCommon(cap, 8, 1)
   while true
     if gInpos >= gInlen
       gInlen = platReadStdin(gInbuf, 8192)
@@ -705,9 +1650,7 @@ fun rt_ask(prompt int) int
       break
     end
     if len + 1 >= cap
-      var nb int = rt_alloc(cap * 2)
-      memCopy(nb, buf, len)
-      buf = nb
+      buf = gcGrow(buf, len, cap * 2, 8)
       cap = cap * 2
     end
     raw.store8(buf + len, c)
@@ -721,15 +1664,31 @@ end
 
 // ---------------------------------------------------------------- lists
 
-fun rt_list_new(cap int) int
-  var l int = rt_alloc(24)
+fun listNew(cap int, noscanElems bool) int
+  var l int = gcAllocCommon(24, 0, 0)
   if cap < 4
     cap = 4
   end
   raw.store64(l, 0)
   raw.store64(l + 8, cap)
-  raw.store64(l + 16, rt_alloc(cap * 8))
+  if noscanElems
+    // Scalar elements: slots past len are never read and never
+    // scanned, so they need no zero-fill.
+    raw.store64(l + 16, gcAllocCommon(cap * 8, 8, 0))
+  else
+    raw.store64(l + 16, gcAllocCommon(cap * 8, 0, 1))
+  end
   ret l
+end
+
+fun rt_list_new(cap int) int
+  ret listNew(cap, false)
+end
+
+// List whose elements never hold heap pointers (int/float/bool
+// elements, known from the element type at the allocation site).
+fun rt_list_new_noscan(cap int) int
+  ret listNew(cap, true)
 end
 
 fun listLen(l int) int
@@ -744,19 +1703,14 @@ fun rt_list_push(l int, v int)
   var len int = raw.load64(l)
   var cap int = raw.load64(l + 8)
   if len >= cap
+    // Grow the elements block, extending in place when possible
+    // (newest allocation, or a free neighbor) and copying only
+    // otherwise; see gcGrow.
     var ncap int = cap * 2
-    var oldBytes int = raw.band(cap * 8 + 15, raw.bnot(15))
-    var newBytes int = raw.band(ncap * 8 + 15, raw.bnot(15))
-    var elems int = raw.load64(l + 16)
-    if elems + oldBytes == gHeap and newBytes - oldBytes <= gHeapEnd - gHeap
-      gHeap += newBytes - oldBytes
-      raw.store64(l + 8, ncap)
-    else
-      var ne int = rt_alloc(ncap * 8)
-      memCopy(ne, elems, len * 8)
-      raw.store64(l + 16, ne)
-      raw.store64(l + 8, ncap)
-    end
+    var oldElems int = raw.load64(l + 16)
+    var noscan int = raw.band(raw.load64(oldElems - 16), 8)
+    raw.store64(l + 16, gcGrow(oldElems, len * 8, ncap * 8, noscan))
+    raw.store64(l + 8, ncap)
   end
   raw.store64(raw.load64(l + 16) + len * 8, v)
   raw.store64(l, len + 1)
@@ -785,7 +1739,7 @@ end
 
 fun strCase(s int, upper bool) int
   var len int = strLen(s)
-  var res int = rt_alloc(8 + len + 1)
+  var res int = gcAllocCommon(8 + len + 1, 8, 0)
   raw.store64(res, len)
   var i int = 0
   while i < len
@@ -856,7 +1810,7 @@ fun rt_str_ends_with(s int, suf int) int
 end
 
 fun rt_str_split(s int, sep int) int
-  var res int = rt_list_new(8)
+  var res int = listNew(8, false)
   if strLen(sep) == 0
     var i int = 0
     while i < strLen(s)
@@ -904,7 +1858,7 @@ fun rt_str_replace(s int, from int, to int) int
     ret o2
   end
   var nlen int = strLen(s) + matches * (strLen(to) - strLen(from))
-  var res int = rt_alloc(8 + nlen + 1)
+  var res int = gcAllocCommon(8 + nlen + 1, 8, 0)
   raw.store64(res, nlen)
   var o int = 0
   i = 0
@@ -934,7 +1888,7 @@ fun rt_str_join(parts int, sep int) int
     total += strLen(listElem(parts, i))
     i += 1
   end
-  var res int = rt_alloc(8 + total + 1)
+  var res int = gcAllocCommon(8 + total + 1, 8, 0)
   raw.store64(res, total)
   var o int = 0
   i = 0
@@ -965,7 +1919,7 @@ fun rt_str_char(code int) int
   if code < 0 or code > 255
     rt_error(litBytes("str.char code out of range (must be 0 to 255)"))
   end
-  var buf int = rt_alloc(16)
+  var buf int = gcAllocCommon(16, 8, 1)
   raw.store8(buf, code)
   var res int = rt_str_new(buf, 1)
   clearError()
@@ -1012,7 +1966,7 @@ fun rt_str_repeat(s int, n int) int
   if strLen(s) > 0 and n > 1099511627776 / strLen(s)
     oomThrow()
   end
-  var res int = rt_alloc(8 + strLen(s) * n + 1)
+  var res int = gcAllocCommon(8 + strLen(s) * n + 1, 8, 0)
   raw.store64(res, strLen(s) * n)
   var i int = 0
   while i < n
@@ -1103,9 +2057,9 @@ fun rt_time_date() int
   if m <= 2
     y += 1
   end
-  var buf int = rt_alloc(32)
+  var buf int = gcAllocCommon(32, 8, 1)
   var n int = 0
-  var ybuf int = rt_alloc(24)
+  var ybuf int = gcAllocCommon(24, 8, 1)
   var yn int = fmtInt(ybuf, y)
   var i int = yn
   while i < 4
@@ -1179,7 +2133,7 @@ fun mapFind(m int, key int) int
 end
 
 fun mapRehash(m int, newCap int)
-  var slots int = rt_alloc(newCap * 8)
+  var slots int = gcAllocCommon(newCap * 8, 8, 0)
   var i int = 0
   while i < newCap
     raw.store64(slots + i * 8, 0)
@@ -1202,11 +2156,11 @@ fun mapRehash(m int, newCap int)
 end
 
 fun rt_map_new() int
-  var m int = rt_alloc(56)
+  var m int = gcAllocCommon(56, 0, 0)
   raw.store64(m, 0)
   raw.store64(m + 8, 16)
   raw.store64(m + 16, 0)
-  var entries int = rt_alloc(16 * 24)
+  var entries int = gcAllocCommon(16 * 24, 0, 0)
   var i int = 0
   while i < 16
     raw.store64(entries + i * 24, 0)
@@ -1216,7 +2170,7 @@ fun rt_map_new() int
   raw.store64(m + 24, entries)
   raw.store64(m + 40, 32)
   raw.store64(m + 48, 0)
-  var slots int = rt_alloc(32 * 8)
+  var slots int = gcAllocCommon(32 * 8, 8, 0)
   i = 0
   while i < 32
     raw.store64(slots + i * 8, 0)
@@ -1242,8 +2196,7 @@ fun rt_map_set(m int, key int, val int)
   if n >= raw.load64(m + 8)
     var cap int = raw.load64(m + 8)
     var ncap int = cap * 2
-    var ne int = rt_alloc(ncap * 24)
-    memCopy(ne, raw.load64(m + 24), cap * 24)
+    var ne int = gcGrow(raw.load64(m + 24), cap * 24, ncap * 24, 0)
     var i int = cap
     while i < ncap
       raw.store64(ne + i * 24, 0)
@@ -1312,7 +2265,7 @@ fun rt_map_keys(m int) int
   if cap < 4
     cap = 4
   end
-  var res int = rt_list_new(cap)
+  var res int = listNew(cap, false)
   var entries int = raw.load64(m + 24)
   var e int = 0
   while e < raw.load64(m + 16)
@@ -1370,7 +2323,12 @@ fun rt_list_sort(l int, kind int)
     ret
   end
   var elems int = raw.load64(l + 16)
-  var tmp int = rt_alloc(n * 8)
+  var tmp int = 0
+  if kind == 2
+    tmp = gcAllocCommon(n * 8, 0, 0)
+  else
+    tmp = gcAllocCommon(n * 8, 8, 0)
+  end
   var width int = 1
   while width < n
     var lo int = 0
