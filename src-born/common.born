@@ -1,0 +1,607 @@
+// Born compiler in Born: shared records, type encoding, errors, utils.
+// Port of the errors/types sections of src/born.cpp (Born 1.5.0),
+// following src-born/DESIGN.md exactly for the shared records.
+//
+// AST encoding (parser.born produces this; checker/codegen consume it):
+//   Node.name  = identifier / operator / field / callee / module name
+//   Node.sval  = string literal text, or module member (ModuleCall/
+//                ModuleConst: name = module, sval = member)
+//   Node.ival  = IntLit value (also BoolLit 0/1, mirrored in a)
+//   Node.fval  = FloatLit value
+//   Node.typ   = encoded type, checker fills ("unknown" until then)
+//   Node.decl  = declared/expected type ("unknown" = infer/none,
+//                Func decl = return type, "void" = no return value)
+//   Node.c     = AST subtree depth for expression nodes (parser-set,
+//                C++ Expr.astDepth); 1 for leaves and statements
+//   Node.sym   = symbol id assigned by checker, -1 = none
+//   Node.a     = Func: param count; VarDecl/Global: 1 if fix;
+//                ForRange: 1 if inclusive (..=); BoolLit: 0/1;
+//                Try: number of try-body statements in kids;
+//                otherwise free for checker/codegen (slot/reg/flags)
+//   Node.b     = free for checker/codegen
+//
+//   Expression kinds and kids:
+//     IntLit FloatLit BoolLit StrLit(sval) Ident(name) ModuleConst
+//     Interp     kids = StrLit / expression parts in order
+//     ListLit    kids = elements
+//     RecordLit  name = record type, strs = field names, kids = values
+//     Call       name = callee, kids = arguments
+//     ModuleCall name = module, sval = member, kids = arguments
+//     Field      name = field, kids = [object]
+//     Index      kids = [object, index]
+//     Unary      name = "-" or "not", kids = [operand]
+//     Binary     name = operator ("+","==","and","or",...), kids = [l, r]
+//     Ask        kids = [prompt] or [] (no prompt)
+//     Cond       kids = [cond, thenExpr, elseExpr] (optimizer-made only)
+//   Statement kinds and kids:
+//     VarDecl    name, decl, a = 1 if fix, kids = [init] or []
+//     Assign     kids = [target, value]
+//     CompoundAssign name = "+"|"-"|"*"|"/", kids = [target, value]
+//     Out Ret Fail ExprStmt   kids = [expr] or [] (Out/Ret may be empty)
+//     If         kids = [cond, then-stmts..., ElseIf/Else nodes...]
+//                ElseIf node: kids = [cond, body...]
+//                Else node:   kids = body
+//     While      kids = [cond, body...]
+//     ForRange   name = loop var, a = 1 if inclusive,
+//                kids = [first, end, body...]
+//     ForList    name = loop var, kids = [iterable, body...]
+//     Try        name = error var, a = try-body count,
+//                kids = [try-body..., Else node] (Else kids = else body)
+//     Break Continue   kids = []
+//   Declaration kinds:
+//     Func   name, decl = return type, a = param count,
+//            strs = param names, kids = [Param nodes..., body stmts...]
+//     Param  name, decl = type
+//     Record name, kids = Field nodes
+//     Field  name, decl = type
+//     Global name, decl, a = 1 if fix, kids = [init]
+//
+//   Program.imports holds std module names ("fs", "str", ...) in the
+//   order imported, plus one entry per file import encoded as
+//   "file\tline\tcol\tpath" (path as written in the import string).
+//   Use isFileImportEntry / fileImportPath / fileImportLine /
+//   fileImportCol / stdImportsOf below; never treat a "file\t..." entry
+//   as a module name. (DESIGN.md gives Program no separate file-import
+//   field, so they ride in imports with an unmistakable prefix.)
+//   Program.fileImports maps each parsed file to its own comma-joined
+//   std module names, e.g. "fs,str" ("" if it imported none). The
+//   parser sets the entry for the file it parsed; the loader merges.
+//
+// Type encoding: "int" "float" "bool" "str" "void" "unknown",
+// "list T", "map str T", or a record name as-is, e.g. "Player".
+//
+// Compile errors fail with "file\tline\tcol\tmessage" (compileError).
+// compileErrorSug appends "\tsuggestion:<name>" for did-you-mean;
+// errFile/errLine/errCol/errMsg/errSuggestion decode either form.
+
+import str
+
+type Node
+  kind str
+  name str
+  ival int
+  fval float
+  sval str
+  typ str
+  decl str
+  kids list Node
+  strs list str
+  line int
+  col int
+  file str
+  a int
+  b int
+  c int
+  sym int
+end
+
+type Token
+  kind str
+  text str
+  ival int
+  fval float
+  parts list str
+  line int
+  col int
+end
+
+type Program
+  funcs list Node
+  records list Node
+  globals list Node
+  startBody list Node
+  imports list str
+  fileImports map str str
+  hasStart bool
+end
+
+// Safety limits, same values as the C++ compiler.
+fix maxNesting = 256
+fix maxExprDepth = 8192
+fix maxImportDepth = 512
+fix maxSourceBytes = 67108864
+
+// Source lines of every file loaded in this compilation, so errors
+// point at the right file and line (C++ g_sourceLines).
+var gSourceLines map str list str = map()
+
+fun makeNode(kind str, line int, col int, file str) Node
+  var emptyKids list Node = []
+  var emptyStrs list str = []
+  var n = Node { kind: kind, name: "", ival: 0, fval: 0.0, sval: "",
+    typ: "unknown", decl: "unknown", kids: emptyKids,
+    strs: emptyStrs, line: line, col: col, file: file,
+    a: 0, b: 0, c: 1, sym: -1 }
+  ret n
+end
+
+fun makeToken(kind str, line int, col int) Token
+  var emptyParts list str = []
+  var t = Token { kind: kind, text: "", ival: 0, fval: 0.0,
+    parts: emptyParts, line: line, col: col }
+  ret t
+end
+
+fun makeProgram() Program
+  var funcs list Node = []
+  var records list Node = []
+  var globals list Node = []
+  var startBody list Node = []
+  var imports list str = []
+  var fileImports map str str = map()
+  var p = Program { funcs: funcs, records: records, globals: globals,
+    startBody: startBody, imports: imports,
+    fileImports: fileImports, hasStart: false }
+  ret p
+end
+
+// Shallow copy: scalar fields copied, kids/strs lists copied (the
+// child nodes themselves are shared).
+fun copyNode(n Node) Node
+  var kids list Node = []
+  for k in n.kids
+    push(kids, k)
+  end
+  var strs list str = []
+  for s in n.strs
+    push(strs, s)
+  end
+  var m = Node { kind: n.kind, name: n.name, ival: n.ival, fval: n.fval,
+    sval: n.sval, typ: n.typ, decl: n.decl, kids: kids,
+    strs: strs, line: n.line, col: n.col, file: n.file,
+    a: n.a, b: n.b, c: n.c, sym: n.sym }
+  ret m
+end
+
+// ------------------------------------------------------------------ types
+
+fun typeEq(a str, b str) bool
+  ret a == b
+end
+
+// Can a value of type "from" be stored in a place of type "to"?
+fun assignable(to str, from str) bool
+  if typeEq(to, from)
+    ret true
+  end
+  ret to == "float" and from == "int"
+end
+
+fun isNumeric(t str) bool
+  ret t == "int" or t == "float"
+end
+
+fun isListType(t str) bool
+  ret str.startsWith(t, "list ")
+end
+
+fun isMapType(t str) bool
+  ret str.startsWith(t, "map str ")
+end
+
+// Element type of "list T" / value type of "map str T"; else "unknown".
+fun elemType(t str) str
+  if isListType(t)
+    ret str.slice(t, 5, len(t))
+  end
+  if isMapType(t)
+    ret str.slice(t, 8, len(t))
+  end
+  ret "unknown"
+end
+
+fun listTypeOf(t str) str
+  ret "list " + t
+end
+
+fun mapTypeOf(t str) str
+  ret "map str " + t
+end
+
+fun isRecordType(t str) bool
+  if t == "int" or t == "float" or t == "bool" or t == "str"
+    ret false
+  end
+  if t == "void" or t == "unknown"
+    ret false
+  end
+  ret not isListType(t) and not isMapType(t)
+end
+
+// "int"/"float"/"bool"/"str"/"void"/"unknown"/"list"/"map"/"record".
+fun typeKindName(t str) str
+  if isListType(t)
+    ret "list"
+  end
+  if isMapType(t)
+    ret "map"
+  end
+  if isRecordType(t)
+    ret "record"
+  end
+  ret t
+end
+
+// Display form, matching C++ Type.str(): void is "nothing",
+// unknown is "?".
+fun typeStr(t str) str
+  if t == "void"
+    ret "nothing"
+  end
+  if t == "unknown"
+    ret "?"
+  end
+  ret t
+end
+
+// ------------------------------------------------------------------ errors
+
+fun compileError(file str, line int, col int, msg str)
+  fail "{file}\t{line}\t{col}\t{msg}"
+end
+
+fun compileErrorSug(file str, line int, col int, msg str, sug str)
+  if sug == ""
+    compileError(file, line, col, msg)
+  end
+  fail "{file}\t{line}\t{col}\t{msg}\tsuggestion:{sug}"
+end
+
+// Index of the nth tab (1-based) in an encoded error, or -1.
+fun errTabAt(err str, nth int) int
+  var seen = 0
+  for i in 0..len(err)
+    if str.byte(err, i) == 9
+      seen += 1
+      if seen == nth
+        ret i
+      end
+    end
+  end
+  ret -1
+end
+
+fun errFile(err str) str
+  var t = errTabAt(err, 1)
+  if t < 0
+    ret ""
+  end
+  ret str.slice(err, 0, t)
+end
+
+fun errLine(err str) int
+  var t1 = errTabAt(err, 1)
+  var t2 = errTabAt(err, 2)
+  if t1 < 0 or t2 < 0
+    ret 0
+  end
+  ret int(str.slice(err, t1 + 1, t2))
+end
+
+fun errCol(err str) int
+  var t2 = errTabAt(err, 2)
+  var t3 = errTabAt(err, 3)
+  if t2 < 0 or t3 < 0
+    ret 0
+  end
+  ret int(str.slice(err, t2 + 1, t3))
+end
+
+// Message with any "\tsuggestion:<name>" tail removed. A plain
+// compileError message is returned whole (tabs inside it survive).
+fun errMsg(err str) str
+  var t3 = errTabAt(err, 3)
+  if t3 < 0
+    ret err
+  end
+  var rest = str.slice(err, t3 + 1, len(err))
+  var mark = str.indexOf(rest, "\tsuggestion:")
+  if mark < 0
+    ret rest
+  end
+  ret str.slice(rest, 0, mark)
+end
+
+fun errSuggestion(err str) str
+  var t3 = errTabAt(err, 3)
+  if t3 < 0
+    ret ""
+  end
+  var rest = str.slice(err, t3 + 1, len(err))
+  var mark = str.indexOf(rest, "\tsuggestion:")
+  if mark < 0
+    ret ""
+  end
+  ret str.slice(rest, mark + 12, len(rest))
+end
+
+// Split source into lines the way C++ std::getline does: split on
+// "\n", a trailing newline adds no extra empty line, empty source
+// still yields one empty line. "\r" is kept (getline keeps it).
+fun splitLines(src str) list str
+  var lines list str = []
+  var startPos = 0
+  for i in 0..len(src)
+    if str.byte(src, i) == 10
+      push(lines, str.slice(src, startPos, i))
+      startPos = i + 1
+    end
+  end
+  if startPos < len(src) or len(lines) == 0
+    push(lines, str.slice(src, startPos, len(src)))
+  end
+  ret lines
+end
+
+fun registerSource(file str, src str)
+  gSourceLines[file] = splitLines(src)
+end
+
+fun hasSource(file str) bool
+  ret has(gSourceLines, file)
+end
+
+fun sourceLineOf(file str, line int) str
+  if not has(gSourceLines, file)
+    ret ""
+  end
+  var lines = gSourceLines[file]
+  if line >= 1 and line <= len(lines)
+    ret lines[line - 1]
+  end
+  ret ""
+end
+
+// C++ truncateForDisplay: cap bytes, do not split a UTF-8 sequence.
+fun truncateForDisplay(s str, cap int) str
+  if len(s) <= cap
+    ret s
+  end
+  var endPos = cap
+  while endPos > 0
+    var b = str.byte(s, endPos)
+    if b < 128 or b >= 192
+      break
+    end
+    endPos -= 1
+  end
+  ret str.slice(s, 0, endPos) + "... (truncated)"
+end
+
+// Edit distance for did-you-mean suggestions, capped at 3 exactly
+// like the C++ version (only distances below 3 matter).
+fun editDistance(a str, b str) int
+  var n = len(a)
+  var m = len(b)
+  if n > m + 2 or m > n + 2
+    ret 3
+  end
+  var prev list int = []
+  var cur list int = []
+  for j in 0..=m
+    push(prev, minInt(j, 3))
+    push(cur, 0)
+  end
+  for i in 1..=n
+    cur[0] = minInt(i, 3)
+    var rowMin = cur[0]
+    for j in 1..=m
+      var cost = 1
+      if str.byte(a, i - 1) == str.byte(b, j - 1)
+        cost = 0
+      end
+      var v = minInt(prev[j] + 1, cur[j - 1] + 1)
+      v = minInt(v, prev[j - 1] + cost)
+      cur[j] = minInt(v, 3)
+      rowMin = minInt(rowMin, cur[j])
+    end
+    if rowMin >= 3
+      ret 3
+    end
+    for j in 0..=m
+      prev[j] = cur[j]
+    end
+  end
+  ret prev[m]
+end
+
+// Best did-you-mean candidate within distance 2, or "". Candidates
+// are considered in list order; the first with the smallest distance
+// wins, matching the C++ checker.
+fun suggestionFor(name str, candidates list str) str
+  var best = ""
+  var bestDist = 3
+  for cand in candidates
+    if len(name) <= len(cand) + 2 and len(cand) <= len(name) + 2
+      var d = editDistance(name, cand)
+      if d < bestDist
+        bestDist = d
+        best = cand
+      end
+    end
+  end
+  ret best
+end
+
+// ------------------------------------------------------------------ names
+
+fun isKeyword(s str) bool
+  if s == "start" or s == "end" or s == "fun" or s == "ret"
+    ret true
+  end
+  if s == "var" or s == "fix" or s == "if" or s == "else"
+    ret true
+  end
+  if s == "for" or s == "while" or s == "break" or s == "continue"
+    ret true
+  end
+  if s == "import" or s == "type" or s == "out" or s == "ask"
+    ret true
+  end
+  if s == "and" or s == "or" or s == "not" or s == "true"
+    ret true
+  end
+  ret s == "false" or s == "try" or s == "fail"
+end
+
+fun isModuleName(s str) bool
+  if s == "fs" or s == "net" or s == "json" or s == "math"
+    ret true
+  end
+  ret s == "time" or s == "str" or s == "os" or s == "bit"
+end
+
+// ------------------------------------------------------------------ imports
+
+fun makeFileImportEntry(path str, line int, col int) str
+  ret "file\t{line}\t{col}\t{path}"
+end
+
+fun isFileImportEntry(entry str) bool
+  ret str.startsWith(entry, "file\t")
+end
+
+fun fileImportPath(entry str) str
+  var t3 = errTabAt(entry, 3)
+  if t3 < 0
+    ret ""
+  end
+  ret str.slice(entry, t3 + 1, len(entry))
+end
+
+fun fileImportLine(entry str) int
+  var t1 = errTabAt(entry, 1)
+  var t2 = errTabAt(entry, 2)
+  if t1 < 0 or t2 < 0
+    ret 0
+  end
+  ret int(str.slice(entry, t1 + 1, t2))
+end
+
+fun fileImportCol(entry str) int
+  var t2 = errTabAt(entry, 2)
+  var t3 = errTabAt(entry, 3)
+  if t2 < 0 or t3 < 0
+    ret 0
+  end
+  ret int(str.slice(entry, t2 + 1, t3))
+end
+
+// The std module names in prog.imports, file-import entries removed.
+fun stdImportsOf(prog Program) list str
+  var result list str = []
+  for entry in prog.imports
+    if not isFileImportEntry(entry)
+      push(result, entry)
+    end
+  end
+  ret result
+end
+
+// Did this file itself import the std module? (Imports are per file.)
+fun fileImportedModule(prog Program, file str, mod str) bool
+  if not has(prog.fileImports, file)
+    ret false
+  end
+  var joined = prog.fileImports[file]
+  if joined == ""
+    ret false
+  end
+  ret containsStr(str.split(joined, ","), mod)
+end
+
+// ------------------------------------------------------------------ utils
+
+fun minInt(a int, b int) int
+  if a < b
+    ret a
+  end
+  ret b
+end
+
+fun maxInt(a int, b int) int
+  if a > b
+    ret a
+  end
+  ret b
+end
+
+fun absInt(a int) int
+  if a < 0
+    ret 0 - a
+  end
+  ret a
+end
+
+fun clampInt(v int, lo int, hi int) int
+  ret maxInt(lo, minInt(v, hi))
+end
+
+fun containsStr(xs list str, s str) bool
+  for x in xs
+    if x == s
+      ret true
+    end
+  end
+  ret false
+end
+
+fun indexOfStr(xs list str, s str) int
+  for i in 0..len(xs)
+    if xs[i] == s
+      ret i
+    end
+  end
+  ret -1
+end
+
+fun pushUniqueStr(xs list str, s str)
+  if not containsStr(xs, s)
+    push(xs, s)
+  end
+end
+
+fun joinStrs(parts list str, sep str) str
+  ret str.join(parts, sep)
+end
+
+// Byte classes, ASCII only (C++ isalpha/isdigit in the "C" locale).
+fun isDigitByte(b int) bool
+  ret b >= 48 and b <= 57
+end
+
+fun isUpperByte(b int) bool
+  ret b >= 65 and b <= 90
+end
+
+fun isLowerByte(b int) bool
+  ret b >= 97 and b <= 122
+end
+
+fun isAlphaByte(b int) bool
+  ret isUpperByte(b) or isLowerByte(b)
+end
+
+fun isAlnumByte(b int) bool
+  ret isAlphaByte(b) or isDigitByte(b)
+end

@@ -1,0 +1,364 @@
+// Born compiler in Born: multi-file loader.
+// Port of the loader section of src/born.cpp (Born 1.5.0, lines
+// 2326-2495: readFileText, mergeProgram, Loader).
+//
+// loadProgram(mainFile) reads, lexes, and parses the main file,
+// recursively follows import "helper.born" entries (encoded in
+// Program.imports by the parser, see common.born), and merges
+// everything into one Program: imported files first (in import
+// order), then the importing file, so global initializers run
+// imported-first. A file imported more than once (diamond) is
+// included once; circular imports are an error naming the chain;
+// duplicate function/type names across files are an error naming
+// both files; only the main file may contain start (the parser
+// enforces that, and the missing-start error for the main file).
+// Std module imports stay per file in Program.fileImports.
+//
+// Paths are relative to the importing file. The display path of an
+// imported file is the lexically normalized join of the importing
+// file's directory and the import path, like the C++ loader's
+// lexically_normal. Cycle/diamond identity uses a canonical form:
+// absolute (against os.cwd()) with "." and ".." resolved
+// lexically, mirroring weakly_canonical(absolute(...)).
+//
+// Known gaps vs the C++ loader, from missing stdlib surface:
+// - No stat/realpath in Born, so a FIFO/device cannot be rejected
+//   as "not a regular file" the way readFileText does (directories
+//   are detected with fs.isDir), and symlinks/hard links to an
+//   already-imported file are not recognized as the same file
+//   (lexical canonical form only). A symlinked diamond therefore
+//   reports duplicate definitions instead of including once.
+// - File size is checked with fs.size before reading, and the
+//   content length again after, matching the 64 MiB cap; a file
+//   that grows between the two is still caught by the second.
+
+import fs
+import os
+import str
+import "common.born"
+import "lexer.born"
+import "parser.born"
+
+var loadDone map str bool = map()
+var loadStackCanon list str = []
+var loadStackDisplay list str = []
+var loadStackCount = 0
+var loadReadErr = ""
+var loadReadSrc = ""
+
+// ------------------------------------------------------------------ paths
+
+fun loadIsSep(b int) bool
+  ret b == 47 or b == 92
+end
+
+// Split a path into components on "/" and "\"; empty components
+// (duplicate separators) are dropped.
+fun loadSplitPath(path str) list str
+  var parts list str = []
+  var startPos = 0
+  for i in 0..len(path)
+    if loadIsSep(str.byte(path, i))
+      if i > startPos
+        push(parts, str.slice(path, startPos, i))
+      end
+      startPos = i + 1
+    end
+  end
+  if len(path) > startPos
+    push(parts, str.slice(path, startPos, len(path)))
+  end
+  ret parts
+end
+
+fun loadIsAbsolute(path str) bool
+  if len(path) > 0 and loadIsSep(str.byte(path, 0))
+    ret true
+  end
+  // Windows drive form: C:/... or C:\...
+  if len(path) >= 3 and str.byte(path, 1) == 58 and loadIsSep(str.byte(path, 2))
+    ret true
+  end
+  ret false
+end
+
+// Lexically normalize: resolve "." and ".." components. Leading
+// ".." components of a relative path are kept; ".." at the root of
+// an absolute path is dropped (it names the root again). The
+// result uses "/" separators. An empty result becomes ".".
+fun loadNormalize(path str) str
+  var absolute = loadIsAbsolute(path)
+  var drive = ""
+  var rest = path
+  if len(path) >= 2 and str.byte(path, 1) == 58
+    drive = str.slice(path, 0, 2)
+    rest = str.slice(path, 2, len(path))
+  end
+  var outParts list str = []
+  for part in loadSplitPath(rest)
+    if part == "."
+      continue
+    end
+    if part == ".."
+      if len(outParts) > 0 and outParts[len(outParts) - 1] != ".."
+        var shrunk list str = []
+        for i in 0..len(outParts) - 1
+          push(shrunk, outParts[i])
+        end
+        outParts = shrunk
+      else if not absolute
+        push(outParts, part)
+      end
+      continue
+    end
+    push(outParts, part)
+  end
+  var joined = str.join(outParts, "/")
+  if drive != ""
+    if joined == ""
+      ret drive + "/"
+    end
+    ret drive + "/" + joined
+  end
+  if absolute
+    ret "/" + joined
+  end
+  if joined == ""
+    ret "."
+  end
+  ret joined
+end
+
+// Directory part of a display path ("" when there is none), like
+// std::filesystem::path::parent_path.
+fun loadDirname(path str) str
+  var lastSep = -1
+  for i in 0..len(path)
+    if loadIsSep(str.byte(path, i))
+      lastSep = i
+    end
+  end
+  if lastSep < 0
+    ret ""
+  end
+  if lastSep == 0
+    ret "/"
+  end
+  ret str.slice(path, 0, lastSep)
+end
+
+// Canonical identity of a display path: absolute + normalized.
+fun loadCanonical(path str) str
+  if loadIsAbsolute(path)
+    ret loadNormalize(path)
+  end
+  var cwd = os.cwd()
+  if cwd == ""
+    ret loadNormalize(path)
+  end
+  ret loadNormalize(cwd + "/" + path)
+end
+
+// ------------------------------------------------------------------ reading
+
+// Read a source file with the C++ readFileText checks. On success
+// returns true and loadReadSrc holds the text; on failure returns
+// false and loadReadErr holds the message.
+fun loadReadFileText(path str) bool
+  loadReadSrc = ""
+  loadReadErr = ""
+  if not fs.exists(path)
+    loadReadErr = "cannot open " + path
+    ret false
+  end
+  if fs.isDir(path)
+    loadReadErr = path + " is not a regular file"
+    ret false
+  end
+  var size = fs.size(path)
+  if size > maxSourceBytes
+    loadReadErr = path + " is too large (source limit is 64 MiB)"
+    ret false
+  end
+  var src = ""
+  var failed = false
+  try
+    src = fs.read(path)
+  else err
+    failed = true
+  end
+  if failed
+    loadReadErr = "cannot open " + path
+    ret false
+  end
+  if len(src) > maxSourceBytes
+    loadReadErr = path + " is too large (source limit is 64 MiB)"
+    ret false
+  end
+  var nul = str.indexOf(src, str.char(0))
+  if nul >= 0
+    var line = 1
+    for i in 0..nul
+      if str.byte(src, i) == 10
+        line += 1
+      end
+    end
+    loadReadErr = path + " contains a NUL byte at line " + str(line) + " (Born source is plain text)"
+    ret false
+  end
+  loadReadSrc = src
+  ret true
+end
+
+// ------------------------------------------------------------------ merging
+
+// Merge src into dst (C++ mergeProgram). Duplicate record/function
+// names error at the src definition, naming the earlier file:line.
+fun loadMergeProgram(dst Program, src Program)
+  for entry in src.imports
+    if not isFileImportEntry(entry)
+      pushUniqueStr(dst.imports, entry)
+    end
+  end
+  for file in keys(src.fileImports)
+    var mods = src.fileImports[file]
+    if has(dst.fileImports, file)
+      var existing = dst.fileImports[file]
+      if existing == ""
+        dst.fileImports[file] = mods
+      else if mods != ""
+        var merged = str.split(existing, ",")
+        for m in str.split(mods, ",")
+          pushUniqueStr(merged, m)
+        end
+        dst.fileImports[file] = str.join(merged, ",")
+      end
+    else
+      dst.fileImports[file] = mods
+    end
+  end
+  for g in src.globals
+    push(dst.globals, g)
+  end
+  for rec in src.records
+    var other = loadFindRecord(dst, rec.name)
+    if other.kind != ""
+      compileError(rec.file, rec.line, rec.col, "type '" + rec.name + "' is already defined in " + other.file + ":" + str(other.line))
+    end
+    push(dst.records, rec)
+  end
+  for fn in src.funcs
+    var other = loadFindFunc(dst, fn.name)
+    if other.kind != ""
+      compileError(fn.file, fn.line, fn.col, "function '" + fn.name + "' is already defined in " + other.file + ":" + str(other.line))
+    end
+    push(dst.funcs, fn)
+  end
+  if src.hasStart
+    dst.hasStart = true
+    dst.startBody = src.startBody
+  end
+end
+
+// Node with kind "" when absent.
+fun loadFindRecord(prog Program, name str) Node
+  for rec in prog.records
+    if rec.name == name
+      ret rec
+    end
+  end
+  ret makeNode("", 0, 0, "")
+end
+
+fun loadFindFunc(prog Program, name str) Node
+  for fn in prog.funcs
+    if fn.name == name
+      ret fn
+    end
+  end
+  ret makeNode("", 0, 0, "")
+end
+
+// ------------------------------------------------------------------ loader
+
+fun loadPushStack(canon str, display str)
+  if loadStackCount < len(loadStackCanon)
+    loadStackCanon[loadStackCount] = canon
+    loadStackDisplay[loadStackCount] = display
+  else
+    push(loadStackCanon, canon)
+    push(loadStackDisplay, display)
+  end
+  loadStackCount += 1
+end
+
+// Load one file and everything it imports. siteFile/siteLine/
+// siteCol/sitePath describe the import statement that led here
+// (siteFile "" for the main file).
+fun loadOne(displayPath str, isMain bool, siteFile str, siteLine int, siteCol int, sitePath str) Program
+  var canon = loadCanonical(displayPath)
+  if siteFile != ""
+    for i in 0..loadStackCount
+      if loadStackCanon[i] == canon
+        var chainParts list str = []
+        var j = i
+        while j < loadStackCount
+          push(chainParts, loadStackDisplay[j])
+          j += 1
+        end
+        push(chainParts, displayPath)
+        compileError(siteFile, siteLine, siteCol, "circular import: " + str.join(chainParts, " -> "))
+      end
+    end
+  end
+  if has(loadDone, canon)
+    ret makeProgram()
+  end
+  // loadStackCount holds the main file plus the imports above this
+  // one, so this allows maxImportDepth imported files in a chain.
+  if loadStackCount > maxImportDepth
+    if siteFile != ""
+      compileError(siteFile, siteLine, siteCol, "import chain is too deep (limit " + str(maxImportDepth) + " files)")
+    end
+    compileError(displayPath, 0, 0, "import chain is too deep")
+  end
+  if not loadReadFileText(displayPath)
+    if siteFile != ""
+      compileError(siteFile, siteLine, siteCol, "cannot open imported file '" + sitePath + "' (looked for " + displayPath + "): " + loadReadErr)
+    end
+    compileError(displayPath, 0, 0, loadReadErr)
+  end
+  var source = loadReadSrc
+  var toks = lexTokenize(displayPath, source)
+  var own = parseProgram(displayPath, toks, isMain)
+  loadDone[canon] = true
+  loadPushStack(canon, displayPath)
+  var result = makeProgram()
+  var dir = loadDirname(displayPath)
+  for entry in own.imports
+    if isFileImportEntry(entry)
+      var impPath = fileImportPath(entry)
+      var childDisplay = impPath
+      if not loadIsAbsolute(impPath)
+        if dir != ""
+          childDisplay = dir + "/" + impPath
+        end
+        childDisplay = loadNormalize(childDisplay)
+      else
+        childDisplay = loadNormalize(impPath)
+      end
+      var childProg = loadOne(childDisplay, false, displayPath, fileImportLine(entry), fileImportCol(entry), impPath)
+      loadMergeProgram(result, childProg)
+    end
+  end
+  loadStackCount -= 1
+  loadMergeProgram(result, own)
+  ret result
+end
+
+fun loadProgram(mainFile str) Program
+  var emptyDone map str bool = map()
+  loadDone = emptyDone
+  loadStackCount = 0
+  ret loadOne(mainFile, true, "", 0, 0, "")
+end

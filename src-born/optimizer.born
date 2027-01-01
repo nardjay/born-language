@@ -1,0 +1,2663 @@
+// Born compiler in Born: optimizer.
+// Port of the optimizer section of src/born.cpp (Born 1.5.0, lines
+// 2496-4021), following src-born/DESIGN.md and the AST encoding in
+// common.born. Runs after checkProgram, before codegen.
+//
+// Passes, in the C++ run() order:
+//   1. bounded recursive expansion of self-recursive functions
+//      (one self-call site inlined into the function itself, three
+//      rounds as in the C++ loop; fib-style double recursion)
+//   2. accumulator (sibling-call) transform: pure int functions
+//      returning f(a) + e / f(a) * e get a helper f$acc(params,
+//      $acc) whose recursive step is a tail call, and the original
+//      becomes a wrapper seeding the identity element
+//   3. constant folding + algebraic identities + short-circuit
+//      folding + reassociation of constant chains, with inlining
+//      of small non-recursive functions whose bodies reduce to one
+//      (possibly conditional) expression, producing Cond nodes
+//   4. induction-variable strength reduction in for-range loops
+//      (affine subexpressions become a stepping $iv local)
+//   5. copy propagation, common subexpression elimination
+//      ($cse locals), and dead-store removal, per function/start
+//
+// Folding never removes a runtime error: division/remainder by
+// zero and INT64_MIN / -1 are left for the runtime, and integer
+// arithmetic wraps modulo 2^64 exactly as generated code does.
+//
+// Optimizations that live in C++ codegen, not in this AST pass,
+// and are therefore codegen.born's job (not gaps here): tail-call
+// jumps for ret f(args), for-range loop unrolling by 4 with
+// peel-remainder and accumulator reassociation, div/mod by
+// constant via magic multiplication (including the proven-
+// nonnegative unsigned form and magic hoisting across loops),
+// multiply-by-constant strength reduction (lea/shift forms),
+// simple-expression evaluation into registers, the Cond
+// div-by-power-of-two trick, register allocation, shrink-wrapped
+// base cases, and dead function/runtime elimination. (The C++
+// optimizer section's decomposeAffine helper exists only for that
+// codegen reassociation, so it is not ported here; affineIn, the
+// part IV reduction uses, is.)
+//
+// Fresh locals created here ($cse/$iv/$acc) are registered in the
+// checker's symbol table and locals lists, so codegen sees them
+// like any other local. Deterministic: CSE/IV candidate iteration
+// is in sorted key order like the C++ std::map, counters restart
+// each run, and no output depends on map iteration order.
+
+import str
+import "common.born"
+import "checker.born"
+
+var optProg Program = Program { funcs: [], records: [], globals: [], startBody: [], imports: [], fileImports: map(), hasStart: false }
+var optFuncByName map str int = map()
+var optCyclic map str bool = map()
+var optPure map str bool = map()
+var optCseCounter = 0
+var optIvCounter = 0
+var optFoldDepth = 0
+var optReads map str int = map()
+var optWrites map str bool = map()
+
+// ------------------------------------------------------------------ node helpers
+
+fun optSliceKids(node Node, from int, upto int) list Node
+  var result list Node = []
+  var i = from
+  while i < upto and i < len(node.kids)
+    push(result, node.kids[i])
+    i += 1
+  end
+  ret result
+end
+
+fun optIfThenCount(node Node) int
+  var count = 0
+  var i = 1
+  while i < len(node.kids)
+    if node.kids[i].kind == "ElseIf" or node.kids[i].kind == "Else"
+      ret count
+    end
+    count += 1
+    i += 1
+  end
+  ret count
+end
+
+fun optFuncBody(fn Node) list Node
+  ret optSliceKids(fn, fn.a, len(fn.kids))
+end
+
+fun optSetFuncBody(fn Node, body list Node)
+  var kids = optSliceKids(fn, 0, fn.a)
+  for s in body
+    push(kids, s)
+  end
+  fn.kids = kids
+end
+
+fun optNullNode() Node
+  ret makeNode("", 0, 0, "")
+end
+
+fun optLitInt(at Node, v int) Node
+  var e = makeNode("IntLit", at.line, at.col, at.file)
+  e.ival = v
+  e.typ = "int"
+  ret e
+end
+
+fun optLitFloat(at Node, v float) Node
+  var e = makeNode("FloatLit", at.line, at.col, at.file)
+  e.fval = v
+  e.typ = "float"
+  ret e
+end
+
+fun optLitBool(at Node, v bool) Node
+  var e = makeNode("BoolLit", at.line, at.col, at.file)
+  if v
+    e.ival = 1
+    e.a = 1
+  end
+  e.typ = "bool"
+  ret e
+end
+
+fun optLitStr(at Node, v str) Node
+  var e = makeNode("StrLit", at.line, at.col, at.file)
+  e.sval = v
+  e.typ = "str"
+  ret e
+end
+
+fun optIsNumLit(e Node) bool
+  ret e.kind == "IntLit" or e.kind == "FloatLit"
+end
+
+fun optNumLitValue(e Node) float
+  if e.kind == "IntLit"
+    ret float(e.ival)
+  end
+  ret e.fval
+end
+
+// Iterative node count; stops early once past cap.
+fun optNodeCount(e Node, cap int) int
+  var n = 0
+  var stack list Node = []
+  push(stack, e)
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    n += 1
+    if n > cap
+      ret n
+    end
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+  end
+  ret n
+end
+
+// Pure and cheap: no calls, input, indexing (bounds error),
+// division (zero error), allocation, or string building.
+fun optIsPureSimple(e Node) bool
+  var stack list Node = []
+  push(stack, e)
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "IntLit" or cur.kind == "FloatLit" or cur.kind == "BoolLit" or cur.kind == "Ident"
+      continue
+    end
+    if cur.kind == "Unary" or cur.kind == "Field"
+      if top < len(stack)
+        stack[top] = cur.kids[0]
+      else
+        push(stack, cur.kids[0])
+      end
+      top += 1
+      continue
+    end
+    if cur.kind == "Binary"
+      if cur.name == "/" or cur.name == "%"
+        var r = cur.kids[1]
+        var constDivisor = false
+        if r.kind == "IntLit" and r.ival != 0 and r.ival != -1
+          constDivisor = true
+        end
+        if r.kind == "FloatLit" and r.fval != 0.0
+          constDivisor = true
+        end
+        if not constDivisor
+          ret false
+        end
+      end
+      if cur.kids[0].typ == "str"
+        ret false
+      end
+      for kid in cur.kids
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+      continue
+    end
+    if cur.kind == "Cond"
+      for kid in cur.kids
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+      continue
+    end
+    ret false
+  end
+  ret true
+end
+
+// Deep clone with symbol substitution (Ident sym id -> node).
+// Recursion depth is bounded by the AST depth cap (8192) and the
+// bodies cloned here are small (inlining/expansion/IV candidates).
+fun optClone(e Node, subst map str Node) Node
+  if e.kind == "Ident" and e.sym >= 0 and has(subst, str(e.sym))
+    ret subst[str(e.sym)]
+  end
+  var c = copyNode(e)
+  var kids list Node = []
+  for kid in e.kids
+    push(kids, optClone(kid, subst))
+  end
+  c.kids = kids
+  ret c
+end
+
+// ------------------------------------------------------------------ call graph
+
+var optCallSet map str bool = map()
+
+fun optCollectCalls(e Node)
+  var stack list Node = []
+  push(stack, e)
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Call"
+      optCallSet[cur.name] = true
+    end
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+  end
+end
+
+// The statement's main expression slot (C++ Stmt.expr), or a
+// kind-"" node when it has none. Assign/CompoundAssign: the value.
+fun optStmtExpr(s Node) Node
+  if s.kind == "VarDecl" or s.kind == "Out" or s.kind == "ExprStmt" or s.kind == "Fail" or s.kind == "Ret"
+    if len(s.kids) > 0
+      ret s.kids[0]
+    end
+    ret optNullNode()
+  end
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    ret s.kids[1]
+  end
+  if s.kind == "If" or s.kind == "While" or s.kind == "ForList" or s.kind == "ForRange"
+    ret s.kids[0]
+  end
+  ret optNullNode()
+end
+
+fun optSetStmtExpr(s Node, e Node)
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    s.kids[1] = e
+  else
+    s.kids[0] = e
+  end
+end
+
+// C++ Stmt.expr2: the for-range end.
+fun optStmtExpr2(s Node) Node
+  if s.kind == "ForRange"
+    ret s.kids[1]
+  end
+  ret optNullNode()
+end
+
+fun optCollectCallsStmt(s Node)
+  var e = optStmtExpr(s)
+  if e.kind != ""
+    optCollectCalls(e)
+  end
+  var e2 = optStmtExpr2(s)
+  if e2.kind != ""
+    optCollectCalls(e2)
+  end
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    optCollectCalls(s.kids[0])
+  end
+  optCollectCallsNested(s)
+end
+
+fun optCollectCallsNested(s Node)
+  if s.kind == "If"
+    var thenCount = optIfThenCount(s)
+    for i in 1..1 + thenCount
+      optCollectCallsStmt(s.kids[i])
+    end
+    var i = 1 + thenCount
+    while i < len(s.kids)
+      var branch = s.kids[i]
+      if branch.kind == "ElseIf"
+        optCollectCalls(branch.kids[0])
+        for j in 1..len(branch.kids)
+          optCollectCallsStmt(branch.kids[j])
+        end
+      else
+        for stmt in branch.kids
+          optCollectCallsStmt(stmt)
+        end
+      end
+      i += 1
+    end
+    ret
+  end
+  if s.kind == "While" or s.kind == "ForList"
+    for i in 1..len(s.kids)
+      optCollectCallsStmt(s.kids[i])
+    end
+    ret
+  end
+  if s.kind == "ForRange"
+    for i in 2..len(s.kids)
+      optCollectCallsStmt(s.kids[i])
+    end
+    ret
+  end
+  if s.kind == "Try"
+    for i in 0..s.a
+      optCollectCallsStmt(s.kids[i])
+    end
+    for stmt in s.kids[s.a].kids
+      optCollectCallsStmt(stmt)
+    end
+    ret
+  end
+end
+
+fun optComputeCyclic()
+  var graph map str list str = map()
+  for fn in optProg.funcs
+    var emptySet map str bool = map()
+    optCallSet = emptySet
+    for s in optFuncBody(fn)
+      optCollectCallsStmt(s)
+    end
+    graph[fn.name] = keys(optCallSet)
+  end
+  for fn in optProg.funcs
+    var seen map str bool = map()
+    var stack list str = []
+    for callee in graph[fn.name]
+      push(stack, callee)
+    end
+    var top = len(stack)
+    while top > 0
+      top -= 1
+      var cur = stack[top]
+      if cur == fn.name
+        optCyclic[fn.name] = true
+        break
+      end
+      if has(seen, cur)
+        continue
+      end
+      seen[cur] = true
+      if has(graph, cur)
+        for callee in graph[cur]
+          if top < len(stack)
+            stack[top] = callee
+          else
+            push(stack, callee)
+          end
+          top += 1
+        end
+      end
+    end
+  end
+end
+
+// ------------------------------------------------------------------ body to expr
+
+fun optMakeCond(cond Node, thenE Node, elseE Node) Node
+  var e = makeNode("Cond", cond.line, cond.col, cond.file)
+  e.typ = thenE.typ
+  push(e.kids, cond)
+  push(e.kids, thenE)
+  push(e.kids, elseE)
+  ret e
+end
+
+// Pure except for calls to selfName with pure arguments.
+fun optIsPureExceptSelf(e Node, selfName str) bool
+  var stack list Node = []
+  push(stack, e)
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Call"
+      if cur.name != selfName
+        ret false
+      end
+      for arg in cur.kids
+        if not optIsPureSimple(arg)
+          ret false
+        end
+      end
+      continue
+    end
+    if cur.kind == "Cond" or cur.kind == "Binary" or cur.kind == "Unary"
+      for kid in cur.kids
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+      continue
+    end
+    if not optIsPureSimple(cur)
+      ret false
+    end
+  end
+  ret true
+end
+
+fun optHasCalls(e Node) bool
+  var emptySet map str bool = map()
+  optCallSet = emptySet
+  optCollectCalls(e)
+  ret len(keys(optCallSet)) > 0
+end
+
+// Reduce a statement list (from index i) to one expression, or a
+// kind-"" node:
+//   var x = <pure>  ...rest   -> rest with x substituted
+//   if c  ret a  end  ...rest -> Cond(c, a, rest)
+//   if c ret a else ret b end -> Cond(c, a, b)
+//   ret e                     -> e
+fun optBodyToExpr(body list Node, i int, selfName str) Node
+  if len(body) - i > 64
+    ret optNullNode()
+  end
+  if i >= len(body)
+    ret optNullNode()
+  end
+  var s = body[i]
+  var last = i + 1 == len(body)
+  if s.kind == "Ret"
+    if not last or len(s.kids) == 0
+      ret optNullNode()
+    end
+    ret s.kids[0]
+  end
+  if s.kind == "VarDecl"
+    if len(s.kids) == 0 or last
+      ret optNullNode()
+    end
+    if s.sym < 0 or not typeEq(s.kids[0].typ, symTypeOf(s.sym))
+      ret optNullNode()
+    end
+    if not optIsPureExceptSelf(s.kids[0], selfName)
+      ret optNullNode()
+    end
+    if optHasCalls(s.kids[0])
+      ret optNullNode()
+    end
+    var rest = optBodyToExpr(body, i + 1, selfName)
+    if rest.kind == ""
+      ret optNullNode()
+    end
+    var subst map str Node = map()
+    subst[str(s.sym)] = s.kids[0]
+    ret optClone(rest, subst)
+  end
+  if s.kind == "If"
+    var thenCount = optIfThenCount(s)
+    var branchCount = len(s.kids) - 1 - thenCount
+    if branchCount > 1
+      ret optNullNode()
+    end
+    if branchCount == 1 and s.kids[len(s.kids) - 1].kind == "ElseIf"
+      ret optNullNode()
+    end
+    if thenCount != 1
+      ret optNullNode()
+    end
+    var thenStmt = s.kids[1]
+    if thenStmt.kind != "Ret" or len(thenStmt.kids) == 0
+      ret optNullNode()
+    end
+    if not optIsPureExceptSelf(s.kids[0], selfName)
+      ret optNullNode()
+    end
+    if optHasCalls(s.kids[0])
+      ret optNullNode()
+    end
+    if branchCount == 1
+      var elseNode = s.kids[len(s.kids) - 1]
+      if not last or len(elseNode.kids) != 1
+        ret optNullNode()
+      end
+      var elseStmt = elseNode.kids[0]
+      if elseStmt.kind != "Ret" or len(elseStmt.kids) == 0
+        ret optNullNode()
+      end
+      if not typeEq(thenStmt.kids[0].typ, elseStmt.kids[0].typ)
+        ret optNullNode()
+      end
+      ret optMakeCond(s.kids[0], thenStmt.kids[0], elseStmt.kids[0])
+    end
+    if last
+      ret optNullNode()
+    end
+    var rest = optBodyToExpr(body, i + 1, selfName)
+    if rest.kind == ""
+      ret optNullNode()
+    end
+    if not typeEq(thenStmt.kids[0].typ, rest.typ)
+      ret optNullNode()
+    end
+    ret optMakeCond(s.kids[0], thenStmt.kids[0], rest)
+  end
+  ret optNullNode()
+end
+
+fun optCountSelfCalls(e Node, name str) int
+  var n = 0
+  if e.kind == "Call" and e.name == name
+    n = 1
+  end
+  for kid in e.kids
+    n += optCountSelfCalls(kid, name)
+  end
+  ret n
+end
+
+fun optContainsCond(e Node) bool
+  if e.kind == "Cond"
+    ret true
+  end
+  for kid in e.kids
+    if optContainsCond(kid)
+      ret true
+    end
+  end
+  ret false
+end
+
+// ------------------------------------------------------------------ recursive expansion
+
+var optExpandFn Node = makeNode("", 0, 0, "")
+var optExpandBodyExpr Node = makeNode("", 0, 0, "")
+var optExpandReplaced = false
+var optExpandAbort = false
+
+// Replace the last (rightmost) self-call in e with the cloned body
+// expression. RecordLit field values are not searched, matching
+// the C++ findLastSelfCall (which walks args only, not fields).
+fun optReplaceLastSelfCall(e Node) Node
+  if e.kind != "RecordLit"
+    var i = len(e.kids) - 1
+    while i >= 0
+      var newKid = optReplaceLastSelfCall(e.kids[i])
+      if optExpandAbort
+        ret e
+      end
+      if optExpandReplaced
+        e.kids[i] = newKid
+        ret e
+      end
+      i -= 1
+    end
+  end
+  if e.kind == "Call" and e.name == optExpandFn.name
+    if len(e.kids) != optExpandFn.a
+      optExpandAbort = true
+      ret e
+    end
+    var subst map str Node = map()
+    for i in 0..len(e.kids)
+      var param = optExpandFn.kids[i]
+      if not optIsPureSimple(e.kids[i]) or not typeEq(e.kids[i].typ, param.decl)
+        optExpandAbort = true
+        ret e
+      end
+      subst[str(param.sym)] = e.kids[i]
+    end
+    optExpandReplaced = true
+    ret optClone(optExpandBodyExpr, subst)
+  end
+  ret e
+end
+
+// Bounded recursive expansion: inline one self-call site into the
+// function itself, three rounds. Only for small self-recursive
+// functions with at least two self-calls whose body reduces to a
+// conditional expression.
+fun optExpandRecursive(fn Node)
+  if fn.decl == "void"
+    ret
+  end
+  var body = optFuncBody(fn)
+  var bodyExpr = optBodyToExpr(body, 0, fn.name)
+  if bodyExpr.kind == ""
+    ret
+  end
+  if not typeEq(bodyExpr.typ, fn.decl)
+    ret
+  end
+  if optNodeCount(bodyExpr, 40) > 40
+    ret
+  end
+  if not optIsPureExceptSelf(bodyExpr, fn.name)
+    ret
+  end
+  if optCountSelfCalls(bodyExpr, fn.name) < 2
+    ret
+  end
+  if len(body) == 0 or body[len(body) - 1].kind != "Ret"
+    ret
+  end
+  optExpandFn = fn
+  optExpandBodyExpr = bodyExpr
+  for depth in 0..3
+    var finalStmt = body[len(body) - 1]
+    if len(finalStmt.kids) == 0
+      ret
+    end
+    if optNodeCount(finalStmt.kids[0], 1000000) > 120
+      ret
+    end
+    optExpandReplaced = false
+    optExpandAbort = false
+    var newExpr = optReplaceLastSelfCall(finalStmt.kids[0])
+    if optExpandAbort or not optExpandReplaced
+      ret
+    end
+    finalStmt.kids[0] = newExpr
+  end
+end
+
+// ------------------------------------------------------------------ inlining
+
+var optScanSym = -1
+var optScanUses = 0
+var optScanOtherIdent = false
+
+fun optScanIdents(e Node)
+  if e.kind == "Ident" and e.sym >= 0
+    if e.sym == optScanSym
+      optScanUses += 1
+    else
+      optScanOtherIdent = true
+    end
+  end
+  for kid in e.kids
+    optScanIdents(kid)
+  end
+end
+
+// Try to inline a call to a small non-recursive function whose
+// body reduces to one (possibly conditional) expression. Returns
+// a kind-"" node when not inlining.
+fun optTryInline(e Node) Node
+  if not has(optFuncByName, e.name)
+    ret optNullNode()
+  end
+  if has(optCyclic, e.name)
+    ret optNullNode()
+  end
+  var fn = optProg.funcs[optFuncByName[e.name]]
+  if fn.decl == "void"
+    ret optNullNode()
+  end
+  if not typeEq(fn.decl, e.typ)
+    ret optNullNode()
+  end
+  var bodyExpr = optBodyToExpr(optFuncBody(fn), 0, fn.name)
+  if bodyExpr.kind == ""
+    ret optNullNode()
+  end
+  if not typeEq(bodyExpr.typ, fn.decl)
+    ret optNullNode()
+  end
+  if optNodeCount(bodyExpr, 1000000) > 60
+    ret optNullNode()
+  end
+  if not optIsPureSimple(bodyExpr)
+    ret optNullNode()
+  end
+  if len(e.kids) != fn.a
+    ret optNullNode()
+  end
+  var allPure = true
+  for i in 0..len(e.kids)
+    if not typeEq(e.kids[i].typ, fn.kids[i].decl)
+      ret optNullNode()
+    end
+    if not optIsPureSimple(e.kids[i])
+      allPure = false
+    end
+  end
+  if not allPure and len(e.kids) > 1
+    ret optNullNode()
+  end
+  if not allPure and optContainsCond(bodyExpr)
+    ret optNullNode()
+  end
+  if not allPure and len(e.kids) == 1
+    // A single impure argument may be used at most once, in place,
+    // with no other variable reads in the body.
+    optScanSym = fn.kids[0].sym
+    optScanUses = 0
+    optScanOtherIdent = false
+    optScanIdents(bodyExpr)
+    if optScanUses != 1
+      ret optNullNode()
+    end
+    if optScanOtherIdent
+      ret optNullNode()
+    end
+  end
+  var subst map str Node = map()
+  for i in 0..len(e.kids)
+    subst[str(fn.kids[i].sym)] = e.kids[i]
+  end
+  var inlined = optClone(bodyExpr, subst)
+  if optNodeCount(inlined, 1000000) > 120
+    ret optNullNode()
+  end
+  ret optFold(inlined)
+end
+
+// ------------------------------------------------------------------ folding
+
+fun optFold(e Node) Node
+  optFoldDepth += 1
+  if optFoldDepth > 4096
+    compileError(e.file, e.line, e.col, "expression is nested too deeply")
+  end
+  var result = optFoldInner(e)
+  optFoldDepth -= 1
+  ret result
+end
+
+fun optFoldInner(e Node) Node
+  if e.kind == "Binary"
+    // Iterative left spine (flat chains are thousands deep).
+    var spine list Node = []
+    var cur = e
+    while cur.kind == "Binary"
+      push(spine, cur)
+      cur = cur.kids[0]
+    end
+    var left = optFold(cur)
+    var i = len(spine) - 1
+    while i >= 0
+      var node = spine[i]
+      var right = optFold(node.kids[1])
+      node.kids[0] = left
+      node.kids[1] = right
+      left = optFoldBinaryNode(node, left, right)
+      i -= 1
+    end
+    ret left
+  end
+  if e.kind == "Field" or e.kind == "Index"
+    var spine list Node = []
+    var cur = e
+    while cur.kind == "Field" or cur.kind == "Index"
+      push(spine, cur)
+      cur = cur.kids[0]
+    end
+    var base = optFold(cur)
+    var i = len(spine) - 1
+    while i >= 0
+      var node = spine[i]
+      if node.kind == "Index"
+        node.kids[1] = optFold(node.kids[1])
+      end
+      node.kids[0] = base
+      base = node
+      i -= 1
+    end
+    ret base
+  end
+  for i in 0..len(e.kids)
+    e.kids[i] = optFold(e.kids[i])
+  end
+  if e.kind == "Cond"
+    if e.kids[0].kind == "BoolLit"
+      if e.kids[0].ival != 0
+        ret e.kids[1]
+      end
+      ret e.kids[2]
+    end
+    ret e
+  end
+  if e.kind == "Call"
+    if len(e.kids) == 1
+      var a = e.kids[0]
+      if e.name == "len" and a.kind == "StrLit"
+        ret optLitInt(e, len(a.sval))
+      end
+      if e.name == "int" and a.kind == "FloatLit" and a.fval >= -9223372036854775808.0 and a.fval < 9223372036854775808.0
+        ret optLitInt(e, int(a.fval))
+      end
+      if e.name == "float" and a.kind == "IntLit"
+        ret optLitFloat(e, float(a.ival))
+      end
+    end
+    var inlined = optTryInline(e)
+    if inlined.kind != ""
+      ret inlined
+    end
+    ret e
+  end
+  if e.kind == "Unary"
+    var a = e.kids[0]
+    if e.name == "not" and a.kind == "BoolLit"
+      ret optLitBool(e, a.ival == 0)
+    end
+    if e.name == "not" and a.kind == "Unary" and a.name == "not"
+      ret a.kids[0]
+    end
+    if e.name == "-" and a.kind == "IntLit"
+      ret optLitInt(e, 0 - a.ival)
+    end
+    if e.name == "-" and a.kind == "FloatLit"
+      ret optLitFloat(e, 0.0 - a.fval)
+    end
+    if e.name == "-" and a.kind == "Unary" and a.name == "-" and e.typ == "int"
+      ret a.kids[0]
+    end
+    ret e
+  end
+  ret e
+end
+
+// Fold one binary node whose operands are already folded.
+fun optFoldBinaryNode(e Node, l Node, r Node) Node
+  var op = e.name
+  if op == "and" or op == "or"
+    if l.kind == "BoolLit"
+      if op == "and"
+        if l.ival != 0
+          ret r
+        end
+        ret optLitBool(e, false)
+      end
+      if l.ival != 0
+        ret optLitBool(e, true)
+      end
+      ret r
+    end
+    if r.kind == "BoolLit" and optIsPureSimple(l)
+      if op == "and" and r.ival != 0
+        ret l
+      end
+      if op == "or" and r.ival == 0
+        ret l
+      end
+    end
+    ret e
+  end
+  var isCompare = op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">="
+  // String literals.
+  if l.kind == "StrLit" and r.kind == "StrLit"
+    if op == "+" and len(l.sval) + len(r.sval) <= 65536
+      ret optLitStr(e, l.sval + r.sval)
+    end
+    if isCompare
+      ret optLitBool(e, optCompareStr(op, l.sval, r.sval))
+    end
+    ret e
+  end
+  if l.kind == "BoolLit" and r.kind == "BoolLit" and isCompare
+    ret optLitBool(e, optCompareInt(op, l.ival, r.ival))
+  end
+  // Integer literals (wrapping arithmetic, as generated code).
+  if l.kind == "IntLit" and r.kind == "IntLit"
+    if isCompare
+      ret optLitBool(e, optCompareInt(op, l.ival, r.ival))
+    end
+    if op == "+"
+      ret optLitInt(e, l.ival + r.ival)
+    end
+    if op == "-"
+      ret optLitInt(e, l.ival - r.ival)
+    end
+    if op == "*"
+      ret optLitInt(e, l.ival * r.ival)
+    end
+    if op == "/" or op == "%"
+      if r.ival == 0
+        ret e
+      end
+      if l.ival == -9223372036854775807 - 1 and r.ival == -1
+        ret e
+      end
+      if op == "/"
+        ret optLitInt(e, l.ival / r.ival)
+      end
+      ret optLitInt(e, l.ival % r.ival)
+    end
+    ret e
+  end
+  // Float / mixed numeric literals.
+  if optIsNumLit(l) and optIsNumLit(r) and (l.kind == "FloatLit" or r.kind == "FloatLit")
+    var lv = optNumLitValue(l)
+    var rv = optNumLitValue(r)
+    if isCompare
+      ret optLitBool(e, optCompareFloat(op, lv, rv))
+    end
+    if op == "+"
+      ret optLitFloat(e, lv + rv)
+    end
+    if op == "-"
+      ret optLitFloat(e, lv - rv)
+    end
+    if op == "*"
+      ret optLitFloat(e, lv * rv)
+    end
+    if op == "/"
+      if rv == 0.0
+        ret e
+      end
+      ret optLitFloat(e, lv / rv)
+    end
+    ret e
+  end
+  // Algebraic identities that keep the non-constant side (int
+  // only; float identities would change -0.0 / NaN behavior).
+  if e.typ == "int"
+    if r.kind == "IntLit"
+      if (op == "+" or op == "-") and r.ival == 0
+        ret l
+      end
+      if (op == "*" or op == "/") and r.ival == 1
+        ret l
+      end
+      if op == "%" and (r.ival == 1 or r.ival == -1) and optIsPureSimple(l)
+        ret optLitInt(e, 0)
+      end
+    end
+    if l.kind == "IntLit" and l.ival == 0 and op == "+"
+      ret r
+    end
+    if l.kind == "IntLit" and l.ival == 1 and op == "*"
+      ret r
+    end
+    // Reassociate constant chains: (x - 2) - 2 is x - 4, and
+    // (x * 3) * 5 is x * 15. Wrap arithmetic makes both exact.
+    if r.kind == "IntLit" and l.kind == "Binary" and l.kids[1].kind == "IntLit"
+      var c1 = l.kids[1].ival
+      var c2 = r.ival
+      if (op == "+" or op == "-") and (l.name == "+" or l.name == "-")
+        var inner = c1
+        if l.name == "-"
+          inner = 0 - c1
+        end
+        var total = inner + c2
+        if op == "-"
+          total = inner - c2
+        end
+        if total == 0
+          ret l.kids[0]
+        end
+        if total > 0
+          ret optRebuildBinary(e, "+", l.kids[0], total)
+        end
+        ret optRebuildBinary(e, "-", l.kids[0], 0 - total)
+      end
+      if op == "*" and l.name == "*"
+        var total = c1 * c2
+        if total == 1
+          ret l.kids[0]
+        end
+        ret optRebuildBinary(e, "*", l.kids[0], total)
+      end
+    end
+  end
+  ret e
+end
+
+fun optRebuildBinary(e Node, op str, left Node, c int) Node
+  var n = copyNode(e)
+  n.name = op
+  var kids list Node = []
+  push(kids, left)
+  push(kids, optLitInt(e, c))
+  n.kids = kids
+  ret n
+end
+
+fun optCompareInt(op str, x int, y int) bool
+  if op == "=="
+    ret x == y
+  end
+  if op == "!="
+    ret x != y
+  end
+  if op == "<"
+    ret x < y
+  end
+  if op == ">"
+    ret x > y
+  end
+  if op == "<="
+    ret x <= y
+  end
+  ret x >= y
+end
+
+fun optCompareFloat(op str, x float, y float) bool
+  if op == "=="
+    ret x == y
+  end
+  if op == "!="
+    ret x != y
+  end
+  if op == "<"
+    ret x < y
+  end
+  if op == ">"
+    ret x > y
+  end
+  if op == "<="
+    ret x <= y
+  end
+  ret x >= y
+end
+
+fun optCompareStr(op str, x str, y str) bool
+  if op == "=="
+    ret x == y
+  end
+  if op == "!="
+    ret x != y
+  end
+  if op == "<"
+    ret x < y
+  end
+  if op == ">"
+    ret x > y
+  end
+  if op == "<="
+    ret x <= y
+  end
+  ret x >= y
+end
+
+fun optFoldBlock(body list Node)
+  for s in body
+    optFoldStmt(s)
+  end
+end
+
+fun optFoldStmt(s Node)
+  var e = optStmtExpr(s)
+  if e.kind != ""
+    optSetStmtExpr(s, optFold(e))
+  end
+  if s.kind == "ForRange"
+    s.kids[1] = optFold(s.kids[1])
+  end
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    s.kids[0] = optFold(s.kids[0])
+  end
+  if s.kind == "If"
+    var thenCount = optIfThenCount(s)
+    for i in 1..1 + thenCount
+      optFoldStmt(s.kids[i])
+    end
+    var i = 1 + thenCount
+    while i < len(s.kids)
+      var branch = s.kids[i]
+      if branch.kind == "ElseIf"
+        branch.kids[0] = optFold(branch.kids[0])
+        for j in 1..len(branch.kids)
+          optFoldStmt(branch.kids[j])
+        end
+      else
+        optFoldBlock(branch.kids)
+      end
+      i += 1
+    end
+    ret
+  end
+  if s.kind == "While" or s.kind == "ForList"
+    for i in 1..len(s.kids)
+      optFoldStmt(s.kids[i])
+    end
+    ret
+  end
+  if s.kind == "ForRange"
+    for i in 2..len(s.kids)
+      optFoldStmt(s.kids[i])
+    end
+    ret
+  end
+  if s.kind == "Try"
+    for i in 0..s.a
+      optFoldStmt(s.kids[i])
+    end
+    optFoldBlock(s.kids[s.a].kids)
+    ret
+  end
+end
+
+// ------------------------------------------------------------------ reads/writes
+
+fun optReadExpr(e Node)
+  var stack list Node = []
+  push(stack, e)
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Ident" and cur.sym >= 0
+      var key = str(cur.sym)
+      if has(optReads, key)
+        optReads[key] = optReads[key] + 1
+      else
+        optReads[key] = 1
+      end
+    end
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+  end
+end
+
+fun optReadCount(sym int) int
+  if has(optReads, str(sym))
+    ret optReads[str(sym)]
+  end
+  ret 0
+end
+
+fun optCollectReadsWrites(body list Node)
+  var emptyReads map str int = map()
+  optReads = emptyReads
+  var emptyWrites map str bool = map()
+  optWrites = emptyWrites
+  for s in body
+    optCollectReadsWritesStmt(s)
+  end
+end
+
+fun optCollectReadsWritesStmt(s Node)
+  var e = optStmtExpr(s)
+  if e.kind != ""
+    optReadExpr(e)
+  end
+  var e2 = optStmtExpr2(s)
+  if e2.kind != ""
+    optReadExpr(e2)
+  end
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    var target = s.kids[0]
+    if target.kind == "Ident" and target.sym >= 0
+      optWrites[str(target.sym)] = true
+      if s.kind == "CompoundAssign"
+        var key = str(target.sym)
+        if has(optReads, key)
+          optReads[key] = optReads[key] + 1
+        else
+          optReads[key] = 1
+        end
+      end
+    else
+      optReadExpr(target)
+    end
+  end
+  if s.kind == "ForRange" or s.kind == "ForList"
+    if s.sym >= 0
+      optWrites[str(s.sym)] = true
+      var key = str(s.sym)
+      if has(optReads, key)
+        optReads[key] = optReads[key] + 1
+      else
+        optReads[key] = 1
+      end
+    end
+  end
+  if s.kind == "Try" and s.sym >= 0
+    optWrites[str(s.sym)] = true
+  end
+  if s.kind == "If"
+    var thenCount = optIfThenCount(s)
+    for i in 1..1 + thenCount
+      optCollectReadsWritesStmt(s.kids[i])
+    end
+    var i = 1 + thenCount
+    while i < len(s.kids)
+      var branch = s.kids[i]
+      if branch.kind == "ElseIf"
+        optReadExpr(branch.kids[0])
+        for j in 1..len(branch.kids)
+          optCollectReadsWritesStmt(branch.kids[j])
+        end
+      else
+        for stmt in branch.kids
+          optCollectReadsWritesStmt(stmt)
+        end
+      end
+      i += 1
+    end
+    ret
+  end
+  if s.kind == "While" or s.kind == "ForList"
+    for i in 1..len(s.kids)
+      optCollectReadsWritesStmt(s.kids[i])
+    end
+    ret
+  end
+  if s.kind == "ForRange"
+    for i in 2..len(s.kids)
+      optCollectReadsWritesStmt(s.kids[i])
+    end
+    ret
+  end
+  if s.kind == "Try"
+    for i in 0..s.a
+      optCollectReadsWritesStmt(s.kids[i])
+    end
+    for stmt in s.kids[s.a].kids
+      optCollectReadsWritesStmt(stmt)
+    end
+    ret
+  end
+end
+
+// ------------------------------------------------------------------ CSE / copy / dead
+
+// Exact float key: sign, binary exponent, and 52 mantissa bits,
+// extracted by exact power-of-two scaling (str(float) is lossy and
+// must not merge distinct literals). NaN payloads merge (they are
+// indistinguishable in Born); +0.0 and -0.0 merge (likewise).
+fun optFloatKey(f float) str
+  if f != f
+    ret "nan"
+  end
+  if f == 0.0
+    ret "0"
+  end
+  var sign = "+"
+  var a = f
+  if f < 0.0
+    sign = "-"
+    a = 0.0 - f
+  end
+  if a * 2.0 == a
+    ret sign + "inf"
+  end
+  var exp = 0
+  var step = 512
+  while step >= 1
+    var pow2 = 1.0
+    for i in 0..step
+      pow2 = pow2 * 2.0
+    end
+    if a >= pow2
+      a = a / pow2
+      exp += step
+    end
+    if a < 2.0 / pow2
+      a = a * pow2
+      exp -= step
+    end
+    step = step / 2
+  end
+  // Subnormal magnitudes need a few more doublings.
+  while a < 1.0
+    a = a * 2.0
+    exp -= 1
+  end
+  while a >= 2.0
+    a = a / 2.0
+    exp += 1
+  end
+  var frac = a - 1.0
+  var bits list str = []
+  for i in 0..52
+    frac = frac * 2.0
+    if frac >= 1.0
+      push(bits, "1")
+      frac = frac - 1.0
+    else
+      push(bits, "0")
+    end
+  end
+  ret sign + str(exp) + ":" + str.join(bits, "")
+end
+
+fun optExprKey(e Node) str
+  var parts list str = []
+  push(parts, e.kind)
+  push(parts, ":")
+  push(parts, e.name)
+  push(parts, ":")
+  push(parts, e.sval)
+  push(parts, ":")
+  push(parts, str(e.ival))
+  push(parts, ":")
+  push(parts, optFloatKey(e.fval))
+  push(parts, ":")
+  push(parts, str(e.sym))
+  push(parts, "(")
+  for i in 0..len(e.kids)
+    if e.kind == "RecordLit"
+      push(parts, e.strs[i])
+      push(parts, "=")
+    end
+    push(parts, optExprKey(e.kids[i]))
+    push(parts, ",")
+  end
+  push(parts, ")")
+  ret str.join(parts, "")
+end
+
+fun optContainsFieldIndex(e Node) bool
+  if e.kind == "Field" or e.kind == "Index"
+    ret true
+  end
+  for kid in e.kids
+    if optContainsFieldIndex(kid)
+      ret true
+    end
+  end
+  ret false
+end
+
+var optOccCount map str int = map()
+var optOccExpr map str Node = map()
+
+fun optCollectSubexprs(e Node)
+  // ident +/- const and ident * const compile to a single lea or
+  // imul; extracting them costs a register or slot and a store.
+  var cheapAffine = false
+  if e.kind == "Binary" and (e.name == "+" or e.name == "-" or e.name == "*")
+    if e.kids[0].kind == "Ident" and e.kids[1].kind == "IntLit"
+      cheapAffine = true
+    end
+    if e.kids[1].kind == "Ident" and e.kids[0].kind == "IntLit"
+      cheapAffine = true
+    end
+  end
+  if not cheapAffine and optNodeCount(e, 1000000) >= 3 and optIsPureSimple(e) and not optContainsFieldIndex(e)
+    var key = optExprKey(e)
+    if has(optOccCount, key)
+      optOccCount[key] = optOccCount[key] + 1
+    else
+      optOccCount[key] = 1
+    end
+    optOccExpr[key] = e
+  end
+  for kid in e.kids
+    optCollectSubexprs(kid)
+  end
+end
+
+fun optReplaceSubexpr(e Node, key str, sym int, cand Node) Node
+  if e.kind == cand.kind and e.name == cand.name and optNodeCount(e, optNodeCount(cand, 1000000)) == optNodeCount(cand, 1000000) and optExprKey(e) == key
+    var id = makeNode("Ident", e.line, e.col, e.file)
+    id.name = symNameOf(sym)
+    id.sym = sym
+    id.typ = e.typ
+    ret id
+  end
+  var c = copyNode(e)
+  var kids list Node = []
+  for kid in e.kids
+    push(kids, optReplaceSubexpr(kid, key, sym, cand))
+  end
+  c.kids = kids
+  ret c
+end
+
+// Process nested bodies of s with the block pass selected by mode
+// (1 = CSE, 2 = dead stores, 3 = IV reduction), rebuilding s.kids.
+// sink is the locals owner: "" for start, else the function name.
+fun optPassNested(s Node, mode int, sink str)
+  if s.kind == "If"
+    var thenCount = optIfThenCount(s)
+    var thenBody = optPassBlock(optSliceKids(s, 1, 1 + thenCount), mode, sink)
+    var kids list Node = []
+    push(kids, s.kids[0])
+    for stmt in thenBody
+      push(kids, stmt)
+    end
+    var i = 1 + thenCount
+    while i < len(s.kids)
+      var branch = s.kids[i]
+      if branch.kind == "ElseIf"
+        var branchBody = optPassBlock(optSliceKids(branch, 1, len(branch.kids)), mode, sink)
+        var branchKids list Node = []
+        push(branchKids, branch.kids[0])
+        for stmt in branchBody
+          push(branchKids, stmt)
+        end
+        branch.kids = branchKids
+      else
+        branch.kids = optPassBlock(branch.kids, mode, sink)
+      end
+      push(kids, branch)
+      i += 1
+    end
+    s.kids = kids
+    ret
+  end
+  if s.kind == "While" or s.kind == "ForList"
+    var body = optPassBlock(optSliceKids(s, 1, len(s.kids)), mode, sink)
+    var kids list Node = []
+    push(kids, s.kids[0])
+    for stmt in body
+      push(kids, stmt)
+    end
+    s.kids = kids
+    ret
+  end
+  if s.kind == "ForRange"
+    var body = optPassBlock(optSliceKids(s, 2, len(s.kids)), mode, sink)
+    var kids list Node = []
+    push(kids, s.kids[0])
+    push(kids, s.kids[1])
+    for stmt in body
+      push(kids, stmt)
+    end
+    s.kids = kids
+    ret
+  end
+  if s.kind == "Try"
+    var tryBody = optPassBlock(optSliceKids(s, 0, s.a), mode, sink)
+    var elseNode = s.kids[s.a]
+    elseNode.kids = optPassBlock(elseNode.kids, mode, sink)
+    var kids list Node = []
+    for stmt in tryBody
+      push(kids, stmt)
+    end
+    push(kids, elseNode)
+    s.kids = kids
+    s.a = len(tryBody)
+    ret
+  end
+end
+
+fun optPassBlock(body list Node, mode int, sink str) list Node
+  if mode == 1
+    ret optCseBlock(body, sink)
+  end
+  if mode == 2
+    ret optDeadBlock(body)
+  end
+  ret optIvBlock(body, sink)
+end
+
+// Extract repeated pure subexpressions of one statement into a
+// fresh local computed just before it. While conditions are
+// skipped: they re-evaluate per iteration.
+fun optCseBlock(body list Node, sink str) list Node
+  var outList list Node = []
+  for s in body
+    optPassNested(s, 1, sink)
+    var stmtNodes = 0
+    var e = optStmtExpr(s)
+    if e.kind != ""
+      stmtNodes += optNodeCount(e, 200)
+    end
+    if stmtNodes <= 200
+      var e2 = optStmtExpr2(s)
+      if e2.kind != ""
+        stmtNodes += optNodeCount(e2, 200)
+      end
+    end
+    if s.kind != "While" and stmtNodes <= 200
+      for iter in 0..6
+        var emptyCount map str int = map()
+        optOccCount = emptyCount
+        var emptyExpr map str Node = map()
+        optOccExpr = emptyExpr
+        var cur = optStmtExpr(s)
+        if cur.kind != ""
+          optCollectSubexprs(cur)
+        end
+        var cur2 = optStmtExpr2(s)
+        if cur2.kind != ""
+          optCollectSubexprs(cur2)
+        end
+        var bestKey = ""
+        var bestExpr = optNullNode()
+        var bestSaving = 0
+        var occKeys = keys(optOccCount)
+        sort(occKeys)
+        for key in occKeys
+          if optOccCount[key] < 2
+            continue
+          end
+          var saving = (optOccCount[key] - 1) * (optNodeCount(optOccExpr[key], 1000000) - 1)
+          if saving > bestSaving
+            bestSaving = saving
+            bestKey = key
+            bestExpr = optOccExpr[key]
+          end
+        end
+        if bestExpr.kind == ""
+          break
+        end
+        var sym = chkNewSymbol("$cse" + str(optCseCounter), bestExpr.typ, "var", false)
+        optCseCounter += 1
+        chkAddFuncLocal(sink, sym)
+        var decl = makeNode("VarDecl", s.line, s.col, s.file)
+        decl.name = symNameOf(sym)
+        decl.sym = sym
+        decl.typ = bestExpr.typ
+        push(decl.kids, bestExpr)
+        push(outList, decl)
+        var curE = optStmtExpr(s)
+        if curE.kind != ""
+          optSetStmtExpr(s, optReplaceSubexpr(curE, bestKey, sym, bestExpr))
+        end
+        if s.kind == "ForRange"
+          s.kids[1] = optReplaceSubexpr(s.kids[1], bestKey, sym, bestExpr)
+        end
+      end
+    end
+    push(outList, s)
+  end
+  ret outList
+end
+
+// var x = y where neither x nor y is ever assigned: reads of x
+// become reads of y (the declaration then dies as a dead store).
+var optCopies map str int = map()
+
+fun optCopyPropagate(body list Node)
+  optCollectReadsWrites(body)
+  var emptyCopies map str int = map()
+  optCopies = emptyCopies
+  optFindCopies(body)
+  if len(keys(optCopies)) == 0
+    ret
+  end
+  optApplyCopies(body)
+end
+
+fun optFindCopies(body list Node)
+  for s in body
+    if s.kind == "VarDecl" and len(s.kids) > 0 and s.kids[0].kind == "Ident" and s.kids[0].sym >= 0 and s.sym >= 0
+      var src = s.kids[0].sym
+      if not has(optWrites, str(s.sym)) and not has(optWrites, str(src)) and symKindOf(s.sym) != "global" and symKindOf(src) != "global" and typeEq(symTypeOf(s.sym), symTypeOf(src))
+        optCopies[str(s.sym)] = src
+      end
+    end
+    optFindCopiesNested(s)
+  end
+end
+
+fun optFindCopiesNested(s Node)
+  if s.kind == "If"
+    var thenCount = optIfThenCount(s)
+    optFindCopies(optSliceKids(s, 1, 1 + thenCount))
+    var i = 1 + thenCount
+    while i < len(s.kids)
+      var branch = s.kids[i]
+      if branch.kind == "ElseIf"
+        optFindCopies(optSliceKids(branch, 1, len(branch.kids)))
+      else
+        optFindCopies(branch.kids)
+      end
+      i += 1
+    end
+    ret
+  end
+  if s.kind == "While" or s.kind == "ForList"
+    optFindCopies(optSliceKids(s, 1, len(s.kids)))
+    ret
+  end
+  if s.kind == "ForRange"
+    optFindCopies(optSliceKids(s, 2, len(s.kids)))
+    ret
+  end
+  if s.kind == "Try"
+    optFindCopies(optSliceKids(s, 0, s.a))
+    optFindCopies(s.kids[s.a].kids)
+    ret
+  end
+end
+
+fun optCopySubExpr(e Node) Node
+  if e.kind == "Ident" and e.sym >= 0 and has(optCopies, str(e.sym))
+    var c = copyNode(e)
+    c.sym = optCopies[str(e.sym)]
+    c.name = symNameOf(c.sym)
+    ret c
+  end
+  if len(e.kids) == 0
+    ret e
+  end
+  var c = copyNode(e)
+  var kids list Node = []
+  for kid in e.kids
+    push(kids, optCopySubExpr(kid))
+  end
+  c.kids = kids
+  ret c
+end
+
+fun optApplyCopies(body list Node)
+  for s in body
+    var isCopyDecl = s.kind == "VarDecl" and s.sym >= 0 and has(optCopies, str(s.sym))
+    if not isCopyDecl
+      var e = optStmtExpr(s)
+      if e.kind != ""
+        optSetStmtExpr(s, optCopySubExpr(e))
+      end
+    end
+    if s.kind == "ForRange"
+      s.kids[1] = optCopySubExpr(s.kids[1])
+    end
+    if s.kind == "Assign" or s.kind == "CompoundAssign"
+      if s.kids[0].kind != "Ident"
+        s.kids[0] = optCopySubExpr(s.kids[0])
+      end
+    end
+    if s.kind == "If"
+      var thenCount = optIfThenCount(s)
+      optApplyCopies(optSliceKids(s, 1, 1 + thenCount))
+      var i = 1 + thenCount
+      while i < len(s.kids)
+        var branch = s.kids[i]
+        if branch.kind == "ElseIf"
+          branch.kids[0] = optCopySubExpr(branch.kids[0])
+          optApplyCopies(optSliceKids(branch, 1, len(branch.kids)))
+        else
+          optApplyCopies(branch.kids)
+        end
+        i += 1
+      end
+    else if s.kind == "While" or s.kind == "ForList"
+      optApplyCopies(optSliceKids(s, 1, len(s.kids)))
+    else if s.kind == "ForRange"
+      optApplyCopies(optSliceKids(s, 2, len(s.kids)))
+    else if s.kind == "Try"
+      optApplyCopies(optSliceKids(s, 0, s.a))
+      optApplyCopies(s.kids[s.a].kids)
+    end
+  end
+end
+
+// Remove declarations/assignments to locals that are never read,
+// when the value computation is pure.
+fun optDeadStores(body list Node) list Node
+  optCollectReadsWrites(body)
+  ret optDeadBlock(body)
+end
+
+fun optDeadBlock(body list Node) list Node
+  var outList list Node = []
+  for s in body
+    optPassNested(s, 2, "")
+    var dead = false
+    if s.kind == "VarDecl" and s.sym >= 0 and optReadCount(s.sym) == 0
+      if len(s.kids) == 0 or optIsPureSimple(s.kids[0])
+        dead = true
+      end
+    end
+    if s.kind == "Assign" and s.kids[0].kind == "Ident" and s.kids[0].sym >= 0 and symKindOf(s.kids[0].sym) != "global" and optReadCount(s.kids[0].sym) == 0 and optIsPureSimple(s.kids[1])
+      dead = true
+    end
+    if not dead
+      push(outList, s)
+    end
+  end
+  ret outList
+end
+
+// ------------------------------------------------------------------ accumulator transform
+
+fun optExprPureTotal(e Node) bool
+  var stack list Node = []
+  push(stack, e)
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "IntLit" or cur.kind == "FloatLit" or cur.kind == "BoolLit"
+      continue
+    end
+    if cur.kind == "Ident"
+      if cur.sym < 0 or symKindOf(cur.sym) == "global"
+        ret false
+      end
+      continue
+    end
+    if cur.kind == "Unary"
+      if top < len(stack)
+        stack[top] = cur.kids[0]
+      else
+        push(stack, cur.kids[0])
+      end
+      top += 1
+      continue
+    end
+    if cur.kind == "Binary"
+      if cur.kids[0].typ == "str"
+        ret false
+      end
+      if cur.name == "/" or cur.name == "%"
+        var r = cur.kids[1]
+        var constDivisor = false
+        if r.kind == "IntLit" and r.ival != 0 and r.ival != -1
+          constDivisor = true
+        end
+        if r.kind == "FloatLit" and r.fval != 0.0
+          constDivisor = true
+        end
+        if not constDivisor
+          ret false
+        end
+      end
+      for kid in cur.kids
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+      continue
+    end
+    if cur.kind == "Cond"
+      for kid in cur.kids
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+      continue
+    end
+    if cur.kind == "Call"
+      if not has(optPure, cur.name)
+        ret false
+      end
+      for kid in cur.kids
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+      continue
+    end
+    ret false
+  end
+  ret true
+end
+
+fun optStmtPure(s Node) bool
+  if s.kind == "Try" or s.kind == "Fail" or s.kind == "Out" or s.kind == "ExprStmt"
+    ret false
+  end
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    if s.kids[0].kind != "Ident"
+      ret false
+    end
+    if s.kids[0].sym >= 0 and symKindOf(s.kids[0].sym) == "global"
+      ret false
+    end
+  end
+  if s.kind != "Ret"
+    var e = optStmtExpr(s)
+    if e.kind != "" and not optExprPureTotal(e)
+      ret false
+    end
+    var e2 = optStmtExpr2(s)
+    if e2.kind != "" and not optExprPureTotal(e2)
+      ret false
+    end
+  end
+  if s.kind == "If"
+    var thenCount = optIfThenCount(s)
+    for i in 1..1 + thenCount
+      if not optStmtPure(s.kids[i])
+        ret false
+      end
+    end
+    var i = 1 + thenCount
+    while i < len(s.kids)
+      var branch = s.kids[i]
+      if branch.kind == "ElseIf"
+        if not optExprPureTotal(branch.kids[0])
+          ret false
+        end
+        for j in 1..len(branch.kids)
+          if not optStmtPure(branch.kids[j])
+            ret false
+          end
+        end
+      else
+        for stmt in branch.kids
+          if not optStmtPure(stmt)
+            ret false
+          end
+        end
+      end
+      i += 1
+    end
+    ret true
+  end
+  if s.kind == "While" or s.kind == "ForList"
+    for i in 1..len(s.kids)
+      if not optStmtPure(s.kids[i])
+        ret false
+      end
+    end
+    ret true
+  end
+  if s.kind == "ForRange"
+    for i in 2..len(s.kids)
+      if not optStmtPure(s.kids[i])
+        ret false
+      end
+    end
+    ret true
+  end
+  ret true
+end
+
+fun optRetsPure(body list Node) bool
+  for s in body
+    if s.kind == "Ret" and len(s.kids) > 0 and not optExprPureTotal(s.kids[0])
+      ret false
+    end
+    if s.kind == "If"
+      var thenCount = optIfThenCount(s)
+      if not optRetsPure(optSliceKids(s, 1, 1 + thenCount))
+        ret false
+      end
+      var i = 1 + thenCount
+      while i < len(s.kids)
+        var branch = s.kids[i]
+        if branch.kind == "ElseIf"
+          if not optRetsPure(optSliceKids(branch, 1, len(branch.kids)))
+            ret false
+          end
+        else
+          if not optRetsPure(branch.kids)
+            ret false
+          end
+        end
+        i += 1
+      end
+    else if s.kind == "While" or s.kind == "ForList"
+      if not optRetsPure(optSliceKids(s, 1, len(s.kids)))
+        ret false
+      end
+    else if s.kind == "ForRange"
+      if not optRetsPure(optSliceKids(s, 2, len(s.kids)))
+        ret false
+      end
+    else if s.kind == "Try"
+      if not optRetsPure(optSliceKids(s, 0, s.a))
+        ret false
+      end
+      if not optRetsPure(s.kids[s.a].kids)
+        ret false
+      end
+    end
+  end
+  ret true
+end
+
+fun optComputePure()
+  var emptyPure map str bool = map()
+  optPure = emptyPure
+  for fn in optProg.funcs
+    optPure[fn.name] = true
+  end
+  var changed = true
+  while changed
+    changed = false
+    for fn in optProg.funcs
+      if not has(optPure, fn.name)
+        continue
+      end
+      var body = optFuncBody(fn)
+      var ok = true
+      for s in body
+        if not optStmtPure(s)
+          ok = false
+        end
+      end
+      if ok and not optRetsPure(body)
+        ok = false
+      end
+      if not ok
+        erase(optPure, fn.name)
+        changed = true
+      end
+    end
+  end
+end
+
+var optAccCall Node = makeNode("", 0, 0, "")
+var optAccRest Node = makeNode("", 0, 0, "")
+var optAccOp = ""
+
+// If e is `f(a) op rest` or `rest op f(a)` with op + or *, fill
+// optAccCall/optAccRest/optAccOp and return true.
+fun optAccPattern(e Node, name str) bool
+  if e.kind != "Binary"
+    ret false
+  end
+  if e.name != "+" and e.name != "*"
+    ret false
+  end
+  if e.typ != "int"
+    ret false
+  end
+  var l = e.kids[0]
+  var r = e.kids[1]
+  var lSelf = l.kind == "Call" and l.name == name and l.typ == "int"
+  var rSelf = r.kind == "Call" and r.name == name and r.typ == "int"
+  if lSelf and not rSelf
+    optAccCall = l
+    optAccRest = r
+    optAccOp = e.name
+    ret true
+  end
+  if rSelf and not lSelf
+    optAccCall = r
+    optAccRest = l
+    optAccOp = e.name
+    ret true
+  end
+  if lSelf and rSelf
+    optAccCall = l
+    optAccRest = r
+    optAccOp = e.name
+    ret true
+  end
+  ret false
+end
+
+var optRets list Node = []
+
+fun optCollectRets(body list Node)
+  for s in body
+    if s.kind == "Ret"
+      push(optRets, s)
+    end
+    if s.kind == "If"
+      var thenCount = optIfThenCount(s)
+      optCollectRets(optSliceKids(s, 1, 1 + thenCount))
+      var i = 1 + thenCount
+      while i < len(s.kids)
+        var branch = s.kids[i]
+        if branch.kind == "ElseIf"
+          optCollectRets(optSliceKids(branch, 1, len(branch.kids)))
+        else
+          optCollectRets(branch.kids)
+        end
+        i += 1
+      end
+    else if s.kind == "While" or s.kind == "ForList"
+      optCollectRets(optSliceKids(s, 1, len(s.kids)))
+    else if s.kind == "ForRange"
+      optCollectRets(optSliceKids(s, 2, len(s.kids)))
+    else if s.kind == "Try"
+      optCollectRets(optSliceKids(s, 0, s.a))
+      optCollectRets(s.kids[s.a].kids)
+    end
+  end
+end
+
+fun optMakeBinary(op str, l Node, r Node) Node
+  var e = makeNode("Binary", l.line, l.col, l.file)
+  e.name = op
+  e.typ = "int"
+  push(e.kids, l)
+  push(e.kids, r)
+  ret e
+end
+
+fun optMakeIdent(sym int, at Node) Node
+  var e = makeNode("Ident", at.line, at.col, at.file)
+  e.name = symNameOf(sym)
+  e.sym = sym
+  e.typ = symTypeOf(sym)
+  ret e
+end
+
+// Point self-calls in e at the helper with the identity seed.
+fun optFixSelfCallsExpr(e Node, fnName str, accName str, paramCount int, identity int)
+  var stack list Node = []
+  push(stack, e)
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+    if cur.kind == "Call" and cur.name == fnName and len(cur.kids) == paramCount
+      cur.name = accName
+      push(cur.kids, optLitInt(cur, identity))
+    end
+  end
+end
+
+fun optFixSelfCallsStmts(body list Node, fnName str, accName str, paramCount int, identity int)
+  for s in body
+    if s.kind != "Ret"
+      var e = optStmtExpr(s)
+      if e.kind != ""
+        optFixSelfCallsExpr(e, fnName, accName, paramCount, identity)
+      end
+      var e2 = optStmtExpr2(s)
+      if e2.kind != ""
+        optFixSelfCallsExpr(e2, fnName, accName, paramCount, identity)
+      end
+    end
+    if s.kind == "If"
+      var thenCount = optIfThenCount(s)
+      optFixSelfCallsStmts(optSliceKids(s, 1, 1 + thenCount), fnName, accName, paramCount, identity)
+      var i = 1 + thenCount
+      while i < len(s.kids)
+        var branch = s.kids[i]
+        if branch.kind == "ElseIf"
+          optFixSelfCallsExpr(branch.kids[0], fnName, accName, paramCount, identity)
+          optFixSelfCallsStmts(optSliceKids(branch, 1, len(branch.kids)), fnName, accName, paramCount, identity)
+        else
+          optFixSelfCallsStmts(branch.kids, fnName, accName, paramCount, identity)
+        end
+        i += 1
+      end
+    else if s.kind == "While" or s.kind == "ForList"
+      optFixSelfCallsStmts(optSliceKids(s, 1, len(s.kids)), fnName, accName, paramCount, identity)
+    else if s.kind == "ForRange"
+      optFixSelfCallsStmts(optSliceKids(s, 2, len(s.kids)), fnName, accName, paramCount, identity)
+    else if s.kind == "Try"
+      optFixSelfCallsStmts(optSliceKids(s, 0, s.a), fnName, accName, paramCount, identity)
+      optFixSelfCallsStmts(s.kids[s.a].kids, fnName, accName, paramCount, identity)
+    end
+  end
+end
+
+fun optAccumulatorTransform(fn Node) bool
+  if fn.decl != "int"
+    ret false
+  end
+  if fn.a > 7
+    ret false
+  end
+  if not has(optPure, fn.name)
+    ret false
+  end
+  var accName = fn.name + "$acc"
+  if has(optFuncByName, accName)
+    ret false
+  end
+  var body = optFuncBody(fn)
+  var emptyRets list Node = []
+  optRets = emptyRets
+  optCollectRets(body)
+  if len(optRets) == 0
+    ret false
+  end
+  var op = ""
+  var patterns = 0
+  for s in optRets
+    if len(s.kids) == 0
+      ret false
+    end
+    if optAccPattern(s.kids[0], fn.name)
+      if op == ""
+        op = optAccOp
+      else if op != optAccOp
+        ret false
+      end
+      if len(optAccCall.kids) != fn.a
+        ret false
+      end
+      for i in 0..len(optAccCall.kids)
+        if not typeEq(optAccCall.kids[i].typ, fn.kids[i].decl) or not optExprPureTotal(optAccCall.kids[i])
+          ret false
+        end
+      end
+      if not optExprPureTotal(optAccRest)
+        ret false
+      end
+      patterns += 1
+    end
+  end
+  if patterns == 0
+    ret false
+  end
+  var identity = 0
+  if op == "*"
+    identity = 1
+  end
+  // Build the helper: same body, extra accumulator parameter. The
+  // body statement nodes move to the helper; the original becomes
+  // a wrapper below.
+  var accSym = chkNewSymbol("$acc", "int", "param", false)
+  var helper = makeNode("Func", fn.line, fn.col, fn.file)
+  helper.name = accName
+  helper.decl = fn.decl
+  helper.typ = fn.decl
+  helper.a = fn.a + 1
+  for i in 0..fn.a
+    push(helper.kids, copyNode(fn.kids[i]))
+    push(helper.strs, fn.kids[i].name)
+  end
+  var accParam = makeNode("Param", fn.line, fn.col, fn.file)
+  accParam.name = "$acc"
+  accParam.decl = "int"
+  accParam.typ = "int"
+  accParam.sym = accSym
+  push(helper.kids, accParam)
+  push(helper.strs, "$acc")
+  for s in body
+    push(helper.kids, s)
+  end
+  var helperLocals list int = []
+  var fnLocals = chkFuncLocals(fn.name)
+  for i in 0..fn.a
+    if i < len(fnLocals)
+      push(helperLocals, fnLocals[i])
+    end
+  end
+  push(helperLocals, accSym)
+  var li = fn.a
+  while li < len(fnLocals)
+    push(helperLocals, fnLocals[li])
+    li += 1
+  end
+  chkSetFuncLocals(accName, helperLocals)
+  // Rewrite remaining self-calls in non-return statements to call
+  // the helper directly with the identity seed.
+  optFixSelfCallsStmts(body, fn.name, accName, fn.a, identity)
+  // Rewrite returns in the helper body.
+  var emptyRets2 list Node = []
+  optRets = emptyRets2
+  optCollectRets(body)
+  for s in optRets
+    if optAccPattern(s.kids[0], fn.name)
+      var call = optAccCall
+      var rest = optAccRest
+      optFixSelfCallsExpr(rest, fn.name, accName, fn.a, identity)
+      var tail = makeNode("Call", s.kids[0].line, s.kids[0].col, s.kids[0].file)
+      tail.name = accName
+      tail.typ = "int"
+      for arg in call.kids
+        push(tail.kids, arg)
+      end
+      push(tail.kids, optMakeBinary(op, optMakeIdent(accSym, s.kids[0]), rest))
+      s.kids[0] = tail
+    else
+      optFixSelfCallsExpr(s.kids[0], fn.name, accName, fn.a, identity)
+      s.kids[0] = optMakeBinary(op, optMakeIdent(accSym, s.kids[0]), s.kids[0])
+    end
+  end
+  // The original becomes a wrapper seeding the identity element.
+  var seed = makeNode("Call", fn.line, fn.col, fn.file)
+  seed.name = accName
+  seed.typ = "int"
+  for i in 0..fn.a
+    push(seed.kids, optMakeIdent(fn.kids[i].sym, seed))
+  end
+  push(seed.kids, optLitInt(seed, identity))
+  var retStmt = makeNode("Ret", fn.line, fn.col, fn.file)
+  push(retStmt.kids, seed)
+  var wrapperBody list Node = []
+  push(wrapperBody, retStmt)
+  optSetFuncBody(fn, wrapperBody)
+  push(optProg.funcs, helper)
+  optFuncByName[accName] = len(optProg.funcs) - 1
+  optPure[accName] = true
+  ret true
+end
+
+// ------------------------------------------------------------------ IV strength reduction
+
+var optAffineOk = false
+
+// Affine analysis: e == invariant + k*loopVar with invariant pure
+// and free of the loop variable. Returns k; optAffineOk says
+// whether e is affine at all. Writes are in optWrites.
+fun optAffineIn(e Node, loopSym int) int
+  optAffineOk = false
+  if e.typ != "int"
+    ret 0
+  end
+  if e.kind == "IntLit"
+    optAffineOk = true
+    ret 0
+  end
+  if e.kind == "Ident"
+    if e.sym < 0
+      ret 0
+    end
+    if e.sym == loopSym
+      optAffineOk = true
+      ret 1
+    end
+    if symKindOf(e.sym) == "global"
+      ret 0
+    end
+    if has(optWrites, str(e.sym))
+      ret 0
+    end
+    optAffineOk = true
+    ret 0
+  end
+  if e.kind == "Unary"
+    if e.name != "-"
+      ret 0
+    end
+    var ka = optAffineIn(e.kids[0], loopSym)
+    if not optAffineOk
+      ret 0
+    end
+    optAffineOk = true
+    ret 0 - ka
+  end
+  if e.kind == "Binary"
+    if e.name == "+" or e.name == "-"
+      var ka = optAffineIn(e.kids[0], loopSym)
+      if not optAffineOk
+        ret 0
+      end
+      var kb = optAffineIn(e.kids[1], loopSym)
+      if not optAffineOk
+        ret 0
+      end
+      optAffineOk = true
+      if e.name == "+"
+        ret ka + kb
+      end
+      ret ka - kb
+    end
+    if e.name == "*"
+      if e.kids[0].kind == "IntLit"
+        var kb = optAffineIn(e.kids[1], loopSym)
+        if optAffineOk
+          ret e.kids[0].ival * kb
+        end
+        ret 0
+      end
+      if e.kids[1].kind == "IntLit"
+        var ka = optAffineIn(e.kids[0], loopSym)
+        if optAffineOk
+          ret ka * e.kids[1].ival
+        end
+        ret 0
+      end
+      ret 0
+    end
+    ret 0
+  end
+  ret 0
+end
+
+fun optStmtBlocksIv(body list Node, loopDepth int) bool
+  for s in body
+    if s.kind == "Ret" or s.kind == "Try" or s.kind == "Fail"
+      ret true
+    end
+    if loopDepth == 0 and (s.kind == "Break" or s.kind == "Continue")
+      ret true
+    end
+    var inner = loopDepth
+    if s.kind == "While" or s.kind == "ForRange" or s.kind == "ForList"
+      inner += 1
+    end
+    if s.kind == "If"
+      var thenCount = optIfThenCount(s)
+      if optStmtBlocksIv(optSliceKids(s, 1, 1 + thenCount), inner)
+        ret true
+      end
+      var i = 1 + thenCount
+      while i < len(s.kids)
+        var branch = s.kids[i]
+        if branch.kind == "ElseIf"
+          if optStmtBlocksIv(optSliceKids(branch, 1, len(branch.kids)), inner)
+            ret true
+          end
+        else
+          if optStmtBlocksIv(branch.kids, inner)
+            ret true
+          end
+        end
+        i += 1
+      end
+    else if s.kind == "While" or s.kind == "ForList"
+      if optStmtBlocksIv(optSliceKids(s, 1, len(s.kids)), inner)
+        ret true
+      end
+    else if s.kind == "ForRange"
+      if optStmtBlocksIv(optSliceKids(s, 2, len(s.kids)), inner)
+        ret true
+      end
+    else if s.kind == "Try"
+      if optStmtBlocksIv(optSliceKids(s, 0, s.a), inner)
+        ret true
+      end
+      if optStmtBlocksIv(s.kids[s.a].kids, inner)
+        ret true
+      end
+    end
+  end
+  ret false
+end
+
+var optIvOccCount map str int = map()
+var optIvOccExpr map str Node = map()
+var optIvCoeffs map str int = map()
+
+fun optCollectAffine(e Node, loopSym int)
+  if e.kind == ""
+    ret
+  end
+  if optNodeCount(e, 40) > 40
+    ret
+  end
+  var k = optAffineIn(e, loopSym)
+  if optAffineOk and k != 0 and optNodeCount(e, 1000000) >= 3 and e.kind != "Ident"
+    var key = optExprKey(e)
+    if has(optIvOccCount, key)
+      optIvOccCount[key] = optIvOccCount[key] + 1
+    else
+      optIvOccCount[key] = 1
+    end
+    optIvOccExpr[key] = e
+    optIvCoeffs[key] = k
+    ret
+  end
+  for kid in e.kids
+    optCollectAffine(kid, loopSym)
+  end
+end
+
+fun optCollectAffineStmt(s Node, loopSym int)
+  optCollectAffine(optStmtExpr(s), loopSym)
+  optCollectAffine(optStmtExpr2(s), loopSym)
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    if s.kids[0].kind != "Ident"
+      optCollectAffine(s.kids[0], loopSym)
+    end
+  end
+  if s.kind == "If"
+    var thenCount = optIfThenCount(s)
+    for i in 1..1 + thenCount
+      optCollectAffineStmt(s.kids[i], loopSym)
+    end
+    var i = 1 + thenCount
+    while i < len(s.kids)
+      var branch = s.kids[i]
+      if branch.kind == "ElseIf"
+        optCollectAffine(branch.kids[0], loopSym)
+        for j in 1..len(branch.kids)
+          optCollectAffineStmt(branch.kids[j], loopSym)
+        end
+      else
+        for stmt in branch.kids
+          optCollectAffineStmt(stmt, loopSym)
+        end
+      end
+      i += 1
+    end
+    ret
+  end
+  if s.kind == "While" or s.kind == "ForList"
+    for i in 1..len(s.kids)
+      optCollectAffineStmt(s.kids[i], loopSym)
+    end
+    ret
+  end
+  if s.kind == "ForRange"
+    for i in 2..len(s.kids)
+      optCollectAffineStmt(s.kids[i], loopSym)
+    end
+    ret
+  end
+  if s.kind == "Try"
+    for i in 0..s.a
+      optCollectAffineStmt(s.kids[i], loopSym)
+    end
+    for stmt in s.kids[s.a].kids
+      optCollectAffineStmt(stmt, loopSym)
+    end
+    ret
+  end
+end
+
+fun optReplaceAffineStmt(s Node, key str, sym int, cand Node)
+  var e = optStmtExpr(s)
+  if e.kind != ""
+    optSetStmtExpr(s, optReplaceSubexpr(e, key, sym, cand))
+  end
+  if s.kind == "ForRange"
+    s.kids[1] = optReplaceSubexpr(s.kids[1], key, sym, cand)
+  end
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    if s.kids[0].kind != "Ident"
+      s.kids[0] = optReplaceSubexpr(s.kids[0], key, sym, cand)
+    end
+  end
+  if s.kind == "If"
+    var thenCount = optIfThenCount(s)
+    for i in 1..1 + thenCount
+      optReplaceAffineStmt(s.kids[i], key, sym, cand)
+    end
+    var i = 1 + thenCount
+    while i < len(s.kids)
+      var branch = s.kids[i]
+      if branch.kind == "ElseIf"
+        branch.kids[0] = optReplaceSubexpr(branch.kids[0], key, sym, cand)
+        for j in 1..len(branch.kids)
+          optReplaceAffineStmt(branch.kids[j], key, sym, cand)
+        end
+      else
+        for stmt in branch.kids
+          optReplaceAffineStmt(stmt, key, sym, cand)
+        end
+      end
+      i += 1
+    end
+    ret
+  end
+  if s.kind == "While" or s.kind == "ForList"
+    for i in 1..len(s.kids)
+      optReplaceAffineStmt(s.kids[i], key, sym, cand)
+    end
+    ret
+  end
+  if s.kind == "ForRange"
+    for i in 2..len(s.kids)
+      optReplaceAffineStmt(s.kids[i], key, sym, cand)
+    end
+    ret
+  end
+  if s.kind == "Try"
+    for i in 0..s.a
+      optReplaceAffineStmt(s.kids[i], key, sym, cand)
+    end
+    for stmt in s.kids[s.a].kids
+      optReplaceAffineStmt(stmt, key, sym, cand)
+    end
+    ret
+  end
+end
+
+// A var declared inside the loop is assigned every iteration,
+// even though optCollectReadsWrites does not count declarations
+// as writes. An affine candidate mentioning it cannot be
+// hoisted: the IV initial value is computed before the loop,
+// where that local has no (or a stale) value yet.
+fun optCollectDeclWrites(body list Node)
+  for s in body
+    if s.kind == "VarDecl" and s.sym >= 0
+      optWrites[str(s.sym)] = true
+    end
+    if s.kind == "If"
+      var thenCount = optIfThenCount(s)
+      optCollectDeclWrites(optSliceKids(s, 1, 1 + thenCount))
+      var i = 1 + thenCount
+      while i < len(s.kids)
+        var branch = s.kids[i]
+        if branch.kind == "ElseIf"
+          optCollectDeclWrites(optSliceKids(branch, 1, len(branch.kids)))
+        else
+          optCollectDeclWrites(branch.kids)
+        end
+        i += 1
+      end
+    else if s.kind == "While" or s.kind == "ForList"
+      optCollectDeclWrites(optSliceKids(s, 1, len(s.kids)))
+    else if s.kind == "ForRange"
+      optCollectDeclWrites(optSliceKids(s, 2, len(s.kids)))
+    else if s.kind == "Try"
+      optCollectDeclWrites(optSliceKids(s, 0, s.a))
+      optCollectDeclWrites(s.kids[s.a].kids)
+    end
+  end
+end
+
+// Returns declarations to insert before the loop (possibly empty).
+fun optIvReduceLoop(s Node, sink str) list Node
+  var decls list Node = []
+  if s.kind != "ForRange" or s.sym < 0
+    ret decls
+  end
+  var body = optSliceKids(s, 2, len(s.kids))
+  if optStmtBlocksIv(body, 0)
+    ret decls
+  end
+  if not optIsPureSimple(s.kids[0])
+    ret decls
+  end
+  optCollectReadsWrites(body)
+  optCollectDeclWrites(body)
+  if has(optWrites, str(s.sym))
+    ret decls
+  end
+  var emptyCount map str int = map()
+  optIvOccCount = emptyCount
+  var emptyExpr map str Node = map()
+  optIvOccExpr = emptyExpr
+  var emptyCoeffs map str int = map()
+  optIvCoeffs = emptyCoeffs
+  for stmt in body
+    optCollectAffineStmt(stmt, s.sym)
+  end
+  var occKeys = keys(optIvOccCount)
+  sort(occKeys)
+  for key in occKeys
+    var cand = optIvOccExpr[key]
+    var k = optIvCoeffs[key]
+    var sym = chkNewSymbol("$iv" + str(optIvCounter), "int", "var", false)
+    optIvCounter += 1
+    chkAddFuncLocal(sink, sym)
+    var subst map str Node = map()
+    subst[str(s.sym)] = s.kids[0]
+    var decl = makeNode("VarDecl", s.line, s.col, s.file)
+    decl.name = symNameOf(sym)
+    decl.sym = sym
+    decl.typ = "int"
+    push(decl.kids, optClone(cand, subst))
+    push(decls, decl)
+    for stmt in optSliceKids(s, 2, len(s.kids))
+      optReplaceAffineStmt(stmt, key, sym, cand)
+    end
+    var step = makeNode("CompoundAssign", s.line, s.col, s.file)
+    step.name = "+"
+    step.typ = "int"
+    var target = makeNode("Ident", s.line, s.col, s.file)
+    target.name = symNameOf(sym)
+    target.sym = sym
+    target.typ = "int"
+    push(step.kids, target)
+    push(step.kids, optLitInt(cand, k))
+    push(s.kids, step)
+  end
+  ret decls
+end
+
+fun optIvBlock(body list Node, sink str) list Node
+  var outList list Node = []
+  for s in body
+    var decls = optIvReduceLoop(s, sink)
+    for d in decls
+      push(outList, d)
+    end
+    optPassNested(s, 3, sink)
+    push(outList, s)
+  end
+  ret outList
+end
+
+// ------------------------------------------------------------------ run
+
+fun optimizeProgram(prog Program)
+  optProg = prog
+  optCseCounter = 0
+  optIvCounter = 0
+  optFoldDepth = 0
+  var emptyFuncByName map str int = map()
+  optFuncByName = emptyFuncByName
+  var emptyCyclic map str bool = map()
+  optCyclic = emptyCyclic
+  for i in 0..len(prog.funcs)
+    optFuncByName[prog.funcs[i].name] = i
+  end
+  optComputeCyclic()
+  var names list str = []
+  for fn in prog.funcs
+    push(names, fn.name)
+  end
+  for name in names
+    if has(optCyclic, name)
+      optExpandRecursive(prog.funcs[optFuncByName[name]])
+    end
+  end
+  optComputePure()
+  for name in names
+    if has(optCyclic, name)
+      optAccumulatorTransform(prog.funcs[optFuncByName[name]])
+    end
+  end
+  for g in prog.globals
+    if len(g.kids) > 0
+      g.kids[0] = optFold(g.kids[0])
+    end
+  end
+  optFoldBlock(prog.startBody)
+  for fn in prog.funcs
+    optFoldBlock(optFuncBody(fn))
+  end
+  prog.startBody = optIvBlock(prog.startBody, "")
+  for fn in prog.funcs
+    optSetFuncBody(fn, optIvBlock(optFuncBody(fn), fn.name))
+  end
+  optCopyPropagate(prog.startBody)
+  prog.startBody = optCseBlock(prog.startBody, "")
+  prog.startBody = optDeadStores(prog.startBody)
+  for fn in prog.funcs
+    var body = optFuncBody(fn)
+    optCopyPropagate(body)
+    body = optCseBlock(body, fn.name)
+    body = optDeadStores(body)
+    optSetFuncBody(fn, body)
+  end
+end

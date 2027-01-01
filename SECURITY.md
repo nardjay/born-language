@@ -3,6 +3,16 @@
 What Born protects, what it does not, and how to use it safely.
 Stated plainly, like [LIMITATIONS.md](LIMITATIONS.md).
 
+Since 2.0.0 the Born compiler is written in Born (`src-born/`),
+bootstrapped by the C++ compiler in `src/born.cpp`. The
+self-host proof is a byte-identical fixed point: the Born
+compiler compiling itself twice produces identical binaries
+(stage 2 == stage 3, hashes in README.md), which is the standard
+check that the compiler source and binary correspond. It does
+not by itself prove the absence of a trusting-trust style
+backdoor in the bootstrap chain; the C++ bootstrap source is in
+the repo so the chain can be audited and rebuilt from source.
+
 Born has **not** had an independent security audit. The maintainers
 ran their own safety audit and hardening pass for 1.3.1 (compiler
 fuzzing with sanitizers, runtime edge-case testing, code review);

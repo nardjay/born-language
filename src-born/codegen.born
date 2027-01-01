@@ -1,0 +1,4608 @@
+// codegen.born -- x86-64 code generation + image assembly.
+//
+// Port of the codegen section of src/born.cpp (lines 4022-7163),
+// matching its semantics: result of every expression in rax (floats
+// as bits), Born-internal calling convention (args in rdi, rsi, rdx,
+// rcx, r8, r9, r10, r11; caller cleans nothing), runtime calls in the
+// platform convention (Linux SysV / Windows x64 with shadow space),
+// try/fail unwinding through the runtime TryFrame chain, only
+// reachable functions and runtime chunks emitted, PE and ELF writers
+// (in asm.born), Windows imports kernel32/ws2_32/winhttp, Linux
+// libssl.so.3 dynamic linking only when net chunks are reachable.
+// Stack overflow is handled by the runtime guard installed by rt_init
+// (plus the 8 MiB PE stack reserve in asmBuildPe), as in C++.
+//
+// Entry point: cgGenerate(prog, target) -> list int image bytes,
+// target "linux" or "windows". generate() is the DESIGN.md name.
+//
+// Node layout this file relies on (DESIGN.md records; kind names are
+// the C++ AST enum names):
+//   Expr: IntLit ival, FloatLit fval, BoolLit ival, StrLit sval,
+//     Interp kids = StrLit / expression parts in order (strs parts
+//     "t:"/"e:" form also accepted), Ident name+sym,
+//     ListLit kids, RecordLit name=record strs=field names kids=values,
+//     Call name kids=args, ModuleCall name=module sval=function
+//     (name="fs.read" also accepted), ModuleConst name=module
+//     sval="PI"/"E", Field name kids=[obj], Index kids=[obj, index],
+//     Unary/Binary name=op kids=operands, Ask kids=[prompt] or [],
+//     Cond kids=[cond, then, else]. typ is checker-filled everywhere.
+//   Stmt: VarDecl name decl a=1 if fix kids=[init] or [] sym,
+//     Assign kids=[target, value],
+//     CompoundAssign name="+"/"-"/"*"/"/" (or "+=" form) kids as Assign,
+//     Out kids=[expr] or [], ExprStmt kids=[expr],
+//     If kids=[cond, then..., ElseIf/Else markers...] where
+//     ElseIf kids=[cond, body...] and Else kids=[body...],
+//     While kids=[cond, body...],
+//     ForRange name sym a=1 if inclusive kids=[start, end, body...],
+//     ForList name sym kids=[iterable, body...],
+//     Try name=err var sym kids=[body..., Else marker],
+//     Fail kids=[expr], Break, Continue, Ret kids=[expr] or [].
+//   Func: name decl=return type a=param count
+//     kids=[Param(name, decl, sym)..., body...].
+//   Record: name kids=[Field(name, decl)...].
+//   Global: name decl a=1 if fix kids=[init] sym.
+// Hidden loop variables come from checker (Node.strs "$end:<id>" /
+// "$list:<id>" / "$index:<id>" / "$len:<id>" / "$elems:<id>"); if a
+// node lacks them, codegen creates pseudo-locals and records them
+// the same way.
+//
+// 1.5 codegen optimizations included: loop-depth/param-weighted
+// register allocation over rbx,r12-r15 (stack slots when the function
+// contains try, since unwinding restores callee-saved registers),
+// callee-saved temp registers for binary left operands, simple-
+// expression evaluation straight into a register with lea tricks
+// (*3/*5/*9, lea disp, shifts, imul imm), immediate binary operands,
+// div/mod by constant via Granlund-Montgomery magic (power-of-two
+// and INT64_MIN cases included) with magic constants hoisted into
+// r10/r11 across call-free loops and restored after inlined push,
+// (x % 2^k) == 0 as a low-bits test in branches, inline list push
+// fast path (arena-extend growth itself lives in the runtime blob's
+// rt_list_push), shrink-wrapped int base cases, self/general tail
+// calls, loop unrolling by 4 (peel-remainder) for small for-range
+// and hoisted for-list bodies, for-list length/elements hoisting,
+// lean frames when all locals are in registers, dead-function and
+// dead-runtime-chunk elimination, string-literal deduplication.
+//
+// Gaps vs the C++ codegen (correct, just slower): no unsigned magic
+// for proven-nonnegative operands (signed magic is used), no
+// accumulator reassociation or induction-variable strength reduction
+// (optimizer-side in C++), no Cond div-by-power-of-two trick, magic
+// hoisting only into r10/r11 and only for call-free loops, for-list
+// hoisting is disabled by any call in the body (C++ only checks
+// collectCalls), unrolling only under the same small-body rules but
+// without the reassociation special case. Inlining/CSE/accumulator
+// transform are optimizer.born's job, as in C++.
+//
+// Deterministic: no output depends on map iteration order (imports
+// are sorted, DLL order is fixed, chunks/functions/string literals
+// are emitted in index/insertion order), so born-born compiling
+// itself twice is byte-identical.
+
+import bit
+import str
+import "common.born"
+import "checker.born"
+import "asm.born"
+import "runtime-data.born"
+
+var cgProg Program = Program { funcs: [], records: [], globals: [], startBody: [], imports: [], fileImports: map(), hasStart: false }
+var cgTarget str = "linux"
+var cgData list int = []
+var cgDataLabels map str int = map()
+var cgStrLits map str str = map()
+var cgLabelCtr int = 0
+var cgDepth int = 0
+var cgTryDepth int = 0
+var cgLoopBreak list str = []
+var cgLoopCont list str = []
+var cgLoopTry list int = []
+var cgMagicRegs map str int = map()
+var cgMagicVals list int = []
+var cgFuncName str = ""
+var cgFuncTop str = ""
+var cgReturnLabel str = ""
+var cgReturnType str = "void"
+var cgInStart bool = false
+var cgFuncIndex map str int = map()
+var cgRecordIndex map str int = map()
+var cgGlobalBySym map str int = map()
+var cgGlobalByName map str int = map()
+var cgGenDepth int = 0
+
+// Current frame / locals. cgLocalSyms holds checker sym ids and
+// negative pseudo ids for hidden loop variables.
+var cgLocalSyms list int = []
+var cgLocalNames list str = []
+var cgLocalCounts list int = []
+var cgLocalReg list int = []
+var cgLocalSlot list int = []
+var cgLocalIndex map str int = map()
+var cgLocalByName map str int = map()
+var cgParamSyms list int = []
+var cgParamTypes list str = []
+var cgSavedRegs list int = []
+var cgTempRegs list int = []
+var cgSlotCount int = 0
+var cgTempDepth int = 0
+var cgLoopOrdinal int = 0
+
+fun cgGenerate(prog Program, target str) list int
+  cgProg = prog
+  cgTarget = target
+  ret cgBuildImage()
+end
+
+fun generate(prog Program, target str) list int
+  ret cgGenerate(prog, target)
+end
+
+fun cgInternal(msg str)
+  compileError("<compiler>", 0, 0, "internal error: " + msg)
+  fail "internal error: " + msg
+end
+
+fun cgNewLabel(hint str) str
+  var name = hint + str(cgLabelCtr)
+  cgLabelCtr += 1
+  ret name
+end
+
+// ------------------------------------------------------------ type helpers
+
+fun cgStartsWith(s str, pre str) bool
+  ret str.slice(s, 0, len(pre)) == pre
+end
+
+fun cgElemType(t str) str
+  if cgStartsWith(t, "list ")
+    ret str.slice(t, 5, len(t))
+  end
+  if cgStartsWith(t, "map str ")
+    ret str.slice(t, 8, len(t))
+  end
+  ret ""
+end
+
+fun cgIsListType(t str) bool
+  ret cgStartsWith(t, "list ")
+end
+
+fun cgIsMapType(t str) bool
+  ret cgStartsWith(t, "map str ")
+end
+
+fun cgIsComparison(op str) bool
+  ret op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">="
+end
+
+fun cgCondCode(op str) int
+  if op == "=="
+    ret 4
+  end
+  if op == "!="
+    ret 5
+  end
+  if op == "<"
+    ret 12
+  end
+  if op == ">"
+    ret 15
+  end
+  if op == "<="
+    ret 14
+  end
+  ret 13
+end
+
+fun cgInverseCond(op str) int
+  if op == "=="
+    ret 5
+  end
+  if op == "!="
+    ret 4
+  end
+  if op == "<"
+    ret 13
+  end
+  if op == ">"
+    ret 14
+  end
+  if op == "<="
+    ret 15
+  end
+  ret 12
+end
+
+fun cgNormOp(op str) str
+  if op == "+="
+    ret "+"
+  end
+  if op == "-="
+    ret "-"
+  end
+  if op == "*="
+    ret "*"
+  end
+  if op == "/="
+    ret "/"
+  end
+  ret op
+end
+
+// IEEE-754 bits of a float, computed exactly with float scaling by
+// powers of two (exact until the subnormal floor) and int extraction
+// of the 52-bit mantissa. Sign of -0.0 is not observable through Born
+// operations and becomes +0.0, which no Born program can distinguish.
+fun cgFloatBits(f float) int
+  if f != f
+    ret 9221120237041090560
+  end
+  var sign = 0
+  var a = f
+  if f < 0.0
+    sign = 1
+    a = 0.0 - f
+  end
+  if a == 0.0
+    ret bit.shl(sign, 63)
+  end
+  if a + a == a
+    ret bit.or(bit.shl(sign, 63), 9218868437227405312)
+  end
+  var e = 0
+  while a >= 2.0
+    a = a / 2.0
+    e += 1
+  end
+  while a < 1.0
+    a = a * 2.0
+    e -= 1
+  end
+  if e >= -1022
+    var mant = int((a - 1.0) * 4503599627370496.0)
+    if mant >= 4503599627370496
+      mant = 0
+      e += 1
+    end
+    ret bit.or(bit.shl(sign, 63), bit.or(bit.shl(e + 1023, 52), mant))
+  end
+  var v = a
+  var s = e + 1074
+  while s > 0
+    v = v * 2.0
+    s -= 1
+  end
+  while s < 0
+    v = v / 2.0
+    s += 1
+  end
+  ret bit.or(bit.shl(sign, 63), int(v))
+end
+
+fun cgIsPow2(ad int) bool
+  ret ad > 0 and bit.and(ad, ad - 1) == 0
+end
+
+fun cgLog2Floor(ad int) int
+  var l = 0
+  var v = ad
+  while v > 1
+    v = bit.ushr(v, 1)
+    l += 1
+  end
+  ret l
+end
+
+// Granlund-Montgomery magic bits for signed division by ad (ad > 1,
+// not a power of two, ad < 2^63): ceil(2^(64+l) / ad) - 2^64 with
+// l = floor(log2(ad)), computed by 128-bit long division in int64
+// wrap arithmetic. The result is a negative int64 bit pattern.
+fun cgMagicSigned(ad int) int
+  var l = cgLog2Floor(ad)
+  var rem = 0
+  var q = 0
+  var flip = -9223372036854775807 - 1
+  var i = 64 + l
+  while i >= 0
+    var bitI = 0
+    if i == 64 + l
+      bitI = 1
+    else if i < 63
+      bitI = bit.and(bit.ushr(ad - 1, i), 1)
+    end
+    rem = bit.or(bit.shl(rem, 1), bitI)
+    if bit.xor(rem, flip) >= bit.xor(ad, flip)
+      rem = rem - ad
+      if i < 64
+        q = bit.or(q, bit.shl(1, i))
+      end
+    end
+    i -= 1
+  end
+  ret q
+end
+
+// ------------------------------------------------------------ data area
+
+fun cgAddData(bytes list int, alignment int) str
+  while len(cgData) % alignment != 0
+    push(cgData, 0)
+  end
+  var name = "data" + str(len(cgDataLabels))
+  cgDataLabels[name] = len(cgData)
+  for b in bytes
+    push(cgData, bit.and(b, 255))
+  end
+  ret name
+end
+
+fun cgStringLiteral(s str) str
+  if has(cgStrLits, s)
+    ret cgStrLits[s]
+  end
+  var obj list int = []
+  var n = len(s)
+  var i = 0
+  while i < 8
+    push(obj, bit.and(bit.ushr(n, i * 8), 255))
+    i += 1
+  end
+  i = 0
+  while i < n
+    push(obj, str.byte(s, i))
+    i += 1
+  end
+  push(obj, 0)
+  var name = cgAddData(obj, 8)
+  cgStrLits[s] = name
+  ret name
+end
+
+fun cgCstrData(s str) str
+  var obj list int = []
+  var i = 0
+  while i < len(s)
+    push(obj, str.byte(s, i))
+    i += 1
+  end
+  push(obj, 0)
+  ret cgAddData(obj, 1)
+end
+
+// ------------------------------------------------------------ stack depth
+
+fun cgPush(reg int)
+  asmPushReg(reg)
+  cgDepth += 1
+end
+
+fun cgPop(reg int)
+  asmPopReg(reg)
+  cgDepth -= 1
+end
+
+// Call a runtime function. Arguments were pushed left-to-right (first
+// argument deepest); argFloats marks float arguments. Result in rax
+// (float results converted from xmm0 to bits in rax).
+fun cgCallRuntime(name str, argFloats list bool, retFloat bool)
+  var argc = len(argFloats)
+  var linuxRegs = [7, 6, 2, 1]
+  var winRegs = [1, 2, 8, 9]
+  var intIdx = 0
+  var xmmIdx = 0
+  var i = 0
+  while i < argc
+    var off = (argc - 1 - i) * 8
+    if cgTarget == "windows"
+      if argFloats[i]
+        asmMovqXmmRsp(i, off)
+      else
+        asmLoadRsp(winRegs[i], off)
+      end
+    else
+      if argFloats[i]
+        asmMovqXmmRsp(xmmIdx, off)
+        xmmIdx += 1
+      else
+        asmLoadRsp(linuxRegs[intIdx], off)
+        intIdx += 1
+      end
+    end
+    i += 1
+  end
+  var depthBeforeArgs = cgDepth - argc
+  var pad = 0
+  if depthBeforeArgs % 2 != 0
+    pad = 8
+  end
+  if argc > 0
+    asmAddRegImm(ASM_RSP, argc * 8)
+  end
+  if pad != 0
+    asmSubRegImm(ASM_RSP, pad)
+  end
+  if cgTarget == "windows"
+    asmSubRegImm(ASM_RSP, 32)
+  end
+  asmCallRuntime(name)
+  if cgTarget == "windows"
+    asmAddRegImm(ASM_RSP, 32)
+  end
+  if pad != 0
+    asmAddRegImm(ASM_RSP, pad)
+  end
+  cgDepth = depthBeforeArgs
+  if retFloat
+    asmMovqRegXmm(ASM_RAX, 0)
+  end
+end
+
+fun cgConvertIntToFloat()
+  asmCvtsi2sd(0, ASM_RAX)
+  asmMovqRegXmm(ASM_RAX, 0)
+end
+
+fun cgGenConvert(fromType str, toType str)
+  if fromType == "int" and toType == "float"
+    cgConvertIntToFloat()
+  end
+end
+
+fun cgGenRuntimeCall(name str, args list Node, paramTypes list str, retType str)
+  var isFloat list bool = []
+  var i = 0
+  while i < len(args)
+    cgGenExpr(args[i])
+    if paramTypes[i] == "float" and args[i].typ == "int"
+      cgConvertIntToFloat()
+    end
+    push(isFloat, paramTypes[i] == "float")
+    cgPush(ASM_RAX)
+    i += 1
+  end
+  cgCallRuntime(name, isFloat, retType == "float")
+end
+
+fun cgRuntimeError(msg str)
+  var label = cgCstrData(msg)
+  asmLeaRip(ASM_RAX, label, 0)
+  cgPush(ASM_RAX)
+  cgCallRuntime("rt_error", [false], false)
+end
+
+// ------------------------------------------------------------ symbols/frame
+
+fun cgLocalIdxOf(sym int, name str) int
+  if sym >= 0 or sym < -9999
+    if has(cgLocalIndex, str(sym))
+      ret cgLocalIndex[str(sym)]
+    end
+  end
+  if name != "" and has(cgLocalByName, name)
+    ret cgLocalByName[name]
+  end
+  ret -1
+end
+
+fun cgGlobalIdxOf(sym int, name str) int
+  if sym >= 0 and has(cgGlobalBySym, str(sym))
+    ret cgGlobalBySym[str(sym)]
+  end
+  if name != "" and has(cgGlobalByName, name)
+    ret cgGlobalByName[name]
+  end
+  ret -1
+end
+
+fun cgLocalDisp(idx int) int
+  ret 0 - (len(cgSavedRegs) + 1 + cgLocalSlot[idx]) * 8
+end
+
+fun cgLoadSym(sym int, name str)
+  var gi = cgGlobalIdxOf(sym, name)
+  var li = cgLocalIdxOf(sym, name)
+  if li >= 0 and (sym < 0 or gi < 0 or symKindOf(sym) != "global")
+    if cgLocalReg[li] >= 0
+      asmMovRegReg(ASM_RAX, cgLocalReg[li])
+    else if cgLocalReg[li] == -2
+      cgInternal("read of unused parameter " + name)
+    else
+      asmLoad(ASM_RAX, ASM_RBP, cgLocalDisp(li))
+    end
+    ret
+  end
+  if gi >= 0
+    asmLoadRip(ASM_RAX, "globals", gi * 8)
+    ret
+  end
+  cgInternal("unknown symbol " + name)
+end
+
+fun cgStoreSym(sym int, name str)
+  var gi = cgGlobalIdxOf(sym, name)
+  var li = cgLocalIdxOf(sym, name)
+  if li >= 0 and (sym < 0 or gi < 0 or symKindOf(sym) != "global")
+    if cgLocalReg[li] >= 0
+      asmMovRegReg(cgLocalReg[li], ASM_RAX)
+    else if cgLocalReg[li] == -2
+      ret
+    else
+      asmStore(ASM_RBP, cgLocalDisp(li), ASM_RAX)
+    end
+    ret
+  end
+  if gi >= 0
+    asmStoreRip("globals", gi * 8, ASM_RAX)
+    ret
+  end
+  cgInternal("unknown symbol " + name)
+end
+
+fun cgSymReg(sym int, name str) int
+  var li = cgLocalIdxOf(sym, name)
+  if li < 0
+    ret -1
+  end
+  ret cgLocalReg[li]
+end
+
+fun cgIsGlobalSym(sym int, name str) bool
+  if sym >= 0 and symKindOf(sym) == "global"
+    ret true
+  end
+  ret cgLocalIdxOf(sym, name) < 0 and cgGlobalIdxOf(sym, name) >= 0
+end
+
+fun cgLoopHidden(s Node, hiddenName str) int
+  var prefix = hiddenName + ":"
+  for entry in s.strs
+    if cgStartsWith(entry, prefix)
+      ret int(str.slice(entry, len(prefix), len(entry)))
+    end
+  end
+  ret -1
+end
+
+fun cgHiddenEnd(s Node) int
+  ret cgLoopHidden(s, "$end")
+end
+
+fun cgHiddenList(s Node) int
+  ret cgLoopHidden(s, "$list")
+end
+
+fun cgHiddenIndex(s Node) int
+  ret cgLoopHidden(s, "$index")
+end
+
+fun cgHiddenLen(s Node) int
+  ret cgLoopHidden(s, "$len")
+end
+
+fun cgHiddenElems(s Node) int
+  ret cgLoopHidden(s, "$elems")
+end
+
+// ------------------------------------------------------------ local scan
+// Collect locals (params first, then declaration order), weighted use
+// counts, and hidden loop pseudo-locals. Hidden ids are stashed in
+// the loop node's b field for the generation pass.
+
+fun cgAddLocal(sym int, name str) int
+  if has(cgLocalIndex, str(sym))
+    ret cgLocalIndex[str(sym)]
+  end
+  var idx = len(cgLocalSyms)
+  push(cgLocalSyms, sym)
+  push(cgLocalNames, name)
+  push(cgLocalCounts, 0)
+  cgLocalIndex[str(sym)] = idx
+  if name != "" and not has(cgLocalByName, name)
+    cgLocalByName[name] = idx
+  end
+  ret idx
+end
+
+fun cgAddCount(sym int, w int)
+  if has(cgLocalIndex, str(sym))
+    var idx = cgLocalIndex[str(sym)]
+    cgLocalCounts[idx] = cgLocalCounts[idx] + w
+  end
+end
+
+fun cgIsStmtKind(kind str) bool
+  ret kind == "VarDecl" or kind == "Assign" or kind == "CompoundAssign" or kind == "Out" or kind == "ExprStmt" or kind == "If" or kind == "While" or kind == "ForRange" or kind == "ForList" or kind == "Break" or kind == "Continue" or kind == "Ret" or kind == "Try" or kind == "Fail" or kind == "Else" or kind == "ElseIf"
+end
+
+
+fun cgScanExprUses(e Node, w int)
+  var stack list Node = [e]
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Ident" and cur.sym >= 0 and symKindOf(cur.sym) != "global"
+      if not has(cgLocalIndex, str(cur.sym))
+        cgAddLocal(cur.sym, cur.name)
+      end
+      cgAddCount(cur.sym, w)
+    end
+    for kid in cur.kids
+      if not cgIsStmtKind(kid.kind)
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+    end
+  end
+end
+
+fun cgScanStmt(s Node, loopDepth int)
+  var w = 1
+  var d = loopDepth
+  if d > 3
+    d = 3
+  end
+  while d > 0
+    w = w * 2
+    d -= 1
+  end
+  if s.kind == "VarDecl"
+    var sym = s.sym
+    if sym < 0
+      sym = 0 - 300000 - len(cgLocalSyms)
+    end
+    cgAddLocal(sym, s.name)
+    for kid in s.kids
+      cgScanExprUses(kid, w)
+    end
+    ret
+  end
+  if s.kind == "ForRange" or s.kind == "ForList"
+    var lsym = s.sym
+    if lsym < 0
+      lsym = 0 - 300000 - len(cgLocalSyms)
+    end
+    cgAddLocal(lsym, s.name)
+    var base = 0 - 100000 - cgLoopOrdinal * 8
+    cgLoopOrdinal += 1
+    if s.kind == "ForRange"
+      var endSym = cgHiddenEnd(s)
+      if endSym < 0
+        endSym = base
+        push(s.strs, "$end:" + str(endSym))
+      end
+      cgAddLocal(endSym, "$end")
+      cgAddCount(lsym, 3 * w)
+      cgAddCount(endSym, 3 * w)
+      if len(s.kids) > 0
+        cgScanExprUses(s.kids[0], w)
+      end
+      if len(s.kids) > 1
+        cgScanExprUses(s.kids[1], w)
+      end
+      var i = 2
+      while i < len(s.kids)
+        cgScanStmt(s.kids[i], loopDepth + 1)
+        i += 1
+      end
+    else
+      var idxSym = cgHiddenIndex(s)
+      if idxSym < 0
+        idxSym = base
+        push(s.strs, "$index:" + str(idxSym))
+      end
+      var listSym = cgHiddenList(s)
+      if listSym < 0
+        listSym = base - 1
+        push(s.strs, "$list:" + str(listSym))
+      end
+      var lenSym = cgHiddenLen(s)
+      if lenSym < 0
+        lenSym = base - 2
+        push(s.strs, "$len:" + str(lenSym))
+      end
+      var elemsSym = cgHiddenElems(s)
+      if elemsSym < 0
+        elemsSym = base - 3
+        push(s.strs, "$elems:" + str(elemsSym))
+      end
+      cgAddLocal(idxSym, "$index")
+      cgAddLocal(listSym, "$list")
+      cgAddLocal(lenSym, "$len")
+      cgAddLocal(elemsSym, "$elems")
+      cgAddCount(lsym, 2 * w)
+      cgAddCount(idxSym, 2 * w)
+      cgAddCount(listSym, 2 * w)
+      cgAddCount(lenSym, 2 * w)
+      cgAddCount(elemsSym, 2 * w)
+      if len(s.kids) > 0
+        cgScanExprUses(s.kids[0], w)
+      end
+      var j = 1
+      while j < len(s.kids)
+        cgScanStmt(s.kids[j], loopDepth + 1)
+        j += 1
+      end
+    end
+    ret
+  end
+  if s.kind == "Try"
+    for kid in s.kids
+      if kid.kind == "Else"
+        var esym = s.sym
+        if esym < 0
+          esym = 0 - 300000 - len(cgLocalSyms)
+        end
+        cgAddLocal(esym, s.name)
+        for ek in kid.kids
+          cgScanStmt(ek, loopDepth)
+        end
+      else
+        cgScanStmt(kid, loopDepth)
+      end
+    end
+    ret
+  end
+  var inner = loopDepth
+  if s.kind == "While"
+    inner = loopDepth + 1
+  end
+  var first = true
+  for kid in s.kids
+    if cgIsStmtKind(kid.kind)
+      if kid.kind == "Else" or kid.kind == "ElseIf"
+        cgScanStmt(kid, loopDepth)
+      else if s.kind == "While" and not first
+        cgScanStmt(kid, inner)
+      else
+        cgScanStmt(kid, loopDepth)
+      end
+    else
+      cgScanExprUses(kid, w)
+      if s.kind == "CompoundAssign" and first and kid.kind == "Ident" and kid.sym >= 0
+        cgAddCount(kid.sym, w)
+      end
+    end
+    first = false
+  end
+end
+
+
+fun cgContainsTry(body list Node) bool
+  var stack list Node = []
+  for s in body
+    push(stack, s)
+  end
+  var top = len(stack)
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Try"
+      ret true
+    end
+    for kid in cur.kids
+      if cgIsStmtKind(kid.kind)
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+    end
+  end
+  ret false
+end
+
+fun cgExprTempNeed(e Node, depth int) int
+  if depth > 256
+    ret 2
+  end
+  var need = 0
+  for kid in e.kids
+    if not cgIsStmtKind(kid.kind)
+      var n = cgExprTempNeed(kid, depth + 1)
+      if n > need
+        need = n
+      end
+    end
+  end
+  if e.kind == "Binary" and e.name != "and" and e.name != "or" and len(e.kids) == 2 and e.kids[0].typ != "str"
+    var r = e.kids[1]
+    var immPath = r.kind == "IntLit" and e.kids[0].typ == "int" and r.typ == "int"
+    var simplePath = e.kids[0].typ == "int" and r.typ == "int" and cgIsSimpleInt(r)
+    if not immPath and not simplePath
+      var m = 1 + cgExprTempNeed(r, depth + 1)
+      if m > need
+        need = m
+      end
+    end
+  end
+  ret need
+end
+
+fun cgStmtTempNeed(s Node) int
+  var need = 0
+  for kid in s.kids
+    var n = 0
+    if cgIsStmtKind(kid.kind)
+      n = cgStmtTempNeed(kid)
+    else
+      n = cgExprTempNeed(kid, 0)
+    end
+    if n > need
+      need = n
+    end
+  end
+  ret need
+end
+
+// Sort local indices hottest-first (param-weighted), ties by index.
+var cgSortOrder list int = []
+var cgSortParamCount int = 0
+
+fun cgLocalWeight(idx int) int
+  var w = cgLocalCounts[idx]
+  if idx < cgSortParamCount
+    w = w * 3
+  end
+  ret w
+end
+
+fun cgSortLocals(lo int, hi int)
+  if lo >= hi
+    ret
+  end
+  var pivot = cgSortOrder[(lo + hi) / 2]
+  var i = lo
+  var j = hi
+  while i <= j
+    while cgLocalWeight(cgSortOrder[i]) > cgLocalWeight(pivot) or (cgLocalWeight(cgSortOrder[i]) == cgLocalWeight(pivot) and cgSortOrder[i] < pivot)
+      i += 1
+    end
+    while cgLocalWeight(cgSortOrder[j]) < cgLocalWeight(pivot) or (cgLocalWeight(cgSortOrder[j]) == cgLocalWeight(pivot) and cgSortOrder[j] > pivot)
+      j -= 1
+    end
+    if i <= j
+      var tmp = cgSortOrder[i]
+      cgSortOrder[i] = cgSortOrder[j]
+      cgSortOrder[j] = tmp
+      i += 1
+      j -= 1
+    end
+  end
+  cgSortLocals(lo, j)
+  cgSortLocals(i, hi)
+end
+
+fun cgAssignLocals(body list Node, paramCount int)
+  var forceStack = cgContainsTry(body)
+  var pool = [3, 12, 13, 14, 15]
+  var tempNeed = 0
+  for s in body
+    var n = cgStmtTempNeed(s)
+    if n > tempNeed
+      tempNeed = n
+    end
+  end
+  if tempNeed > 2
+    tempNeed = 2
+  end
+  cgSortOrder = []
+  var i = 0
+  while i < len(cgLocalSyms)
+    push(cgSortOrder, i)
+    i += 1
+  end
+  cgSortParamCount = paramCount
+  if len(cgSortOrder) > 1
+    cgSortLocals(0, len(cgSortOrder) - 1)
+  end
+  var usedLocals = 0
+  for c in cgLocalCounts
+    if c > 0
+      usedLocals += 1
+    end
+  end
+  var regBudget = usedLocals
+  if regBudget > 5
+    regBudget = 5
+  end
+  if forceStack
+    regBudget = 0
+  end
+  if tempNeed > 0 and regBudget >= 5
+    regBudget = 4
+  end
+  var tempBudget = tempNeed
+  if tempBudget > 5 - regBudget
+    tempBudget = 5 - regBudget
+  end
+  cgLocalReg = []
+  cgLocalSlot = []
+  i = 0
+  while i < len(cgLocalSyms)
+    push(cgLocalReg, -1)
+    push(cgLocalSlot, -1)
+    i += 1
+  end
+  var usedPool list bool = [false, false, false, false, false]
+  var poolIdx = 0
+  for idx in cgSortOrder
+    if cgLocalCounts[idx] > 0 and poolIdx < regBudget
+      cgLocalReg[idx] = pool[poolIdx]
+      usedPool[poolIdx] = true
+      poolIdx += 1
+    else if idx < paramCount and cgLocalCounts[idx] == 0
+      cgLocalReg[idx] = -2
+    end
+  end
+  cgTempRegs = []
+  i = 0
+  while i < 5 and len(cgTempRegs) < tempBudget
+    if not usedPool[i]
+      push(cgTempRegs, pool[i])
+      usedPool[i] = true
+    end
+    i += 1
+  end
+  var slot = 0
+  i = 0
+  while i < len(cgLocalSyms)
+    if cgLocalReg[i] == -1
+      cgLocalSlot[i] = slot
+      slot += 1
+    end
+    i += 1
+  end
+  cgSlotCount = slot
+  cgSavedRegs = []
+  i = 0
+  while i < 5
+    if usedPool[i]
+      push(cgSavedRegs, pool[i])
+    end
+    i += 1
+  end
+end
+
+fun cgSetupLocals(body list Node, paramSyms list int, paramNames list str, paramTypes list str)
+  cgLocalSyms = []
+  cgLocalNames = []
+  cgLocalCounts = []
+  cgLocalIndex = map()
+  cgLocalByName = map()
+  cgParamSyms = paramSyms
+  cgParamTypes = paramTypes
+  cgLoopOrdinal = 0
+  var i = 0
+  while i < len(paramSyms)
+    cgAddLocal(paramSyms[i], paramNames[i])
+    i += 1
+  end
+  for s in body
+    cgScanStmt(s, 0)
+  end
+  cgAssignLocals(body, len(paramSyms))
+end
+
+// Lean frame when every local lives in a register: no rbp chain, just
+// callee-saved pushes plus at most one alignment slot. Body invariant
+// is rsp % 16 == 0 (cgDepth 0); entry rsp % 16 == 8.
+fun cgPrologue()
+  cgTempDepth = 0
+  if cgSlotCount == 0
+    for r in cgSavedRegs
+      asmPushReg(r)
+    end
+    if len(cgSavedRegs) % 2 == 0
+      asmSubRegImm(ASM_RSP, 8)
+    end
+    cgDepth = 0
+    ret
+  end
+  asmPushReg(ASM_RBP)
+  asmMovRegReg(ASM_RBP, ASM_RSP)
+  for r in cgSavedRegs
+    asmPushReg(r)
+  end
+  var alloc = asmAlignUp(cgSlotCount * 8, 16)
+  if len(cgSavedRegs) % 2 == 1
+    alloc += 8
+  end
+  if alloc > 0
+    asmSubRegImm(ASM_RSP, alloc)
+  end
+  cgDepth = 0
+end
+
+fun cgEpilogue()
+  if cgSlotCount == 0
+    if len(cgSavedRegs) % 2 == 0
+      asmAddRegImm(ASM_RSP, 8)
+    end
+    var i = len(cgSavedRegs) - 1
+    while i >= 0
+      asmPopReg(cgSavedRegs[i])
+      i -= 1
+    end
+    ret
+  end
+  if len(cgSavedRegs) == 0
+    asmMovRegReg(ASM_RSP, ASM_RBP)
+  else
+    asmLeaRspDisp(0 - len(cgSavedRegs) * 8)
+  end
+  var j = len(cgSavedRegs) - 1
+  while j >= 0
+    asmPopReg(cgSavedRegs[j])
+    j -= 1
+  end
+  asmPopReg(ASM_RBP)
+end
+
+// ------------------------------------------------------------ simple exprs
+// Pure int/bool arithmetic (or a leaf of any type) evaluated straight
+// into a chosen register with one scratch, no pushes or calls.
+
+fun cgIsSimpleLeaf(e Node) bool
+  ret e.kind == "IntLit" or e.kind == "FloatLit" or e.kind == "BoolLit" or e.kind == "StrLit" or e.kind == "Ident" or e.kind == "ModuleConst"
+end
+
+fun cgIsSimpleInt(e Node) bool
+  ret cgIsSimpleIntD(e, 0)
+end
+
+fun cgIsSimpleIntD(e Node, depth int) bool
+  if depth > 256
+    ret false
+  end
+  if e.typ != "int" and e.typ != "bool"
+    ret false
+  end
+  if e.kind == "IntLit" or e.kind == "BoolLit" or e.kind == "Ident"
+    ret true
+  end
+  if e.kind == "Field"
+    ret len(e.kids) > 0 and e.kids[0].kind == "Ident"
+  end
+  if e.kind == "Unary"
+    ret cgIsSimpleIntD(e.kids[0], depth + 1)
+  end
+  if e.kind == "Binary"
+    var op = e.name
+    if op == "/" or op == "%" or op == "and" or op == "or"
+      ret false
+    end
+    var l = e.kids[0]
+    var r = e.kids[1]
+    if r.kind == "IntLit"
+      ret cgIsSimpleIntD(l, depth + 1)
+    end
+    if l.kind == "IntLit" and (op == "+" or op == "*" or op == "-" or cgIsComparison(op))
+      ret cgIsSimpleIntD(r, depth + 1)
+    end
+    if r.kind == "Ident" or r.kind == "Field"
+      ret cgIsSimpleIntD(l, depth + 1) and cgIsSimpleIntD(r, depth + 1)
+    end
+    ret false
+  end
+  ret false
+end
+
+// Emit reg <op>= imm for int arithmetic; reg already holds the left.
+fun cgGenImmOp(reg int, op str, v int)
+  if op == "+"
+    if v != 0
+      asmLeaRegDisp(reg, reg, v)
+    end
+  else if op == "-"
+    if v != 0
+      asmLeaRegDisp(reg, reg, 0 - v)
+    end
+  else if op == "*"
+    if v == 0
+      asmXorRegReg(reg, reg)
+    else if v == -1
+      asmNegReg(reg)
+    else if v > 0 and cgIsPow2(v)
+      var shift = cgLog2Floor(v)
+      if shift > 0
+        asmShlRegImm(reg, shift)
+      end
+    else if v == 3
+      asmLeaRegScaled(reg, reg, reg, 2)
+    else if v == 5
+      asmLeaRegScaled(reg, reg, reg, 4)
+    else if v == 9
+      asmLeaRegScaled(reg, reg, reg, 8)
+    else if v != 1
+      asmImulRegImm(reg, reg, v)
+    end
+  end
+end
+
+fun cgModuleConstName(e Node) str
+  if e.sval != ""
+    ret e.sval
+  end
+  var dot = str.indexOf(e.name, ".")
+  if dot >= 0
+    ret str.slice(e.name, dot + 1, len(e.name))
+  end
+  ret e.name
+end
+
+fun cgGenSimpleTo(reg int, scratch int, e Node)
+  if e.kind == "IntLit"
+    asmMovRegImm64(reg, e.ival)
+    ret
+  end
+  if e.kind == "BoolLit"
+    if e.ival != 0
+      asmMovRegImm64(reg, 1)
+    else
+      asmMovRegImm64(reg, 0)
+    end
+    ret
+  end
+  if e.kind == "FloatLit"
+    asmMovRegImm64(reg, cgFloatBits(e.fval))
+    ret
+  end
+  if e.kind == "StrLit"
+    asmLeaRip(reg, cgStringLiteral(e.sval), 0)
+    ret
+  end
+  if e.kind == "ModuleConst"
+    if cgModuleConstName(e) == "PI"
+      asmMovRegImm64(reg, cgFloatBits(3.141592653589793))
+    else
+      asmMovRegImm64(reg, cgFloatBits(2.718281828459045))
+    end
+    ret
+  end
+  if e.kind == "Ident"
+    if cgIsGlobalSym(e.sym, e.name)
+      asmLoadRip(reg, "globals", cgGlobalIdxOf(e.sym, e.name) * 8)
+    else
+      var li = cgLocalIdxOf(e.sym, e.name)
+      if li >= 0 and cgLocalReg[li] >= 0
+        if cgLocalReg[li] != reg
+          asmMovRegReg(reg, cgLocalReg[li])
+        end
+      else if li >= 0
+        asmLoad(reg, ASM_RBP, cgLocalDisp(li))
+      else
+        cgInternal("unknown symbol " + e.name)
+      end
+    end
+    ret
+  end
+  if e.kind == "Field"
+    cgGenSimpleTo(reg, scratch, e.kids[0])
+    asmLoad(reg, reg, cgFieldIndex(e.kids[0].typ, e.name) * 8)
+    ret
+  end
+  if e.kind == "Unary"
+    cgGenSimpleTo(reg, scratch, e.kids[0])
+    if e.name == "not"
+      asmAluRegImm(6, reg, 1)
+    else
+      asmNegReg(reg)
+    end
+    ret
+  end
+  if e.kind == "Binary"
+    var op = e.name
+    var l = e.kids[0]
+    var r = e.kids[1]
+    var cmp = cgIsComparison(op)
+    if r.kind == "IntLit" and r.ival >= -2147483648 and r.ival <= 2147483647
+      if l.kind == "Ident" and not cgIsGlobalSym(l.sym, l.name) and cgSymReg(l.sym, l.name) >= 0 and not cmp and (op == "+" or op == "-")
+        var disp = r.ival
+        if op == "-"
+          disp = 0 - r.ival
+        end
+        if disp >= -2147483648 and disp <= 2147483647
+          asmLeaRegDisp(reg, cgSymReg(l.sym, l.name), disp)
+          ret
+        end
+      end
+      cgGenSimpleTo(reg, scratch, l)
+      if cmp
+        asmCmpRegImm(reg, r.ival)
+        asmSetccReg(cgCondCode(op), reg)
+      else
+        cgGenImmOp(reg, op, r.ival)
+      end
+      ret
+    end
+    if l.kind == "IntLit" and l.ival >= -2147483648 and l.ival <= 2147483647
+      cgGenSimpleTo(reg, scratch, r)
+      if cmp
+        var flipped = op
+        if op == "<"
+          flipped = ">"
+        else if op == ">"
+          flipped = "<"
+        else if op == "<="
+          flipped = ">="
+        else if op == ">="
+          flipped = "<="
+        end
+        asmCmpRegImm(reg, l.ival)
+        asmSetccReg(cgCondCode(flipped), reg)
+      else if op == "-"
+        asmNegReg(reg)
+        cgGenImmOp(reg, "+", l.ival)
+      else
+        cgGenImmOp(reg, op, l.ival)
+      end
+      ret
+    end
+    cgGenSimpleTo(reg, scratch, l)
+    var src = scratch
+    if r.kind == "Ident" and not cgIsGlobalSym(r.sym, r.name) and cgSymReg(r.sym, r.name) >= 0
+      src = cgSymReg(r.sym, r.name)
+    else
+      cgGenSimpleTo(scratch, reg, r)
+    end
+    if cmp
+      asmCmpRegReg(reg, src)
+      asmSetccReg(cgCondCode(op), reg)
+    else if op == "+"
+      asmAddRegReg(reg, src)
+    else if op == "-"
+      asmSubRegReg(reg, src)
+    else if op == "*"
+      asmImulRegReg(reg, src)
+    end
+    ret
+  end
+  cgInternal("genSimpleTo on non-simple expression")
+end
+
+fun cgFieldIndex(recordType str, field str) int
+  if not has(cgRecordIndex, recordType)
+    cgInternal("unknown record " + recordType)
+    ret 0
+  end
+  var rec = cgProg.records[cgRecordIndex[recordType]]
+  var i = 0
+  while i < len(rec.kids)
+    if rec.kids[i].name == field
+      ret i
+    end
+    i += 1
+  end
+  cgInternal("unknown field " + field)
+  ret 0
+end
+
+fun cgFieldType(recordType str, field str) str
+  var rec = cgProg.records[cgRecordIndex[recordType]]
+  var i = cgFieldIndex(recordType, field)
+  ret rec.kids[i].decl
+end
+
+// ------------------------------------------------------------ div/mod const
+// Signed division/remainder by a nonzero constant without idiv.
+// Input in rax, result in rax; uses rcx, rdx, r8, r9.
+
+fun cgGenDivModConst(op str, d int, xReg int)
+  if d == 1
+    if op == "%"
+      asmXorRegReg(ASM_RAX, ASM_RAX)
+    end
+    ret
+  end
+  if d == -1
+    if op == "%"
+      asmXorRegReg(ASM_RAX, ASM_RAX)
+    else
+      asmNegReg(ASM_RAX)
+    end
+    ret
+  end
+  var ad = d
+  if d < 0
+    ad = 0 - (d + 1) + 1
+  end
+  if cgIsPow2(ad) and ad <= 2147483648
+    var shift = cgLog2Floor(ad)
+    if op == "/"
+      asmMovRegReg(ASM_RCX, ASM_RAX)
+      if shift == 1
+        asmShrRegImm(ASM_RCX, 63)
+      else
+        asmSarRegImm(ASM_RCX, 63)
+        asmAndRegImm(ASM_RCX, ad - 1)
+      end
+      asmAddRegReg(ASM_RAX, ASM_RCX)
+      asmSarRegImm(ASM_RAX, shift)
+      if d < 0
+        asmNegReg(ASM_RAX)
+      end
+    else
+      asmMovRegReg(ASM_RCX, ASM_RAX)
+      asmSarRegImm(ASM_RCX, 63)
+      asmXorRegReg(ASM_RAX, ASM_RCX)
+      asmSubRegReg(ASM_RAX, ASM_RCX)
+      asmAndRegImm(ASM_RAX, ad - 1)
+      asmXorRegReg(ASM_RAX, ASM_RCX)
+      asmSubRegReg(ASM_RAX, ASM_RCX)
+    end
+    ret
+  end
+  if ad < 0
+    // d == INT64_MIN (ad wrapped): x / d is 1 only for x == INT64_MIN.
+    asmMovRegImm64(ASM_RCX, -9223372036854775807 - 1)
+    asmCmpRegReg(ASM_RAX, ASM_RCX)
+    if op == "/"
+      asmSetcc(4)
+    else
+      var done = cgNewLabel("divmod_done")
+      asmJcc(5, done)
+      asmXorRegReg(ASM_RAX, ASM_RAX)
+      asmLabel(done)
+    end
+    ret
+  end
+  var l = cgLog2Floor(ad)
+  var magic = cgMagicSigned(ad)
+  if xReg < 0
+    asmMovRegReg(9, ASM_RAX)
+  end
+  var savedX = xReg
+  if savedX < 0
+    savedX = 9
+  end
+  if has(cgMagicRegs, str(magic))
+    asmImulOneReg(cgMagicRegs[str(magic)])
+  else
+    asmMovRegImm64(ASM_RCX, magic)
+    asmImulOneReg(ASM_RCX)
+  end
+  asmLeaRegBaseIndex(ASM_RAX, ASM_RDX, savedX)
+  asmSarRegImm(ASM_RAX, l)
+  asmMovRegReg(8, savedX)
+  asmShrRegImm(8, 63)
+  asmAddRegReg(ASM_RAX, 8)
+  if op == "/"
+    if d < 0
+      asmNegReg(ASM_RAX)
+    end
+  else
+    if ad <= 2147483647
+      asmImulRegImm(ASM_RCX, ASM_RAX, ad)
+    else
+      asmMovRegImm64(ASM_RCX, ad)
+      asmImulRegReg(ASM_RCX, ASM_RAX)
+    end
+    asmMovRegReg(ASM_RAX, savedX)
+    asmSubRegReg(ASM_RAX, ASM_RCX)
+  end
+end
+
+// rax = rax / rcx or rax % rcx; rcx known nonzero. Divisor -1 handled
+// directly so INT64_MIN / -1 wraps instead of raising SIGFPE.
+fun cgGenIdivMod(op str)
+  var doIdiv = cgNewLabel("idiv")
+  var done = cgNewLabel("idiv_done")
+  asmCmpRegImm(ASM_RCX, -1)
+  asmJcc(5, doIdiv)
+  if op == "%"
+    asmXorRegReg(ASM_RAX, ASM_RAX)
+  else
+    asmNegReg(ASM_RAX)
+  end
+  asmJmpLabel(done)
+  asmLabel(doIdiv)
+  asmBytes([72, 153])
+  asmBytes([72, 247, 249])
+  if op == "%"
+    asmMovRegReg(ASM_RAX, ASM_RDX)
+  end
+  asmLabel(done)
+end
+
+// ------------------------------------------------------------ binary
+
+fun cgGenBinary(e Node)
+  var left = e.kids[0]
+  if left.kind == "Ident" and not cgIsGlobalSym(left.sym, left.name) and cgSymReg(left.sym, left.name) >= 0 and left.typ == "int" and e.kids[1].typ == "int" and (e.name == "+" or e.name == "*" or e.name == "-" or e.name == "==" or e.name == "!=") and not cgIsSimpleInt(e.kids[1]) and e.kids[1].kind != "IntLit"
+    var leftReg = cgSymReg(left.sym, left.name)
+    cgGenExpr(e.kids[1])
+    if e.name == "+"
+      asmAddRegReg(ASM_RAX, leftReg)
+    else if e.name == "*"
+      asmImulRegReg(ASM_RAX, leftReg)
+    else if e.name == "==" or e.name == "!="
+      asmCmpRegReg(ASM_RAX, leftReg)
+      asmSetcc(cgCondCode(e.name))
+    else
+      asmMovRegReg(ASM_RCX, ASM_RAX)
+      asmMovRegReg(ASM_RAX, leftReg)
+      asmSubRegReg(ASM_RAX, ASM_RCX)
+    end
+    ret
+  end
+  var spine list Node = []
+  var cur = e
+  while cur.kind == "Binary"
+    push(spine, cur)
+    cur = cur.kids[0]
+  end
+  cgGenExpr(cur)
+  var i = len(spine) - 1
+  while i >= 0
+    cgGenBinaryNode(spine[i])
+    i -= 1
+  end
+end
+
+fun cgGenBinaryNode(e Node)
+  var op = e.name
+  if op == "and" or op == "or"
+    var done = cgNewLabel("logic_done")
+    asmTestRegReg(ASM_RAX, ASM_RAX)
+    if op == "and"
+      var isFalse = cgNewLabel("logic_false")
+      asmJcc(4, isFalse)
+      cgGenExpr(e.kids[1])
+      asmJmpLabel(done)
+      asmLabel(isFalse)
+      asmMovRegImm64(ASM_RAX, 0)
+      asmLabel(done)
+    else
+      var isTrue = cgNewLabel("logic_true")
+      asmJcc(5, isTrue)
+      cgGenExpr(e.kids[1])
+      asmJmpLabel(done)
+      asmLabel(isTrue)
+      asmMovRegImm64(ASM_RAX, 1)
+      asmLabel(done)
+    end
+    ret
+  end
+  var lt = e.kids[0].typ
+  var rt = e.kids[1].typ
+  var isCompare = cgIsComparison(op)
+  if lt == "str" and rt == "str"
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    cgPush(ASM_RAX)
+    if op == "+"
+      cgCallRuntime("rt_str_concat", [false, false], false)
+    else
+      cgCallRuntime("rt_str_cmp", [false, false], false)
+      asmCmpRegImm(ASM_RAX, 0)
+      asmSetcc(cgCondCode(op))
+    end
+    ret
+  end
+  var floatOp = lt == "float" or rt == "float"
+  if not floatOp and lt == "int" and rt == "int"
+    var r = e.kids[1]
+    if r.kind == "IntLit" and r.ival >= -2147483648 and r.ival <= 2147483647
+      if (op == "/" or op == "%") and r.ival == 0
+        // fall through: the runtime div-by-zero error must fire
+      else
+        if isCompare
+          asmCmpRegImm(ASM_RAX, r.ival)
+          asmSetcc(cgCondCode(op))
+        else if op == "/" or op == "%"
+          var xReg = -1
+          if e.kids[0].kind == "Ident" and not cgIsGlobalSym(e.kids[0].sym, e.kids[0].name)
+            xReg = cgSymReg(e.kids[0].sym, e.kids[0].name)
+          end
+          cgGenDivModConst(op, r.ival, xReg)
+        else
+          cgGenImmOp(ASM_RAX, op, r.ival)
+        end
+        ret
+      end
+    end
+    if cgIsSimpleInt(r)
+      cgGenSimpleTo(ASM_RCX, ASM_RDX, r)
+      if isCompare
+        asmCmpRegReg(ASM_RAX, ASM_RCX)
+        asmSetcc(cgCondCode(op))
+        ret
+      end
+      if op == "+"
+        asmAddRegReg(ASM_RAX, ASM_RCX)
+      else if op == "-"
+        asmSubRegReg(ASM_RAX, ASM_RCX)
+      else if op == "*"
+        asmImulRegReg(ASM_RAX, ASM_RCX)
+      else if op == "/" or op == "%"
+        var ok = cgNewLabel("div_ok")
+        asmTestRegReg(ASM_RCX, ASM_RCX)
+        asmJcc(5, ok)
+        cgRuntimeError("division by zero")
+        asmLabel(ok)
+        cgGenIdivMod(op)
+      end
+      ret
+    end
+  end
+  var temp = -1
+  if cgTempDepth < len(cgTempRegs)
+    temp = cgTempRegs[cgTempDepth]
+  end
+  if temp >= 0
+    asmMovRegReg(temp, ASM_RAX)
+    cgTempDepth += 1
+    cgGenExpr(e.kids[1])
+    cgTempDepth -= 1
+  else
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+  end
+  if not floatOp and (op == "+" or op == "*" or op == "==" or op == "!=")
+    if temp >= 0
+      asmMovRegReg(ASM_RCX, temp)
+    else
+      cgPop(ASM_RCX)
+    end
+    if op == "+"
+      asmAddRegReg(ASM_RAX, ASM_RCX)
+    else if op == "*"
+      asmImulRegReg(ASM_RAX, ASM_RCX)
+    else
+      asmCmpRegReg(ASM_RAX, ASM_RCX)
+      asmSetcc(cgCondCode(op))
+    end
+    ret
+  end
+  asmMovRegReg(ASM_RCX, ASM_RAX)
+  if temp >= 0
+    asmMovRegReg(ASM_RAX, temp)
+  else
+    cgPop(ASM_RAX)
+  end
+  if floatOp
+    if lt == "int"
+      asmCvtsi2sd(0, ASM_RAX)
+    else
+      asmMovqXmmReg(0, ASM_RAX)
+    end
+    if rt == "int"
+      asmCvtsi2sd(1, ASM_RCX)
+    else
+      asmMovqXmmReg(1, ASM_RCX)
+    end
+    if isCompare
+      asmUcomisd(0, 1)
+      if op == "=="
+        asmSetcc(4)
+        asmMovRegReg(ASM_RCX, ASM_RAX)
+        asmBytes([15, 155, 192, 15, 182, 192])
+        asmAndRegReg(ASM_RAX, ASM_RCX)
+      else if op == "!="
+        asmSetcc(5)
+        asmMovRegReg(ASM_RCX, ASM_RAX)
+        asmBytes([15, 154, 192, 15, 182, 192])
+        asmOrRegReg(ASM_RAX, ASM_RCX)
+      else if op == "<" or op == "<="
+        if op == "<"
+          asmSetcc(2)
+        else
+          asmSetcc(6)
+        end
+        asmMovRegReg(ASM_RCX, ASM_RAX)
+        asmBytes([15, 155, 192, 15, 182, 192])
+        asmAndRegReg(ASM_RAX, ASM_RCX)
+      else
+        if op == ">"
+          asmSetcc(7)
+        else
+          asmSetcc(3)
+        end
+      end
+      ret
+    end
+    if op == "/"
+      var ok2 = cgNewLabel("div_ok")
+      asmMovqRegXmm(ASM_RAX, 1)
+      asmShlRegImm(ASM_RAX, 1)
+      asmTestRegReg(ASM_RAX, ASM_RAX)
+      asmJcc(5, ok2)
+      cgRuntimeError("division by zero")
+      asmLabel(ok2)
+    end
+    var opcode = 94
+    if op == "+"
+      opcode = 88
+    else if op == "-"
+      opcode = 92
+    else if op == "*"
+      opcode = 89
+    end
+    asmSseOp(opcode, 0, 1)
+    asmMovqRegXmm(ASM_RAX, 0)
+    ret
+  end
+  if isCompare
+    asmCmpRegReg(ASM_RAX, ASM_RCX)
+    asmSetcc(cgCondCode(op))
+    ret
+  end
+  if op == "+"
+    asmAddRegReg(ASM_RAX, ASM_RCX)
+  else if op == "-"
+    asmSubRegReg(ASM_RAX, ASM_RCX)
+  else if op == "*"
+    asmImulRegReg(ASM_RAX, ASM_RCX)
+  else if op == "/" or op == "%"
+    var ok3 = cgNewLabel("div_ok")
+    asmTestRegReg(ASM_RCX, ASM_RCX)
+    asmJcc(5, ok3)
+    cgRuntimeError("division by zero")
+    asmLabel(ok3)
+    cgGenIdivMod(op)
+  end
+end
+
+// ------------------------------------------------------------ branches
+
+fun cgGenJumpIfFalse(e Node, label str)
+  if e.kind == "Binary" and e.name == "and"
+    var spine list Node = []
+    var cur = e
+    while cur.kind == "Binary" and cur.name == "and"
+      push(spine, cur)
+      cur = cur.kids[0]
+    end
+    cgGenJumpIfFalse(cur, label)
+    var i = len(spine) - 1
+    while i >= 0
+      cgGenJumpIfFalse(spine[i].kids[1], label)
+      i -= 1
+    end
+    ret
+  end
+  if e.kind == "Binary" and e.name == "or"
+    var isTrue = cgNewLabel("or_true")
+    cgGenJumpIfTrue(e.kids[0], isTrue)
+    cgGenJumpIfFalse(e.kids[1], label)
+    asmLabel(isTrue)
+    ret
+  end
+  if e.kind == "Unary" and e.name == "not"
+    cgGenJumpIfTrue(e.kids[0], label)
+    ret
+  end
+  if e.kind == "Binary" and cgIsComparison(e.name) and e.kids[0].typ == "int" and e.kids[1].typ == "int"
+    var l = e.kids[0]
+    var r = e.kids[1]
+    if (e.name == "==" or e.name == "!=") and l.kind == "Binary" and l.name == "%" and l.kids[1].kind == "IntLit" and r.kind == "IntLit" and r.ival == 0
+      var d = l.kids[1].ival
+      var ad = d
+      if d < 0
+        ad = 0 - (d + 1) + 1
+      end
+      if ad >= 2 and ad <= 2147483648 and cgIsPow2(ad)
+        if ad <= 256 and l.kids[0].kind == "Ident" and not cgIsGlobalSym(l.kids[0].sym, l.kids[0].name) and cgSymReg(l.kids[0].sym, l.kids[0].name) >= 0
+          asmTestLowByteImm(cgSymReg(l.kids[0].sym, l.kids[0].name), ad - 1)
+        else
+          cgGenExpr(l.kids[0])
+          asmTestRegImm(ASM_RAX, ad - 1)
+        end
+        if e.name == "=="
+          asmJcc(5, label)
+        else
+          asmJcc(4, label)
+        end
+        ret
+      end
+    end
+    var emitted = false
+    if l.kind == "Ident" and not cgIsGlobalSym(l.sym, l.name) and cgSymReg(l.sym, l.name) >= 0
+      if r.kind == "IntLit" and r.ival >= -2147483648 and r.ival <= 2147483647
+        asmCmpRegImm(cgSymReg(l.sym, l.name), r.ival)
+        emitted = true
+      else if r.kind == "Ident" and not cgIsGlobalSym(r.sym, r.name) and cgSymReg(r.sym, r.name) >= 0
+        asmCmpRegReg(cgSymReg(l.sym, l.name), cgSymReg(r.sym, r.name))
+        emitted = true
+      end
+    end
+    if not emitted and cgIsSimpleInt(r)
+      cgGenExpr(l)
+      cgGenSimpleTo(ASM_RCX, ASM_RDX, r)
+      asmCmpRegReg(ASM_RAX, ASM_RCX)
+      emitted = true
+    end
+    if not emitted and cgIsSimpleInt(l) and r.kind == "IntLit" and r.ival >= -2147483648 and r.ival <= 2147483647
+      cgGenSimpleTo(ASM_RAX, ASM_RCX, l)
+      asmCmpRegImm(ASM_RAX, r.ival)
+      emitted = true
+    end
+    if not emitted
+      cgGenExpr(l)
+      cgPush(ASM_RAX)
+      cgGenExpr(r)
+      asmMovRegReg(ASM_RCX, ASM_RAX)
+      cgPop(ASM_RAX)
+      asmCmpRegReg(ASM_RAX, ASM_RCX)
+    end
+    asmJcc(cgInverseCond(e.name), label)
+    ret
+  end
+  cgGenExpr(e)
+  asmTestRegReg(ASM_RAX, ASM_RAX)
+  asmJcc(4, label)
+end
+
+fun cgGenJumpIfTrue(e Node, label str)
+  if e.kind == "Binary" and e.name == "or"
+    var spine list Node = []
+    var cur = e
+    while cur.kind == "Binary" and cur.name == "or"
+      push(spine, cur)
+      cur = cur.kids[0]
+    end
+    cgGenJumpIfTrue(cur, label)
+    var i = len(spine) - 1
+    while i >= 0
+      cgGenJumpIfTrue(spine[i].kids[1], label)
+      i -= 1
+    end
+    ret
+  end
+  if e.kind == "Binary" and e.name == "and"
+    var isFalse = cgNewLabel("and_false")
+    cgGenJumpIfFalse(e.kids[0], isFalse)
+    cgGenJumpIfTrue(e.kids[1], label)
+    asmLabel(isFalse)
+    ret
+  end
+  if e.kind == "Unary" and e.name == "not"
+    cgGenJumpIfFalse(e.kids[0], label)
+    ret
+  end
+  var done = cgNewLabel("jt_done")
+  cgGenJumpIfFalse(e, done)
+  asmJmpLabel(label)
+  asmLabel(done)
+end
+
+// ------------------------------------------------------------ expressions
+// Result always in rax (float as bits).
+
+fun cgGenStrValue(e Node)
+  cgGenExpr(e)
+  if e.typ == "str"
+    ret
+  end
+  cgPush(ASM_RAX)
+  if e.typ == "int"
+    cgCallRuntime("rt_int_str", [false], false)
+  else if e.typ == "float"
+    cgCallRuntime("rt_float_str", [true], false)
+  else if e.typ == "bool"
+    cgCallRuntime("rt_bool_str", [false], false)
+  else
+    cgInternal("genStrValue on non-scalar")
+  end
+end
+
+fun cgGenExpr(e Node)
+  cgGenDepth += 1
+  if cgGenDepth > 4096
+    cgInternal("expression nested too deeply")
+  end
+  cgGenExprInner(e)
+  cgGenDepth -= 1
+end
+
+// Constant int/float/bool list literals (the generated runtime
+// tables are 176k of these) emit their elements as a data blob plus
+// a short copy loop, instead of one rt_list_push call per element:
+// megabytes less code, no per-element fixups, same semantics (fresh
+// elements block per evaluation, len/cap/elems layout as runtime).
+fun cgIsConstList(e Node) bool
+  for item in e.kids
+    if item.kind != "IntLit" and item.kind != "BoolLit" and item.kind != "FloatLit"
+      ret false
+    end
+  end
+  ret true
+end
+
+fun cgGenConstListLit(e Node)
+  var elem = cgElemType(e.typ)
+  var blob list int = []
+  for item in e.kids
+    var v = item.ival
+    if item.kind == "FloatLit"
+      v = cgFloatBits(item.fval)
+    else if elem == "float"
+      v = cgFloatBits(float(item.ival))
+    end
+    var i = 0
+    while i < 8
+      push(blob, bit.and(bit.ushr(v, i * 8), 255))
+      i += 1
+    end
+  end
+  var blobLabel = cgAddData(blob, 8)
+  var cap = len(e.kids)
+  if cap < 4
+    cap = 4
+  end
+  asmMovRegImm64(ASM_RAX, cap)
+  cgPush(ASM_RAX)
+  cgCallRuntime("rt_list_new", [false], false)
+  cgPush(ASM_RAX)
+  asmLoadRsp(ASM_RCX, 0)
+  asmStoreImm(ASM_RCX, 0, len(e.kids))
+  asmLoadRsp(ASM_RCX, 0)
+  asmLoad(ASM_RCX, ASM_RCX, 16)
+  asmLeaRip(ASM_RDX, blobLabel, 0)
+  asmXorRegReg(8, 8)
+  var top = cgNewLabel("list_copy")
+  var done = cgNewLabel("list_copy_done")
+  asmLabel(top)
+  asmCmpRegImm(8, len(e.kids))
+  asmJcc(13, done)
+  asmLoadSIB(ASM_RAX, ASM_RDX, 8)
+  asmStoreSIB(ASM_RCX, 8, ASM_RAX)
+  asmAddRegImm(8, 1)
+  asmJmpLabel(top)
+  asmLabel(done)
+  cgPop(ASM_RAX)
+end
+
+fun cgGenFieldIndexNode(e Node)
+  if e.kind == "Field"
+    asmLoad(ASM_RAX, ASM_RAX, cgFieldIndex(e.kids[0].typ, e.name) * 8)
+    ret
+  end
+  if e.kids[0].typ == "str"
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_str_index", [false, false], false)
+    ret
+  end
+  if cgIsMapType(e.kids[0].typ)
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_map_get", [false, false], false)
+    ret
+  end
+  cgPush(ASM_RAX)
+  cgGenExpr(e.kids[1])
+  cgPop(ASM_RCX)
+  var ok = cgNewLabel("idx_ok")
+  asmRex(true, ASM_RAX, 0, ASM_RCX)
+  asmByte(59)
+  asmModrm(0, ASM_RAX, ASM_RCX)
+  asmJcc(2, ok)
+  cgRuntimeError("list index out of bounds")
+  asmLabel(ok)
+  asmLoad(ASM_RCX, ASM_RCX, 16)
+  asmLoadSIB(ASM_RAX, ASM_RCX, ASM_RAX)
+end
+
+fun cgGenExprInner(e Node)
+  if e.kind == "IntLit"
+    asmMovRegImm64(ASM_RAX, e.ival)
+    ret
+  end
+  if e.kind == "FloatLit"
+    asmMovRegImm64(ASM_RAX, cgFloatBits(e.fval))
+    ret
+  end
+  if e.kind == "BoolLit"
+    if e.ival != 0
+      asmMovRegImm64(ASM_RAX, 1)
+    else
+      asmMovRegImm64(ASM_RAX, 0)
+    end
+    ret
+  end
+  if e.kind == "StrLit"
+    asmLeaRip(ASM_RAX, cgStringLiteral(e.sval), 0)
+    ret
+  end
+  if e.kind == "Interp"
+    cgGenInterp(e)
+    ret
+  end
+  if e.kind == "Ident"
+    cgLoadSym(e.sym, e.name)
+    ret
+  end
+  if e.kind == "Ask"
+    if len(e.kids) == 0
+      if e.sval != ""
+        asmLeaRip(ASM_RAX, cgStringLiteral(e.sval), 0)
+      else
+        asmMovRegImm64(ASM_RAX, 0)
+      end
+      cgPush(ASM_RAX)
+    else
+      cgGenExpr(e.kids[0])
+      cgPush(ASM_RAX)
+    end
+    cgCallRuntime("rt_ask", [false], false)
+    ret
+  end
+  if e.kind == "ListLit"
+    if len(e.kids) >= 4 and cgIsConstList(e)
+      cgGenConstListLit(e)
+      ret
+    end
+    var cap = len(e.kids)
+    if cap < 4
+      cap = 4
+    end
+    asmMovRegImm64(ASM_RAX, cap)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_list_new", [false], false)
+    cgPush(ASM_RAX)
+    var elem = cgElemType(e.typ)
+    if elem == ""
+      elem = "int"
+    end
+    for item in e.kids
+      cgGenExpr(item)
+      cgGenConvert(item.typ, elem)
+      asmMovRegReg(ASM_RCX, ASM_RAX)
+      asmLoadRsp(ASM_RAX, 0)
+      cgPush(ASM_RAX)
+      cgPush(ASM_RCX)
+      cgCallRuntime("rt_list_push", [false, false], false)
+    end
+    cgPop(ASM_RAX)
+    ret
+  end
+  if e.kind == "RecordLit"
+    if not has(cgRecordIndex, e.name)
+      cgInternal("unknown record " + e.name)
+    end
+    var rec = cgProg.records[cgRecordIndex[e.name]]
+    asmMovRegImm64(ASM_RAX, len(rec.kids) * 8)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_alloc", [false], false)
+    cgPush(ASM_RAX)
+    var i = 0
+    while i < len(rec.kids)
+      asmLoadRsp(ASM_RCX, 0)
+      asmStoreImm(ASM_RCX, i * 8, 0)
+      i += 1
+    end
+    var j = 0
+    while j < len(e.kids)
+      var fname = ""
+      var fval = e.kids[j]
+      if j < len(e.strs)
+        fname = e.strs[j]
+      end
+      // The value is e.kids[j] as-is, even when it is itself a
+      // Field access (R { kind: n.kind } copies n.kind, not n).
+      var idx = cgFieldIndex(e.name, fname)
+      cgGenExpr(fval)
+      cgGenConvert(fval.typ, rec.kids[idx].decl)
+      asmLoadRsp(ASM_RCX, 0)
+      asmStore(ASM_RCX, idx * 8, ASM_RAX)
+      j += 1
+    end
+    cgPop(ASM_RAX)
+    ret
+  end
+  if e.kind == "Field" or e.kind == "Index"
+    var spine list Node = []
+    var cur = e
+    while cur.kind == "Field" or cur.kind == "Index"
+      push(spine, cur)
+      cur = cur.kids[0]
+    end
+    cgGenExpr(cur)
+    var k = len(spine) - 1
+    while k >= 0
+      cgGenFieldIndexNode(spine[k])
+      k -= 1
+    end
+    ret
+  end
+  if e.kind == "Unary"
+    cgGenExpr(e.kids[0])
+    if e.name == "not"
+      asmAluRegImm(6, ASM_RAX, 1)
+    else if e.typ == "float"
+      asmMovRegImm64(ASM_RCX, -9223372036854775807 - 1)
+      asmXorRegReg(ASM_RAX, ASM_RCX)
+    else
+      asmNegReg(ASM_RAX)
+    end
+    ret
+  end
+  if e.kind == "Binary"
+    cgGenBinary(e)
+    ret
+  end
+  if e.kind == "Cond"
+    var elseLabel = cgNewLabel("cond_else")
+    var doneLabel = cgNewLabel("cond_done")
+    cgGenJumpIfFalse(e.kids[0], elseLabel)
+    cgGenExpr(e.kids[1])
+    asmJmpLabel(doneLabel)
+    asmLabel(elseLabel)
+    cgGenExpr(e.kids[2])
+    asmLabel(doneLabel)
+    ret
+  end
+  if e.kind == "Call"
+    cgGenCall(e)
+    ret
+  end
+  if e.kind == "ModuleCall"
+    cgGenModuleCall(e)
+    ret
+  end
+  if e.kind == "ModuleConst"
+    if cgModuleConstName(e) == "PI"
+      asmMovRegImm64(ASM_RAX, cgFloatBits(3.141592653589793))
+    else
+      asmMovRegImm64(ASM_RAX, cgFloatBits(2.718281828459045))
+    end
+    ret
+  end
+  cgInternal("unknown expression kind " + e.kind)
+end
+
+fun cgGenInterp(e Node)
+  if len(e.strs) == 0
+    if len(e.kids) == 0
+      asmLeaRip(ASM_RAX, cgStringLiteral(""), 0)
+      ret
+    end
+    cgGenStrValue(e.kids[0])
+    var i = 1
+    while i < len(e.kids)
+      cgPush(ASM_RAX)
+      cgGenStrValue(e.kids[i])
+      asmMovRegReg(ASM_RCX, ASM_RAX)
+      cgPop(ASM_RAX)
+      cgPush(ASM_RAX)
+      cgPush(ASM_RCX)
+      cgCallRuntime("rt_str_concat", [false, false], false)
+      i += 1
+    end
+    ret
+  end
+  var aligned = len(e.kids) == len(e.strs)
+  var exprIdx = 0
+  var first = true
+  var j = 0
+  while j < len(e.strs)
+    var part = e.strs[j]
+    if cgStartsWith(part, "t:")
+      var text = str.slice(part, 2, len(part))
+      if first
+        asmLeaRip(ASM_RAX, cgStringLiteral(text), 0)
+      else if text != ""
+        cgPush(ASM_RAX)
+        asmLeaRip(ASM_RCX, cgStringLiteral(text), 0)
+        cgPop(ASM_RAX)
+        cgPush(ASM_RAX)
+        cgPush(ASM_RCX)
+        cgCallRuntime("rt_str_concat", [false, false], false)
+      end
+    else
+      var sub = e.kids[exprIdx]
+      if aligned
+        sub = e.kids[j]
+      end
+      exprIdx += 1
+      if first
+        cgGenStrValue(sub)
+      else
+        cgPush(ASM_RAX)
+        cgGenStrValue(sub)
+        asmMovRegReg(ASM_RCX, ASM_RAX)
+        cgPop(ASM_RAX)
+        cgPush(ASM_RAX)
+        cgPush(ASM_RCX)
+        cgCallRuntime("rt_str_concat", [false, false], false)
+      end
+    end
+    first = false
+    j += 1
+  end
+  if first
+    asmLeaRip(ASM_RAX, cgStringLiteral(""), 0)
+  end
+end
+
+fun cgGenExprToReg(e Node, reg int)
+  if e.kind == "Cond"
+    var elseLabel = cgNewLabel("cond_else")
+    var doneLabel = cgNewLabel("cond_done")
+    cgGenJumpIfFalse(e.kids[0], elseLabel)
+    cgGenExprToReg(e.kids[1], reg)
+    asmJmpLabel(doneLabel)
+    asmLabel(elseLabel)
+    cgGenExprToReg(e.kids[2], reg)
+    asmLabel(doneLabel)
+    ret
+  end
+  if cgIsSimpleInt(e) or cgIsSimpleLeaf(e)
+    cgGenSimpleTo(reg, ASM_RCX, e)
+    ret
+  end
+  cgGenExpr(e)
+  if reg != ASM_RAX
+    asmMovRegReg(reg, ASM_RAX)
+  end
+end
+
+// ------------------------------------------------------------ calls
+
+fun cgFuncParamCount(fn Node) int
+  if fn.a > 0 and fn.a <= len(fn.kids)
+    ret fn.a
+  end
+  var n = 0
+  while n < len(fn.kids) and fn.kids[n].kind == "Param"
+    n += 1
+  end
+  ret n
+end
+
+fun cgFuncBody(fn Node) list Node
+  var body list Node = []
+  var i = cgFuncParamCount(fn)
+  while i < len(fn.kids)
+    push(body, fn.kids[i])
+    i += 1
+  end
+  ret body
+end
+
+fun cgRestoreMagic()
+  for magic in cgMagicVals
+    if has(cgMagicRegs, str(magic))
+      asmMovRegImm64(cgMagicRegs[str(magic)], magic)
+    end
+  end
+end
+
+fun cgGenCall(e Node)
+  var name = e.name
+  if name == "len"
+    cgGenExpr(e.kids[0])
+    asmLoad(ASM_RAX, ASM_RAX, 0)
+    ret
+  end
+  if name == "lastError"
+    cgCallRuntime("rt_last_error", [], false)
+    ret
+  end
+  if name == "map"
+    cgCallRuntime("rt_map_new", [], false)
+    ret
+  end
+  if name == "has" or name == "erase"
+    cgGenExpr(e.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    cgPush(ASM_RAX)
+    if name == "has"
+      cgCallRuntime("rt_map_has", [false, false], false)
+    else
+      cgCallRuntime("rt_map_erase", [false, false], false)
+    end
+    ret
+  end
+  if name == "keys"
+    cgGenExpr(e.kids[0])
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_map_keys", [false], false)
+    ret
+  end
+  if name == "sort"
+    cgGenExpr(e.kids[0])
+    cgPush(ASM_RAX)
+    var ek = cgElemType(e.kids[0].typ)
+    var kind = 0
+    if ek == "float"
+      kind = 1
+    else if ek == "str"
+      kind = 2
+    end
+    asmMovRegImm64(ASM_RAX, kind)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_list_sort", [false, false], false)
+    asmMovRegImm64(ASM_RAX, 0)
+    ret
+  end
+  if name == "push"
+    var listInReg = e.kids[0].kind == "Ident" and not cgIsGlobalSym(e.kids[0].sym, e.kids[0].name) and cgSymReg(e.kids[0].sym, e.kids[0].name) >= 0
+    if listInReg
+      cgGenExpr(e.kids[1])
+      cgGenConvert(e.kids[1].typ, cgElemType(e.kids[0].typ))
+      asmMovRegReg(ASM_RCX, ASM_RAX)
+      asmMovRegReg(ASM_RAX, cgSymReg(e.kids[0].sym, e.kids[0].name))
+    else
+      cgGenExpr(e.kids[0])
+      cgPush(ASM_RAX)
+      cgGenExpr(e.kids[1])
+      cgGenConvert(e.kids[1].typ, cgElemType(e.kids[0].typ))
+      asmMovRegReg(ASM_RCX, ASM_RAX)
+      cgPop(ASM_RAX)
+    end
+    var slow = cgNewLabel("push_slow")
+    var done = cgNewLabel("push_done")
+    asmLoad(ASM_RDX, ASM_RAX, 0)
+    asmRex(true, ASM_RDX, 0, ASM_RAX)
+    asmByte(59)
+    asmModrm(1, ASM_RDX, ASM_RAX)
+    asmByte(8)
+    asmJcc(3, slow)
+    asmLoad(8, ASM_RAX, 16)
+    asmStoreSIB(8, ASM_RDX, ASM_RCX)
+    asmAddRegImm(ASM_RDX, 1)
+    asmStore(ASM_RAX, 0, ASM_RDX)
+    asmJmpLabel(done)
+    asmLabel(slow)
+    cgPush(ASM_RAX)
+    cgPush(ASM_RCX)
+    cgCallRuntime("rt_list_push", [false, false], false)
+    cgRestoreMagic()
+    asmLabel(done)
+    asmMovRegImm64(ASM_RAX, 0)
+    ret
+  end
+  if name == "int" or name == "float" or name == "str"
+    var from = e.kids[0].typ
+    cgGenExpr(e.kids[0])
+    if name == "int"
+      if from == "float"
+        asmMovqXmmReg(0, ASM_RAX)
+        asmCvttsd2si(ASM_RAX, 0)
+      else if from == "str"
+        cgPush(ASM_RAX)
+        cgCallRuntime("rt_parse_int", [false], false)
+      end
+    else if name == "float"
+      if from == "int"
+        cgConvertIntToFloat()
+      else if from == "str"
+        cgPush(ASM_RAX)
+        cgCallRuntime("rt_parse_float", [false], true)
+      end
+    else
+      if from == "int"
+        cgPush(ASM_RAX)
+        cgCallRuntime("rt_int_str", [false], false)
+      else if from == "float"
+        cgPush(ASM_RAX)
+        cgCallRuntime("rt_float_str", [true], false)
+      else if from == "bool"
+        cgPush(ASM_RAX)
+        cgCallRuntime("rt_bool_str", [false], false)
+      end
+    end
+    ret
+  end
+  if not has(cgFuncIndex, name)
+    cgInternal("unknown function " + name)
+  end
+  var fn = cgProg.funcs[cgFuncIndex[name]]
+  var paramCount = cgFuncParamCount(fn)
+  if len(e.kids) <= 3
+    var fast = true
+    var i = 0
+    while i < len(e.kids)
+      if e.kids[i].typ != fn.kids[i].decl or not (cgIsSimpleInt(e.kids[i]) or cgIsSimpleLeaf(e.kids[i]))
+        fast = false
+      end
+      i += 1
+    end
+    if fast
+      var paramRegs = [7, 6, 2]
+      var j = 0
+      while j < len(e.kids)
+        cgGenSimpleTo(paramRegs[j], ASM_RCX, e.kids[j])
+        j += 1
+      end
+      var pad = 0
+      if cgDepth % 2 != 0
+        pad = 8
+      end
+      if pad != 0
+        asmSubRegImm(ASM_RSP, pad)
+      end
+      asmCallLabel("fun:" + name)
+      if pad != 0
+        asmAddRegImm(ASM_RSP, pad)
+      end
+      ret
+    end
+  end
+  var k = 0
+  while k < len(e.kids)
+    cgGenExpr(e.kids[k])
+    if k < paramCount
+      cgGenConvert(e.kids[k].typ, fn.kids[k].decl)
+    end
+    cgPush(ASM_RAX)
+    k += 1
+  end
+  var argc = len(e.kids)
+  var regs = [7, 6, 2, 1, 8, 9, 10, 11]
+  var m = 0
+  while m < argc
+    asmLoadRsp(regs[m], (argc - 1 - m) * 8)
+    m += 1
+  end
+  var depthBeforeArgs = cgDepth - argc
+  var pad2 = 0
+  if depthBeforeArgs % 2 != 0
+    pad2 = 8
+  end
+  if argc > 0
+    asmAddRegImm(ASM_RSP, argc * 8)
+  end
+  if pad2 != 0
+    asmSubRegImm(ASM_RSP, pad2)
+  end
+  asmCallLabel("fun:" + name)
+  if pad2 != 0
+    asmAddRegImm(ASM_RSP, pad2)
+  end
+  cgDepth = depthBeforeArgs
+end
+
+fun cgModuleKey(e Node) str
+  if e.sval != ""
+    ret e.name + "." + e.sval
+  end
+  ret e.name
+end
+
+fun cgModRt(e Node, rtName str, p0 str, p1 str, p2 str, retType str)
+  var params list str = []
+  if p0 != ""
+    push(params, p0)
+  end
+  if p1 != ""
+    push(params, p1)
+  end
+  if p2 != ""
+    push(params, p2)
+  end
+  cgGenRuntimeCall(rtName, e.kids, params, retType)
+end
+
+fun cgGenModuleCall(e Node)
+  var key = cgModuleKey(e)
+  if key == "math.sqrt"
+    cgGenExpr(e.kids[0])
+    cgGenConvert(e.kids[0].typ, "float")
+    asmMovqXmmReg(0, ASM_RAX)
+    asmSqrtsd(0, 0)
+    asmMovqRegXmm(ASM_RAX, 0)
+    ret
+  end
+  if key == "math.abs"
+    cgGenExpr(e.kids[0])
+    if e.typ == "float"
+      asmMovRegImm64(ASM_RCX, 9223372036854775807)
+      asmAndRegReg(ASM_RAX, ASM_RCX)
+    else
+      var done = cgNewLabel("abs_done")
+      asmTestRegReg(ASM_RAX, ASM_RAX)
+      asmJcc(9, done)
+      asmNegReg(ASM_RAX)
+      asmLabel(done)
+    end
+    ret
+  end
+  if key == "math.min" or key == "math.max"
+    cgGenExpr(e.kids[0])
+    cgGenConvert(e.kids[0].typ, e.typ)
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    cgGenConvert(e.kids[1].typ, e.typ)
+    asmMovRegReg(ASM_RCX, ASM_RAX)
+    cgPop(ASM_RAX)
+    if e.typ == "float"
+      asmMovqXmmReg(0, ASM_RAX)
+      asmMovqXmmReg(1, ASM_RCX)
+      if key == "math.min"
+        asmSseOp(93, 0, 1)
+      else
+        asmSseOp(95, 0, 1)
+      end
+      asmMovqRegXmm(ASM_RAX, 0)
+    else
+      asmCmpRegReg(ASM_RAX, ASM_RCX)
+      if key == "math.min"
+        asmCmov(15, ASM_RAX, ASM_RCX)
+      else
+        asmCmov(12, ASM_RAX, ASM_RCX)
+      end
+    end
+    ret
+  end
+  if key == "math.floor" or key == "math.ceil" or key == "math.round"
+    cgGenExpr(e.kids[0])
+    cgGenConvert(e.kids[0].typ, "float")
+    asmMovqXmmReg(0, ASM_RAX)
+    var mode = 0
+    if key == "math.floor"
+      mode = 1
+    else if key == "math.ceil"
+      mode = 2
+    end
+    asmRoundsd(0, 0, mode)
+    asmCvttsd2si(ASM_RAX, 0)
+    ret
+  end
+  if key == "fs.read"
+    cgModRt(e, "rt_fs_read", "str", "", "", "str")
+  else if key == "fs.write"
+    cgModRt(e, "rt_fs_write", "str", "str", "", "bool")
+  else if key == "fs.append"
+    cgModRt(e, "rt_fs_append", "str", "str", "", "bool")
+  else if key == "fs.exists"
+    cgModRt(e, "rt_fs_exists", "str", "", "", "bool")
+  else if key == "fs.remove"
+    cgModRt(e, "rt_fs_remove", "str", "", "", "bool")
+  else if key == "fs.list"
+    cgModRt(e, "rt_fs_list", "str", "", "", "list str")
+  else if key == "math.pow"
+    cgModRt(e, "rt_pow", "float", "float", "", "float")
+  else if key == "math.sin"
+    cgModRt(e, "rt_sin", "float", "", "", "float")
+  else if key == "math.cos"
+    cgModRt(e, "rt_cos", "float", "", "", "float")
+  else if key == "time.now"
+    cgModRt(e, "rt_time_now", "", "", "", "int")
+  else if key == "time.millis"
+    cgModRt(e, "rt_time_millis", "", "", "", "int")
+  else if key == "time.sleep"
+    cgModRt(e, "rt_time_sleep", "int", "", "", "void")
+  else if key == "time.date"
+    cgModRt(e, "rt_time_date", "", "", "", "str")
+  else if key == "json.valid"
+    cgModRt(e, "rt_json_valid", "str", "", "", "bool")
+  else if key == "json.get"
+    cgModRt(e, "rt_json_get", "str", "str", "", "str")
+  else if key == "json.getInt"
+    cgModRt(e, "rt_json_get_int", "str", "str", "", "int")
+  else if key == "json.getFloat"
+    cgModRt(e, "rt_json_get_float", "str", "str", "", "float")
+  else if key == "json.getBool"
+    cgModRt(e, "rt_json_get_bool", "str", "str", "", "bool")
+  else if key == "json.escape"
+    cgModRt(e, "rt_json_escape", "str", "", "", "str")
+  else if key == "json.quote"
+    cgModRt(e, "rt_json_quote", "str", "", "", "str")
+  else if key == "net.get"
+    cgModRt(e, "rt_net_get", "str", "", "", "str")
+  else if key == "net.post"
+    cgModRt(e, "rt_net_post", "str", "str", "", "str")
+  else if key == "str.split"
+    cgModRt(e, "rt_str_split", "str", "str", "", "list str")
+  else if key == "str.trim"
+    cgModRt(e, "rt_str_trim", "str", "", "", "str")
+  else if key == "str.contains"
+    cgModRt(e, "rt_str_contains", "str", "str", "", "bool")
+  else if key == "str.replace"
+    cgModRt(e, "rt_str_replace", "str", "str", "str", "str")
+  else if key == "str.upper"
+    cgModRt(e, "rt_str_upper", "str", "", "", "str")
+  else if key == "str.lower"
+    cgModRt(e, "rt_str_lower", "str", "", "", "str")
+  else if key == "str.startsWith"
+    cgModRt(e, "rt_str_starts_with", "str", "str", "", "bool")
+  else if key == "str.endsWith"
+    cgModRt(e, "rt_str_ends_with", "str", "str", "", "bool")
+  else if key == "str.join"
+    cgModRt(e, "rt_str_join", "list str", "str", "", "str")
+  else if key == "str.byte"
+    cgModRt(e, "rt_str_byte", "str", "int", "", "int")
+  else if key == "str.char"
+    cgModRt(e, "rt_str_char", "int", "", "", "str")
+  else if key == "str.slice"
+    cgModRt(e, "rt_str_slice", "str", "int", "int", "str")
+  else if key == "str.indexOf"
+    cgModRt(e, "rt_str_index_of", "str", "str", "", "int")
+  else if key == "str.repeat"
+    cgModRt(e, "rt_str_repeat", "str", "int", "", "str")
+  else if key == "fs.readBytes"
+    cgModRt(e, "rt_fs_read_bytes", "str", "", "", "list int")
+  else if key == "fs.writeBytes"
+    cgModRt(e, "rt_fs_write_bytes", "str", "list int", "", "bool")
+  else if key == "fs.appendBytes"
+    cgModRt(e, "rt_fs_append_bytes", "str", "list int", "", "bool")
+  else if key == "fs.size"
+    cgModRt(e, "rt_fs_size", "str", "", "", "int")
+  else if key == "fs.isDir"
+    cgModRt(e, "rt_fs_is_dir", "str", "", "", "bool")
+  else if key == "fs.mkdir"
+    cgModRt(e, "rt_fs_mkdir", "str", "", "", "bool")
+  else if key == "fs.join"
+    cgModRt(e, "rt_fs_join", "str", "str", "", "str")
+  else if key == "fs.dirname"
+    cgModRt(e, "rt_fs_dirname", "str", "", "", "str")
+  else if key == "fs.basename"
+    cgModRt(e, "rt_fs_basename", "str", "", "", "str")
+  else if key == "fs.chmod"
+    cgModRt(e, "rt_fs_chmod", "str", "int", "", "bool")
+  else if key == "os.args"
+    cgModRt(e, "rt_os_args", "", "", "", "list str")
+  else if key == "os.exit"
+    cgModRt(e, "rt_os_exit", "int", "", "", "void")
+  else if key == "os.env"
+    cgModRt(e, "rt_os_env", "str", "", "", "str")
+  else if key == "os.name"
+    cgModRt(e, "rt_os_name", "", "", "", "str")
+  else if key == "os.err"
+    cgModRt(e, "rt_os_err", "str", "", "", "void")
+  else if key == "os.cwd"
+    cgModRt(e, "rt_os_cwd", "", "", "", "str")
+  else if key == "bit.and"
+    cgModRt(e, "rt_bit_and", "int", "int", "", "int")
+  else if key == "bit.or"
+    cgModRt(e, "rt_bit_or", "int", "int", "", "int")
+  else if key == "bit.xor"
+    cgModRt(e, "rt_bit_xor", "int", "int", "", "int")
+  else if key == "bit.not"
+    cgModRt(e, "rt_bit_not", "int", "", "", "int")
+  else if key == "bit.shl"
+    cgModRt(e, "rt_bit_shl", "int", "int", "", "int")
+  else if key == "bit.shr"
+    cgModRt(e, "rt_bit_shr", "int", "int", "", "int")
+  else if key == "bit.ushr"
+    cgModRt(e, "rt_bit_ushr", "int", "int", "", "int")
+  else
+    cgInternal("unmapped module call " + key)
+  end
+end
+
+// ------------------------------------------------------------ statements
+
+fun cgBodyFrom(s Node, startIdx int) list Node
+  var body list Node = []
+  var i = startIdx
+  while i < len(s.kids)
+    push(body, s.kids[i])
+    i += 1
+  end
+  ret body
+end
+
+fun cgGenDefaultValue(t str)
+  if t == "str"
+    asmLeaRip(ASM_RAX, cgStringLiteral(""), 0)
+  else if cgIsListType(t)
+    asmMovRegImm64(ASM_RAX, 4)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_list_new", [false], false)
+  else if cgIsMapType(t)
+    cgCallRuntime("rt_map_new", [], false)
+  else if has(cgRecordIndex, t)
+    var rec = cgProg.records[cgRecordIndex[t]]
+    asmMovRegImm64(ASM_RAX, len(rec.kids) * 8)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_alloc", [false], false)
+    var i = 0
+    while i < len(rec.kids)
+      asmStoreImm(ASM_RAX, i * 8, 0)
+      i += 1
+    end
+  else
+    asmMovRegImm64(ASM_RAX, 0)
+  end
+end
+
+// rax = old, rcx = rhs -> rax = result
+fun cgGenCompoundOp(op str, targetType str, rhsType str)
+  if targetType == "str"
+    cgPush(ASM_RAX)
+    cgPush(ASM_RCX)
+    cgCallRuntime("rt_str_concat", [false, false], false)
+    ret
+  end
+  if targetType == "float"
+    asmMovqXmmReg(0, ASM_RAX)
+    if rhsType == "int"
+      asmCvtsi2sd(1, ASM_RCX)
+    else
+      asmMovqXmmReg(1, ASM_RCX)
+    end
+    if op == "/"
+      var ok = cgNewLabel("div_ok")
+      if rhsType == "float"
+        asmMovRegReg(ASM_RDX, ASM_RCX)
+        asmShlRegImm(ASM_RDX, 1)
+        asmTestRegReg(ASM_RDX, ASM_RDX)
+      else
+        asmTestRegReg(ASM_RCX, ASM_RCX)
+      end
+      asmJcc(5, ok)
+      cgRuntimeError("division by zero")
+      asmLabel(ok)
+    end
+    var opcode = 94
+    if op == "+"
+      opcode = 88
+    else if op == "-"
+      opcode = 92
+    else if op == "*"
+      opcode = 89
+    end
+    asmSseOp(opcode, 0, 1)
+    asmMovqRegXmm(ASM_RAX, 0)
+    ret
+  end
+  if op == "+"
+    asmAddRegReg(ASM_RAX, ASM_RCX)
+  else if op == "-"
+    asmSubRegReg(ASM_RAX, ASM_RCX)
+  else if op == "*"
+    asmImulRegReg(ASM_RAX, ASM_RCX)
+  else if op == "/"
+    var ok2 = cgNewLabel("div_ok")
+    asmTestRegReg(ASM_RCX, ASM_RCX)
+    asmJcc(5, ok2)
+    cgRuntimeError("division by zero")
+    asmLabel(ok2)
+    cgGenIdivMod(op)
+  end
+end
+
+fun cgBlockTerminates(body list Node) bool
+  if len(body) == 0
+    ret false
+  end
+  var last = body[len(body) - 1]
+  if last.kind == "Ret" or last.kind == "Break" or last.kind == "Continue" or last.kind == "Fail"
+    ret true
+  end
+  if last.kind == "Try"
+    var tryBody list Node = []
+    var elseBody list Node = []
+    for kid in last.kids
+      if kid.kind == "Else"
+        elseBody = kid.kids
+      else
+        push(tryBody, kid)
+      end
+    end
+    ret cgBlockTerminates(tryBody) and cgBlockTerminates(elseBody)
+  end
+  if last.kind == "If"
+    var hasElse = false
+    var thenBody list Node = []
+    var i = 1
+    while i < len(last.kids)
+      var kid = last.kids[i]
+      if kid.kind == "Else"
+        hasElse = true
+        if not cgBlockTerminates(kid.kids)
+          ret false
+        end
+      else if kid.kind == "ElseIf"
+        if not cgBlockTerminates(cgBodyFrom(kid, 1))
+          ret false
+        end
+      else
+        push(thenBody, kid)
+      end
+      i += 1
+    end
+    if not hasElse
+      ret false
+    end
+    ret cgBlockTerminates(thenBody)
+  end
+  ret false
+end
+
+// Loop-invariant div/mod magic hoisting into r10/r11 for call-free
+// loop bodies. Returns a token for cgExitLoopMagic.
+var cgScanCallFree bool = true
+var cgScanMagics list int = []
+
+
+fun cgScanMagicNode(root Node)
+  var stack list Node = [root]
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Call" and cur.name != "push"
+      cgScanCallFree = false
+    end
+    if cur.kind == "ModuleCall" or cur.kind == "Ask" or cur.kind == "ListLit" or cur.kind == "RecordLit" or cur.kind == "Interp" or cur.kind == "Out" or cur.kind == "Try" or cur.kind == "Fail"
+      cgScanCallFree = false
+    end
+    if cur.kind == "Index" and len(cur.kids) > 0 and (cgIsMapType(cur.kids[0].typ) or cur.kids[0].typ == "str")
+      cgScanCallFree = false
+    end
+    if cur.kind == "Binary" and len(cur.kids) == 2 and cur.kids[0].typ == "str"
+      cgScanCallFree = false
+    end
+    if cur.kind == "Binary" and (cur.name == "/" or cur.name == "%") and len(cur.kids) == 2 and cur.kids[0].typ == "int" and cur.kids[1].kind == "IntLit"
+      var d = cur.kids[1].ival
+      var ad = d
+      if d < 0
+        ad = 0 - (d + 1) + 1
+      end
+      if ad > 1 and not cgIsPow2(ad)
+        var magic = cgMagicSigned(ad)
+        var seen = false
+        for m in cgScanMagics
+          if m == magic
+            seen = true
+          end
+        end
+        if not seen
+          push(cgScanMagics, magic)
+        end
+      end
+    end
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+  end
+end
+
+fun cgEnterLoopMagic(body list Node, extra Node, hasExtra bool) int
+  var token = len(cgMagicVals)
+  cgScanCallFree = true
+  cgScanMagics = []
+  if hasExtra
+    cgScanMagicNode(extra)
+  end
+  for s in body
+    cgScanMagicNode(s)
+  end
+  if not cgScanCallFree
+    ret token
+  end
+  for magic in cgScanMagics
+    if not has(cgMagicRegs, str(magic))
+      var used10 = false
+      var used11 = false
+      for m in cgMagicVals
+        if has(cgMagicRegs, str(m)) and cgMagicRegs[str(m)] == 10
+          used10 = true
+        end
+        if has(cgMagicRegs, str(m)) and cgMagicRegs[str(m)] == 11
+          used11 = true
+        end
+      end
+      var reg = -1
+      if not used10
+        reg = 10
+      else if not used11
+        reg = 11
+      end
+      if reg >= 0
+        asmMovRegImm64(reg, magic)
+        cgMagicRegs[str(magic)] = reg
+        push(cgMagicVals, magic)
+      end
+    end
+  end
+  ret token
+end
+
+fun cgExitLoopMagic(token int)
+  while len(cgMagicVals) > token
+    var magic = cgMagicVals[len(cgMagicVals) - 1]
+    var rest list int = []
+    var i = 0
+    while i < len(cgMagicVals) - 1
+      push(rest, cgMagicVals[i])
+      i += 1
+    end
+    cgMagicVals = rest
+    if has(cgMagicRegs, str(magic))
+      erase(cgMagicRegs, str(magic))
+    end
+  end
+end
+
+var cgUnrollNodes int = 0
+var cgUnrollLoopSym int = -1
+var cgUnrollLoopName str = ""
+
+fun cgCanUnrollScan(s Node) bool
+  cgUnrollNodes += 1
+  if cgUnrollNodes > 40
+    ret false
+  end
+  if s.kind == "Ret" or s.kind == "Try" or s.kind == "Fail" or s.kind == "Break" or s.kind == "Continue" or s.kind == "While" or s.kind == "ForRange" or s.kind == "ForList"
+    ret false
+  end
+  if (s.kind == "Assign" or s.kind == "CompoundAssign") and len(s.kids) > 0 and s.kids[0].kind == "Ident"
+    if s.kids[0].sym == cgUnrollLoopSym and cgUnrollLoopSym >= 0
+      ret false
+    end
+    if s.kids[0].name == cgUnrollLoopName and cgUnrollLoopSym < 0
+      ret false
+    end
+  end
+  for kid in s.kids
+    if cgIsStmtKind(kid.kind)
+      if not cgCanUnrollScan(kid)
+        ret false
+      end
+    else
+      cgUnrollNodes += cgCountExprNodes(kid)
+      if cgUnrollNodes > 60
+        ret false
+      end
+    end
+  end
+  ret true
+end
+
+
+fun cgCountExprNodes(e Node) int
+  var n = 0
+  var stack list Node = [e]
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    n += 1
+    if n > 60
+      ret n
+    end
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+  end
+  ret n
+end
+
+fun cgCanUnrollBody(body list Node, loopSym int, loopName str) bool
+  cgUnrollNodes = 0
+  cgUnrollLoopSym = loopSym
+  cgUnrollLoopName = loopName
+  for s in body
+    if not cgCanUnrollScan(s)
+      ret false
+    end
+  end
+  ret true
+end
+
+
+fun cgBodyHasCall(body list Node) bool
+  var stack list Node = []
+  for s in body
+    push(stack, s)
+  end
+  var top = len(stack)
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Call" or cur.kind == "ModuleCall" or cur.kind == "Ask"
+      ret true
+    end
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+  end
+  ret false
+end
+
+fun cgPushLoop(breakLabel str, contLabel str)
+  push(cgLoopBreak, breakLabel)
+  push(cgLoopCont, contLabel)
+  push(cgLoopTry, cgTryDepth)
+end
+
+fun cgPopLoop()
+  var b list str = []
+  var c list str = []
+  var t list int = []
+  var i = 0
+  while i < len(cgLoopBreak) - 1
+    push(b, cgLoopBreak[i])
+    push(c, cgLoopCont[i])
+    push(t, cgLoopTry[i])
+    i += 1
+  end
+  cgLoopBreak = b
+  cgLoopCont = c
+  cgLoopTry = t
+end
+
+fun cgGenBlock(body list Node)
+  for s in body
+    cgGenStmt(s)
+  end
+end
+
+fun cgGenStmt(s Node)
+  if s.kind == "VarDecl"
+    var reg = cgSymReg(s.sym, s.name)
+    var declType = s.decl
+    if declType == "" or declType == "unknown"
+      if len(s.kids) > 0
+        declType = s.kids[0].typ
+      end
+    end
+    if len(s.kids) > 0 and reg >= 0 and s.kids[0].typ == declType and (cgIsSimpleInt(s.kids[0]) or cgIsSimpleLeaf(s.kids[0]))
+      cgGenSimpleTo(reg, ASM_RCX, s.kids[0])
+    else if len(s.kids) > 0
+      cgGenExpr(s.kids[0])
+      cgGenConvert(s.kids[0].typ, declType)
+      cgStoreSym(s.sym, s.name)
+    else
+      cgGenDefaultValue(declType)
+      cgStoreSym(s.sym, s.name)
+    end
+    ret
+  end
+  if s.kind == "Assign"
+    cgGenAssign(s)
+    ret
+  end
+  if s.kind == "CompoundAssign"
+    cgGenCompoundAssign(s)
+    ret
+  end
+  if s.kind == "Out"
+    if len(s.kids) == 0
+      cgCallRuntime("rt_out_nl", [], false)
+      ret
+    end
+    cgGenExpr(s.kids[0])
+    cgPush(ASM_RAX)
+    if s.kids[0].typ == "int"
+      cgCallRuntime("rt_out_int", [false], false)
+    else if s.kids[0].typ == "float"
+      cgCallRuntime("rt_out_float", [true], false)
+    else if s.kids[0].typ == "bool"
+      cgCallRuntime("rt_out_bool", [false], false)
+    else if s.kids[0].typ == "str"
+      cgCallRuntime("rt_out_str", [false], false)
+    else
+      cgInternal("out of unsupported type")
+    end
+    ret
+  end
+  if s.kind == "ExprStmt"
+    if len(s.kids) > 0
+      cgGenExpr(s.kids[0])
+    end
+    ret
+  end
+  if s.kind == "If"
+    cgGenIf(s)
+    ret
+  end
+  if s.kind == "While"
+    cgGenWhile(s)
+    ret
+  end
+  if s.kind == "ForRange"
+    cgGenForRange(s)
+    ret
+  end
+  if s.kind == "ForList"
+    cgGenForList(s)
+    ret
+  end
+  if s.kind == "Try"
+    cgGenTry(s)
+    ret
+  end
+  if s.kind == "Fail"
+    cgGenExpr(s.kids[0])
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_fail", [false], false)
+    ret
+  end
+  if s.kind == "Break" or s.kind == "Continue"
+    if len(cgLoopBreak) == 0
+      cgInternal("break/continue outside loop")
+    end
+    var exiting = cgTryDepth - cgLoopTry[len(cgLoopTry) - 1]
+    var i = 0
+    while i < exiting
+      cgCallRuntime("rt_try_pop", [], false)
+      i += 1
+    end
+    if exiting > 0
+      asmAddRegImm(ASM_RSP, 80 * exiting)
+    end
+    if s.kind == "Break"
+      asmJmpLabel(cgLoopBreak[len(cgLoopBreak) - 1])
+    else
+      asmJmpLabel(cgLoopCont[len(cgLoopCont) - 1])
+    end
+    ret
+  end
+  if s.kind == "Ret"
+    cgGenRet(s)
+    ret
+  end
+  cgInternal("unknown statement kind " + s.kind)
+end
+
+fun cgGenAssign(s Node)
+  var t = s.kids[0]
+  var v = s.kids[1]
+  if t.kind == "Ident"
+    var reg = cgSymReg(t.sym, t.name)
+    if reg >= 0 and v.typ == t.typ and (cgIsSimpleInt(v) or cgIsSimpleLeaf(v))
+      cgGenSimpleTo(reg, ASM_RCX, v)
+    else if reg >= 0 and v.typ == t.typ and v.kind == "Cond"
+      cgGenExprToReg(v, reg)
+    else
+      cgGenExpr(v)
+      cgGenConvert(v.typ, t.typ)
+      cgStoreSym(t.sym, t.name)
+    end
+    ret
+  end
+  if t.kind == "Field"
+    cgGenExpr(t.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(v)
+    cgGenConvert(v.typ, t.typ)
+    cgPop(ASM_RCX)
+    asmStore(ASM_RCX, cgFieldIndex(t.kids[0].typ, t.name) * 8, ASM_RAX)
+    ret
+  end
+  if t.kind == "Index" and cgIsMapType(t.kids[0].typ)
+    cgGenExpr(t.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(t.kids[1])
+    cgPush(ASM_RAX)
+    cgGenExpr(v)
+    cgGenConvert(v.typ, t.typ)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_map_set", [false, false, false], false)
+    ret
+  end
+  if t.kind == "Index"
+    cgGenExpr(t.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(t.kids[1])
+    cgPush(ASM_RAX)
+    cgGenExpr(v)
+    cgGenConvert(v.typ, t.typ)
+    asmMovRegReg(ASM_RDX, ASM_RAX)
+    cgPop(ASM_RAX)
+    cgPop(ASM_RCX)
+    var ok = cgNewLabel("idx_ok")
+    asmRex(true, ASM_RAX, 0, ASM_RCX)
+    asmByte(59)
+    asmModrm(0, ASM_RAX, ASM_RCX)
+    asmJcc(2, ok)
+    cgRuntimeError("list index out of bounds")
+    asmLabel(ok)
+    asmLoad(ASM_RCX, ASM_RCX, 16)
+    asmStoreSIB(ASM_RCX, ASM_RAX, ASM_RDX)
+    ret
+  end
+  cgInternal("bad assignment target")
+end
+
+fun cgGenCompoundAssign(s Node)
+  var op = cgNormOp(s.name)
+  var t = s.kids[0]
+  var v = s.kids[1]
+  if t.kind == "Ident"
+    var reg = cgSymReg(t.sym, t.name)
+    if reg >= 0 and t.typ == "int"
+      if v.kind == "IntLit" and v.ival >= -2147483648 and v.ival <= 2147483647 and op != "/"
+        cgGenImmOp(reg, op, v.ival)
+        ret
+      end
+      if v.kind == "Ident" and not cgIsGlobalSym(v.sym, v.name) and cgSymReg(v.sym, v.name) >= 0 and v.typ == "int" and op != "/"
+        var src = cgSymReg(v.sym, v.name)
+        if op == "+"
+          asmAddRegReg(reg, src)
+        else if op == "-"
+          asmSubRegReg(reg, src)
+        else if op == "*"
+          asmImulRegReg(reg, src)
+        end
+        ret
+      end
+      if cgIsSimpleInt(v) and op != "/"
+        cgGenSimpleTo(ASM_RCX, ASM_RDX, v)
+        if op == "+"
+          asmAddRegReg(reg, ASM_RCX)
+        else if op == "-"
+          asmSubRegReg(reg, ASM_RCX)
+        else if op == "*"
+          asmImulRegReg(reg, ASM_RCX)
+        end
+        ret
+      end
+      if v.typ == "int" and (op == "+" or op == "-" or op == "*")
+        cgGenExpr(v)
+        if op == "+"
+          asmAddRegReg(reg, ASM_RAX)
+        else if op == "-"
+          asmSubRegReg(reg, ASM_RAX)
+        else
+          asmImulRegReg(reg, ASM_RAX)
+        end
+        ret
+      end
+    end
+    cgGenExpr(v)
+    asmMovRegReg(ASM_RCX, ASM_RAX)
+    cgLoadSym(t.sym, t.name)
+    cgGenCompoundOp(op, t.typ, v.typ)
+    cgStoreSym(t.sym, t.name)
+    ret
+  end
+  if t.kind == "Field"
+    cgGenExpr(t.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(v)
+    asmMovRegReg(ASM_RCX, ASM_RAX)
+    asmLoadRsp(ASM_RAX, 0)
+    var off = cgFieldIndex(t.kids[0].typ, t.name) * 8
+    asmLoad(ASM_RAX, ASM_RAX, off)
+    cgGenCompoundOp(op, t.typ, v.typ)
+    cgPop(ASM_RCX)
+    asmStore(ASM_RCX, off, ASM_RAX)
+    ret
+  end
+  if t.kind == "Index" and cgIsMapType(t.kids[0].typ)
+    cgGenExpr(t.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(t.kids[1])
+    cgPush(ASM_RAX)
+    asmLoadRsp(ASM_RAX, 8)
+    cgPush(ASM_RAX)
+    asmLoadRsp(ASM_RAX, 8)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_map_get", [false, false], false)
+    cgPush(ASM_RAX)
+    cgGenExpr(v)
+    asmMovRegReg(ASM_RCX, ASM_RAX)
+    cgPop(ASM_RAX)
+    cgGenCompoundOp(op, t.typ, v.typ)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_map_set", [false, false, false], false)
+    ret
+  end
+  if t.kind == "Index"
+    cgGenExpr(t.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(t.kids[1])
+    cgPush(ASM_RAX)
+    cgGenExpr(v)
+    asmMovRegReg(ASM_RDX, ASM_RAX)
+    asmLoadRsp(ASM_RAX, 0)
+    asmLoadRsp(ASM_RCX, 8)
+    var ok = cgNewLabel("idx_ok")
+    asmRex(true, ASM_RAX, 0, ASM_RCX)
+    asmByte(59)
+    asmModrm(0, ASM_RAX, ASM_RCX)
+    asmJcc(2, ok)
+    cgRuntimeError("list index out of bounds")
+    asmLabel(ok)
+    asmLoad(ASM_RCX, ASM_RCX, 16)
+    cgPush(ASM_RCX)
+    cgPush(ASM_RAX)
+    asmLoadSIB(ASM_RAX, ASM_RCX, ASM_RAX)
+    asmMovRegReg(ASM_RCX, ASM_RDX)
+    cgGenCompoundOp(op, t.typ, v.typ)
+    cgPop(ASM_RDX)
+    cgPop(ASM_RCX)
+    asmStoreSIB(ASM_RCX, ASM_RDX, ASM_RAX)
+    asmAddRegImm(ASM_RSP, 16)
+    cgDepth -= 2
+    ret
+  end
+  cgInternal("bad compound assignment target")
+end
+
+fun cgGenIf(s Node)
+  var thenBody list Node = []
+  var markers list Node = []
+  var i = 1
+  while i < len(s.kids)
+    if s.kids[i].kind == "ElseIf" or s.kids[i].kind == "Else"
+      push(markers, s.kids[i])
+    else
+      push(thenBody, s.kids[i])
+    end
+    i += 1
+  end
+  if s.kids[0].kind == "BoolLit"
+    if s.kids[0].ival != 0
+      cgGenBlock(thenBody)
+      ret
+    end
+    if len(markers) == 0
+      ret
+    end
+    if len(markers) == 1 and markers[0].kind == "Else"
+      cgGenBlock(markers[0].kids)
+      ret
+    end
+    var done0 = cgNewLabel("if_done")
+    for m in markers
+      if m.kind == "ElseIf"
+        var next0 = cgNewLabel("if_next")
+        cgGenJumpIfFalse(m.kids[0], next0)
+        cgGenBlock(cgBodyFrom(m, 1))
+        if not cgBlockTerminates(cgBodyFrom(m, 1))
+          asmJmpLabel(done0)
+        end
+        asmLabel(next0)
+      else
+        cgGenBlock(m.kids)
+      end
+    end
+    asmLabel(done0)
+    ret
+  end
+  var done = cgNewLabel("if_done")
+  var next = cgNewLabel("if_next")
+  cgGenJumpIfFalse(s.kids[0], next)
+  cgGenBlock(thenBody)
+  if not cgBlockTerminates(thenBody)
+    asmJmpLabel(done)
+  end
+  asmLabel(next)
+  for m in markers
+    if m.kind == "ElseIf"
+      var next2 = cgNewLabel("if_next")
+      cgGenJumpIfFalse(m.kids[0], next2)
+      cgGenBlock(cgBodyFrom(m, 1))
+      if not cgBlockTerminates(cgBodyFrom(m, 1))
+        asmJmpLabel(done)
+      end
+      asmLabel(next2)
+    else
+      cgGenBlock(m.kids)
+    end
+  end
+  asmLabel(done)
+end
+
+fun cgGenWhile(s Node)
+  if s.kids[0].kind == "BoolLit" and s.kids[0].ival == 0
+    ret
+  end
+  var body = cgBodyFrom(s, 1)
+  var token = cgEnterLoopMagic(body, s.kids[0], true)
+  var top = cgNewLabel("while_top")
+  var cond = cgNewLabel("while_cond")
+  var done = cgNewLabel("while_done")
+  if s.kids[0].kind != "BoolLit"
+    cgGenJumpIfFalse(s.kids[0], done)
+  end
+  asmLabel(top)
+  cgPushLoop(done, cond)
+  cgGenBlock(body)
+  cgPopLoop()
+  asmLabel(cond)
+  if s.kids[0].kind == "BoolLit"
+    asmJmpLabel(top)
+  else
+    cgGenJumpIfTrue(s.kids[0], top)
+  end
+  asmLabel(done)
+  cgExitLoopMagic(token)
+end
+
+fun cgEmitRangeCmp(s Node, immEnd bool)
+  var reg = cgSymReg(s.sym, s.name)
+  var hiddenReg = cgSymReg(cgHiddenEnd(s), "$end")
+  if immEnd
+    asmCmpRegImm(reg, s.kids[1].ival)
+  else if reg >= 0 and hiddenReg >= 0
+    asmCmpRegReg(reg, hiddenReg)
+  else
+    cgLoadSym(s.sym, s.name)
+    if hiddenReg >= 0
+      asmCmpRegReg(ASM_RAX, hiddenReg)
+    else
+      asmMovRegReg(ASM_RCX, ASM_RAX)
+      cgLoadSym(cgHiddenEnd(s), "$end")
+      asmCmpRegReg(ASM_RCX, ASM_RAX)
+    end
+  end
+end
+
+fun cgIncLoopVar(s Node)
+  var reg = cgSymReg(s.sym, s.name)
+  if reg >= 0
+    asmAddRegImm(reg, 1)
+  else
+    cgLoadSym(s.sym, s.name)
+    asmAddRegImm(ASM_RAX, 1)
+    cgStoreSym(s.sym, s.name)
+  end
+end
+
+fun cgGenForRange(s Node)
+  var body = cgBodyFrom(s, 2)
+  var reg = cgSymReg(s.sym, s.name)
+  if reg >= 0 and cgIsSimpleInt(s.kids[0])
+    cgGenSimpleTo(reg, ASM_RCX, s.kids[0])
+  else
+    cgGenExpr(s.kids[0])
+    cgStoreSym(s.sym, s.name)
+  end
+  var immEnd = reg >= 0 and s.kids[1].kind == "IntLit" and s.kids[1].ival >= -2147483648 and s.kids[1].ival <= 2147483647
+  if not immEnd
+    var hiddenReg = cgSymReg(cgHiddenEnd(s), "$end")
+    if hiddenReg >= 0 and cgIsSimpleInt(s.kids[1])
+      cgGenSimpleTo(hiddenReg, ASM_RCX, s.kids[1])
+    else
+      cgGenExpr(s.kids[1])
+      cgStoreSym(cgHiddenEnd(s), "$end")
+    end
+  end
+  var inclusive = s.a == 1
+  var top = cgNewLabel("for_top")
+  var inc = cgNewLabel("for_inc")
+  var done = cgNewLabel("for_done")
+  var dummy = s.kids[0]
+  var token = cgEnterLoopMagic(body, dummy, false)
+  var canUnroll = not inclusive and reg >= 0 and (immEnd or cgSymReg(cgHiddenEnd(s), "$end") >= 0) and cgCanUnrollBody(body, s.sym, s.name)
+  if canUnroll
+    var top4 = cgNewLabel("for_top4")
+    var peel = cgNewLabel("for_peel")
+    cgEmitRangeCmp(s, immEnd)
+    asmJcc(13, done)
+    if immEnd
+      asmMovRegImm64(ASM_RCX, s.kids[1].ival)
+    else
+      asmMovRegReg(ASM_RCX, cgSymReg(cgHiddenEnd(s), "$end"))
+    end
+    asmSubRegReg(ASM_RCX, reg)
+    asmAndRegImm(ASM_RCX, 3)
+    asmTestRegReg(ASM_RCX, ASM_RCX)
+    asmJcc(4, top4)
+    asmLabel(peel)
+    cgPush(ASM_RCX)
+    cgGenBlock(body)
+    cgPop(ASM_RCX)
+    asmAddRegImm(reg, 1)
+    asmAddRegImm(ASM_RCX, -1)
+    asmJcc(5, peel)
+    asmLabel(top4)
+    cgEmitRangeCmp(s, immEnd)
+    asmJcc(4, done)
+    var k = 0
+    while k < 4
+      cgGenBlock(body)
+      asmAddRegImm(reg, 1)
+      k += 1
+    end
+    asmJmpLabel(top4)
+    asmLabel(done)
+    cgExitLoopMagic(token)
+    ret
+  end
+  cgEmitRangeCmp(s, immEnd)
+  if inclusive
+    asmJcc(15, done)
+  else
+    asmJcc(13, done)
+  end
+  asmLabel(top)
+  cgPushLoop(done, inc)
+  cgGenBlock(body)
+  cgPopLoop()
+  asmLabel(inc)
+  if inclusive
+    cgEmitRangeCmp(s, immEnd)
+    asmJcc(4, done)
+    cgIncLoopVar(s)
+    asmJmpLabel(top)
+  else
+    cgIncLoopVar(s)
+    cgEmitRangeCmp(s, immEnd)
+    asmJcc(12, top)
+  end
+  asmLabel(done)
+  cgExitLoopMagic(token)
+end
+
+fun cgEmitListCmp(s Node, hoistLen bool)
+  var indexReg = cgSymReg(cgHiddenIndex(s), "$index")
+  var lenReg = cgSymReg(cgHiddenLen(s), "$len")
+  if hoistLen and indexReg >= 0 and lenReg >= 0
+    asmCmpRegReg(indexReg, lenReg)
+    ret
+  end
+  cgLoadSym(cgHiddenIndex(s), "$index")
+  if hoistLen and lenReg >= 0
+    asmCmpRegReg(ASM_RAX, lenReg)
+  else if hoistLen
+    var li = cgLocalIdxOf(cgHiddenLen(s), "$len")
+    asmCmpRegMem(ASM_RAX, ASM_RBP, cgLocalDisp(li))
+  else if cgSymReg(cgHiddenList(s), "$list") >= 0
+    asmLoad(ASM_RCX, cgSymReg(cgHiddenList(s), "$list"), 0)
+    asmCmpRegReg(ASM_RAX, ASM_RCX)
+  else
+    asmMovRegReg(ASM_RCX, ASM_RAX)
+    cgLoadSym(cgHiddenList(s), "$list")
+    asmRex(true, ASM_RCX, 0, ASM_RAX)
+    asmByte(59)
+    asmModrm(0, ASM_RCX, ASM_RAX)
+  end
+end
+
+fun cgLoadListElem(s Node, hoistLen bool)
+  if hoistLen
+    cgLoadSym(cgHiddenElems(s), "$elems")
+  else
+    cgLoadSym(cgHiddenList(s), "$list")
+    asmLoad(ASM_RAX, ASM_RAX, 16)
+  end
+  var indexReg = cgSymReg(cgHiddenIndex(s), "$index")
+  if indexReg >= 0
+    asmLoadSIB(ASM_RAX, ASM_RAX, indexReg)
+  else
+    asmMovRegReg(ASM_RCX, ASM_RAX)
+    cgLoadSym(cgHiddenIndex(s), "$index")
+    asmLoadSIB(ASM_RAX, ASM_RCX, ASM_RAX)
+  end
+  cgStoreSym(s.sym, s.name)
+end
+
+fun cgIncListIndex(s Node)
+  var indexReg = cgSymReg(cgHiddenIndex(s), "$index")
+  if indexReg >= 0
+    asmAddRegImm(indexReg, 1)
+  else
+    cgLoadSym(cgHiddenIndex(s), "$index")
+    asmAddRegImm(ASM_RAX, 1)
+    cgStoreSym(cgHiddenIndex(s), "$index")
+  end
+end
+
+fun cgGenForList(s Node)
+  var body = cgBodyFrom(s, 1)
+  cgGenExpr(s.kids[0])
+  if cgIsMapType(s.kids[0].typ)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_map_keys", [false], false)
+  end
+  cgStoreSym(cgHiddenList(s), "$list")
+  var hoistLen = not cgBodyHasCall(body)
+  if hoistLen
+    cgLoadSym(cgHiddenList(s), "$list")
+    asmLoad(ASM_RCX, ASM_RAX, 16)
+    asmLoad(ASM_RAX, ASM_RAX, 0)
+    cgStoreSym(cgHiddenLen(s), "$len")
+    asmMovRegReg(ASM_RAX, ASM_RCX)
+    cgStoreSym(cgHiddenElems(s), "$elems")
+  end
+  var token = cgEnterLoopMagic(body, s.kids[0], false)
+  asmMovRegImm64(ASM_RAX, 0)
+  cgStoreSym(cgHiddenIndex(s), "$index")
+  var top = cgNewLabel("for_top")
+  var inc = cgNewLabel("for_inc")
+  var done = cgNewLabel("for_done")
+  if hoistLen and cgCanUnrollBody(body, s.sym, s.name)
+    var top4 = cgNewLabel("for_top4")
+    var peel = cgNewLabel("for_peel")
+    cgEmitListCmp(s, hoistLen)
+    asmJcc(3, done)
+    cgLoadSym(cgHiddenLen(s), "$len")
+    asmAndRegImm(ASM_RAX, 3)
+    asmMovRegReg(ASM_RCX, ASM_RAX)
+    asmTestRegReg(ASM_RCX, ASM_RCX)
+    asmJcc(4, top4)
+    asmLabel(peel)
+    cgPush(ASM_RCX)
+    cgLoadListElem(s, hoistLen)
+    cgGenBlock(body)
+    cgPop(ASM_RCX)
+    cgIncListIndex(s)
+    asmAddRegImm(ASM_RCX, -1)
+    asmJcc(5, peel)
+    asmLabel(top4)
+    cgEmitListCmp(s, hoistLen)
+    asmJcc(4, done)
+    var k = 0
+    while k < 4
+      cgLoadListElem(s, hoistLen)
+      cgGenBlock(body)
+      cgIncListIndex(s)
+      k += 1
+    end
+    asmJmpLabel(top4)
+    asmLabel(done)
+    cgExitLoopMagic(token)
+    ret
+  end
+  cgEmitListCmp(s, hoistLen)
+  asmJcc(3, done)
+  asmLabel(top)
+  cgLoadListElem(s, hoistLen)
+  cgPushLoop(done, inc)
+  cgGenBlock(body)
+  cgPopLoop()
+  asmLabel(inc)
+  cgIncListIndex(s)
+  cgEmitListCmp(s, hoistLen)
+  asmJcc(2, top)
+  asmLabel(done)
+  cgExitLoopMagic(token)
+end
+
+fun cgGenTry(s Node)
+  var tryBody list Node = []
+  var elseBody list Node = []
+  for kid in s.kids
+    if kid.kind == "Else"
+      elseBody = kid.kids
+    else
+      push(tryBody, kid)
+    end
+  end
+  var elseLabel = cgNewLabel("try_else")
+  var doneLabel = cgNewLabel("try_done")
+  var depthAtEntry = cgDepth
+  asmSubRegImm(ASM_RSP, 80)
+  cgDepth += 10
+  asmLeaRegDisp(ASM_RAX, ASM_RSP, 0)
+  cgPush(ASM_RAX)
+  cgCallRuntime("rt_try_enter", [false], false)
+  asmTestRegReg(ASM_RAX, ASM_RAX)
+  asmJcc(5, elseLabel)
+  cgTryDepth += 1
+  cgGenBlock(tryBody)
+  cgTryDepth -= 1
+  cgCallRuntime("rt_try_pop", [], false)
+  asmAddRegImm(ASM_RSP, 80)
+  cgDepth = depthAtEntry
+  asmJmpLabel(doneLabel)
+  asmLabel(elseLabel)
+  var depthBeforeArgs = depthAtEntry + 10
+  var pad = 0
+  if depthBeforeArgs % 2 != 0
+    pad = 8
+  end
+  var shadow = 0
+  if cgTarget == "windows"
+    shadow = 32
+  end
+  asmAddRegImm(ASM_RSP, 80 + pad + shadow)
+  cgDepth = depthAtEntry
+  cgCallRuntime("rt_last_error", [], false)
+  cgStoreSym(s.sym, s.name)
+  cgCallRuntime("rt_clear_error", [], false)
+  cgGenBlock(elseBody)
+  asmLabel(doneLabel)
+end
+
+fun cgGenRet(s Node)
+  if not cgInStart and cgDepth == 0 and cgTryDepth == 0 and len(s.kids) > 0 and s.kids[0].kind == "Call" and s.kids[0].name == cgFuncName and len(s.kids[0].kids) == len(cgParamSyms)
+    var ok = true
+    var i = 0
+    while i < len(s.kids[0].kids)
+      if s.kids[0].kids[i].typ != cgParamTypes[i]
+        ok = false
+      end
+      i += 1
+    end
+    if ok
+      for arg in s.kids[0].kids
+        cgGenExpr(arg)
+        cgPush(ASM_RAX)
+      end
+      var j = len(cgParamSyms) - 1
+      while j >= 0
+        var li = cgLocalIdxOf(cgParamSyms[j], "")
+        if li >= 0 and cgLocalReg[li] >= 0
+          cgPop(cgLocalReg[li])
+        else if li >= 0 and cgLocalReg[li] == -1
+          cgPop(ASM_RCX)
+          asmStore(ASM_RBP, cgLocalDisp(li), ASM_RCX)
+        else
+          cgPop(ASM_RCX)
+        end
+        j -= 1
+      end
+      asmJmpLabel(cgFuncTop)
+      ret
+    end
+  end
+  if not cgInStart and cgDepth == 0 and cgTryDepth == 0 and len(s.kids) > 0 and s.kids[0].kind == "Call" and has(cgFuncIndex, s.kids[0].name)
+    var callee = cgProg.funcs[cgFuncIndex[s.kids[0].name]]
+    var paramCount = cgFuncParamCount(callee)
+    var ok2 = len(s.kids[0].kids) == paramCount and callee.decl == cgReturnType
+    var i2 = 0
+    while ok2 and i2 < len(s.kids[0].kids)
+      if s.kids[0].kids[i2].typ != callee.kids[i2].decl
+        ok2 = false
+      end
+      i2 += 1
+    end
+    if ok2
+      var simple = len(s.kids[0].kids) <= 3
+      var i3 = 0
+      while simple and i3 < len(s.kids[0].kids)
+        simple = cgIsSimpleInt(s.kids[0].kids[i3]) or cgIsSimpleLeaf(s.kids[0].kids[i3])
+        i3 += 1
+      end
+      if simple
+        var paramRegs = [7, 6, 2]
+        var j2 = 0
+        while j2 < len(s.kids[0].kids)
+          cgGenSimpleTo(paramRegs[j2], ASM_RCX, s.kids[0].kids[j2])
+          j2 += 1
+        end
+      else
+        for arg in s.kids[0].kids
+          cgGenExpr(arg)
+          cgPush(ASM_RAX)
+        end
+        var argc = len(s.kids[0].kids)
+        var regs = [7, 6, 2, 1, 8, 9, 10, 11]
+        var m = 0
+        while m < argc
+          asmLoadRsp(regs[m], (argc - 1 - m) * 8)
+          m += 1
+        end
+        if argc > 0
+          asmAddRegImm(ASM_RSP, argc * 8)
+        end
+        cgDepth = 0
+      end
+      cgEpilogue()
+      asmJmpLabel("fun:" + s.kids[0].name)
+      ret
+    end
+  end
+  if len(s.kids) > 0
+    cgGenExpr(s.kids[0])
+    cgGenConvert(s.kids[0].typ, cgReturnType)
+  else
+    asmMovRegImm64(ASM_RAX, 0)
+  end
+  if cgTryDepth > 0
+    cgPush(ASM_RAX)
+    var i4 = 0
+    while i4 < cgTryDepth
+      cgCallRuntime("rt_try_pop", [], false)
+      i4 += 1
+    end
+    cgPop(ASM_RAX)
+    asmAddRegImm(ASM_RSP, 80 * cgTryDepth)
+  end
+  if not cgInStart and cgDepth == 0
+    cgEpilogue()
+    asmRet()
+  else
+    asmJmpLabel(cgReturnLabel)
+  end
+end
+
+// ------------------------------------------------------------ program
+
+
+fun cgCollectCalls(root Node, into list str)
+  var stack list Node = [root]
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Call" and has(cgFuncIndex, cur.name)
+      var seen = false
+      for n in into
+        if n == cur.name
+          seen = true
+        end
+      end
+      if not seen
+        push(into, cur.name)
+      end
+    end
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+  end
+end
+
+fun cgReachableFuncs() map str int
+  var seed list str = []
+  for g in cgProg.globals
+    for kid in g.kids
+      cgCollectCalls(kid, seed)
+    end
+  end
+  for s in cgProg.startBody
+    cgCollectCalls(s, seed)
+  end
+  var reachable map str int = map()
+  var stack = seed
+  var top = len(stack)
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if has(cgFuncIndex, cur) and not has(reachable, cur)
+      reachable[cur] = 1
+      var fn = cgProg.funcs[cgFuncIndex[cur]]
+      var calls list str = []
+      for s in cgFuncBody(fn)
+        cgCollectCalls(s, calls)
+      end
+      for c in calls
+        if top < len(stack)
+          stack[top] = c
+        else
+          push(stack, c)
+        end
+        top += 1
+      end
+    end
+  end
+  ret reachable
+end
+
+fun cgParamIndexOf(fn Node, e Node) int
+  if e.kind != "Ident"
+    ret -1
+  end
+  var paramCount = cgFuncParamCount(fn)
+  var i = 0
+  while i < paramCount
+    if fn.kids[i].sym >= 0 and e.sym == fn.kids[i].sym
+      ret i
+    end
+    if fn.kids[i].sym < 0 and e.name == fn.kids[i].name
+      ret i
+    end
+    i += 1
+  end
+  ret -1
+end
+
+// Shrink-wrapped base case: if p <cmp> imm/param, ret <simple over
+// params>, tested in argument registers before any frame setup.
+fun cgGenShrinkWrap(fn Node, body list Node)
+  if len(body) == 0 or fn.decl != "int"
+    ret
+  end
+  var first = body[0]
+  if first.kind != "If" or len(first.kids) != 2 or first.kids[1].kind != "Ret" or len(first.kids[1].kids) == 0
+    ret
+  end
+  var cond = first.kids[0]
+  var retE = first.kids[1].kids[0]
+  if cond.kind != "Binary" or not cgIsComparison(cond.name) or cond.kids[0].typ != "int"
+    ret
+  end
+  var lp = cgParamIndexOf(fn, cond.kids[0])
+  var rp = -1
+  if lp < 0
+    ret
+  end
+  var condOk = false
+  if cond.kids[1].kind == "IntLit" and cond.kids[1].ival >= -2147483648 and cond.kids[1].ival <= 2147483647
+    condOk = true
+  else
+    rp = cgParamIndexOf(fn, cond.kids[1])
+    condOk = rp >= 0
+  end
+  if not condOk
+    ret
+  end
+  var a1 = cgParamIndexOf(fn, retE)
+  var retOk = a1 >= 0 or retE.kind == "IntLit"
+  var b1 = -1
+  var b2 = -1
+  if not retOk and retE.kind == "Binary" and (retE.name == "+" or retE.name == "-" or retE.name == "*")
+    b1 = cgParamIndexOf(fn, retE.kids[0])
+    b2 = cgParamIndexOf(fn, retE.kids[1])
+    var lImm = retE.kids[0].kind == "IntLit"
+    var rImm = retE.kids[1].kind == "IntLit" and retE.kids[1].ival >= -2147483648 and retE.kids[1].ival <= 2147483647
+    retOk = (b1 >= 0 and (rImm or b2 >= 0)) or (lImm and b2 >= 0 and retE.name == "+")
+  end
+  if not retOk
+    ret
+  end
+  var paramRegs = [7, 6, 2, 1, 8, 9, 10, 11]
+  var frameLabel = cgNewLabel("frame")
+  if rp >= 0
+    asmCmpRegReg(paramRegs[lp], paramRegs[rp])
+  else
+    asmCmpRegImm(paramRegs[lp], cond.kids[1].ival)
+  end
+  asmJcc(cgInverseCond(cond.name), frameLabel)
+  if a1 >= 0
+    asmMovRegReg(ASM_RAX, paramRegs[a1])
+  else if retE.kind == "IntLit"
+    asmMovRegImm64(ASM_RAX, retE.ival)
+  else if b1 >= 0 and b2 >= 0
+    asmMovRegReg(ASM_RAX, paramRegs[b1])
+    if retE.name == "+"
+      asmAddRegReg(ASM_RAX, paramRegs[b2])
+    else if retE.name == "-"
+      asmSubRegReg(ASM_RAX, paramRegs[b2])
+    else
+      asmImulRegReg(ASM_RAX, paramRegs[b2])
+    end
+  else if b1 >= 0
+    asmMovRegReg(ASM_RAX, paramRegs[b1])
+    cgGenImmOp(ASM_RAX, retE.name, retE.kids[1].ival)
+  else
+    asmMovRegReg(ASM_RAX, paramRegs[b2])
+    cgGenImmOp(ASM_RAX, "+", retE.kids[0].ival)
+  end
+  asmRet()
+  asmLabel(frameLabel)
+end
+
+fun cgGenProgram()
+  asmReset()
+  cgData = []
+  cgDataLabels = map()
+  cgStrLits = map()
+  cgLabelCtr = 0
+  cgDepth = 0
+  cgTryDepth = 0
+  cgLoopBreak = []
+  cgLoopCont = []
+  cgLoopTry = []
+  cgMagicRegs = map()
+  cgMagicVals = []
+  cgGenDepth = 0
+  cgFuncIndex = map()
+  var i = 0
+  while i < len(cgProg.funcs)
+    cgFuncIndex[cgProg.funcs[i].name] = i
+    i += 1
+  end
+  cgRecordIndex = map()
+  i = 0
+  while i < len(cgProg.records)
+    cgRecordIndex[cgProg.records[i].name] = i
+    i += 1
+  end
+  cgGlobalBySym = map()
+  cgGlobalByName = map()
+  i = 0
+  while i < len(cgProg.globals)
+    if cgProg.globals[i].sym >= 0
+      cgGlobalBySym[str(cgProg.globals[i].sym)] = i
+    end
+    cgGlobalByName[cgProg.globals[i].name] = i
+    i += 1
+  end
+  cgDataLabels["globals"] = 0
+  var gcount = len(cgProg.globals)
+  if gcount < 1
+    gcount = 1
+  end
+  i = 0
+  while i < gcount * 8
+    push(cgData, 0)
+    i += 1
+  end
+  asmLabel("_entry")
+  asmMovRegReg(ASM_RAX, ASM_RSP)
+  asmBytes([72, 131, 228, 240])
+  cgDepth = 0
+  cgPush(ASM_RAX)
+  cgCallRuntime("rt_init", [false], false)
+  asmSubRegImm(ASM_RSP, 8)
+  cgSetupLocals([], [], [], [])
+  cgAssignLocals([], 0)
+  cgPrologue()
+  cgInStart = false
+  cgReturnType = "void"
+  cgReturnLabel = ""
+  cgFuncName = ""
+  for g in cgProg.globals
+    if len(g.kids) > 0
+      cgGenExpr(g.kids[0])
+      var gtype = g.decl
+      if gtype == "" or gtype == "unknown"
+        gtype = g.kids[0].typ
+      end
+      cgGenConvert(g.kids[0].typ, gtype)
+    else
+      cgGenDefaultValue(g.decl)
+    end
+    cgStoreSym(g.sym, g.name)
+  end
+  cgEpilogue()
+  cgSetupLocals(cgProg.startBody, [], [], [])
+  cgTryDepth = 0
+  cgPrologue()
+  cgInStart = true
+  cgReturnType = "int"
+  cgReturnLabel = cgNewLabel("start_exit")
+  cgGenBlock(cgProg.startBody)
+  if not cgBlockTerminates(cgProg.startBody)
+    asmMovRegImm64(ASM_RAX, 0)
+  end
+  asmLabel(cgReturnLabel)
+  cgEpilogue()
+  if cgTarget == "windows"
+    asmMovRegReg(ASM_RCX, ASM_RAX)
+    asmSubRegImm(ASM_RSP, 40)
+    asmCallImport("ExitProcess")
+  else
+    asmMovRegReg(ASM_RDI, ASM_RAX)
+    asmMovRegImm64(ASM_RAX, 231)
+    asmBytes([15, 5])
+  end
+  var reachable = cgReachableFuncs()
+  for fn in cgProg.funcs
+    if has(reachable, fn.name)
+      cgGenFunction(fn)
+    end
+  end
+end
+
+fun cgGenFunction(fn Node)
+  asmLabel("fun:" + fn.name)
+  var body = cgFuncBody(fn)
+  var paramCount = cgFuncParamCount(fn)
+  var paramSyms list int = []
+  var paramNames list str = []
+  var paramTypes list str = []
+  var i = 0
+  while i < paramCount
+    var psym = fn.kids[i].sym
+    if psym < 0
+      psym = 0 - 200000 - i
+    end
+    push(paramSyms, psym)
+    push(paramNames, fn.kids[i].name)
+    push(paramTypes, fn.kids[i].decl)
+    i += 1
+  end
+  cgSetupLocals(body, paramSyms, paramNames, paramTypes)
+  cgTryDepth = 0
+  cgGenShrinkWrap(fn, body)
+  cgPrologue()
+  var paramRegs = [7, 6, 2, 1, 8, 9, 10, 11]
+  i = 0
+  while i < paramCount
+    var li = cgLocalIdxOf(paramSyms[i], paramNames[i])
+    if li >= 0 and cgLocalReg[li] >= 0
+      asmMovRegReg(cgLocalReg[li], paramRegs[i])
+    else if li >= 0 and cgLocalReg[li] == -1
+      asmStore(ASM_RBP, cgLocalDisp(li), paramRegs[i])
+    end
+    i += 1
+  end
+  cgInStart = false
+  cgReturnType = fn.decl
+  if cgReturnType == ""
+    cgReturnType = "void"
+  end
+  cgFuncName = fn.name
+  cgFuncTop = cgNewLabel("func_top")
+  asmLabel(cgFuncTop)
+  cgReturnLabel = cgNewLabel("ret")
+  cgGenBlock(body)
+  if not cgBlockTerminates(body)
+    asmMovRegImm64(ASM_RAX, 0)
+  end
+  asmLabel(cgReturnLabel)
+  cgEpilogue()
+  asmRet()
+end
+
+// ------------------------------------------------------------ image output
+
+fun cgCopyBytes(src list int) list int
+  var dst list int = []
+  for b in src
+    push(dst, b)
+  end
+  ret dst
+end
+
+fun cgPadTo(buf list int, alignment int, fill int)
+  while len(buf) % alignment != 0
+    push(buf, fill)
+  end
+end
+
+fun cgElfHash(name str) int
+  var h = 0
+  var i = 0
+  while i < len(name)
+    h = bit.shl(h, 4) + str.byte(name, i)
+    var g = bit.and(h, 4026531840)
+    if g != 0
+      h = bit.xor(h, bit.ushr(g, 24))
+    end
+    h = bit.and(h, bit.not(g))
+    h = bit.and(h, 4294967295)
+    i += 1
+  end
+  ret h
+end
+
+fun cgRead32(buf list int, off int) int
+  var v = 0
+  var i = 3
+  while i >= 0
+    v = bit.or(bit.shl(v, 8), buf[off + i])
+    i -= 1
+  end
+  ret v
+end
+
+fun cgBuildImage() list int
+  // code/imgData below alias asmCode/cgData instead of copying them:
+  // for a self-compile the code list is millions of ints and the
+  // arena has no GC, so copies would exhaust it. cgGenProgram
+  // resets both on the next cgGenerate call.
+  cgGenProgram()
+  if len(asmCode) > 2113929216 or len(cgData) > 2113929216 or len(asmCode) + len(cgData) > 2113929216
+    cgInternal("program is too large to build (image would exceed 2 GB)")
+  end
+  rtbLoad(cgTarget)
+  var symIndex map str int = map()
+  var i = 0
+  while i < len(rtbSymNames)
+    symIndex[rtbSymNames[i]] = i
+    i += 1
+  end
+  var chunkUsed list bool = []
+  i = 0
+  while i < len(rtbChunkSec)
+    push(chunkUsed, false)
+    i += 1
+  end
+  var work list int = []
+  if has(symIndex, "rt_init")
+    var c0 = rtbSymChunk[symIndex["rt_init"]]
+    if not chunkUsed[c0]
+      chunkUsed[c0] = true
+      push(work, c0)
+    end
+  end
+  i = 0
+  while i < len(asmFixKind)
+    if asmFixKind[i] == ASM_FIX_RUNTIME and has(symIndex, asmFixName[i])
+      var c1 = rtbSymChunk[symIndex[asmFixName[i]]]
+      if not chunkUsed[c1]
+        chunkUsed[c1] = true
+        push(work, c1)
+      end
+    end
+    i += 1
+  end
+  var workTop = len(work)
+  while workTop > 0
+    workTop -= 1
+    var c = work[workTop]
+    var r = 0
+    while r < len(rtbRelKind)
+      if rtbRelPatchChunk[r] == c and rtbRelTargetSec[r] != 2
+        var tc = rtbRelTargetChunk[r]
+        if tc >= 0 and not chunkUsed[tc]
+          chunkUsed[tc] = true
+          if workTop < len(work)
+            work[workTop] = tc
+          else
+            push(work, tc)
+          end
+          workTop += 1
+        end
+      end
+      r += 1
+    end
+  end
+  var chunkNewOff list int = []
+  i = 0
+  while i < len(rtbChunkSec)
+    push(chunkNewOff, 0)
+    i += 1
+  end
+  var rtCode list int = []
+  var rtData list int = []
+  i = 0
+  while i < len(rtbChunkSec)
+    if chunkUsed[i]
+      var alignment = rtbChunkAlign[i]
+      if rtbChunkSec[i] == 0
+        alignment = 16
+      else if alignment < 8
+        alignment = 8
+      end
+      if rtbChunkSec[i] == 0
+        cgPadTo(rtCode, alignment, 144)
+        chunkNewOff[i] = len(rtCode)
+        var k = 0
+        while k < rtbChunkSize[i]
+          push(rtCode, rtbCode[rtbChunkOff[i] + k])
+          k += 1
+        end
+      else
+        cgPadTo(rtData, alignment, 0)
+        chunkNewOff[i] = len(rtData)
+        var k2 = 0
+        while k2 < rtbChunkSize[i]
+          push(rtData, rtbData[rtbChunkOff[i] + k2])
+          k2 += 1
+        end
+      end
+    end
+    i += 1
+  end
+  var rtSymOff map str int = map()
+  var rtSymSec map str int = map()
+  i = 0
+  while i < len(rtbSymNames)
+    if chunkUsed[rtbSymChunk[i]]
+      var ch = rtbSymChunk[i]
+      rtSymOff[rtbSymNames[i]] = chunkNewOff[ch] + (rtbSymOff[i] - rtbChunkOff[ch])
+      rtSymSec[rtbSymNames[i]] = rtbSymSec[i]
+    end
+    i += 1
+  end
+  var code = asmCode
+  cgPadTo(code, 16, 144)
+  var rtCodeOff = len(code)
+  for b in rtCode
+    push(code, b)
+  end
+  var imgData = cgData
+  cgPadTo(imgData, 16, 0)
+  var rtDataOff = len(imgData)
+  for b in rtData
+    push(imgData, b)
+  end
+  var linuxImports list str = []
+  var pltOff = 0
+  var dynOff = 0
+  var dynSize = 0
+  var dynGot = 0
+  var dynSym = 0
+  var dynStr = 0
+  var dynHash = 0
+  var dynVersym = 0
+  var dynVerneed = 0
+  var dynRela = 0
+  var dynDynamic = 0
+  var dynStrSize = 0
+  var dynNameOff map str int = map()
+  if cgTarget != "windows"
+    var names map str int = map()
+    i = 0
+    while i < len(rtbRelKind)
+      if rtbRelTargetSec[i] == 2 and chunkUsed[rtbRelPatchChunk[i]]
+        if not has(names, rtbRelImport[i])
+          names[rtbRelImport[i]] = 1
+          push(linuxImports, rtbRelImport[i])
+        end
+      end
+      i += 1
+    end
+    sort(linuxImports)
+  end
+  if len(linuxImports) > 0
+    cgPadTo(code, 16, 144)
+    pltOff = len(code)
+    i = 0
+    while i < len(linuxImports)
+      push(code, 255)
+      push(code, 37)
+      push(code, 0)
+      push(code, 0)
+      push(code, 0)
+      push(code, 0)
+      i += 1
+    end
+    var n = len(linuxImports)
+    cgPadTo(imgData, 16, 0)
+    dynOff = len(imgData)
+    var cur = 0
+    dynGot = cur
+    cur += n * 8
+    cur = asmAlignUp(cur, 8)
+    dynSym = cur
+    cur += (n + 1) * 24
+    dynStr = cur
+    var strs list int = [0]
+    var libName = "libssl.so.3"
+    i = 0
+    while i < len(libName)
+      push(strs, str.byte(libName, i))
+      i += 1
+    end
+    push(strs, 0)
+    var verName = "OPENSSL_3.0.0"
+    i = 0
+    while i < len(verName)
+      push(strs, str.byte(verName, i))
+      i += 1
+    end
+    push(strs, 0)
+    for name in linuxImports
+      dynNameOff[name] = len(strs)
+      i = 0
+      while i < len(name)
+        push(strs, str.byte(name, i))
+        i += 1
+      end
+      push(strs, 0)
+    end
+    dynStrSize = len(strs)
+    cur += len(strs)
+    cur = asmAlignUp(cur, 4)
+    dynHash = cur
+    cur += (2 + n + n + 1) * 4
+    dynVersym = cur
+    cur += (n + 1) * 2
+    cur = asmAlignUp(cur, 8)
+    dynVerneed = cur
+    cur += 32
+    dynRela = cur
+    cur += n * 24
+    dynDynamic = cur
+    cur += 256
+    dynSize = cur
+    i = 0
+    while i < dynSize
+      push(imgData, 0)
+      i += 1
+    end
+    i = 0
+    while i < len(strs)
+      imgData[dynOff + dynStr + i] = strs[i]
+      i += 1
+    end
+  end
+  var imageBase = 4194304
+  var codeVA = 4194304 + 4096
+  var dataOffInImage = asmAlignUp(len(code), 4096)
+  if cgTarget == "windows"
+    imageBase = 5368709120
+    codeVA = imageBase + 4096
+    dataOffInImage = asmAlignUp(len(code), 16)
+  end
+  var dataVA = codeVA + dataOffInImage
+  var importSlotVA map str int = map()
+  var importDirRVA = 0
+  var importDirSize = 0
+  if len(linuxImports) > 0
+    cgDynOff = dynOff
+    cgDynGot = dynGot
+    cgDynSym = dynSym
+    cgDynStr = dynStr
+    cgDynHash = dynHash
+    cgDynVersym = dynVersym
+    cgDynVerneed = dynVerneed
+    cgDynRela = dynRela
+    cgDynDynamic = dynDynamic
+    cgDynStrSize = dynStrSize
+    cgDynNameOff = dynNameOff
+    cgFillLinuxDyn(code, imgData, linuxImports, pltOff, codeVA, dataVA)
+    i = 0
+    while i < len(linuxImports)
+      importSlotVA[linuxImports[i]] = codeVA + pltOff + i * 6
+      i += 1
+    end
+  end
+  if cgTarget == "windows"
+    var win = cgBuildWindowsImports(imgData, chunkUsed, dataOffInImage, dataVA)
+    importDirRVA = win[0]
+    importDirSize = win[1]
+    i = 2
+    while i + 1 < len(win)
+      importSlotVA[cgWinImportNames[(i - 2) / 2]] = win[i + 1]
+      i += 2
+    end
+  end
+  i = 0
+  while i < len(asmFixKind)
+    var targetVA = 0
+    if asmFixKind[i] == ASM_FIX_CODE
+      var off = asmLabelOffset(asmFixName[i])
+      if off < 0
+        cgInternal("missing code label " + asmFixName[i])
+      end
+      targetVA = codeVA + off
+    else if asmFixKind[i] == ASM_FIX_DATA
+      if not has(cgDataLabels, asmFixName[i])
+        cgInternal("missing data label " + asmFixName[i])
+      end
+      targetVA = dataVA + cgDataLabels[asmFixName[i]]
+    else if asmFixKind[i] == ASM_FIX_IMPORT
+      if not has(importSlotVA, asmFixName[i])
+        cgInternal("missing import " + asmFixName[i])
+      end
+      targetVA = importSlotVA[asmFixName[i]]
+    else
+      if not has(rtSymOff, asmFixName[i])
+        cgInternal("missing runtime symbol " + asmFixName[i])
+      end
+      if rtSymSec[asmFixName[i]] == 1
+        targetVA = dataVA + rtDataOff + rtSymOff[asmFixName[i]]
+      else
+        targetVA = codeVA + rtCodeOff + rtSymOff[asmFixName[i]]
+      end
+    end
+    var patchVA = codeVA + asmFixOff[i]
+    asmPut32(code, asmFixOff[i], targetVA + asmFixAdd[i] - (patchVA + 4))
+    i += 1
+  end
+  i = 0
+  while i < len(rtbRelKind)
+    if chunkUsed[rtbRelPatchChunk[i]]
+      var targetVA2 = 0
+      if rtbRelTargetSec[i] == 0
+        var tc2 = rtbRelTargetChunk[i]
+        targetVA2 = codeVA + rtCodeOff + chunkNewOff[tc2] + (rtbRelTargetOff[i] - rtbChunkOff[tc2])
+      else if rtbRelTargetSec[i] == 1
+        var tc3 = rtbRelTargetChunk[i]
+        targetVA2 = dataVA + rtDataOff + chunkNewOff[tc3] + (rtbRelTargetOff[i] - rtbChunkOff[tc3])
+      else
+        if not has(importSlotVA, rtbRelImport[i])
+          cgInternal("missing import " + rtbRelImport[i])
+        end
+        targetVA2 = importSlotVA[rtbRelImport[i]]
+      end
+      var patchOff = 0
+      var patchVA2 = 0
+      if rtbRelPatchSec[i] == 0
+        patchOff = rtCodeOff + chunkNewOff[rtbRelPatchChunk[i]] + (rtbRelPatchOff[i] - rtbChunkOff[rtbRelPatchChunk[i]])
+        patchVA2 = codeVA + patchOff
+      else
+        patchOff = rtDataOff + chunkNewOff[rtbRelPatchChunk[i]] + (rtbRelPatchOff[i] - rtbChunkOff[rtbRelPatchChunk[i]])
+        patchVA2 = dataVA + patchOff
+      end
+      if rtbRelKind[i] == 0
+        if rtbRelPatchSec[i] == 0
+          asmPut32(code, patchOff, targetVA2 + rtbRelAddend[i] - patchVA2)
+        else
+          asmPut32(imgData, patchOff, targetVA2 + rtbRelAddend[i] - patchVA2)
+        end
+      else if rtbRelKind[i] == 1
+        if rtbRelPatchSec[i] == 0
+          asmPut64(code, patchOff, targetVA2 + rtbRelAddend[i])
+        else
+          asmPut64(imgData, patchOff, targetVA2 + rtbRelAddend[i])
+        end
+      else
+        var base = 0
+        if cgTarget == "windows"
+          base = imageBase
+        end
+        if rtbRelPatchSec[i] == 0
+          asmPut32(code, patchOff, targetVA2 - base + rtbRelAddend[i])
+        else
+          asmPut32(imgData, patchOff, targetVA2 - base + rtbRelAddend[i])
+        end
+      end
+    end
+    i += 1
+  end
+  if cgTarget == "windows"
+    ret asmBuildPe(code, imgData, dataOffInImage, importDirRVA, importDirSize)
+  end
+  var dynOffInData = 0
+  var dynTableSize = 0
+  if len(linuxImports) > 0
+    dynOffInData = dynOff + dynDynamic
+    dynTableSize = 256
+  end
+  ret asmBuildElf(code, imgData, dataOffInImage, dynOffInData, dynTableSize)
+end
+
+var cgDynOff int = 0
+var cgDynGot int = 0
+var cgDynSym int = 0
+var cgDynStr int = 0
+var cgDynHash int = 0
+var cgDynVersym int = 0
+var cgDynVerneed int = 0
+var cgDynRela int = 0
+var cgDynDynamic int = 0
+var cgDynStrSize int = 0
+var cgDynNameOff map str int = map()
+var cgWinImportNames list str = []
+
+fun cgFillLinuxDyn(code list int, imgData list int, imports list str, pltOff int, codeVA int, dataVA int)
+  var n = len(imports)
+  var dynVA = dataVA + cgDynOff
+  var i = 0
+  while i < n
+    var stubVA = codeVA + pltOff + i * 6
+    var gotVA = dynVA + cgDynGot + i * 8
+    asmPut32(code, pltOff + i * 6 + 2, gotVA - (stubVA + 6))
+    i += 1
+  end
+  i = 0
+  while i < n
+    var off = cgDynOff + cgDynSym + (i + 1) * 24
+    asmPut32(imgData, off, cgDynNameOff[imports[i]])
+    imgData[off + 4] = 18
+    i += 1
+  end
+  var hashOff = cgDynOff + cgDynHash
+  asmPut32(imgData, hashOff, n)
+  asmPut32(imgData, hashOff + 4, n + 1)
+  i = 0
+  while i < n
+    var bucket = cgElfHash(imports[i]) % n
+    var head = cgRead32(imgData, hashOff + 8 + bucket * 4)
+    asmPut32(imgData, hashOff + 8 + bucket * 4, i + 1)
+    asmPut32(imgData, hashOff + 8 + n * 4 + (i + 1) * 4, head)
+    i += 1
+  end
+  i = 0
+  while i < n
+    asmPut16(imgData, cgDynOff + cgDynVersym + (i + 1) * 2, 2)
+    i += 1
+  end
+  var vn = cgDynOff + cgDynVerneed
+  asmPut16(imgData, vn, 1)
+  asmPut16(imgData, vn + 2, 1)
+  asmPut32(imgData, vn + 4, 1)
+  asmPut32(imgData, vn + 8, 16)
+  asmPut32(imgData, vn + 12, 0)
+  asmPut32(imgData, vn + 16, cgElfHash("OPENSSL_3.0.0"))
+  asmPut16(imgData, vn + 20, 0)
+  asmPut16(imgData, vn + 22, 2)
+  asmPut32(imgData, vn + 24, 13)
+  asmPut32(imgData, vn + 28, 0)
+  i = 0
+  while i < n
+    var roff = cgDynOff + cgDynRela + i * 24
+    asmPut64(imgData, roff, dynVA + cgDynGot + i * 8)
+    asmPut64(imgData, roff + 8, bit.or(bit.shl(i + 1, 32), 7))
+    asmPut64(imgData, roff + 16, 0)
+    i += 1
+  end
+  var tags = [1, 4, 5, 6, 10, 11, 1879048176, 1879048190, 1879048191, 3, 2, 20, 23, 24, 1879048187, 0]
+  var vals = [1, dynVA + cgDynHash, dynVA + cgDynStr, dynVA + cgDynSym, cgDynStrSize, 24, dynVA + cgDynVersym, dynVA + cgDynVerneed, 1, dynVA + cgDynGot, n * 24, 7, dynVA + cgDynRela, 0, 1, 0]
+  i = 0
+  while i < 16
+    asmPut64(imgData, cgDynOff + cgDynDynamic + i * 16, tags[i])
+    asmPut64(imgData, cgDynOff + cgDynDynamic + i * 16 + 8, vals[i])
+    i += 1
+  end
+end
+
+// DLL classification for Windows imports. WinHttpSetTimeouts is
+// winhttp.dll here; the C++ table omits it and files it under
+// kernel32.dll, which would fail to load on Windows.
+fun cgDllOf(name str) str
+  if name == "WSAStartup" or name == "socket" or name == "connect" or name == "send" or name == "recv" or name == "closesocket" or name == "getaddrinfo" or name == "freeaddrinfo"
+    ret "ws2_32.dll"
+  end
+  if name == "WinHttpOpen" or name == "WinHttpConnect" or name == "WinHttpOpenRequest" or name == "WinHttpSendRequest" or name == "WinHttpReceiveResponse" or name == "WinHttpQueryDataAvailable" or name == "WinHttpReadData" or name == "WinHttpCloseHandle" or name == "WinHttpSetTimeouts"
+    ret "winhttp.dll"
+  end
+  ret "kernel32.dll"
+end
+
+// Appends the PE import directory to imgData. Returns
+// [dirRVA, dirSize, 0, slotVA, 0, slotVA, ...] with slot VAs parallel
+// to cgWinImportNames.
+fun cgBuildWindowsImports(imgData list int, chunkUsed list bool, dataOffInImage int, dataVA int) list int
+  var names list str = ["ExitProcess"]
+  var seen map str int = map()
+  seen["ExitProcess"] = 1
+  var i = 0
+  while i < len(rtbRelKind)
+    if rtbRelTargetSec[i] == 2 and chunkUsed[rtbRelPatchChunk[i]] and not has(seen, rtbRelImport[i])
+      seen[rtbRelImport[i]] = 1
+      push(names, rtbRelImport[i])
+    end
+    i += 1
+  end
+  sort(names)
+  var dllOrder = ["kernel32.dll", "winhttp.dll", "ws2_32.dll"]
+  var dlls list str = []
+  var dllFuncs list list str = []
+  for dll in dllOrder
+    var funcs list str = []
+    for name in names
+      if cgDllOf(name) == dll
+        push(funcs, name)
+      end
+    end
+    if len(funcs) > 0
+      push(dlls, dll)
+      push(dllFuncs, funcs)
+    end
+  end
+  var importOff = asmAlignUp(len(imgData), 16)
+  while len(imgData) < importOff
+    push(imgData, 0)
+  end
+  var descSize = (len(dlls) + 1) * 20
+  var cursor = descSize
+  var iltOffs list int = []
+  var iatOffs list int = []
+  var dllNameOffs list int = []
+  var funcNameOffs list list int = []
+  var d = 0
+  while d < len(dlls)
+    push(iltOffs, cursor)
+    cursor += (len(dllFuncs[d]) + 1) * 8
+    push(iatOffs, cursor)
+    cursor += (len(dllFuncs[d]) + 1) * 8
+    var offs list int = []
+    for fn in dllFuncs[d]
+      cursor = asmAlignUp(cursor, 2)
+      push(offs, cursor)
+      cursor += 2 + len(fn) + 1
+    end
+    push(funcNameOffs, offs)
+    push(dllNameOffs, cursor)
+    cursor += len(dlls[d]) + 1
+    d += 1
+  end
+  var blob = asmZeros(cursor)
+  cgWinImportNames = []
+  var result list int = [4096 + dataOffInImage + importOff, descSize]
+  d = 0
+  while d < len(dlls)
+    var desc = d * 20
+    asmPut32(blob, desc, 4096 + dataOffInImage + importOff + iltOffs[d])
+    asmPut32(blob, desc + 12, 4096 + dataOffInImage + importOff + dllNameOffs[d])
+    asmPut32(blob, desc + 16, 4096 + dataOffInImage + importOff + iatOffs[d])
+    asmCopyStrInto(blob, dllNameOffs[d], dlls[d])
+    var f = 0
+    while f < len(dllFuncs[d])
+      var fn2 = dllFuncs[d][f]
+      asmCopyStrInto(blob, funcNameOffs[d][f] + 2, fn2)
+      var entry = 4096 + dataOffInImage + importOff + funcNameOffs[d][f]
+      asmPut64(blob, iltOffs[d] + f * 8, entry)
+      asmPut64(blob, iatOffs[d] + f * 8, entry)
+      push(cgWinImportNames, fn2)
+      push(result, 0)
+      push(result, dataVA + importOff + iatOffs[d] + f * 8)
+      f += 1
+    end
+    d += 1
+  end
+  for b in blob
+    push(imgData, b)
+  end
+  ret result
+end

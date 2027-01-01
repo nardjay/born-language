@@ -1,0 +1,417 @@
+// Born compiler in Born: lexer. Port of the Lexer in src/born.cpp
+// (Born 1.5.0), following src-born/DESIGN.md.
+//
+// Token kinds: "Ident", "Int", "Float", "Str", "Newline", "Eof", or
+// the symbol text itself ("+", "==", "..=", "(", ...). Keywords are
+// Ident tokens whose text is the keyword, exactly like the C++ lexer.
+// Token.text is the identifier or number literal text, the symbol
+// text for symbol tokens, and "" for Str/Newline/Eof. Str tokens
+// carry parts: "t:" + literal text or "e:" + interpolation source.
+//
+// lexTokenize(file, src) registers the file's source lines for error
+// printing. lexTokenizeFragment lexes a string-interpolation fragment
+// and must not overwrite the real source lines, like the C++
+// sub-lexer. One lexer runs at a time (module-level state); the
+// parser saves/restores nothing here because tokenizing a fragment
+// happens after the outer file is fully tokenized.
+
+import str
+import "common.born"
+
+var lexFile = ""
+var lexSrc = ""
+var lexPos = 0
+var lexLine = 1
+var lexCol = 1
+
+fun lexErrorAt(line int, col int, msg str)
+  compileError(lexFile, line, col, msg)
+end
+
+// Byte at lexPos + off, or 0 past the end.
+fun lexPeekAt(off int) int
+  if lexPos + off < len(lexSrc)
+    ret str.byte(lexSrc, lexPos + off)
+  end
+  ret 0
+end
+
+fun lexPeek() int
+  ret lexPeekAt(0)
+end
+
+// Consume one byte; returns it, or 0 at end of input.
+fun lexGet() int
+  var c = lexPeek()
+  if c != 0
+    lexPos += 1
+    if c == 10
+      lexLine += 1
+      lexCol = 1
+    else
+      lexCol += 1
+    end
+  end
+  ret c
+end
+
+fun lexTokenize(file str, src str) list Token
+  // The C++ loader rejects these before lexing (readFileText) with
+  // the same message text; checking here too means a NUL byte can
+  // never silently truncate a program if a caller forgets. The
+  // loader's own check runs first and produces the exact C++ error
+  // shape, so this is only a safety net.
+  if len(src) > maxSourceBytes
+    compileError(file, 0, 0, "{file} is too large (source limit is 64 MiB)")
+  end
+  var nul = str.indexOf(src, str.char(0))
+  if nul >= 0
+    var line = 1
+    var col = 1
+    for i in 0..nul
+      if str.byte(src, i) == 10
+        line += 1
+        col = 1
+      else
+        col += 1
+      end
+    end
+    compileError(file, line, col,
+      "{file} contains a NUL byte at line {line} (Born source is plain text)")
+  end
+  registerSource(file, src)
+  ret lexRun(file, src)
+end
+
+fun lexTokenizeFragment(file str, src str) list Token
+  ret lexRun(file, src)
+end
+
+fun lexRun(file str, src str) list Token
+  lexFile = file
+  lexSrc = src
+  lexPos = 0
+  lexLine = 1
+  lexCol = 1
+  var result list Token = []
+  while true
+    // Skip spaces/tabs/CR and comments, but keep newlines.
+    while true
+      var c = lexPeek()
+      if c == 32 or c == 9 or c == 13
+        lexGet()
+      else if c == 47 and lexPeekAt(1) == 47
+        while lexPeek() != 0 and lexPeek() != 10
+          lexGet()
+        end
+      else
+        break
+      end
+    end
+    var t = makeToken("Eof", lexLine, lexCol)
+    var c = lexPeek()
+    if c == 0
+      push(result, t)
+      ret result
+    end
+    if c == 10
+      lexGet()
+      t.kind = "Newline"
+      push(result, t)
+      continue
+    end
+    if isAlphaByte(c) or c == 95
+      var startPos = lexPos
+      while isAlnumByte(lexPeek()) or lexPeek() == 95
+        lexGet()
+      end
+      t.kind = "Ident"
+      t.text = str.slice(lexSrc, startPos, lexPos)
+      push(result, t)
+      continue
+    end
+    if isDigitByte(c)
+      push(result, lexNumber(t))
+      continue
+    end
+    if c == 34
+      push(result, lexString(t))
+      continue
+    end
+    // Three- and two-character operators first.
+    if c == 46 and lexPeekAt(1) == 46 and lexPeekAt(2) == 61
+      lexGet()
+      lexGet()
+      lexGet()
+      t.kind = "..="
+      t.text = "..="
+      push(result, t)
+      continue
+    end
+    var two = lexTwoCharOp()
+    if two != ""
+      lexGet()
+      lexGet()
+      t.kind = two
+      t.text = two
+      push(result, t)
+      continue
+    end
+    lexGet()
+    var sym = lexOneCharOp(c)
+    if sym == ""
+      lexErrorAt(t.line, t.col, "unexpected character '" + str.char(c) + "'")
+    end
+    t.kind = sym
+    t.text = sym
+    push(result, t)
+  end
+  ret result
+end
+
+fun lexTwoCharOp() str
+  var a = lexPeek()
+  var b = lexPeekAt(1)
+  if a == 46 and b == 46
+    ret ".."
+  end
+  if a == 61 and b == 61
+    ret "=="
+  end
+  if a == 33 and b == 61
+    ret "!="
+  end
+  if a == 60 and b == 61
+    ret "<="
+  end
+  if a == 62 and b == 61
+    ret ">="
+  end
+  if a == 43 and b == 61
+    ret "+="
+  end
+  if a == 45 and b == 61
+    ret "-="
+  end
+  if a == 42 and b == 61
+    ret "*="
+  end
+  if a == 47 and b == 61
+    ret "/="
+  end
+  ret ""
+end
+
+fun lexOneCharOp(c int) str
+  if c == 43
+    ret "+"
+  end
+  if c == 45
+    ret "-"
+  end
+  if c == 42
+    ret "*"
+  end
+  if c == 47
+    ret "/"
+  end
+  if c == 37
+    ret "%"
+  end
+  if c == 60
+    ret "<"
+  end
+  if c == 62
+    ret ">"
+  end
+  if c == 61
+    ret "="
+  end
+  if c == 40
+    ret "("
+  end
+  if c == 41
+    ret ")"
+  end
+  if c == 91
+    ret "["
+  end
+  if c == 93
+    ret "]"
+  end
+  if c == 44
+    ret ","
+  end
+  if c == 46
+    ret "."
+  end
+  if c == 58
+    ret ":"
+  end
+  if c == 123
+    ret "\{"
+  end
+  if c == 125
+    ret "\}"
+  end
+  ret ""
+end
+
+fun lexNumber(t Token) Token
+  var startPos = lexPos
+  var isFloat = false
+  while isDigitByte(lexPeek())
+    lexGet()
+  end
+  // A "." starts a fraction only if a digit follows (1..10 is a range).
+  if lexPeek() == 46 and isDigitByte(lexPeekAt(1))
+    isFloat = true
+    lexGet()
+    while isDigitByte(lexPeek())
+      lexGet()
+    end
+  end
+  if lexPeek() == 101 or lexPeek() == 69
+    var savePos = lexPos
+    var saveLine = lexLine
+    var saveCol = lexCol
+    lexGet()
+    if lexPeek() == 43 or lexPeek() == 45
+      lexGet()
+    end
+    if isDigitByte(lexPeek())
+      isFloat = true
+      while isDigitByte(lexPeek())
+        lexGet()
+      end
+    else
+      lexPos = savePos
+      lexLine = saveLine
+      lexCol = saveCol
+    end
+  end
+  var text = str.slice(lexSrc, startPos, lexPos)
+  t.text = text
+  if isFloat
+    t.kind = "Float"
+    t.fval = float(text)
+  else
+    t.kind = "Int"
+    t.ival = lexIntValue(t, text)
+  end
+  ret t
+end
+
+// Integer literal value; too-large literals are a compile error,
+// like C++ std::stoll failing. Leading zeros do not count.
+fun lexIntValue(t Token, text str) int
+  var first = 0
+  while first < len(text) and str.byte(text, first) == 48
+    first += 1
+  end
+  var digits = str.slice(text, first, len(text))
+  if len(digits) > 19
+    lexErrorAt(t.line, t.col, "integer literal is too large: " + text)
+  end
+  if len(digits) == 19 and digits > "9223372036854775807"
+    lexErrorAt(t.line, t.col, "integer literal is too large: " + text)
+  end
+  var value = 0
+  for i in 0..len(digits)
+    value = value * 10 + (str.byte(digits, i) - 48)
+  end
+  ret value
+end
+
+fun lexString(t Token) Token
+  lexGet()
+  t.kind = "Str"
+  // Literal text is collected as source slices plus escape results,
+  // joined once per part, so long strings stay linear.
+  var cur list str = []
+  var segStart = lexPos
+  while true
+    var ch = lexPeek()
+    if ch == 0 or ch == 10
+      lexErrorAt(t.line, t.col, "string is not closed with a quote")
+    end
+    if ch == 34
+      if lexPos > segStart
+        push(cur, str.slice(lexSrc, segStart, lexPos))
+      end
+      lexGet()
+      break
+    end
+    if ch == 92
+      if lexPos > segStart
+        push(cur, str.slice(lexSrc, segStart, lexPos))
+      end
+      lexGet()
+      var e = lexGet()
+      if e == 110
+        push(cur, "\n")
+      else if e == 116
+        push(cur, "\t")
+      else if e == 114
+        push(cur, "\r")
+      else if e == 34
+        push(cur, "\"")
+      else if e == 92
+        push(cur, "\\")
+      else if e == 123
+        push(cur, "\{")
+      else if e == 125
+        push(cur, "\}")
+      else
+        // C++ reports the position after the escape character.
+        lexErrorAt(lexLine, lexCol,
+          "unknown escape '\\" + str.char(e) + "' in string")
+      end
+      segStart = lexPos
+      continue
+    end
+    if ch == 123
+      // Interpolation: capture until matching "\}" (no nested strings).
+      if lexPos > segStart
+        push(cur, str.slice(lexSrc, segStart, lexPos))
+      end
+      if len(cur) > 0
+        push(t.parts, "t:" + str.join(cur, ""))
+        var fresh list str = []
+        cur = fresh
+      end
+      lexGet()
+      var exprStart = lexPos
+      var depth = 1
+      while true
+        var e = lexPeek()
+        if e == 0 or e == 10
+          lexErrorAt(t.line, t.col, "interpolation \{ is not closed with \}")
+        end
+        if e == 123
+          depth += 1
+        end
+        if e == 125
+          depth -= 1
+          if depth == 0
+            var expr = str.slice(lexSrc, exprStart, lexPos)
+            lexGet()
+            if expr == ""
+              lexErrorAt(t.line, t.col, "empty \{\} in string")
+            end
+            push(t.parts, "e:" + expr)
+            break
+          end
+        end
+        lexGet()
+      end
+      segStart = lexPos
+      continue
+    end
+    lexGet()
+  end
+  if len(cur) > 0 or len(t.parts) == 0
+    push(t.parts, "t:" + str.join(cur, ""))
+  end
+  ret t
+end

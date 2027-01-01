@@ -1,0 +1,31 @@
+fun f(a int) int
+  var v1 = a + 1
+  var v2 = a + 2
+  var v3 = a + 3
+  var v4 = a + 4
+  var v5 = a + 5
+  var v6 = a + 6
+  var v7 = a + 7
+  var v8 = a + 8
+  var x3 = a * 3
+  var x5 = a * 5
+  var x9 = a * 9
+  var total = 0
+  for i in 0..10
+    total += v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + x3 + x5 + x9
+  end
+  out x3
+  out x5
+  out x9
+  ret total
+end
+
+start
+  out f(10)
+  var xs = [10, 20, 30, 40, 50, 60, 70, 80]
+  var sum = 0
+  for v in xs
+    sum += v
+  end
+  out sum
+end

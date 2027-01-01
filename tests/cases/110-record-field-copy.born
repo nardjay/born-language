@@ -1,0 +1,28 @@
+type Node
+  kind str
+  name str
+  ival int
+  kids list Node
+end
+
+fun copyNode(n Node) Node
+  var kids list Node = []
+  for k in n.kids
+    push(kids, k)
+  end
+  ret Node { kind: n.kind, name: n.name, ival: n.ival, kids: kids }
+end
+
+start
+  var x = Node { kind: "Ident", name: "x", ival: 7, kids: [] }
+  var plus = Node { kind: "Binary", name: "+", ival: 0, kids: [x] }
+  var c = copyNode(plus)
+  out c.kind
+  out c.name
+  out c.kids[0].kind
+  out c.kids[0].ival
+  var d = Node { kind: c.kind, name: c.kids[0].name, ival: c.kids[0].ival, kids: [] }
+  out d.kind
+  out d.name
+  out d.ival
+end

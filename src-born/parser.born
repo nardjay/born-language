@@ -1,0 +1,917 @@
+// Born compiler in Born: parser. Port of the Parser in src/born.cpp
+// (Born 1.5.0), following src-born/DESIGN.md and the AST encoding
+// documented at the top of common.born.
+//
+// parseProgram(file, toks, isMain) parses one file. isMain files must
+// have a start block; imported files must not. parseProgramEx adds
+// requireStart (false only for "born fmt", like the C++ parser).
+// Std imports land in prog.imports and prog.fileImports[file]; file
+// imports land in prog.imports as "file\tline\tcol\tpath" entries
+// (see common.born) for the loader to follow.
+//
+// One parser runs at a time (module-level state). String
+// interpolation saves and restores that state around the sub-parse,
+// inheriting the nesting depth like the C++ parser.
+
+import str
+import "common.born"
+import "lexer.born"
+
+var parseFile = ""
+var parseToks list Token = []
+var parsePos = 0
+var parseDepth = 0
+var parseFuncNames map str bool = map()
+var parseRecordNames map str bool = map()
+
+fun parseCur() Token
+  ret parseToks[parsePos]
+end
+
+fun parsePeekAt(off int) Token
+  var idx = parsePos + off
+  if idx > len(parseToks) - 1
+    idx = len(parseToks) - 1
+  end
+  ret parseToks[idx]
+end
+
+fun parseTake() Token
+  var t = parseToks[parsePos]
+  parsePos += 1
+  ret t
+end
+
+fun parseIsKw(kw str) bool
+  var t = parseCur()
+  ret t.kind == "Ident" and t.text == kw
+end
+
+fun parseEatKw(kw str) bool
+  if parseIsKw(kw)
+    parsePos += 1
+    ret true
+  end
+  ret false
+end
+
+fun parseEat(kind str) bool
+  if parseCur().kind == kind
+    parsePos += 1
+    ret true
+  end
+  ret false
+end
+
+fun parseErrorAt(t Token, msg str)
+  compileError(parseFile, t.line, t.col, msg)
+end
+
+fun parseExpect(kind str, what str)
+  if parseCur().kind != kind
+    parseErrorAt(parseCur(), "expected " + what)
+  end
+  parsePos += 1
+end
+
+fun parseExpectKw(kw str)
+  if not parseIsKw(kw)
+    parseErrorAt(parseCur(), "expected '" + kw + "'")
+  end
+  parsePos += 1
+end
+
+fun parseSkipNewlines()
+  while parseCur().kind == "Newline"
+    parsePos += 1
+  end
+end
+
+fun parseEndOfLine()
+  if parseCur().kind == "Newline"
+    parseSkipNewlines()
+    ret
+  end
+  if parseCur().kind == "Eof" or parseIsKw("end") or parseIsKw("else")
+    ret
+  end
+  parseErrorAt(parseCur(), "expected end of line")
+end
+
+fun parseExpectName(what str) str
+  var t = parseCur()
+  if t.kind != "Ident" or isKeyword(t.text)
+    parseErrorAt(t, "expected " + what + " name")
+  end
+  parsePos += 1
+  ret t.text
+end
+
+// Nesting guard: every recursive parse step holds one level, so the
+// parser stack stays bounded however constructs mix (C++ Guard).
+fun parseGuardEnter(t Token)
+  parseDepth += 1
+  if parseDepth > maxNesting
+    parseErrorAt(t, "program is nested too deeply (limit {maxNesting} levels); split it into smaller pieces")
+  end
+end
+
+fun parseGuardExit()
+  parseDepth -= 1
+end
+
+// Record the subtree depth of a finished expression node and enforce
+// the AST depth cap. This bounds flat left-deep chains, which the
+// nesting guard cannot see because the parser builds them in a loop.
+fun parseFinish(e Node) Node
+  var d = 1
+  for k in e.kids
+    d = maxInt(d, k.c + 1)
+  end
+  e.c = d
+  if d > maxExprDepth
+    compileError(parseFile, e.line, e.col,
+      "expression is too deep (limit {maxExprDepth} levels); split it into smaller pieces")
+  end
+  ret e
+end
+
+fun parseMake(kind str, t Token) Node
+  ret makeNode(kind, t.line, t.col, parseFile)
+end
+
+// ------------------------------------------------------------------ types
+
+fun parseType() str
+  var t = parseCur()
+  if t.kind == "Ident" and t.text == "list"
+    parseTake()
+    parseGuardEnter(t)
+    var elem = parseType()
+    parseGuardExit()
+    ret listTypeOf(elem)
+  end
+  if t.kind == "Ident" and t.text == "map"
+    parseTake()
+    parseGuardEnter(t)
+    var key = parseType()
+    if key != "str"
+      parseErrorAt(t, "map keys are str; write: map str int")
+    end
+    var elem = parseType()
+    parseGuardExit()
+    ret mapTypeOf(elem)
+  end
+  if t.kind != "Ident"
+    parseErrorAt(t, "expected a type (int, float, bool, str, list ..., or a type name)")
+  end
+  var name = parseTake().text
+  if name == "int" or name == "float" or name == "bool" or name == "str"
+    ret name
+  end
+  ret name
+end
+
+fun parseStartsType() bool
+  var t = parseCur()
+  if t.kind != "Ident"
+    ret false
+  end
+  var s = t.text
+  if s == "int" or s == "float" or s == "bool" or s == "str"
+    ret true
+  end
+  if s == "list" or s == "map"
+    ret true
+  end
+  ret len(s) > 0 and isUpperByte(str.byte(s, 0))
+end
+
+// ------------------------------------------------------------------ program
+
+fun parseProgram(file str, toks list Token, isMain bool) Program
+  ret parseProgramEx(file, toks, isMain, isMain)
+end
+
+fun parseProgramEx(file str, toks list Token, isMain bool, requireStart bool) Program
+  parseFile = file
+  parseToks = toks
+  parsePos = 0
+  parseDepth = 0
+  var noFuncs map str bool = map()
+  parseFuncNames = noFuncs
+  var noRecords map str bool = map()
+  parseRecordNames = noRecords
+  var prog = makeProgram()
+  var myModules list str = []
+  parseSkipNewlines()
+  while parseCur().kind != "Eof"
+    if parseIsKw("import")
+      parseTake()
+      var t = parseCur()
+      if t.kind == "Str"
+        // User module: import "helper.born" (relative to this file).
+        parseTake()
+        var pathParts list str = []
+        for part in t.parts
+          if str.startsWith(part, "e:")
+            parseErrorAt(t, "import path must be a plain string, like: import \"helper.born\"")
+          end
+          push(pathParts, str.slice(part, 2, len(part)))
+        end
+        var path = str.join(pathParts, "")
+        if len(path) < 6 or not str.endsWith(path, ".born")
+          parseErrorAt(t, "imported file must be a .born file: import \"" + path + "\"")
+        end
+        push(prog.imports, makeFileImportEntry(path, t.line, t.col))
+        parseEndOfLine()
+        parseSkipNewlines()
+        continue
+      end
+      var mod = parseExpectName("module")
+      if not isModuleName(mod)
+        parseErrorAt(t, "unknown module '" + mod + "' (modules are: fs, net, json, math, time, str, os, bit; for your own file write: import \"helper.born\")")
+      end
+      pushUniqueStr(prog.imports, mod)
+      pushUniqueStr(myModules, mod)
+      parseEndOfLine()
+    else if parseIsKw("type")
+      parseRecordInto(prog)
+    else if parseIsKw("fun")
+      parseFunctionInto(prog)
+    else if parseIsKw("start")
+      var t = parseTake()
+      if not isMain
+        parseErrorAt(t, "an imported file cannot have a start block; start belongs in the main file")
+      end
+      if prog.hasStart
+        parseErrorAt(t, "program already has a start block")
+      end
+      prog.hasStart = true
+      parseEndOfLine()
+      prog.startBody = parseBlock()
+      parseExpectKw("end")
+      parseEndOfLine()
+    else if parseIsKw("var") or parseIsKw("fix")
+      parseGlobalInto(prog)
+    else
+      parseErrorAt(parseCur(), "expected import, type, fun, var, fix, or start at top level")
+    end
+    parseSkipNewlines()
+  end
+  prog.fileImports[file] = str.join(myModules, ",")
+  if not prog.hasStart and requireStart
+    parseErrorAt(parseCur(), "program has no start block (every Born program runs inside start ... end)")
+  end
+  ret prog
+end
+
+fun parseRecordInto(prog Program)
+  var t = parseTake()
+  var rec = parseMake("Record", t)
+  rec.name = parseExpectName("type")
+  if has(parseRecordNames, rec.name)
+    parseErrorAt(t, "type '" + rec.name + "' is already defined")
+  end
+  parseRecordNames[rec.name] = true
+  parseEndOfLine()
+  parseSkipNewlines()
+  while not parseIsKw("end")
+    if parseCur().kind == "Eof"
+      parseErrorAt(parseCur(), "type '" + rec.name + "' is missing its end")
+    end
+    var ft = parseCur()
+    var fname = parseExpectName("field")
+    var ftype = parseType()
+    for f in rec.kids
+      if f.name == fname
+        parseErrorAt(ft, "field '" + fname + "' is defined twice")
+      end
+    end
+    var field = parseMake("Field", ft)
+    field.name = fname
+    field.decl = ftype
+    push(rec.kids, field)
+    parseEndOfLine()
+    parseSkipNewlines()
+  end
+  parseTake()
+  parseEndOfLine()
+  push(prog.records, rec)
+end
+
+fun parseGlobalInto(prog Program)
+  var t = parseCur()
+  var g = parseMake("Global", t)
+  if parseIsKw("fix")
+    g.a = 1
+  end
+  parseTake()
+  g.name = parseExpectName("variable")
+  if parseStartsType()
+    g.decl = parseType()
+  end
+  parseExpect("=", "'=' and a value (globals need an initial value)")
+  push(g.kids, parseExpr())
+  parseEndOfLine()
+  push(prog.globals, g)
+end
+
+fun parseFunctionInto(prog Program)
+  var t = parseTake()
+  var fn = parseMake("Func", t)
+  fn.name = parseExpectName("function")
+  if has(parseFuncNames, fn.name)
+    parseErrorAt(t, "function '" + fn.name + "' is already defined")
+  end
+  parseFuncNames[fn.name] = true
+  parseExpect("(", "'(' after function name")
+  parseSkipNewlines()
+  if parseCur().kind != ")"
+    while true
+      var pt = parseCur()
+      var p = parseMake("Param", pt)
+      p.name = parseExpectName("parameter")
+      p.decl = parseType()
+      push(fn.kids, p)
+      push(fn.strs, p.name)
+      parseSkipNewlines()
+      if not parseEat(",")
+        break
+      end
+      parseSkipNewlines()
+    end
+  end
+  parseExpect(")", "')' after parameters")
+  fn.a = len(fn.strs)
+  fn.decl = "void"
+  if parseStartsType()
+    fn.decl = parseType()
+  end
+  parseEndOfLine()
+  var body = parseBlock()
+  for s in body
+    push(fn.kids, s)
+  end
+  parseExpectKw("end")
+  parseEndOfLine()
+  push(prog.funcs, fn)
+end
+
+// Statements until "end" or "else" (not consumed).
+fun parseBlock() list Node
+  parseGuardEnter(parseCur())
+  var body list Node = []
+  parseSkipNewlines()
+  while parseCur().kind != "Eof" and not parseIsKw("end") and not parseIsKw("else")
+    push(body, parseStatement())
+    parseSkipNewlines()
+  end
+  if parseCur().kind == "Eof"
+    parseErrorAt(parseCur(), "block is missing its end")
+  end
+  parseGuardExit()
+  ret body
+end
+
+// ------------------------------------------------------------------ statements
+
+fun parseStatement() Node
+  var t = parseCur()
+  if parseIsKw("var") or parseIsKw("fix")
+    var s = parseMake("VarDecl", t)
+    if parseIsKw("fix")
+      s.a = 1
+    end
+    parseTake()
+    s.name = parseExpectName("variable")
+    if parseStartsType()
+      s.decl = parseType()
+    end
+    if parseEat("=")
+      push(s.kids, parseExpr())
+    else if s.a == 1
+      parseErrorAt(t, "fix needs a value: fix " + s.name + " = ...")
+    else if s.decl == "unknown"
+      parseErrorAt(t, "var needs a value or a type: var " + s.name + " = ...")
+    end
+    parseEndOfLine()
+    ret s
+  end
+  if parseIsKw("out")
+    var s = parseMake("Out", t)
+    parseTake()
+    if parseCur().kind != "Newline" and parseCur().kind != "Eof" and not parseIsKw("end") and not parseIsKw("else")
+      push(s.kids, parseExpr())
+    end
+    parseEndOfLine()
+    ret s
+  end
+  if parseIsKw("ret")
+    var s = parseMake("Ret", t)
+    parseTake()
+    if parseCur().kind != "Newline" and parseCur().kind != "Eof" and not parseIsKw("end") and not parseIsKw("else")
+      push(s.kids, parseExpr())
+    end
+    parseEndOfLine()
+    ret s
+  end
+  if parseIsKw("if")
+    var s = parseMake("If", t)
+    parseTake()
+    push(s.kids, parseExpr())
+    parseEndOfLine()
+    var body = parseBlock()
+    for stmt in body
+      push(s.kids, stmt)
+    end
+    while parseIsKw("else")
+      var elseTok = parseTake()
+      if parseEatKw("if")
+        var elif = parseMake("ElseIf", elseTok)
+        push(elif.kids, parseExpr())
+        parseEndOfLine()
+        var blk = parseBlock()
+        for stmt in blk
+          push(elif.kids, stmt)
+        end
+        push(s.kids, elif)
+      else
+        parseEndOfLine()
+        var els = parseMake("Else", elseTok)
+        var blk = parseBlock()
+        for stmt in blk
+          push(els.kids, stmt)
+        end
+        push(s.kids, els)
+        break
+      end
+    end
+    parseExpectKw("end")
+    parseEndOfLine()
+    ret s
+  end
+  if parseIsKw("while")
+    var s = parseMake("While", t)
+    parseTake()
+    push(s.kids, parseExpr())
+    parseEndOfLine()
+    var body = parseBlock()
+    for stmt in body
+      push(s.kids, stmt)
+    end
+    parseExpectKw("end")
+    parseEndOfLine()
+    ret s
+  end
+  if parseIsKw("for")
+    parseTake()
+    var varName = parseExpectName("loop variable")
+    parseExpectKw("in")
+    var first = parseExpr()
+    var s = parseMake("ForList", t)
+    if parseCur().kind == ".." or parseCur().kind == "..="
+      s.kind = "ForRange"
+      if parseCur().kind == "..="
+        s.a = 1
+      end
+      parseTake()
+      push(s.kids, first)
+      push(s.kids, parseExpr())
+    else
+      push(s.kids, first)
+    end
+    s.name = varName
+    parseEndOfLine()
+    var body = parseBlock()
+    for stmt in body
+      push(s.kids, stmt)
+    end
+    parseExpectKw("end")
+    parseEndOfLine()
+    ret s
+  end
+  if parseIsKw("try")
+    var s = parseMake("Try", t)
+    parseTake()
+    parseEndOfLine()
+    var body = parseBlock()
+    for stmt in body
+      push(s.kids, stmt)
+    end
+    s.a = len(body)
+    if not parseIsKw("else")
+      parseErrorAt(parseCur(), "try needs an else block for the error: try ... else err ... end")
+    end
+    var elseTok = parseTake()
+    s.name = parseExpectName("error variable")
+    parseEndOfLine()
+    var els = parseMake("Else", elseTok)
+    var blk = parseBlock()
+    for stmt in blk
+      push(els.kids, stmt)
+    end
+    push(s.kids, els)
+    parseExpectKw("end")
+    parseEndOfLine()
+    ret s
+  end
+  if parseIsKw("fail")
+    var s = parseMake("Fail", t)
+    parseTake()
+    push(s.kids, parseExpr())
+    parseEndOfLine()
+    ret s
+  end
+  if parseIsKw("break")
+    parseTake()
+    parseEndOfLine()
+    ret parseMake("Break", t)
+  end
+  if parseIsKw("continue")
+    parseTake()
+    parseEndOfLine()
+    ret parseMake("Continue", t)
+  end
+  // Assignment or expression statement.
+  var e = parseExpr()
+  var opKind = parseCur().kind
+  if opKind == "=" or opKind == "+=" or opKind == "-=" or opKind == "*=" or opKind == "/="
+    parseTake()
+    var s = parseMake("Assign", t)
+    if opKind != "="
+      s.kind = "CompoundAssign"
+      s.name = str.slice(opKind, 0, 1)
+    end
+    push(s.kids, e)
+    push(s.kids, parseExpr())
+    parseEndOfLine()
+    ret s
+  end
+  var s = parseMake("ExprStmt", t)
+  push(s.kids, e)
+  parseEndOfLine()
+  ret s
+end
+
+// ------------------------------------------------------------------ expressions
+
+fun parseExpr() Node
+  parseGuardEnter(parseCur())
+  var e = parseOr()
+  parseGuardExit()
+  ret e
+end
+
+fun parseBinary(op str, t Token, left Node, right Node) Node
+  var e = parseMake("Binary", t)
+  e.name = op
+  push(e.kids, left)
+  push(e.kids, right)
+  ret parseFinish(e)
+end
+
+fun parseOr() Node
+  var left = parseAnd()
+  while parseIsKw("or")
+    var t = parseTake()
+    var right = parseAnd()
+    left = parseBinary("or", t, left, right)
+  end
+  ret left
+end
+
+fun parseAnd() Node
+  var left = parseNot()
+  while parseIsKw("and")
+    var t = parseTake()
+    var right = parseNot()
+    left = parseBinary("and", t, left, right)
+  end
+  ret left
+end
+
+fun parseNot() Node
+  if parseIsKw("not")
+    var t = parseTake()
+    parseGuardEnter(t)
+    var operand = parseNot()
+    parseGuardExit()
+    var e = parseMake("Unary", t)
+    e.name = "not"
+    push(e.kids, operand)
+    ret parseFinish(e)
+  end
+  ret parseCompare()
+end
+
+fun parseCompare() Node
+  var left = parseAdd()
+  while true
+    var op = parseCur().kind
+    if op != "==" and op != "!=" and op != "<" and op != ">" and op != "<=" and op != ">="
+      ret left
+    end
+    var t = parseTake()
+    var right = parseAdd()
+    left = parseBinary(op, t, left, right)
+  end
+  ret left
+end
+
+fun parseAdd() Node
+  var left = parseMul()
+  while parseCur().kind == "+" or parseCur().kind == "-"
+    var t = parseTake()
+    var right = parseMul()
+    left = parseBinary(t.kind, t, left, right)
+  end
+  ret left
+end
+
+fun parseMul() Node
+  var left = parseUnary()
+  while parseCur().kind == "*" or parseCur().kind == "/" or parseCur().kind == "%"
+    var t = parseTake()
+    var right = parseUnary()
+    left = parseBinary(t.kind, t, left, right)
+  end
+  ret left
+end
+
+fun parseUnary() Node
+  if parseCur().kind == "-"
+    var t = parseTake()
+    parseGuardEnter(t)
+    var operand = parseUnary()
+    parseGuardExit()
+    var e = parseMake("Unary", t)
+    e.name = "-"
+    push(e.kids, operand)
+    ret parseFinish(e)
+  end
+  ret parsePostfix()
+end
+
+fun parsePostfix() Node
+  var e = parsePrimary()
+  while true
+    if parseCur().kind == "."
+      var t = parseTake()
+      var field = parseExpectName("field")
+      var f = parseMake("Field", t)
+      f.name = field
+      push(f.kids, e)
+      e = parseFinish(f)
+    else if parseCur().kind == "["
+      var t = parseTake()
+      parseSkipNewlines()
+      var idx = parseExpr()
+      parseSkipNewlines()
+      parseExpect("]", "']'")
+      var ix = parseMake("Index", t)
+      push(ix.kids, e)
+      push(ix.kids, idx)
+      e = parseFinish(ix)
+    else
+      ret e
+    end
+  end
+  ret e
+end
+
+fun parseStringToken(t Token) Node
+  var hasExpr = false
+  for part in t.parts
+    if str.startsWith(part, "e:")
+      hasExpr = true
+    end
+  end
+  if not hasExpr
+    var e = parseMake("StrLit", t)
+    var pieces list str = []
+    for part in t.parts
+      push(pieces, str.slice(part, 2, len(part)))
+    end
+    e.sval = str.join(pieces, "")
+    ret e
+  end
+  var e = parseMake("Interp", t)
+  for part in t.parts
+    if str.startsWith(part, "t:")
+      var lit = parseMake("StrLit", t)
+      lit.sval = str.slice(part, 2, len(part))
+      push(e.kids, lit)
+    else
+      var exprSrc = str.slice(part, 2, len(part))
+      push(e.kids, parseInterpExpr(t, exprSrc))
+    end
+  end
+  ret parseFinish(e)
+end
+
+// Parse one interpolation expression with a fresh lexer/parser. The
+// sub-lexer must not overwrite the file's source lines, and the
+// sub-parser inherits the nesting depth so nested interpolation
+// cannot recurse past the limit. Trailing tokens after the
+// expression are ignored, exactly like the C++ parser.
+fun parseInterpExpr(t Token, exprSrc str) Node
+  var savedFile = parseFile
+  var savedToks = parseToks
+  var savedPos = parsePos
+  var savedDepth = parseDepth
+  var inner = parseMake("IntLit", t)
+  var failed = ""
+  try
+    var subToks = lexTokenizeFragment(savedFile, exprSrc)
+    parseFile = savedFile
+    parseToks = subToks
+    parsePos = 0
+    parseDepth = savedDepth
+    inner = parseExpr()
+  else err
+    failed = err
+  end
+  parseFile = savedFile
+  parseToks = savedToks
+  parsePos = savedPos
+  parseDepth = savedDepth
+  if failed != ""
+    // Report interpolation errors on the string's own line. A common
+    // cause is a literal { that should be escaped.
+    parseErrorAt(t, "bad expression inside string \{" + exprSrc + "\}: " + errMsg(failed) + " (write \\\{ for a literal brace)")
+  end
+  // Point every node of the interpolation at the string token so
+  // checker errors report the right line and column.
+  var stack list Node = []
+  push(stack, inner)
+  var top = 1
+  while top > 0
+    top -= 1
+    var n = stack[top]
+    n.line = t.line
+    n.col = t.col
+    for k in n.kids
+      if top < len(stack)
+        stack[top] = k
+      else
+        push(stack, k)
+      end
+      top += 1
+    end
+  end
+  ret inner
+end
+
+fun parsePrimary() Node
+  var t = parseCur()
+  if t.kind == "Int"
+    parseTake()
+    var e = parseMake("IntLit", t)
+    e.ival = t.ival
+    ret e
+  end
+  if t.kind == "Float"
+    parseTake()
+    var e = parseMake("FloatLit", t)
+    e.fval = t.fval
+    ret e
+  end
+  if t.kind == "Str"
+    parseTake()
+    ret parseStringToken(t)
+  end
+  if parseIsKw("true") or parseIsKw("false")
+    parseTake()
+    var e = parseMake("BoolLit", t)
+    if t.text == "true"
+      e.a = 1
+      e.ival = 1
+    end
+    ret e
+  end
+  if parseIsKw("ask")
+    parseTake()
+    var e = parseMake("Ask", t)
+    // Optional prompt: a string literal or parenthesized expression.
+    if parseCur().kind == "Str"
+      var pt = parseTake()
+      push(e.kids, parseStringToken(pt))
+    else if parseCur().kind == "("
+      parseTake()
+      parseSkipNewlines()
+      push(e.kids, parseExpr())
+      parseSkipNewlines()
+      parseExpect(")", "')' after ask prompt")
+    end
+    ret parseFinish(e)
+  end
+  if t.kind == "("
+    parseTake()
+    parseSkipNewlines()
+    var e = parseExpr()
+    parseSkipNewlines()
+    parseExpect(")", "')'")
+    ret e
+  end
+  if t.kind == "["
+    parseTake()
+    parseSkipNewlines()
+    var e = parseMake("ListLit", t)
+    if parseCur().kind != "]"
+      while true
+        push(e.kids, parseExpr())
+        parseSkipNewlines()
+        if not parseEat(",")
+          break
+        end
+        parseSkipNewlines()
+      end
+    end
+    parseSkipNewlines()
+    parseExpect("]", "']' after list")
+    ret parseFinish(e)
+  end
+  if t.kind == "Ident" and not isKeyword(t.text)
+    parseTake()
+    var name = t.text
+    // Module call or constant: fs.read(...), math.PI
+    if isModuleName(name) and parseCur().kind == "." and parsePeekAt(1).kind == "Ident"
+      parseTake()
+      var member = parseTake().text
+      if parseCur().kind == "("
+        var e = parseMake("ModuleCall", t)
+        e.name = name
+        e.sval = member
+        var args = parseCallArgs()
+        for arg in args
+          push(e.kids, arg)
+        end
+        ret parseFinish(e)
+      end
+      var e = parseMake("ModuleConst", t)
+      e.name = name
+      e.sval = member
+      ret e
+    end
+    // Record literal: Player { name: "Xay", hp: 100 }
+    if parseCur().kind == "\{"
+      parseTake()
+      parseSkipNewlines()
+      var e = parseMake("RecordLit", t)
+      e.name = name
+      if parseCur().kind != "\}"
+        while true
+          var fname = parseExpectName("field")
+          parseExpect(":", "':' after field name")
+          parseSkipNewlines()
+          var val = parseExpr()
+          push(e.strs, fname)
+          push(e.kids, val)
+          parseSkipNewlines()
+          if not parseEat(",")
+            break
+          end
+          parseSkipNewlines()
+        end
+      end
+      parseSkipNewlines()
+      parseExpect("\}", "'}' after record fields")
+      ret parseFinish(e)
+    end
+    // Function call.
+    if parseCur().kind == "("
+      var e = parseMake("Call", t)
+      e.name = name
+      var args = parseCallArgs()
+      for arg in args
+        push(e.kids, arg)
+      end
+      ret parseFinish(e)
+    end
+    var e = parseMake("Ident", t)
+    e.name = name
+    ret e
+  end
+  parseErrorAt(t, "expected a value (number, string, name, or expression)")
+  ret parseMake("IntLit", t)
+end
+
+fun parseCallArgs() list Node
+  parseExpect("(", "'('")
+  parseSkipNewlines()
+  var args list Node = []
+  if parseCur().kind != ")"
+    while true
+      push(args, parseExpr())
+      parseSkipNewlines()
+      if not parseEat(",")
+        break
+      end
+      parseSkipNewlines()
+    end
+  end
+  parseSkipNewlines()
+  parseExpect(")", "')' after arguments")
+  ret args
+end

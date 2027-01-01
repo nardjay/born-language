@@ -33,10 +33,27 @@ build.bat                  :: Windows: MinGW g++ if present, else MSVC cl
 Check:
 
 ```sh
-./born --version           # Born 1.5.0
+./born --version           # Born 2.0.0
 ./born build examples/main.born -o main && ./main
 # hello Xay / 45 / 55
 ```
+
+That builds the C++ bootstrap compiler. Since 2.0.0 the Born
+compiler itself is written in Born (`src-born/`); build and prove
+it with the bootstrap:
+
+```sh
+./born build src-born/main.born -o born-born       # stage 1
+./born-born build src-born/main.born -o born-born2    # stage 2
+./born-born2 build src-born/main.born -o born-born3   # stage 3
+cmp born-born2 born-born3                          # must be identical
+python3 tests/run_tests.py --born ./born-born2     # suite vs Born compiler
+```
+
+Stage 2 and stage 3 being byte-identical is the self-host proof:
+the Born compiler compiles itself deterministically to a fixed
+point. Any change to `src-born/` must keep that true and keep the
+suite green under both compilers.
 
 ## Test
 
@@ -88,7 +105,8 @@ machine code and embedded in the compiler as `src/runtime_blobs.h`
 When you change `src/runtime.c`, regenerate:
 
 ```sh
-python3 tools/gen_runtime.py    # needs clang on PATH
+python3 tools/gen_runtime.py       # needs clang on PATH
+python3 tools/gen_runtime_born.py  # regenerates src-born/runtime-data.born
 ```
 
 Verify the checked-in header is current:
@@ -103,9 +121,11 @@ way. A stale header is a failing check, not a silent drift.
 ## Code layout
 
 ```text
-src/born.cpp          the compiler (lexer, parser, checker,
-                      optimizer, x86-64 codegen, PE/ELF writers,
-                      formatter, CLI) — one file on purpose for now
+src-born/             the Born compiler, written in Born (lexer,
+                      parser, checker, loader, optimizer, asm,
+                      codegen, fmt, main; DESIGN.md explains it)
+src/born.cpp          the C++ bootstrap compiler (same language;
+                      builds src-born/ the first time)
 src/runtime.c         runtime library embedded into Born programs
 src/runtime_blobs.h   generated runtime machine code (do not edit)
 tools/gen_runtime.py  regenerates runtime_blobs.h from runtime.c
@@ -168,29 +188,35 @@ always be valid JSON. Run it after parser/checker/codegen changes.
 
 ## Release procedure
 
-1. Bump the version in `src/born.cpp` (`kVersion`) and sync
+1. Bump the version in `src/born.cpp` (`kVersion`) and in
+   `src-born/main.born` (`BORN_VERSION`), and sync
    README.md, TUTORIAL.md, LIMITATIONS.md, ROADMAP.md, and
    CHANGELOG.md in the same change. Claims must match reality:
    do not say CI runs or a release exists until they do.
 2. Regenerate runtime blobs if `src/runtime.c` changed
    (`python3 tools/gen_runtime.py`), then
    `python3 tools/check_runtime.py`.
-3. Build on Linux (`./build.sh`) and run the full suite
-   (`python3 tests/run_tests.py`) plus `python3 tools/fuzz.py`.
+3. Build on Linux (`./build.sh`), run the full suite
+   (`python3 tests/run_tests.py`) plus `python3 tools/fuzz.py`,
+   then bootstrap the Born compiler (stage 1/2/3 above), require
+   stage 2 == stage 3 byte-identical, and run the full suite and
+   fuzz against stage 2 as well.
 4. Spot-check benchmarks (`benchmarks/run_benchmarks.py`); report
    numbers honestly in CHANGELOG.md/LIMITATIONS.md.
-5. Build the Windows compiler (`born.exe`) and sample (`main.exe`),
-   verify under Wine or on a physical Windows PC: `--version`,
-   compile and run `examples/main.born`
-   (`hello Xay` / `45` / `55`).
+5. Build the Windows compiler (`born.exe`, from the Born
+   compiler: `born-born2 build src-born/main.born --target
+   windows -o born.exe`) and sample (`main.exe`), verify under
+   Wine or on a physical Windows PC: `--version`, compile and
+   run `examples/main.born` (`hello Xay` / `45` / `55`).
 6. Package `born-X.Y.Z.zip` from a clean tree (source, docs,
    examples, tests, benchmarks, tools, assets, `.github/`,
    `born.exe`, `main.exe`; no local tool downloads, no old zips).
    Include `SHA256SUMS.txt` inside the zip with the SHA-256 of
    `born.exe` and `main.exe`, and record the zip's own SHA-256 in
    the release notes.
-7. Verify the zip from a clean extract: build, `--version`, run
-   the example, run the full test suite.
+7. Verify the zip from a clean extract: build the bootstrap,
+   stage 1, stage 2, byte-compare stage 2 vs stage 3, run the
+   full test suite against stage 2.
 8. Tag `vX.Y.Z`, publish the GitHub Release with the zip, its
    SHA-256, and short notes — including the Linux note that
    programs using `net` need system OpenSSL (`libssl.so.3`).

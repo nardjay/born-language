@@ -32,7 +32,7 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 1.5.0";
+static const char* kVersion = "Born 2.0.0";
 
 // Safety limits. The compiler must report a clean error, never crash
 // with a stack overflow, on hostile or generated input -- including on
@@ -611,6 +611,11 @@ struct Parser {
   // formats one file without judging whether it is a whole program.
   Program parseProgram(bool isMain = true, bool requireStart = true) {
     Program prog;
+    // Record this file even when it imports no std module, so the
+    // checker enforces per-file imports for it too (a file that
+    // never says `import fs` may not use fs just because another
+    // file imported it).
+    prog.importsByFile[file];
     skipNewlines();
     while (cur().kind != Tok::End) {
       if (isKw("import")) {
@@ -1697,6 +1702,7 @@ struct Checker {
       sigs["fs.join"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
       sigs["fs.dirname"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
       sigs["fs.basename"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["fs.chmod"] = {{T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Bool)};
       sigs["os.args"] = {{}, listStr};
       sigs["os.exit"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
       sigs["os.env"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
@@ -2088,8 +2094,35 @@ struct Asm {
   void cmpRegReg(int a, int b) { rr(0x39, b, a); }       // cmp a, b
   void cmpRegMem(int reg, int base, int32_t disp) {  // cmp reg, [base+disp]
     rex(true, reg, 0, base); byte(0x3B);
-    if (disp >= -128 && disp <= 127) { modrm(1, reg, base); byte((uint8_t)disp); }
-    else { modrm(2, reg, base); imm32(disp); }
+    if (disp >= -128 && disp <= 127) {
+      modrm(1, reg, base);
+      if ((base & 7) == 4) byte(0x24);  // SIB: no index, base = rsp/r12
+      byte((uint8_t)disp);
+    } else {
+      modrm(2, reg, base);
+      if ((base & 7) == 4) byte(0x24);
+      imm32(disp);
+    }
+  }
+  // SIB addressing [base + index*2^scaleLog] tail (modrm + SIB).
+  // Traps: base rbp/r13 with mod 0 means "no base, disp32 follows",
+  // so use mod 1 with disp8 0; index rsp/r12 cannot be encoded at
+  // all (SIB index 100 means no index), so callers route that case
+  // through a scratch register (sibScratch below).
+  void sibTail(int regField, int base, int index, int scaleLog) {
+    if ((base & 7) == 5) {
+      modrm(1, regField, 4);
+      byte((uint8_t)((scaleLog << 6) | ((index & 7) << 3) | (base & 7)));
+      byte(0);
+    } else {
+      modrm(0, regField, 4);
+      byte((uint8_t)((scaleLog << 6) | ((index & 7) << 3) | (base & 7)));
+    }
+  }
+  static int sibScratch(int a, int b, int c) {
+    for (int r : {RCX, RAX, RDX})
+      if (r != a && r != b && r != c) return r;
+    return RCX;
   }
   void testRegReg(int a, int b) { rr(0x85, b, a); }
   void xorRegReg(int dst, int src) { rr(0x31, src, dst); }
@@ -2129,10 +2162,16 @@ struct Asm {
   // lea dst, [base + index*scale] with scale 1/2/4/8
   void leaRegScaled(int dst, int base, int index, int scale) {
     int s = scale == 1 ? 0 : scale == 2 ? 1 : scale == 4 ? 2 : 3;
+    if ((index & 7) == 4) {  // rsp/r12 cannot be a SIB index
+      int scratch = sibScratch(dst, base, index);
+      pushReg(scratch); movRegReg(scratch, index);
+      leaRegScaled(dst, base, scratch, scale);
+      popReg(scratch);
+      return;
+    }
     rex(true, dst, index, base);
     byte(0x8D);
-    modrm(0, dst, 4);
-    byte((uint8_t)((s << 6) | ((index & 7) << 3) | (base & 7)));
+    sibTail(dst, base, index, s);
   }
   void mulReg(int r) {  // unsigned mul r/m64: rdx:rax = rax * r
     rex(true, 0, 0, r); byte(0xF7); modrm(3, 4, r);
@@ -2146,10 +2185,16 @@ struct Asm {
   void andRegImm(int reg, int32_t imm) { aluRegImm(4, reg, imm); }
   // lea dst, [base + index]
   void leaRegBaseIndex(int dst, int base, int index) {
+    if ((index & 7) == 4) {  // rsp/r12 cannot be a SIB index
+      int scratch = sibScratch(dst, base, index);
+      pushReg(scratch); movRegReg(scratch, index);
+      leaRegBaseIndex(dst, base, scratch);
+      popReg(scratch);
+      return;
+    }
     rex(true, dst, index, base);
     byte(0x8D);
-    modrm(0, dst, 4);
-    byte((uint8_t)((0 << 6) | ((index & 7) << 3) | (base & 7)));
+    sibTail(dst, base, index, 0);
   }
   // lea dst, [src + disp]
   void leaRegDisp(int dst, int src, int32_t disp) {
@@ -2225,12 +2270,26 @@ struct Asm {
   }
   // mov dst, [base + index*8]
   void loadSIB(int dst, int base, int index) {
-    rex(true, dst, index, base); byte(0x8B); modrm(0, dst, 4);
-    byte((uint8_t)((3 << 6) | ((index & 7) << 3) | (base & 7)));
+    if ((index & 7) == 4) {  // rsp/r12 cannot be a SIB index
+      int scratch = sibScratch(dst, base, index);
+      pushReg(scratch); movRegReg(scratch, index);
+      loadSIB(dst, base, scratch);
+      popReg(scratch);
+      return;
+    }
+    rex(true, dst, index, base); byte(0x8B);
+    sibTail(dst, base, index, 3);
   }
   void storeSIB(int base, int index, int src) {
-    rex(true, src, index, base); byte(0x89); modrm(0, src, 4);
-    byte((uint8_t)((3 << 6) | ((index & 7) << 3) | (base & 7)));
+    if ((index & 7) == 4) {  // rsp/r12 cannot be a SIB index
+      int scratch = sibScratch(src, base, index);
+      pushReg(scratch); movRegReg(scratch, index);
+      storeSIB(base, scratch, src);
+      popReg(scratch);
+      return;
+    }
+    rex(true, src, index, base); byte(0x89);
+    sibTail(src, base, index, 3);
   }
   void leaRip(int dst, const std::string& dataLabel, int64_t addend = 0) {
     rex(true, dst, 0, 0); byte(0x8D); modrm(0, dst, 5);
@@ -2279,7 +2338,7 @@ struct Asm {
   }
   void setccReg(int cond, int r) {  // setcc r8b; movzx r, r8b
     if (r >= 8) byte(0x41);
-    else if (r == 4 || r == 5) byte(0x40);  // spl/bpl need a REX
+    else if (r >= 4) byte(0x40);  // spl/bpl/sil/dil need a REX (else ah/ch/dh/bh)
     byte(0x0F); byte((uint8_t)(0x90 + cond)); modrm(3, 0, r);
     rex(false, r, 0, r); byte(0x0F); byte(0xB6); modrm(3, r, r);
   }
@@ -2394,8 +2453,10 @@ static bool readFileText(const std::string& path, std::string& out,
 
 static void mergeProgram(Program& dst, Program& src) {
   for (auto& m : src.imports) dst.imports.insert(m);
-  for (auto& kv : src.importsByFile)
+  for (auto& kv : src.importsByFile) {
+    dst.importsByFile[kv.first];  // keep files with no std imports
     for (auto& m : kv.second) dst.importsByFile[kv.first].insert(m);
+  }
   for (auto& g : src.globals) dst.globals.push_back(g);
   for (auto& name : src.recordOrder) {
     RecordDecl& rec = src.records[name];
@@ -3926,6 +3987,21 @@ struct Optimizer {
     std::map<const Symbol*, int> reads;
     std::set<const Symbol*> writes;
     collectReadsWrites(s->body, reads, writes);
+    // A var declared inside the loop is assigned every iteration,
+    // even though collectReadsWrites does not count declarations
+    // as writes. An affine candidate mentioning it cannot be
+    // hoisted: the IV initial value is computed before the loop,
+    // where that local has no (or a stale) value yet.
+    std::function<void(const StmtPtr&)> collectDecls =
+        [&](const StmtPtr& st) {
+          if (st->kind == Stmt::VarDecl && st->symbol)
+            writes.insert(st->symbol.get());
+          for (auto& b : st->body) collectDecls(b);
+          for (auto& ei : st->elseIfs)
+            for (auto& b : ei.second) collectDecls(b);
+          for (auto& b : st->elseBody) collectDecls(b);
+        };
+    for (auto& st : s->body) collectDecls(st);
     if (writes.count(s->symbol.get())) return decls;
     std::map<std::string, std::pair<int, ExprPtr>> occ;
     std::map<std::string, int64_t> coeffs;
@@ -5528,6 +5604,7 @@ struct CodeGen {
         {"fs.join", "rt_fs_join", {S, S}, S},
         {"fs.dirname", "rt_fs_dirname", {S}, S},
         {"fs.basename", "rt_fs_basename", {S}, S},
+        {"fs.chmod", "rt_fs_chmod", {S, I}, B},
         {"os.args", "rt_os_args", {}, Type::listOf(S)},
         {"os.exit", "rt_os_exit", {I}, Type::simple(TypeKind::Void)},
         {"os.env", "rt_os_env", {S}, S},
@@ -6930,7 +7007,7 @@ struct CodeGen {
           "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest",
           "WinHttpSendRequest", "WinHttpReceiveResponse",
           "WinHttpQueryDataAvailable", "WinHttpReadData",
-          "WinHttpCloseHandle"};
+          "WinHttpCloseHandle", "WinHttpSetTimeouts"};
       std::map<std::string, std::vector<std::string>> byDll;
       for (auto& n : importNames)
         byDll[ws2.count(n) ? "ws2_32.dll"

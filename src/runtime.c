@@ -77,6 +77,7 @@ __declspec(dllimport) char* WINAPI GetCommandLineA(void);
 __declspec(dllimport) char* WINAPI GetEnvironmentStringsA(void);
 __declspec(dllimport) DWORD WINAPI GetCurrentDirectoryA(DWORD, char*);
 __declspec(dllimport) BOOL WINAPI CreateDirectoryA(const char*, void*);
+__declspec(dllimport) BOOL WINAPI SetFileAttributesA(const char*, DWORD);
 __declspec(dllimport) BOOL WINAPI GetFileSizeEx(HANDLE, i64*);
 
 static HANDLE g_stdout;
@@ -1447,6 +1448,34 @@ i64 rt_fs_mkdir(Str* path) {
 #endif
   if (ok) clear_error();
   else signal_error(err_quoted("fs.mkdir: cannot create directory '", path));
+  return ok;
+}
+i64 rt_fs_chmod(Str* path, i64 mode) {
+  if (str_has_nul(path)) {
+    signal_error(str_from_cstr("fs.chmod: invalid path (embedded NUL)"));
+    return 0;
+  }
+  if (mode < 0 || mode > 4095) {  // 0..0o7777
+    signal_error(str_from_cstr(
+        "fs.chmod: mode out of range (must be 0 to 4095; 493 is rwxr-xr-x)"));
+    return 0;
+  }
+#ifdef _WIN32
+  // Windows has no POSIX permission bits: only the read-only
+  // attribute maps, from the owner-write bit (128). Read/execute
+  // bits are accepted and ignored; a Windows .exe runs either way.
+  DWORD a = GetFileAttributesA(path->bytes);
+  if (a == 0xFFFFFFFFU) {
+    signal_error(err_quoted("fs.chmod: cannot chmod '", path));
+    return 0;
+  }
+  DWORD want = (mode & 128) ? (a & ~1U) : (a | 1U);  // FILE_ATTRIBUTE_READONLY
+  int ok = want == a || SetFileAttributesA(path->bytes, want) != 0;
+#else
+  int ok = sys6(90, (i64)path->bytes, mode, 0, 0, 0, 0) == 0;  // chmod
+#endif
+  if (ok) clear_error();
+  else signal_error(err_quoted("fs.chmod: cannot chmod '", path));
   return ok;
 }
 static int is_sep(char c) { return c == '/' || c == '\\'; }

@@ -1,0 +1,875 @@
+// asm.born -- x86-64 assembler, fixups, and PE/ELF image writers.
+//
+// Port of the assembler section of src/born.cpp (lines 2029-2325) plus
+// the buildElf/buildPe writers from the codegen section. One global
+// assembler state (the compiler generates one program at a time):
+// call asmReset() before emitting, then read asmCode / asmFix* /
+// asmLabel* when patching. Byte lists are list int with values 0..255;
+// 64-bit values travel as signed int bit patterns.
+//
+// Register numbers: rax0 rcx1 rdx2 rbx3 rsp4 rbp5 rsi6 rdi7 r8..r15.
+// Fixup kinds: 0 code label, 1 data label, 2 import slot, 3 runtime sym.
+// A fixup offset points at the 32-bit displacement field in asmCode;
+// the patched value is targetVA + addend - (patchVA + 4), as in C++.
+
+import bit
+import str
+
+fix ASM_RAX = 0
+fix ASM_RCX = 1
+fix ASM_RDX = 2
+fix ASM_RBX = 3
+fix ASM_RSP = 4
+fix ASM_RBP = 5
+fix ASM_RSI = 6
+fix ASM_RDI = 7
+
+fix ASM_FIX_CODE = 0
+fix ASM_FIX_DATA = 1
+fix ASM_FIX_IMPORT = 2
+fix ASM_FIX_RUNTIME = 3
+
+var asmCode list int = []
+var asmLabelNames list str = []
+var asmLabelOffs list int = []
+var asmLabelIndex map str int = map()
+var asmFixOff list int = []
+var asmFixKind list int = []
+var asmFixName list str = []
+var asmFixAdd list int = []
+
+fun asmReset()
+  asmCode = []
+  asmLabelNames = []
+  asmLabelOffs = []
+  asmLabelIndex = map()
+  asmFixOff = []
+  asmFixKind = []
+  asmFixName = []
+  asmFixAdd = []
+end
+
+fun asmByte(b int)
+  push(asmCode, bit.and(b, 255))
+end
+
+fun asmBytes(bs list int)
+  for b in bs
+    push(asmCode, bit.and(b, 255))
+  end
+end
+
+fun asmImm32(v int)
+  var i = 0
+  while i < 4
+    push(asmCode, bit.and(bit.ushr(v, i * 8), 255))
+    i += 1
+  end
+end
+
+fun asmImm64(v int)
+  var i = 0
+  while i < 8
+    push(asmCode, bit.and(bit.ushr(v, i * 8), 255))
+    i += 1
+  end
+end
+
+fun asmLabel(name str)
+  // Redefining a label replaces its offset, like the C++ map.
+  if has(asmLabelIndex, name)
+    asmLabelOffs[asmLabelIndex[name]] = len(asmCode)
+    ret
+  end
+  asmLabelIndex[name] = len(asmLabelNames)
+  push(asmLabelNames, name)
+  push(asmLabelOffs, len(asmCode))
+end
+
+fun asmHere() int
+  ret len(asmCode)
+end
+
+fun asmLabelOffset(name str) int
+  if has(asmLabelIndex, name)
+    ret asmLabelOffs[asmLabelIndex[name]]
+  end
+  ret -1
+end
+
+fun asmAddFixup(kind int, name str, addend int)
+  push(asmFixOff, len(asmCode))
+  push(asmFixKind, kind)
+  push(asmFixName, name)
+  push(asmFixAdd, addend)
+  asmImm32(0)
+end
+
+fun asmRex(w bool, reg int, index int, rm int)
+  var r = 64
+  if w
+    r += 8
+  end
+  if bit.and(reg, 8) != 0
+    r += 4
+  end
+  if bit.and(index, 8) != 0
+    r += 2
+  end
+  if bit.and(rm, 8) != 0
+    r += 1
+  end
+  asmByte(r)
+end
+
+fun asmModrm(mod int, reg int, rm int)
+  asmByte(bit.or(bit.shl(mod, 6), bit.or(bit.shl(bit.and(reg, 7), 3), bit.and(rm, 7))))
+end
+
+// op reg, rm (register direct), 64-bit
+fun asmRr(opcode int, reg int, rm int)
+  asmRex(true, reg, 0, rm)
+  asmByte(opcode)
+  asmModrm(3, reg, rm)
+end
+
+fun asmPushReg(r int)
+  if r >= 8
+    asmByte(65)
+  end
+  asmByte(80 + bit.and(r, 7))
+end
+
+fun asmPopReg(r int)
+  if r >= 8
+    asmByte(65)
+  end
+  asmByte(88 + bit.and(r, 7))
+end
+
+fun asmMovRegReg(dst int, src int)
+  asmRr(137, src, dst)
+end
+
+fun asmMovRegImm64(dst int, v int)
+  if v >= 0 and v <= 2147483647
+    if dst >= 8
+      asmByte(65)
+    end
+    asmByte(184 + bit.and(dst, 7))
+    asmImm32(v)
+  else if v >= -2147483648 and v < 0
+    asmRex(true, 0, 0, dst)
+    asmByte(199)
+    asmModrm(3, 0, dst)
+    asmImm32(v)
+  else
+    asmRex(true, 0, 0, dst)
+    asmByte(184 + bit.and(dst, 7))
+    asmImm64(v)
+  end
+end
+
+// /0 add /5 sub /7 cmp /4 and /1 or /6 xor, reg op= imm32
+fun asmAluRegImm(ext int, reg int, imm int)
+  asmRex(true, 0, 0, reg)
+  if imm >= -128 and imm <= 127
+    asmByte(131)
+    asmModrm(3, ext, reg)
+    asmByte(imm)
+  else
+    asmByte(129)
+    asmModrm(3, ext, reg)
+    asmImm32(imm)
+  end
+end
+
+fun asmAddRegImm(reg int, imm int)
+  asmAluRegImm(0, reg, imm)
+end
+
+fun asmSubRegImm(reg int, imm int)
+  asmAluRegImm(5, reg, imm)
+end
+
+fun asmCmpRegImm(reg int, imm int)
+  asmAluRegImm(7, reg, imm)
+end
+
+fun asmAndRegImm(reg int, imm int)
+  asmAluRegImm(4, reg, imm)
+end
+
+fun asmAddRegReg(dst int, src int)
+  asmRr(1, src, dst)
+end
+
+fun asmSubRegReg(dst int, src int)
+  asmRr(41, src, dst)
+end
+
+fun asmCmpRegReg(a int, b int)
+  asmRr(57, b, a)
+end
+
+// cmp reg, [base+disp]
+fun asmCmpRegMem(reg int, base int, disp int)
+  asmRex(true, reg, 0, base)
+  asmByte(59)
+  if disp >= -128 and disp <= 127
+    asmModrm(1, reg, base)
+    if bit.and(base, 7) == 4
+      asmByte(36)
+    end
+    asmByte(disp)
+  else
+    asmModrm(2, reg, base)
+    if bit.and(base, 7) == 4
+      asmByte(36)
+    end
+    asmImm32(disp)
+  end
+end
+
+// SIB addressing [base + index*2^scaleLog] tail (modrm + SIB).
+// Traps: base rbp/r13 with mod 0 means "no base, disp32 follows",
+// so use mod 1 with disp8 0; index rsp/r12 cannot be encoded at
+// all (SIB index 100 means no index), so callers route that case
+// through a scratch register (asmSibScratch below).
+fun asmSibTail(regField int, base int, index int, scaleLog int)
+  var sib = bit.or(bit.shl(scaleLog, 6), bit.or(bit.shl(bit.and(index, 7), 3), bit.and(base, 7)))
+  if bit.and(base, 7) == 5
+    asmModrm(1, regField, 4)
+    asmByte(sib)
+    asmByte(0)
+  else
+    asmModrm(0, regField, 4)
+    asmByte(sib)
+  end
+end
+
+fun asmSibScratch(a int, b int, c int) int
+  if a != 1 and b != 1 and c != 1
+    ret 1
+  end
+  if a != 0 and b != 0 and c != 0
+    ret 0
+  end
+  ret 2
+end
+
+fun asmTestRegReg(a int, b int)
+  asmRr(133, b, a)
+end
+
+fun asmXorRegReg(dst int, src int)
+  asmRr(49, src, dst)
+end
+
+fun asmAndRegReg(dst int, src int)
+  asmRr(33, src, dst)
+end
+
+fun asmOrRegReg(dst int, src int)
+  asmRr(9, src, dst)
+end
+
+fun asmImulRegReg(dst int, src int)
+  asmRex(true, dst, 0, src)
+  asmByte(15)
+  asmByte(175)
+  asmModrm(3, dst, src)
+end
+
+fun asmNegReg(r int)
+  asmRex(true, 0, 0, r)
+  asmByte(247)
+  asmModrm(3, 3, r)
+end
+
+fun asmImulRegImm(dst int, src int, imm int)
+  asmRex(true, dst, 0, src)
+  if imm >= -128 and imm <= 127
+    asmByte(107)
+    asmModrm(3, dst, src)
+    asmByte(imm)
+  else
+    asmByte(105)
+    asmModrm(3, dst, src)
+    asmImm32(imm)
+  end
+end
+
+fun asmShlRegImm(r int, imm int)
+  asmRex(true, 0, 0, r)
+  asmByte(193)
+  asmModrm(3, 4, r)
+  asmByte(imm)
+end
+
+fun asmSarRegImm(r int, imm int)
+  asmRex(true, 0, 0, r)
+  asmByte(193)
+  asmModrm(3, 7, r)
+  asmByte(imm)
+end
+
+fun asmShrRegImm(r int, imm int)
+  asmRex(true, 0, 0, r)
+  asmByte(193)
+  asmModrm(3, 5, r)
+  asmByte(imm)
+end
+
+// test r8b, imm8
+fun asmTestLowByteImm(r int, imm int)
+  if r >= 8
+    asmByte(65)
+  else if r >= 4
+    asmByte(64)
+  end
+  asmByte(246)
+  asmModrm(3, 0, bit.and(r, 7))
+  asmByte(imm)
+end
+
+// test reg, imm32 (test al, imm8 when that is exact)
+fun asmTestRegImm(r int, imm int)
+  if r == ASM_RAX and imm >= 0 and imm <= 255
+    asmByte(168)
+    asmByte(imm)
+    ret
+  end
+  asmRex(true, 0, 0, r)
+  asmByte(247)
+  asmModrm(3, 0, r)
+  asmImm32(imm)
+end
+
+// lea dst, [base + index*scale], scale 1/2/4/8
+fun asmLeaRegScaled(dst int, base int, index int, scale int)
+  var s = 3
+  if scale == 1
+    s = 0
+  else if scale == 2
+    s = 1
+  else if scale == 4
+    s = 2
+  end
+  if bit.and(index, 7) == 4
+    var scratch = asmSibScratch(dst, base, index)
+    asmPushReg(scratch)
+    asmMovRegReg(scratch, index)
+    asmLeaRegScaled(dst, base, scratch, scale)
+    asmPopReg(scratch)
+    ret
+  end
+  asmRex(true, dst, index, base)
+  asmByte(141)
+  asmSibTail(dst, base, index, s)
+end
+
+// unsigned mul r/m64: rdx:rax = rax * r
+fun asmMulReg(r int)
+  asmRex(true, 0, 0, r)
+  asmByte(247)
+  asmModrm(3, 4, r)
+end
+
+// signed imul r/m64: rdx:rax = rax * r
+fun asmImulOneReg(r int)
+  asmRex(true, 0, 0, r)
+  asmByte(247)
+  asmModrm(3, 5, r)
+end
+
+fun asmMulOneReg(r int)
+  asmMulReg(r)
+end
+
+// lea dst, [base + index]
+fun asmLeaRegBaseIndex(dst int, base int, index int)
+  if bit.and(index, 7) == 4
+    var scratch = asmSibScratch(dst, base, index)
+    asmPushReg(scratch)
+    asmMovRegReg(scratch, index)
+    asmLeaRegBaseIndex(dst, base, scratch)
+    asmPopReg(scratch)
+    ret
+  end
+  asmRex(true, dst, index, base)
+  asmByte(141)
+  asmSibTail(dst, base, index, 0)
+end
+
+// Shared [base+disp] addressing tail (modrm + optional SIB + disp).
+fun asmMemDisp(reg int, base int, disp int)
+  if disp == 0 and bit.and(base, 7) != 5
+    asmModrm(0, reg, base)
+    if bit.and(base, 7) == 4
+      asmByte(36)
+    end
+  else if disp >= -128 and disp <= 127
+    asmModrm(1, reg, base)
+    if bit.and(base, 7) == 4
+      asmByte(36)
+    end
+    asmByte(disp)
+  else
+    asmModrm(2, reg, base)
+    if bit.and(base, 7) == 4
+      asmByte(36)
+    end
+    asmImm32(disp)
+  end
+end
+
+// lea dst, [src + disp]
+fun asmLeaRegDisp(dst int, src int, disp int)
+  asmRex(true, dst, 0, src)
+  asmByte(141)
+  asmMemDisp(dst, src, disp)
+end
+
+fun asmCmov(cond int, dst int, src int)
+  asmRex(true, dst, 0, src)
+  asmByte(15)
+  asmByte(64 + cond)
+  asmModrm(3, dst, src)
+end
+
+// mov dst, [base + disp]
+fun asmLoad(dst int, base int, disp int)
+  asmRex(true, dst, 0, base)
+  asmByte(139)
+  asmMemDisp(dst, base, disp)
+end
+
+// mov dst, [rsp + disp] (SIB byte required)
+fun asmLoadRsp(dst int, disp int)
+  asmRex(true, dst, 0, 4)
+  asmByte(139)
+  if disp >= -128 and disp <= 127
+    asmModrm(1, dst, 4)
+    asmByte(36)
+    asmByte(disp)
+  else
+    asmModrm(2, dst, 4)
+    asmByte(36)
+    asmImm32(disp)
+  end
+end
+
+// mov [base + disp], src
+fun asmStore(base int, disp int, src int)
+  asmRex(true, src, 0, base)
+  asmByte(137)
+  asmMemDisp(src, base, disp)
+end
+
+// mov qword [base + disp], imm32 (sign extended)
+fun asmStoreImm(base int, disp int, imm int)
+  asmRex(true, 0, 0, base)
+  asmByte(199)
+  asmMemDisp(0, base, disp)
+  asmImm32(imm)
+end
+
+// mov dst, [base + index*8]
+fun asmLoadSIB(dst int, base int, index int)
+  if bit.and(index, 7) == 4
+    var scratch = asmSibScratch(dst, base, index)
+    asmPushReg(scratch)
+    asmMovRegReg(scratch, index)
+    asmLoadSIB(dst, base, scratch)
+    asmPopReg(scratch)
+    ret
+  end
+  asmRex(true, dst, index, base)
+  asmByte(139)
+  asmSibTail(dst, base, index, 3)
+end
+
+// mov [base + index*8], src
+fun asmStoreSIB(base int, index int, src int)
+  if bit.and(index, 7) == 4
+    var scratch = asmSibScratch(src, base, index)
+    asmPushReg(scratch)
+    asmMovRegReg(scratch, index)
+    asmStoreSIB(base, scratch, src)
+    asmPopReg(scratch)
+    ret
+  end
+  asmRex(true, src, index, base)
+  asmByte(137)
+  asmSibTail(src, base, index, 3)
+end
+
+fun asmLeaRip(dst int, dataLabel str, addend int)
+  asmRex(true, dst, 0, 0)
+  asmByte(141)
+  asmModrm(0, dst, 5)
+  asmAddFixup(ASM_FIX_DATA, dataLabel, addend)
+end
+
+fun asmLoadRip(dst int, dataLabel str, addend int)
+  asmRex(true, dst, 0, 0)
+  asmByte(139)
+  asmModrm(0, dst, 5)
+  asmAddFixup(ASM_FIX_DATA, dataLabel, addend)
+end
+
+fun asmStoreRip(dataLabel str, addend int, src int)
+  asmRex(true, src, 0, 0)
+  asmByte(137)
+  asmModrm(0, src, 5)
+  asmAddFixup(ASM_FIX_DATA, dataLabel, addend)
+end
+
+fun asmCallLabel(name str)
+  asmByte(232)
+  asmAddFixup(ASM_FIX_CODE, name, 0)
+end
+
+fun asmCallRuntime(name str)
+  asmByte(232)
+  asmAddFixup(ASM_FIX_RUNTIME, name, 0)
+end
+
+fun asmCallImport(name str)
+  asmByte(255)
+  asmByte(21)
+  asmAddFixup(ASM_FIX_IMPORT, name, 0)
+end
+
+fun asmJmpLabel(name str)
+  asmByte(233)
+  asmAddFixup(ASM_FIX_CODE, name, 0)
+end
+
+// cond: 4 eq, 5 ne, 12 lt, 13 ge, 14 le, 15 gt, 2 below, 3 ae, 6 be,
+// 7 above, 9 not-sign
+fun asmJcc(cond int, name str)
+  asmByte(15)
+  asmByte(128 + cond)
+  asmAddFixup(ASM_FIX_CODE, name, 0)
+end
+
+// setcc al; movzx eax, al
+fun asmSetcc(cond int)
+  asmByte(15)
+  asmByte(144 + cond)
+  asmByte(192)
+  asmByte(15)
+  asmByte(182)
+  asmByte(192)
+end
+
+// setcc r8b; movzx r, r8b
+fun asmSetccReg(cond int, r int)
+  if r >= 8
+    asmByte(65)
+  else if r >= 4
+    // spl/bpl/sil/dil need a REX prefix; without one the encoding
+    // names ah/ch/dh/bh instead (sil/dil are the first arg regs).
+    asmByte(64)
+  end
+  asmByte(15)
+  asmByte(144 + cond)
+  asmModrm(3, 0, r)
+  asmRex(false, r, 0, r)
+  asmByte(15)
+  asmByte(182)
+  asmModrm(3, r, r)
+end
+
+// lea rsp, [rbp + disp]
+fun asmLeaRspDisp(disp int)
+  asmRex(true, ASM_RSP, 0, ASM_RBP)
+  asmByte(141)
+  if disp >= -128 and disp <= 127
+    asmModrm(1, ASM_RSP, ASM_RBP)
+    asmByte(disp)
+  else
+    asmModrm(2, ASM_RSP, ASM_RBP)
+    asmImm32(disp)
+  end
+end
+
+fun asmRet()
+  asmByte(195)
+end
+
+// SSE helpers (xmm0/xmm1 in practice; any xmm index works)
+fun asmMovqXmmReg(xmm int, reg int)
+  asmByte(102)
+  asmRex(true, xmm, 0, reg)
+  asmByte(15)
+  asmByte(110)
+  asmModrm(3, xmm, reg)
+end
+
+fun asmMovqRegXmm(reg int, xmm int)
+  asmByte(102)
+  asmRex(true, xmm, 0, reg)
+  asmByte(15)
+  asmByte(126)
+  asmModrm(3, xmm, reg)
+end
+
+// movq xmm, [rsp+disp]
+fun asmMovqXmmRsp(xmm int, disp int)
+  asmByte(243)
+  asmRex(false, xmm, 0, 4)
+  asmByte(15)
+  asmByte(126)
+  if disp >= -128 and disp <= 127
+    asmModrm(1, xmm, 4)
+    asmByte(36)
+    asmByte(disp)
+  else
+    asmModrm(2, xmm, 4)
+    asmByte(36)
+    asmImm32(disp)
+  end
+end
+
+// addsd/subsd/mulsd/divsd/minsd/maxsd dst, src
+fun asmSseOp(opcode int, dst int, src int)
+  asmByte(242)
+  asmByte(15)
+  asmByte(opcode)
+  asmModrm(3, dst, src)
+end
+
+fun asmCvtsi2sd(xmm int, reg int)
+  asmByte(242)
+  asmRex(true, xmm, 0, reg)
+  asmByte(15)
+  asmByte(42)
+  asmModrm(3, xmm, reg)
+end
+
+fun asmCvttsd2si(reg int, xmm int)
+  asmByte(242)
+  asmRex(true, reg, 0, xmm)
+  asmByte(15)
+  asmByte(44)
+  asmModrm(3, reg, xmm)
+end
+
+fun asmUcomisd(a int, b int)
+  asmByte(102)
+  asmByte(15)
+  asmByte(46)
+  asmModrm(3, a, b)
+end
+
+fun asmSqrtsd(dst int, src int)
+  asmByte(242)
+  asmByte(15)
+  asmByte(81)
+  asmModrm(3, dst, src)
+end
+
+// roundsd dst, src, mode (0 nearest, 1 floor, 2 ceil)
+fun asmRoundsd(dst int, src int, mode int)
+  asmByte(102)
+  asmByte(15)
+  asmByte(58)
+  asmByte(11)
+  asmModrm(3, dst, src)
+  asmByte(mode)
+end
+
+// ------------------------------------------------------------ image bytes
+// Little-endian field writers over a byte list, and alignment.
+
+fun asmPut16(b list int, off int, v int)
+  b[off] = bit.and(v, 255)
+  b[off + 1] = bit.and(bit.ushr(v, 8), 255)
+end
+
+fun asmPut32(b list int, off int, v int)
+  var i = 0
+  while i < 4
+    b[off + i] = bit.and(bit.ushr(v, i * 8), 255)
+    i += 1
+  end
+end
+
+fun asmPut64(b list int, off int, v int)
+  var i = 0
+  while i < 8
+    b[off + i] = bit.and(bit.ushr(v, i * 8), 255)
+    i += 1
+  end
+end
+
+fun asmAlignUp(n int, a int) int
+  ret (n + a - 1) / a * a
+end
+
+fun asmZeros(n int) list int
+  var b list int = []
+  var i = 0
+  while i < n
+    push(b, 0)
+    i += 1
+  end
+  ret b
+end
+
+fun asmCopyInto(dst list int, off int, src list int)
+  var i = 0
+  while i < len(src)
+    dst[off + i] = src[i]
+    i += 1
+  end
+end
+
+fun asmCopyStrInto(dst list int, off int, s str)
+  var i = 0
+  while i < len(s)
+    dst[off + i] = str.byte(s, i)
+    i += 1
+  end
+end
+
+// ELF64 executable: one RWX PT_LOAD over the whole file, entry at
+// 0x401000. dynOffInData/dynSize locate the .dynamic table inside
+// imgData (0 = fully static, the common case); dynamic programs (net
+// on Linux, for OpenSSL) get PT_PHDR + PT_INTERP + PT_DYNAMIC so the
+// system dynamic linker resolves libssl.so.3 before entry.
+// dataOffInImage is the offset from code start to data start.
+
+fun asmBuildElf(code list int, imgData list int, dataOffInImage int, dynOffInData int, dynSize int) list int
+  var codeOff = 4096
+  var dataOff = codeOff + dataOffInImage
+  var total = dataOff + len(imgData)
+  var dynamic = dynSize > 0
+  // Append-built image (no zero-fill + copy of the whole code list;
+  // the arena has no GC and self-compile images are megabytes).
+  var img = asmZeros(codeOff)
+  for b in code
+    push(img, b)
+  end
+  while len(img) < dataOff
+    push(img, 0)
+  end
+  for b in imgData
+    push(img, b)
+  end
+  img[0] = 127
+  asmCopyStrInto(img, 1, "ELF")
+  img[4] = 2
+  img[5] = 1
+  img[6] = 1
+  asmPut16(img, 16, 2)
+  asmPut16(img, 18, 62)
+  asmPut32(img, 20, 1)
+  asmPut64(img, 24, 4194304 + codeOff)
+  asmPut64(img, 32, 64)
+  asmPut16(img, 52, 64)
+  asmPut16(img, 54, 56)
+  if dynamic
+    asmPut16(img, 56, 4)
+  else
+    asmPut16(img, 56, 1)
+  end
+  var idx = 0
+  if dynamic
+    var interp = "/lib64/ld-linux-x86-64.so.2"
+    var interpOff = 512
+    asmCopyStrInto(img, interpOff, interp)
+    asmPhdr(img, idx, 6, 5, 64, 4194304 + 64, 224, 8)
+    idx += 1
+    asmPhdr(img, idx, 3, 4, interpOff, 4194304 + interpOff, len(interp) + 1, 1)
+    idx += 1
+  end
+  asmPhdr(img, idx, 1, 7, 0, 4194304, total, 4096)
+  idx += 1
+  if dynamic
+    var dynVA = 4194304 + dataOff + dynOffInData
+    asmPhdr(img, idx, 2, 6, dataOff + dynOffInData, dynVA, dynSize, 8)
+    idx += 1
+  end
+  ret img
+end
+
+fun asmPhdr(img list int, idx int, typ int, flags int, off int, vaddr int, filesz int, align int)
+  var ph = 64 + idx * 56
+  asmPut32(img, ph, typ)
+  asmPut32(img, ph + 4, flags)
+  asmPut64(img, ph + 8, off)
+  asmPut64(img, ph + 16, vaddr)
+  asmPut64(img, ph + 24, vaddr)
+  asmPut64(img, ph + 32, filesz)
+  asmPut64(img, ph + 40, filesz)
+  asmPut64(img, ph + 48, align)
+end
+
+// PE32+ executable: one RWX .text section holding code then data,
+// entry RVA 0x1000, image base 0x140000000. The 8 MiB stack reserve
+// matches the Linux default stack so recursion depth (and the runtime
+// stack-overflow guard) behaves the same on Windows; the PE default
+// reserve is only about 1 MiB.
+
+fun asmBuildPe(code list int, imgData list int, dataOffInImage int, importDirRVA int, importDirSize int) list int
+  var sectionSize = dataOffInImage + len(imgData)
+  var rawSize = asmAlignUp(sectionSize, 512)
+  var headersSize = 512
+  var img = asmZeros(headersSize)
+  for b in code
+    push(img, b)
+  end
+  while len(img) < headersSize + dataOffInImage
+    push(img, 0)
+  end
+  for b in imgData
+    push(img, b)
+  end
+  while len(img) < headersSize + rawSize
+    push(img, 0)
+  end
+  img[0] = 77
+  img[1] = 90
+  asmPut32(img, 60, 128)
+  var pe = 128
+  asmCopyStrInto(img, pe, "PE")
+  var coff = pe + 4
+  asmPut16(img, coff, 34404)
+  asmPut16(img, coff + 2, 1)
+  asmPut16(img, coff + 16, 240)
+  asmPut16(img, coff + 18, 34)
+  var opt = coff + 20
+  asmPut16(img, opt, 523)
+  asmPut32(img, opt + 4, rawSize)
+  asmPut32(img, opt + 16, 4096)
+  asmPut32(img, opt + 20, 4096)
+  asmPut64(img, opt + 24, 5368709120)
+  asmPut32(img, opt + 32, 4096)
+  asmPut32(img, opt + 36, 512)
+  asmPut16(img, opt + 40, 6)
+  asmPut16(img, opt + 48, 6)
+  asmPut32(img, opt + 56, 4096 + asmAlignUp(sectionSize, 4096))
+  asmPut32(img, opt + 60, headersSize)
+  asmPut16(img, opt + 68, 3)
+  asmPut16(img, opt + 70, 256)
+  asmPut64(img, opt + 72, 8388608)
+  asmPut64(img, opt + 80, 4096)
+  asmPut64(img, opt + 88, 1048576)
+  asmPut64(img, opt + 96, 4096)
+  asmPut32(img, opt + 108, 16)
+  asmPut32(img, opt + 120, importDirRVA)
+  asmPut32(img, opt + 124, importDirSize)
+  var sec = opt + 240
+  asmCopyStrInto(img, sec, ".text")
+  asmPut32(img, sec + 8, sectionSize)
+  asmPut32(img, sec + 12, 4096)
+  asmPut32(img, sec + 16, rawSize)
+  asmPut32(img, sec + 20, headersSize)
+  asmPut32(img, sec + 36, -536870816)
+  ret img
+end
+

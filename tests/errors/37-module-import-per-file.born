@@ -1,0 +1,6 @@
+import fs
+import "modules/no-fs-import.born"
+
+start
+  out readIt()
+end

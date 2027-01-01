@@ -1,0 +1,803 @@
+// Born compiler CLI, ported from src/born.cpp (printError /
+// printJsonError / printUsage / runMain / main). Commands:
+//   born build <file.born> [-o <output>] [--target windows|linux] [--json]
+//   born check <file.born> [--json]
+//   born fmt <file.born> [--check] [--json]
+//   born --version
+// Exit codes match the C++ compiler: 0 success, 1 compile or file
+// error, 2 CLI usage error. --json prints exactly one JSON object
+// on stdout and nothing else, including for CLI-level errors.
+//
+// Interfaces used from the other src-born modules (DESIGN.md):
+//   common:    compileError(file, line, col, msg) fails with
+//              "file\tline\tcol\tmsg" (compileErrorSug appends a
+//              "\tsuggestion:<name>" tail; errMsg/errSuggestion
+//              split it back out); sourceLineOf(file, line) and
+//              the gSourceLines registry map file -> source lines.
+//   lexer:     lexTokenize(file, src) -> list Token
+//   parser:    parseProgramEx(file, toks, isMain, requireStart)
+//   loader:    loadProgram(mainFile) -> Program
+//   checker:   checkProgram(prog)
+//   optimizer: optimizeProgram(prog)
+//   codegen:   cgGenerate(prog, target) -> list int (image bytes,
+//              target is "linux" or "windows")
+//   fmt:       formatSource(src) -> str
+// A did-you-mean suggestion travels inside the message text
+// ("... (did you mean 'x'?)", appended by the checker like the
+// C++ compiler) and is split back out here for the JSON
+// "suggestion" field; the message itself is printed unchanged.
+//
+// Known gaps vs the C++ compiler, all from missing stdlib surface
+// (no rename / stat in Born):
+// - On a Linux host the output is chmodded to exactly 493
+//   (rwxr-xr-x) after writing, where the C++ compiler only adds
+//   execute bits and preserves any other existing permissions.
+// - fmt rewrites the file in place instead of write-temp-then-
+//   rename, so it is not atomic, follows symlinks, and a read-only
+//   file reports plain "cannot write <path>" without "(read-only)".
+//   In-place truncation does preserve the file's permissions.
+// - same-path checks are lexical (cwd + "." / ".." resolution);
+//   symlinks and hard links naming the same file are not caught.
+// - The fmt source read cannot reject FIFOs/devices the way
+//   readFileText does; only directories are detected.
+
+import fs
+import os
+import str
+import "common.born"
+import "lexer.born"
+import "parser.born"
+import "checker.born"
+import "loader.born"
+import "optimizer.born"
+import "asm.born"
+import "codegen.born"
+import "runtime-data.born"
+import "fmt.born"
+
+fix BORN_VERSION = "2.0.0"
+
+type CliDiag
+  file str
+  line int
+  col int
+  msg str
+  suggestion str
+  source str
+  encoded bool
+end
+
+fun cliPrintUsage()
+  out "Born {BORN_VERSION}\n\nUsage:\n  born build <file.born> [-o <output>] [--target windows|linux] [--json]\n  born check <file.born> [--json]\n  born fmt <file.born> [--check] [--json]\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux.\nThe default target is the operating system the compiler runs on.\ncheck reports compile errors without building. fmt rewrites a\nfile in the canonical style (--check only reports). --json prints\nmachine-readable diagnostics for tools and AI."
+end
+
+fun cliTruncate(s str, cap int) str
+  if len(s) <= cap
+    ret s
+  end
+  var endPos = cap
+  while endPos > 0 and str.byte(s, endPos) >= 128 and str.byte(s, endPos) < 192
+    endPos -= 1
+  end
+  ret str.slice(s, 0, endPos) + "... (truncated)"
+end
+
+fun cliPrintError(d CliDiag)
+  var msg = cliTruncate(d.msg, 500)
+  if d.line > 0
+    var file = d.file
+    var line = d.line
+    var col = d.col
+    os.err("{file}:{line}:{col}: error: {msg}")
+    if d.source != ""
+      // Cap the displayed line; show a window around the column so
+      // the caret still points at the right place on huge lines.
+      var src = d.source
+      if len(src) <= 200
+        os.err("  " + src)
+        var pad = col - 1
+        if pad < 0
+          pad = 0
+        end
+        os.err("  " + str.repeat(" ", pad) + "^")
+      else
+        var colIdx = col - 1
+        if colIdx < 0
+          colIdx = 0
+        end
+        if colIdx > len(src)
+          colIdx = len(src)
+        end
+        var startPos = 0
+        if colIdx > 80
+          startPos = colIdx - 80
+        end
+        if startPos + 200 > len(src)
+          startPos = len(src) - 200
+        end
+        var prefix = ""
+        if startPos > 0
+          prefix = "..."
+        end
+        var suffix = ""
+        if startPos + 200 < len(src)
+          suffix = "..."
+        end
+        os.err("  " + prefix + str.slice(src, startPos, startPos + 200) + suffix)
+        os.err("  " + str.repeat(" ", len(prefix) + (colIdx - startPos)) + "^")
+      end
+    end
+  else
+    var file = d.file
+    os.err("{file}: error: {msg}")
+  end
+end
+
+// JSON string escaping. Invalid UTF-8 bytes (a source file can
+// contain arbitrary bytes in a name or string) are replaced with
+// U+FFFD so the output is always valid JSON.
+fun cliJsonEscape(s str) str
+  var parts list str = []
+  var hex = "0123456789abcdef"
+  var i = 0
+  while i < len(s)
+    var c = str.byte(s, i)
+    if c == 34
+      push(parts, "\\\"")
+      i += 1
+      continue
+    end
+    if c == 92
+      push(parts, "\\\\")
+      i += 1
+      continue
+    end
+    if c == 10
+      push(parts, "\\n")
+      i += 1
+      continue
+    end
+    if c == 13
+      push(parts, "\\r")
+      i += 1
+      continue
+    end
+    if c == 9
+      push(parts, "\\t")
+      i += 1
+      continue
+    end
+    if c < 32
+      push(parts, "\\u00" + str.slice(hex, c / 16, c / 16 + 1) + str.slice(hex, c % 16, c % 16 + 1))
+      i += 1
+      continue
+    end
+    if c < 128
+      push(parts, str.slice(s, i, i + 1))
+      i += 1
+      continue
+    end
+    // Validate a multi-byte UTF-8 sequence.
+    var seqLen = 0
+    var cp = 0
+    var minCp = 0
+    if c >= 194 and c <= 223
+      seqLen = 2
+      cp = c % 32
+      minCp = 128
+    else if c >= 224 and c <= 239
+      seqLen = 3
+      cp = c % 16
+      minCp = 2048
+    else if c >= 240 and c <= 244
+      seqLen = 4
+      cp = c % 8
+      minCp = 65536
+    end
+    var valid = seqLen > 0 and i + seqLen <= len(s)
+    if valid
+      for j in 1..seqLen
+        var cc = str.byte(s, i + j)
+        if cc < 128 or cc >= 192
+          valid = false
+          break
+        end
+        cp = cp * 64 + (cc - 128)
+      end
+    end
+    if valid and (cp < minCp or cp > 1114111 or (cp >= 55296 and cp <= 57343))
+      valid = false
+    end
+    if valid
+      push(parts, str.slice(s, i, i + seqLen))
+      i += seqLen
+    else
+      push(parts, "\\ufffd")
+      i += 1
+    end
+  end
+  ret str.join(parts, "")
+end
+
+// Machine-readable diagnostics for AI and tooling: exactly one
+// JSON object on stdout, nothing else.
+fun cliPrintJsonOk()
+  out "\{\"ok\":true,\"diagnostics\":[]\}"
+end
+
+fun cliPrintJsonDiag(d CliDiag)
+  var suggestionPart = "null"
+  if d.suggestion != ""
+    suggestionPart = "\"" + cliJsonEscape(d.suggestion) + "\""
+  end
+  out "\{\"ok\":false,\"diagnostics\":[\{\"file\":\"" + cliJsonEscape(d.file) + "\",\"line\":" + str(d.line) + ",\"column\":" + str(d.col) + ",\"message\":\"" + cliJsonEscape(d.msg) + "\",\"suggestion\":" + suggestionPart + ",\"source\":\"" + cliJsonEscape(d.source) + "\"\}]\}"
+end
+
+fun cliPrintJsonMessage(msg str)
+  cliPrintJsonDiag(CliDiag { file: "", line: 0, col: 0, msg: msg, suggestion: "", source: "", encoded: true })
+end
+
+fun cliFail(jsonMode bool, msg str, usage bool) int
+  // CLI-level errors honor --json too: one JSON object on stdout.
+  if jsonMode
+    cliPrintJsonMessage(msg)
+  else
+    os.err(msg)
+    if usage
+      os.err("")
+      cliPrintUsage()
+    end
+  end
+  ret 2
+end
+
+// The whole CLI runs inside a try block in start, where library
+// failures raise instead of returning sentinel values. These
+// wrappers catch that raise locally so callers can check the
+// result and report the C++ compiler's own error message.
+fun cliTryWriteBytes(path str, bytes list int) bool
+  var ok = false
+  try
+    ok = fs.writeBytes(path, bytes)
+  else err
+    ok = false
+  end
+  ret ok
+end
+
+fun cliTryWriteText(path str, text str) bool
+  var ok = false
+  try
+    ok = fs.write(path, text)
+  else err
+    ok = false
+  end
+  ret ok
+end
+
+fun cliCwd() str
+  var cwd = ""
+  try
+    cwd = os.cwd()
+  else err
+    cwd = ""
+  end
+  ret cwd
+end
+
+fun cliLastIndexOf(s str, sub str) int
+  var found = -1
+  var pos = 0
+  while pos <= len(s)
+    var idx = str.indexOf(str.slice(s, pos, len(s)), sub)
+    if idx < 0
+      break
+    end
+    found = pos + idx
+    pos = found + 1
+  end
+  ret found
+end
+
+// Split the did-you-mean name back out of the message text for
+// the JSON "suggestion" field. Returns "" when there is none.
+fun cliSuggestionOf(msg str) str
+  var marker = " (did you mean '"
+  if not str.endsWith(msg, "'?)")
+    ret ""
+  end
+  var idx = cliLastIndexOf(msg, marker)
+  if idx < 0
+    ret ""
+  end
+  var name = str.slice(msg, idx + len(marker), len(msg) - 3)
+  if name == "" or str.contains(name, "'")
+    ret ""
+  end
+  ret name
+end
+
+fun cliIsDigits(s str) bool
+  if len(s) == 0
+    ret false
+  end
+  for i in 0..len(s)
+    var c = str.byte(s, i)
+    if c < 48 or c > 57
+      ret false
+    end
+  end
+  ret true
+end
+
+// Fallback source line, read from disk, for when the registry in
+// common has no line for this file (for example a fmt parse error
+// in a file the lexer did not register). The file is a source file
+// the compiler just read, so its contents are the same.
+fun cliSourceLineFromDisk(file str, line int) str
+  if file == "" or line < 1
+    ret ""
+  end
+  if not fs.exists(file) or fs.isDir(file)
+    ret ""
+  end
+  var size = -1
+  try
+    size = fs.size(file)
+  else err
+    size = -1
+  end
+  if size < 0 or size > 67108864
+    ret ""
+  end
+  var text = ""
+  var readFailed = false
+  try
+    text = fs.read(file)
+  else err
+    readFailed = true
+  end
+  if readFailed
+    ret ""
+  end
+  var current = 1
+  var startPos = 0
+  for i in 0..len(text)
+    if str.byte(text, i) == 10
+      if current == line
+        ret str.slice(text, startPos, i)
+      end
+      current += 1
+      startPos = i + 1
+    end
+  end
+  if current == line and startPos < len(text)
+    ret str.slice(text, startPos, len(text))
+  end
+  ret ""
+end
+
+// Decode a compileError fail message: "file\tline\tcol\tmsg".
+// Anything that does not match that shape is an internal error.
+fun cliParseDiag(err str) CliDiag
+  var t1 = str.indexOf(err, "\t")
+  if t1 < 0
+    ret CliDiag { file: "", line: 0, col: 0, msg: err, suggestion: "", source: "", encoded: false }
+  end
+  var rest1 = str.slice(err, t1 + 1, len(err))
+  var t2 = str.indexOf(rest1, "\t")
+  if t2 < 0
+    ret CliDiag { file: "", line: 0, col: 0, msg: err, suggestion: "", source: "", encoded: false }
+  end
+  var rest2 = str.slice(rest1, t2 + 1, len(rest1))
+  var t3 = str.indexOf(rest2, "\t")
+  if t3 < 0
+    ret CliDiag { file: "", line: 0, col: 0, msg: err, suggestion: "", source: "", encoded: false }
+  end
+  var lineText = str.slice(rest1, 0, t2)
+  var colText = str.slice(rest2, 0, t3)
+  if not cliIsDigits(lineText) or not cliIsDigits(colText)
+    ret CliDiag { file: "", line: 0, col: 0, msg: err, suggestion: "", source: "", encoded: false }
+  end
+  var file = str.slice(err, 0, t1)
+  var line = int(lineText)
+  var col = int(colText)
+  var msg = errMsg(err)
+  var source = ""
+  if line > 0
+    source = sourceLineOf(file, line)
+    if source == ""
+      source = cliSourceLineFromDisk(file, line)
+    end
+  end
+  var suggestion = errSuggestion(err)
+  if suggestion == ""
+    suggestion = cliSuggestionOf(msg)
+  end
+  ret CliDiag { file: file, line: line, col: col, msg: msg, suggestion: suggestion, source: source, encoded: true }
+end
+
+fun cliHandleError(err str, jsonMode bool) int
+  var d = cliParseDiag(err)
+  if not d.encoded
+    var msg = "internal error: " + err
+    if jsonMode
+      cliPrintJsonMessage(msg)
+    else
+      os.err("error: " + msg)
+    end
+    ret 1
+  end
+  if jsonMode
+    cliPrintJsonDiag(d)
+  else
+    cliPrintError(d)
+  end
+  ret 1
+end
+
+fun cliPopLast(xs list str) list str
+  var next list str = []
+  for i in 0..len(xs) - 1
+    push(next, xs[i])
+  end
+  ret next
+end
+
+// Lexically canonical form of a path: absolute, with "." and ".."
+// resolved and "/" separators. Symlinks are not resolved (Born
+// has no stat/readlink), so this only catches paths that name the
+// same file by spelling.
+fun cliCanonPath(path str) str
+  var p = str.replace(path, "\\", "/")
+  var isAbs = str.startsWith(p, "/")
+  if len(p) >= 2 and str.byte(p, 1) == 58
+    isAbs = true
+  end
+  if not isAbs
+    var cwd = str.replace(cliCwd(), "\\", "/")
+    if cwd == ""
+      cwd = "."
+    end
+    if str.endsWith(cwd, "/")
+      p = cwd + p
+    else
+      p = cwd + "/" + p
+    end
+  end
+  var root = "/"
+  var rest = p
+  if len(p) >= 2 and str.byte(p, 1) == 58
+    root = str.slice(p, 0, 2) + "/"
+    rest = str.slice(p, 2, len(p))
+  end
+  var stack list str = []
+  for part in str.split(rest, "/")
+    if part == "" or part == "."
+      continue
+    end
+    if part == ".."
+      if len(stack) > 0
+        stack = cliPopLast(stack)
+      end
+      continue
+    end
+    push(stack, part)
+  end
+  ret root + str.join(stack, "/")
+end
+
+// Do two paths name the same file, as far as spelling can tell?
+fun cliSamePath(a str, b str) bool
+  var ca = cliCanonPath(a)
+  var cb = cliCanonPath(b)
+  if os.name() == "windows"
+    ret str.lower(ca) == str.lower(cb)
+  end
+  ret ca == cb
+end
+
+fun cliLastSep(path str) int
+  var idx = -1
+  for i in 0..len(path)
+    var c = str.byte(path, i)
+    if c == 47 or c == 92
+      idx = i
+    end
+  end
+  ret idx
+end
+
+fun cliParentPath(path str) str
+  var idx = cliLastSep(path)
+  if idx < 0
+    ret ""
+  end
+  if idx == 0
+    ret str.slice(path, 0, 1)
+  end
+  ret str.slice(path, 0, idx)
+end
+
+fun cliBaseName(path str) str
+  var idx = cliLastSep(path)
+  if idx < 0
+    ret path
+  end
+  ret str.slice(path, idx + 1, len(path))
+end
+
+fun cliStem(base str) str
+  if base == "." or base == ".."
+    ret base
+  end
+  var idx = cliLastIndexOf(base, ".")
+  if idx > 0
+    ret str.slice(base, 0, idx)
+  end
+  ret base
+end
+
+fun cliDefaultOutput(sourcePath str, target str) str
+  var parent = cliParentPath(sourcePath)
+  var stem = cliStem(cliBaseName(sourcePath))
+  var outputPath = stem
+  if parent != ""
+    if str.endsWith(parent, "/") or str.endsWith(parent, "\\")
+      outputPath = parent + stem
+    else
+      outputPath = parent + "/" + stem
+    end
+  end
+  if target == "windows"
+    outputPath += ".exe"
+  end
+  ret outputPath
+end
+
+// Read a source file for fmt, with the same errors as the C++
+// readFileText: only regular files, 64 MiB cap, no NUL bytes.
+fun cliReadSource(path str) str
+  if not fs.exists(path)
+    compileError(path, 0, 0, "cannot open " + path)
+    ret ""
+  end
+  if fs.isDir(path)
+    compileError(path, 0, 0, path + " is not a regular file")
+    ret ""
+  end
+  var size = -1
+  try
+    size = fs.size(path)
+  else err
+    size = -1
+  end
+  if size > 67108864
+    compileError(path, 0, 0, path + " is too large (source limit is 64 MiB)")
+    ret ""
+  end
+  if size < 0
+    compileError(path, 0, 0, "cannot open " + path)
+    ret ""
+  end
+  var text = ""
+  var readFailed = false
+  try
+    text = fs.read(path)
+  else err
+    readFailed = true
+  end
+  if readFailed
+    compileError(path, 0, 0, "cannot open " + path)
+    ret ""
+  end
+  if len(text) > 67108864
+    compileError(path, 0, 0, path + " is too large (source limit is 64 MiB)")
+    ret ""
+  end
+  var nul = str.indexOf(text, str.char(0))
+  if nul >= 0
+    var line = 1
+    for i in 0..nul
+      if str.byte(text, i) == 10
+        line += 1
+      end
+    end
+    compileError(path, 0, 0, path + " contains a NUL byte at line " + str(line) + " (Born source is plain text)")
+    ret ""
+  end
+  ret text
+end
+
+fun cliRun(args list str, jsonMode bool) int
+  var jsonOut = jsonMode
+  if len(args) == 0
+    cliPrintUsage()
+    ret 2
+  end
+  var cmd = args[0]
+  if cmd == "--version" or cmd == "version"
+    if len(args) > 1
+      ret cliFail(jsonOut, "unknown option '" + args[1] + "' for --version", false)
+    end
+    out "Born {BORN_VERSION}"
+    ret 0
+  end
+  if cmd == "--help" or cmd == "help" or cmd == "-h"
+    cliPrintUsage()
+    ret 0
+  end
+  if cmd != "build" and cmd != "check" and cmd != "fmt"
+    ret cliFail(jsonOut, "unknown command '" + cmd + "'", true)
+  end
+  var sourcePath = ""
+  var outputPath = ""
+  var fmtCheck = false
+  // The default target is the operating system the compiler runs
+  // on, which is the target this binary was built for.
+  var target = os.name()
+  var i = 1
+  while i < len(args)
+    var arg = args[i]
+    if arg == "-o"
+      if cmd != "build"
+        ret cliFail(jsonOut, "unknown option '-o' for born " + cmd, false)
+      end
+      if i + 1 >= len(args)
+        ret cliFail(jsonOut, "-o needs an output path", false)
+      end
+      i += 1
+      outputPath = args[i]
+    else if arg == "--target"
+      if cmd != "build"
+        ret cliFail(jsonOut, "unknown option '--target' for born " + cmd, false)
+      end
+      if i + 1 >= len(args)
+        ret cliFail(jsonOut, "--target needs windows or linux", false)
+      end
+      i += 1
+      var t = args[i]
+      if t == "windows" or t == "linux"
+        target = t
+      else
+        ret cliFail(jsonOut, "unknown target '" + t + "' (use windows or linux)", false)
+      end
+    else if arg == "--json"
+      jsonOut = true
+    else if arg == "--check" and cmd == "fmt"
+      fmtCheck = true
+    else if len(arg) > 0 and str.byte(arg, 0) != 45 and sourcePath == ""
+      sourcePath = arg
+    else
+      ret cliFail(jsonOut, "unknown option '" + arg + "'", false)
+    end
+    i += 1
+  end
+  if sourcePath == ""
+    ret cliFail(jsonOut, "missing source file", true)
+  end
+
+  if cmd == "fmt"
+    var source = cliReadSource(sourcePath)
+    // The file must parse; never reformat a broken file. A start
+    // block is allowed but not required here (the C++ compiler
+    // calls parseProgram(true, false)), so module files format
+    // too; the file is left unchanged on error.
+    parseProgramEx(sourcePath, lexTokenize(sourcePath, source), true, false)
+    var formatted = formatSource(source)
+    if fmtCheck
+      if formatted != source
+        var msg = sourcePath + " is not formatted; run: born fmt " + sourcePath
+        if jsonOut
+          cliPrintJsonDiag(CliDiag { file: sourcePath, line: 0, col: 0, msg: msg, suggestion: "", source: "", encoded: true })
+        else
+          os.err(msg)
+        end
+        ret 1
+      end
+      if jsonOut
+        cliPrintJsonOk()
+      else
+        out sourcePath + ": formatted"
+      end
+      ret 0
+    end
+    if formatted != source
+      if not cliTryWriteText(sourcePath, formatted)
+        compileError(sourcePath, 0, 0, "cannot write " + sourcePath)
+        ret 1
+      end
+      if not jsonOut
+        out "formatted " + sourcePath
+      end
+    else if not jsonOut
+      out sourcePath + ": already formatted"
+    end
+    if jsonOut
+      cliPrintJsonOk()
+    end
+    ret 0
+  end
+
+  if cmd == "build"
+    if outputPath == ""
+      outputPath = cliDefaultOutput(sourcePath, target)
+    end
+    // Never destroy the source: an extensionless source's default
+    // output, or an explicit -o naming the source, is an error.
+    if cliSamePath(outputPath, sourcePath)
+      compileError(sourcePath, 0, 0, "output path '" + outputPath + "' is the same file as the source; refusing to overwrite it (use -o with a different name)")
+      ret 1
+    end
+    if fs.isDir(outputPath)
+      compileError(outputPath, 0, 0, "cannot write " + outputPath + " (it is a directory)")
+      ret 1
+    end
+  end
+
+  var prog = loadProgram(sourcePath)
+  if cmd == "build"
+    // The output must not overwrite an imported file either.
+    var files = keys(gSourceLines)
+    sort(files)
+    for f in files
+      if cliSamePath(outputPath, f)
+        compileError(f, 0, 0, "output path '" + outputPath + "' is the same file as a source file; refusing to overwrite it (use -o with a different name)")
+        ret 1
+      end
+    end
+  end
+  checkProgram(prog)
+  if cmd == "check"
+    if jsonOut
+      cliPrintJsonOk()
+    else
+      out sourcePath + ": ok"
+    end
+    ret 0
+  end
+  optimizeProgram(prog)
+  var image = cgGenerate(prog, target)
+  if not cliTryWriteBytes(outputPath, image)
+    compileError(outputPath, 0, 0, "cannot write " + outputPath)
+    ret 1
+  end
+  // Like the C++ compiler on a Linux host, make the output
+  // executable. fs.chmod sets the exact mode (493 = rwxr-xr-x;
+  // Born has no octal literals), where C++ only adds execute bits.
+  // Failure is ignored, as in C++: the file was written either way.
+  if os.name() == "linux"
+    fs.chmod(outputPath, 493)
+  end
+  if jsonOut
+    cliPrintJsonOk()
+  end
+  ret 0
+end
+
+start
+  var args = os.args()
+  // Pre-scan for --json so even CLI-level errors (unknown flag or
+  // target, missing file) emit one JSON object on stdout. Values of
+  // -o/--target are not flags.
+  var jsonMode = false
+  var i = 0
+  while i < len(args)
+    var arg = args[i]
+    if arg == "-o" or arg == "--target"
+      i += 2
+      continue
+    end
+    if arg == "--json"
+      jsonMode = true
+    end
+    i += 1
+  end
+  var code = 0
+  try
+    code = cliRun(args, jsonMode)
+  else err
+    code = cliHandleError(err, jsonMode)
+  end
+  ret code
+end

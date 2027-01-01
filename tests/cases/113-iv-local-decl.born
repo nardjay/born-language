@@ -1,0 +1,16 @@
+start
+  var total = 0
+  for i in 0..5
+    var n = 100
+    total += i + n
+    total += i + n
+  end
+  out total
+  var total2 = 0
+  var m = 7
+  for i in 0..5
+    total2 += i * 3 + m
+    total2 += i * 3 + m
+  end
+  out total2
+end

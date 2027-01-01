@@ -8,8 +8,9 @@ x86-64 machine code — a Windows `.exe` or a Linux ELF executable.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable.
 
-**Status:** Born 1.5.0 · MIT license · Windows and Linux · x86-64
-only · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
+**Status:** Born 2.0.0, self-hosted (the compiler is written in
+Born; see [Self-hosting](#self-hosting-born-200)) · MIT license ·
+Windows and Linux · x86-64 only · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
 
 ## Contents
 
@@ -17,6 +18,7 @@ only · [github.com/nardjay/born-language](https://github.com/nardjay/born-langu
 - [A first look](#a-first-look)
 - [Features](#features)
 - [Platform and limitations](#platform-and-limitations)
+- [Self-hosting (Born 2.0.0)](#self-hosting-born-200)
 - [Tests and benchmarks](#tests-and-benchmarks)
 - [Documentation](#documentation)
 - [Contributing and bug reports](#contributing-and-bug-reports)
@@ -67,8 +69,10 @@ g++ -O2 -std=c++17 src\born.cpp -o born.exe    # Windows, MinGW
 cl /O2 /std:c++17 src\born.cpp /Fe:born.exe    # Windows, MSVC
 ```
 
-`build.sh` / `build.bat` do the same. The full walkthrough is
-[TUTORIAL.md](TUTORIAL.md).
+`build.sh` / `build.bat` do the same. That builds the C++
+bootstrap compiler; the Born compiler itself is in `src-born/`
+(see [Self-hosting](#self-hosting-born-200)). The full
+walkthrough is [TUTORIAL.md](TUTORIAL.md).
 
 ## A first look
 
@@ -123,7 +127,8 @@ Implemented (nothing here is planned-only):
   types, and constants across files, with clear errors for missing,
   circular, or duplicate definitions.
 - Explicit error handling: `try/else`, `fail`, `lastError()`.
-- Standard library by import: `fs` (files, byte-exact IO, paths),
+- Standard library by import: `fs` (files, byte-exact IO, paths,
+  `fs.chmod`),
   `net` (HTTP and HTTPS with certificate verification), `json`,
   `math`, `time`, `str` (split/join/trim/contains/replace/case/
   byte/char/slice/indexOf/repeat), `os` (args, env, exit, stderr,
@@ -169,6 +174,71 @@ Full list, stated plainly: [LIMITATIONS.md](LIMITATIONS.md).
 Windows output is verified under Wine; a run on a physical Windows
 PC is still to do.
 
+## Self-hosting (Born 2.0.0)
+
+The Born compiler is written in Born. `src-born/` holds the whole
+compiler — lexer, parser, checker, loader, optimizer, assembler,
+code generator, formatter, and CLI (about 12,000 lines of Born,
+plus generated runtime data) — and `src/born.cpp` is the C++
+bootstrap compiler that builds it the first time. Both compilers
+accept the same language and pass the same test suite.
+
+Bootstrap proof (Linux x86-64, 2027-01-01; stage 2 and stage 3
+are byte-identical, which is the fixed-point proof that the Born
+compiler compiles itself correctly and deterministically):
+
+```sh
+./build.sh                                        # stage 0: C++ bootstrap
+./born build src-born/main.born -o born-born      # stage 1
+./born-born build src-born/main.born -o born-born2   # stage 2
+./born-born2 build src-born/main.born -o born-born3  # stage 3
+cmp born-born2 born-born3                         # identical
+```
+
+| Stage | Size (bytes) | SHA-256 |
+|---|---:|---|
+| stage 1 `born-born` (built by C++) | 8,893,432 | `b0d57c0a7a0de76d77f8c0f7dd6e90065a587ced454e0469269b3548035854f7` |
+| stage 2 `born-born2` (built by stage 1) | 2,162,008 | `2f517bad888920bf85c4c765fd8eb54d00da377d902b8d836d5f28d5ac40a23a` |
+| stage 3 `born-born3` (built by stage 2) | 2,162,008 | `2f517bad888920bf85c4c765fd8eb54d00da377d902b8d836d5f28d5ac40a23a` |
+| Windows `born-born.exe` (built by stage 1/2, identical) | 2,215,936 | `8fdc4fcf979db9ae4181f5d7177bb46db99b7d73dcf06802cc75ae277e478c11` |
+
+The stage-1 binary is larger because the C++ code generator emits
+the compiler's large constant data tables less compactly than the
+Born code generator does; from stage 2 on the size is stable. The
+Windows compiler was verified under Wine: `--version`, compiling
+and running `examples/main.born` (`hello Xay` / `45` / `55`), and
+compiling the whole Born compiler under Wine produced a
+byte-identical `born-born.exe`. A run on a physical Windows PC is
+still to do.
+
+Compile speed, C++ bootstrap vs self-hosted stage 2 (median of 11
+interleaved runs, AMD EPYC Linux VM, 2027-01-01):
+
+| Compile | C++ bootstrap | Born (stage 2) | Born/C++ |
+|---|---:|---:|---:|
+| `benchmarks/fib.born` | 3.44 ms | 3.32 ms | 0.96x |
+| `examples/main.born` | 3.48 ms | 3.32 ms | 0.95x |
+| all 13 examples | 42.14 ms | 39.79 ms | 0.94x |
+| whole compiler (`src-born/main.born`) | 434.35 ms | 443.56 ms | 1.02x |
+
+Generated-code speed (same method; program compiled by each
+compiler, size from stdin):
+
+| Program | C++-compiled | Born-compiled | Born/C++ |
+|---|---:|---:|---:|
+| fib(32) | 8.67 ms | 8.72 ms | 1.01x |
+| loop sum 50M | 11.27 ms | 27.62 ms | 2.45x |
+| list push/sum 2M | 15.46 ms | 16.43 ms | 1.06x |
+
+Stated plainly: the Born compiler compiles about as fast as the
+C++ one, and the code it generates matches on fib and list, but
+its loop code is currently slower because the Born code generator
+does not yet do accumulator reassociation (the C++ one collapses
+`total += i` over unrolled iterations). That and the other known
+code-generation gaps are listed in
+[LIMITATIONS.md](LIMITATIONS.md); they affect speed only, never
+correctness, and both compilers pass all 154 tests.
+
 ## Tests and benchmarks
 
 ```sh
@@ -176,8 +246,10 @@ python3 tests/run_tests.py          # full suite (programs, errors, tooling)
 python3 benchmarks/run_benchmarks.py
 ```
 
-143 tests pass (103 program cases with exact expected output, 36
-compile-error cases, 4 formatter/JSON tooling tests), including
+154 tests pass with both the C++ bootstrap compiler and the
+self-hosted Born compiler (108 program cases with exact expected
+output, 37 compile-error cases, 4 formatter/JSON tooling tests,
+plus multi-file cases), including
 multi-file, error-handling, string-tool, and local HTTPS cases
 (trusted and untrusted certificates). The compiler is also
 fuzz-tested with `python3 tools/fuzz.py`. A GitHub Actions
@@ -189,7 +261,7 @@ Measured on an AMD EPYC Linux VM, median of 11 runs, fair workloads
 (size from stdin so nothing is pre-computed); method and full tables
 in [benchmarks/RESULTS.md](benchmarks/RESULTS.md):
 
-| Workload | Born 1.5.0 | C (`gcc -O2`) | Born/C |
+| Workload | Born 1.5.0 codegen (C++ compiler) | C (`gcc -O2`) | Born/C |
 |---|---:|---:|---:|
 | fib(32), n from stdin | 15.67 ms | 7.75 ms | 2.02x (slice-quantized; fib(34) large run: 1.52x) |
 | loop sum 50M, n from stdin | 15.79 ms | 31.84 ms | 0.50x |
@@ -242,9 +314,13 @@ Born uses semantic versioning. Within a major version, programs
 that compile keep compiling with the same meaning; new features
 arrive in minor releases, fixes in patch releases. A breaking
 change requires a major version bump and a migration note in
-[CHANGELOG.md](CHANGELOG.md). 1.3.x is backward compatible with
-1.2.0 programs: library calls outside `try` keep their sentinel
-returns, and single-file programs work unchanged.
+[CHANGELOG.md](CHANGELOG.md). 2.0.0 is a major bump because the
+compiler is now self-hosted and per-file module imports are
+enforced in both compilers: a file must `import fs` itself to use
+`fs`, even if another file in the program imports it (add the
+missing `import` line; the error message says which). Everything
+else from 1.5.0 keeps compiling with the same meaning, and
+`fs.chmod` is purely additive.
 
 ## License
 

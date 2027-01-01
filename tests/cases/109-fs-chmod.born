@@ -1,0 +1,25 @@
+import fs
+
+start
+  out fs.write("mode.txt", "hi")
+  out fs.chmod("mode.txt", 493)
+  out fs.chmod("mode.txt", 384)
+  out fs.read("mode.txt")
+  out fs.chmod("mode.txt", 256)
+  out fs.chmod("mode.txt", 420)
+  out fs.chmod("missing.txt", 493)
+  out lastError()
+  try
+    fs.chmod("mode.txt", 4096)
+    out "not reached"
+  else err
+    out err
+  end
+  try
+    fs.chmod("mode.txt", -1)
+    out "not reached"
+  else err
+    out err
+  end
+  out fs.remove("mode.txt")
+end

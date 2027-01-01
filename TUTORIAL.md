@@ -24,7 +24,7 @@ born --version
 ```
 
 ```text
-Born 1.5.0
+Born 2.0.0
 ```
 
 Create a file `hello.born`:
@@ -331,6 +331,12 @@ start
   fs.remove("notes.txt")
 end
 ```
+
+`fs.chmod(path, mode)` sets file permissions and returns `true`
+on success. The mode is a decimal number (Born has no octal
+literals): `493` means rwxr-xr-x, `420` means rw-r--r--, `384`
+means rw-------. On Windows only the owner-write bit matters
+(it controls the read-only attribute); the rest is ignored.
 
 ### json — JSON text
 

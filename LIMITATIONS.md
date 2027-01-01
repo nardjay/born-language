@@ -21,13 +21,16 @@ exactly what Born does and does not do.
   `born fmt`, `born check --json`, HTTP, and HTTPS against a local
   TLS server (trusted certificate accepted, untrusted rejected).
   They have not yet been run on a physical Windows PC; that final
-  check is still to do.
-- **Linux execution testing:** the full test suite runs on Linux:
-  143 tests passed, 0 failed (103 program cases with exact expected
-  stdout/exit code, 36 compile-error cases, 4 formatter/JSON tooling
-  tests), 2027-01-01. The compiler is also fuzz-tested
-  (`tools/fuzz.py`): malformed source must produce a clean error,
-  never a crash or hang.
+  check is still to do. Since 2.0.0 the Windows `born.exe` is
+  built by the Born compiler itself; under Wine it reported
+  `Born 2.0.0`, compiled and ran `examples/main.born`, and
+  compiled the whole Born compiler to a byte-identical binary.
+- **Linux execution testing:** the full test suite runs on Linux
+  under both compilers (C++ bootstrap and self-hosted Born):
+  154 tests passed, 0 failed with each, 2027-01-01. The Born
+  compiler is also fuzz-tested (`tools/fuzz.py`, 1,200 cases
+  clean): malformed source must produce a clean error, never a
+  crash or hang.
 - **Fixed load address for Windows programs.** Born's PE output has no
   relocation section, so Windows loads it at its preferred image base
   (`0x140000000`). This is normal for a standalone executable; it only
@@ -175,3 +178,38 @@ pre-compute the answer:
   about 21.6 KB for list/string/record benchmark programs, against
   about 16 KB for the C/C++ benchmark programs. The 1.3
   error-handling runtime added about 0.3 KB to small programs.
+
+## Self-hosted compiler (2.0.0), stated plainly
+
+- The Born compiler (`src-born/`) and the C++ bootstrap compiler
+  accept the same language and pass the same 154 tests, and the
+  Born compiler compiles itself to a byte-identical fixed point
+  (stage 2 == stage 3). They do **not** generate identical code
+  for every program: the Born code generator is missing some
+  optimizations the C++ one has — accumulator reassociation,
+  induction-variable strength reduction, unsigned magic division
+  for proven-nonnegative operands, and a few smaller tricks
+  (listed in the `src-born/codegen.born` header). Measured effect
+  (median of 11 interleaved runs, 2027-01-01): fib(32) 8.72 ms
+  Born-compiled vs 8.67 ms C++-compiled (1.01x), list push/sum 2M
+  16.43 vs 15.46 ms (1.06x), loop sum 50M 27.62 vs 11.27 ms
+  (2.45x — the reassociation gap). Compile speed is about equal
+  (whole compiler: 443.56 ms Born vs 434.35 ms C++).
+- `fs.chmod` on Windows only maps the owner-write bit to the
+  read-only attribute; the other permission bits are accepted
+  and ignored (Windows has no Unix permission bits).
+- The Born compiler marks its Linux output executable by setting
+  mode 493 (rwxr-xr-x) exactly; the C++ compiler adds execute
+  bits and preserves other existing permissions. Overwriting a
+  file with wider permissions therefore differs between them.
+- The Born compiler's file loading cannot reject FIFO/device
+  inputs the way the C++ compiler does (Born has no `stat`);
+  directories are rejected. Symlinked or hard-linked duplicate
+  imports are not recognized as the same file and may report
+  duplicate definitions. `born fmt` in the Born compiler rewrites
+  in place (not atomic temp-file-plus-rename) and follows
+  symlinks.
+- The formatter writes `bit.or (` / `bit.and (` with a space
+  before the parenthesis, so `src-born/asm.born` and
+  `src-born/codegen.born` are not `fmt --check` clean. Both
+  compilers format identically; this is a cosmetic quirk.

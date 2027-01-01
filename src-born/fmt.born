@@ -1,0 +1,322 @@
+// born fmt: the canonical formatter, ported from src/born.cpp
+// (fmtTokenizeLine / fmtJoinLine / formatSource). It rewrites a
+// .born file in the one true style: two-space indent per block,
+// spaces around operators, no trailing whitespace, at most one
+// blank line, final newline. Comments and string contents are
+// preserved exactly. Formatting is idempotent:
+// formatSource(formatSource(x)) == formatSource(x).
+//
+// This is a line-based formatter: it does not parse. The CLI
+// (main.born) parses the file first and never reformats a file
+// with a syntax error.
+
+import str
+
+type FmtTok
+  text str
+  isString bool
+  isComment bool
+end
+
+fun fmtIsAlpha(c int) bool
+  ret (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+end
+
+fun fmtIsDigit(c int) bool
+  ret c >= 48 and c <= 57
+end
+
+fun fmtIsAlnum(c int) bool
+  ret fmtIsAlpha(c) or fmtIsDigit(c)
+end
+
+fun fmtInList(xs list str, s str) bool
+  for x in xs
+    if x == s
+      ret true
+    end
+  end
+  ret false
+end
+
+fun fmtMax(a int, b int) int
+  if a > b
+    ret a
+  end
+  ret b
+end
+
+// Scan a string literal starting at the quote at `start`, honoring
+// {interpolation} nesting: a quote inside { ... } starts a nested
+// string, it does not end this one. Returns the index just past
+// the closing quote (or past the end of the line if unterminated).
+fun fmtScanString(line str, startPos int) int
+  var n = len(line)
+  var j = startPos + 1
+  var depth = 0
+  while j < n
+    var ch = str.byte(line, j)
+    if ch == 92
+      j += 2
+      continue
+    end
+    if ch == 123
+      depth += 1
+      j += 1
+      continue
+    end
+    if ch == 125
+      if depth > 0
+        depth -= 1
+      end
+      j += 1
+      continue
+    end
+    if ch == 34
+      if depth == 0
+        ret j + 1
+      end
+      j = fmtScanString(line, j)
+      continue
+    end
+    j += 1
+  end
+  ret j
+end
+
+fun fmtTokenizeLine(line str) list FmtTok
+  var toks list FmtTok = []
+  var n = len(line)
+  var i = 0
+  while i < n
+    var c = str.byte(line, i)
+    if c == 32 or c == 9 or c == 13
+      i += 1
+      continue
+    end
+    if c == 47 and i + 1 < n and str.byte(line, i + 1) == 47
+      var text = str.slice(line, i, n)
+      var endPos = len(text)
+      while endPos > 0
+        var last = str.byte(text, endPos - 1)
+        if last != 32 and last != 9 and last != 13
+          break
+        end
+        endPos -= 1
+      end
+      text = str.slice(text, 0, endPos)
+      var body = str.slice(text, 2, len(text))
+      // Canonical comment: "// text". Existing spacing after // is
+      // kept (indented comment blocks stay indented); a missing
+      // space is added.
+      if len(body) > 0
+        var first = str.byte(body, 0)
+        if first != 32 and first != 9
+          body = " " + body
+        end
+      end
+      push(toks, FmtTok { text: "//" + body, isString: false, isComment: true })
+      break
+    end
+    if c == 34
+      var j = fmtScanString(line, i)
+      push(toks, FmtTok { text: str.slice(line, i, j), isString: true, isComment: false })
+      i = j
+      continue
+    end
+    if fmtIsAlpha(c) or c == 95
+      var j = i
+      while j < n
+        var ch = str.byte(line, j)
+        if not (fmtIsAlnum(ch) or ch == 95)
+          break
+        end
+        j += 1
+      end
+      push(toks, FmtTok { text: str.slice(line, i, j), isString: false, isComment: false })
+      i = j
+      continue
+    end
+    if fmtIsDigit(c)
+      var j = i
+      while j < n and fmtIsDigit(str.byte(line, j))
+        j += 1
+      end
+      if j + 1 < n and str.byte(line, j) == 46 and fmtIsDigit(str.byte(line, j + 1))
+        j += 1
+        while j < n and fmtIsDigit(str.byte(line, j))
+          j += 1
+        end
+      end
+      if j < n and (str.byte(line, j) == 101 or str.byte(line, j) == 69)
+        var k = j + 1
+        if k < n and (str.byte(line, k) == 43 or str.byte(line, k) == 45)
+          k += 1
+        end
+        if k < n and fmtIsDigit(str.byte(line, k))
+          while k < n and fmtIsDigit(str.byte(line, k))
+            k += 1
+          end
+          j = k
+        end
+      end
+      push(toks, FmtTok { text: str.slice(line, i, j), isString: false, isComment: false })
+      i = j
+      continue
+    end
+    if str.slice(line, i, i + 3) == "..="
+      push(toks, FmtTok { text: "..=", isString: false, isComment: false })
+      i += 3
+      continue
+    end
+    var two = str.slice(line, i, i + 2)
+    if fmtInList(["..", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/="], two)
+      push(toks, FmtTok { text: two, isString: false, isComment: false })
+      i += 2
+      continue
+    end
+    push(toks, FmtTok { text: str.slice(line, i, i + 1), isString: false, isComment: false })
+    i += 1
+  end
+  ret toks
+end
+
+fun fmtIsWord(t FmtTok) bool
+  if len(t.text) == 0
+    ret false
+  end
+  var c = str.byte(t.text, 0)
+  ret fmtIsAlnum(c) or c == 95
+end
+
+// Is the '-' at position i unary (negation) rather than subtraction?
+fun fmtUnaryMinus(toks list FmtTok, i int) bool
+  if toks[i].text != "-"
+    ret false
+  end
+  if i == 0
+    ret true
+  end
+  var prev = toks[i - 1].text
+  if fmtInList(["=", "+", "-", "*", "/", "%", "==", "!=", "<", ">", "<=", ">=", "+=", "-=", "*=", "/=", "(", "[", "\{", ",", ":", "..", "..="], prev)
+    ret true
+  end
+  ret fmtInList(["ret", "out", "if", "else", "while", "for", "in", "and", "or", "not", "var", "fix", "ask", "fail"], prev)
+end
+
+fun fmtJoinLine(toks list FmtTok) str
+  var parts list str = []
+  for i in 0..len(toks)
+    var t = toks[i]
+    if i > 0
+      var prev = toks[i - 1]
+      if t.isComment
+        push(parts, "  " + t.text)
+        continue
+      end
+      var space = true
+      if fmtInList([",", ")", "]", ".", "..", "..=", ":"], t.text)
+        space = false
+      end
+      if fmtInList(["(", "[", ".", "..", "..="], prev.text)
+        space = false
+      end
+      if t.text == "(" and (fmtIsWord(prev) or prev.text == ")" or prev.text == "]") and not fmtInList(["if", "while", "for", "else", "and", "or", "not", "ret", "out"], prev.text)
+        space = false
+      end
+      if t.text == "[" and (fmtIsWord(prev) or prev.text == "]" or prev.text == ")" or prev.isString)
+        space = false
+      end
+      if prev.text == "\{" and t.text != "\}"
+        space = true
+      end
+      if t.text == "\}" and prev.text != "\{"
+        space = true
+      end
+      if prev.text == "\{" and t.text == "\}"
+        space = false
+      end
+      if fmtUnaryMinus(toks, i - 1)
+        space = false
+      end
+      if space
+        push(parts, " ")
+      end
+    end
+    push(parts, t.text)
+  end
+  ret str.join(parts, "")
+end
+
+fun formatSource(src str) str
+  // Split into lines the way C++ std::getline does: a trailing
+  // newline does not produce an extra empty line.
+  var lines list str = []
+  var startPos = 0
+  for i in 0..len(src)
+    if str.byte(src, i) == 10
+      push(lines, str.slice(src, startPos, i))
+      startPos = i + 1
+    end
+  end
+  if startPos < len(src)
+    push(lines, str.slice(src, startPos, len(src)))
+  end
+  var outLines list str = []
+  var indent = 0
+  var bracketDepth = 0
+  var pendingBlank = false
+  for raw in lines
+    var toks = fmtTokenizeLine(raw)
+    if len(toks) == 0
+      if len(outLines) > 0
+        pendingBlank = true
+      end
+      continue
+    end
+    if pendingBlank
+      push(outLines, "")
+      pendingBlank = false
+    end
+    var first = toks[0].text
+    var firstIsComment = toks[0].isComment
+    var level = indent
+    if not firstIsComment and (first == "end" or first == "else")
+      level = fmtMax(0, indent - 1)
+    end
+    if bracketDepth > 0
+      level = indent + 1
+      if first == ")" or first == "]" or first == "\}"
+        level = indent
+      end
+    end
+    push(outLines, str.repeat("  ", level) + fmtJoinLine(toks))
+    // Update bracket depth (strings/comments do not count).
+    var net = 0
+    for t in toks
+      if t.isString or t.isComment
+        continue
+      end
+      if t.text == "(" or t.text == "[" or t.text == "\{"
+        net += 1
+      end
+      if t.text == ")" or t.text == "]" or t.text == "\}"
+        net -= 1
+      end
+    end
+    var wasInBrackets = bracketDepth > 0
+    bracketDepth = fmtMax(0, bracketDepth + net)
+    if not wasInBrackets and bracketDepth == 0 and not firstIsComment
+      if fmtInList(["start", "fun", "type", "if", "while", "for", "try"], first)
+        indent += 1
+      else if first == "end"
+        indent = fmtMax(0, indent - 1)
+      end
+      // "else" / "else if": dedented for its own line, body re-indents.
+    end
+  end
+  if len(outLines) == 0
+    ret "\n"
+  end
+  ret str.join(outLines, "\n") + "\n"
+end

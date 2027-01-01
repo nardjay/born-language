@@ -1,0 +1,11 @@
+true
+true
+true
+hi
+true
+true
+false
+fs.chmod: cannot chmod 'missing.txt'
+fs.chmod: mode out of range (must be 0 to 4095; 493 is rwxr-xr-x)
+fs.chmod: mode out of range (must be 0 to 4095; 493 is rwxr-xr-x)
+true

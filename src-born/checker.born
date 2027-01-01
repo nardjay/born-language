@@ -1,0 +1,1325 @@
+// Born compiler in Born: type checker.
+// Port of the checker section of src/born.cpp (Born 1.5.0, lines
+// 1202-2028), following src-born/DESIGN.md and the AST encoding
+// documented at the top of common.born.
+//
+// checkProgram(prog) annotates every expression Node.typ, assigns
+// Node.sym ids, and fails with compileError on the first error,
+// with the same messages as the C++ checker (including the
+// "(did you mean 'x'?)" suggestion appended to unknown-name errors).
+//
+// Symbols: ids index the global lists symName / symType / symKind /
+// symA below. symKind is "var", "fix", "param", or "global" (loop
+// variables and the try error variable are "fix"; hidden loop
+// variables are "var"). symA is the C++ Symbol.index: the global
+// slot for globals, the declaration-order position inside the
+// function's (or start block's) locals list for locals. Accessors
+// for codegen: symCount(), symNameOf(id), symTypeOf(id),
+// symKindOf(id), plus symFixOf(id) / symIndexOf(id) (symA) and
+// chkFuncLocals(name) / chkStartLocals(), which return the locals
+// in declaration order (params first), matching C++
+// FuncDecl.localsInOrder / Checker.startLocals. The optimizer
+// registers its fresh locals ($cse/$iv/$acc) through
+// chkNewSymbol + chkAddFuncLocal / chkAddStartLocal /
+// chkSetFuncLocals so they land in the same table and lists.
+//
+// Where symbol ids are stored on nodes:
+//   Ident (read or assignment target)  Node.sym
+//   VarDecl / Global / Param           Node.sym (declared symbol)
+//   ForRange / ForList                 Node.sym = loop variable;
+//     hidden variables in Node.strs as "$end:<id>" (ForRange, also
+//     mirrored in Node.b) and "$list:<id>", "$index:<id>",
+//     "$len:<id>", "$elems:<id>" (ForList, $list mirrored in
+//     Node.b). chkLoopHidden(node, "$end") decodes them.
+//   Try                                Node.sym = error variable
+// Node.typ is also set on VarDecl/Global/Param/Field (the declared
+// or inferred type), Func (return type), and Record (its name).
+//
+// Module imports are per file: a ModuleCall/ModuleConst node may
+// use module M only if Node.file itself imported M, checked via
+// prog.fileImports (falling back to prog.imports when the file has
+// no entry, exactly like the C++ moduleImported). One deliberate
+// deviation: the parser records an entry (possibly "") for every
+// file, so a file that imports no modules at all is still checked
+// per file here, where the C++ checker falls back to the merged
+// imports and lets it use another file's module. The SPEC rule
+// ("a file may use fs only if that file itself says import fs")
+// is the one enforced.
+
+import str
+import "common.born"
+
+// ------------------------------------------------------------------ symbols
+
+var symName list str = []
+var symType list str = []
+var symKind list str = []
+var symA list int = []
+var symFix list bool = []
+
+fun symCount() int
+  ret len(symName)
+end
+
+fun symNameOf(id int) str
+  ret symName[id]
+end
+
+fun symTypeOf(id int) str
+  ret symType[id]
+end
+
+fun symKindOf(id int) str
+  ret symKind[id]
+end
+
+fun symFixOf(id int) bool
+  ret symFix[id]
+end
+
+fun symIndexOf(id int) int
+  ret symA[id]
+end
+
+// Register a fresh symbol; returns its id. kind is "var", "fix",
+// "param", or "global". The caller sets the index (symA) through
+// chkAddFuncLocal / chkAddStartLocal / chkSetSymIndex.
+fun chkNewSymbol(name str, typ str, kind str, isFix bool) int
+  push(symName, name)
+  push(symType, typ)
+  push(symKind, kind)
+  push(symA, -1)
+  push(symFix, isFix)
+  ret len(symName) - 1
+end
+
+fun chkSetSymIndex(id int, index int)
+  symA[id] = index
+end
+
+fun chkSetSymType(id int, typ str)
+  symType[id] = typ
+end
+
+// Hidden loop variable id stored on a ForRange/ForList node, by
+// name ("$end", "$list", "$index", "$len", "$elems"); -1 if absent.
+fun chkLoopHidden(node Node, hiddenName str) int
+  var prefix = hiddenName + ":"
+  for entry in node.strs
+    if str.startsWith(entry, prefix)
+      ret int(str.slice(entry, len(prefix), len(entry)))
+    end
+  end
+  ret -1
+end
+
+// ------------------------------------------------------------------ state
+
+var chkFuncs list Node = []
+var chkRecords list Node = []
+var chkGlobalsList list Node = []
+var chkStartBody list Node = []
+var chkProgImports list str = []
+var chkFileImports map str str = map()
+var chkFuncByName map str int = map()
+var chkRecordByName map str int = map()
+var chkGlobalSym map str int = map()
+var chkFuncLocalsMap map str list int = map()
+var chkStartLocalIds list int = []
+var chkScopes list map str int = []
+var chkScopeDepth = 0
+var chkCurrentFuncName = ""
+var chkCurrentFuncIdx = -1
+var chkInStart = false
+var chkLoopDepth = 0
+var chkExprDepth = 0
+// Locals sink: 0 = none, 1 = start block, 2 = current function.
+var chkLocalsSink = 0
+var chkModuleSigs map str str = map()
+var chkModuleSigsReady = false
+
+fun chkFuncLocals(name str) list int
+  if has(chkFuncLocalsMap, name)
+    ret chkFuncLocalsMap[name]
+  end
+  var empty list int = []
+  ret empty
+end
+
+fun chkStartLocals() list int
+  ret chkStartLocalIds
+end
+
+// Append a local symbol to a function's locals list (or the start
+// block's when name is ""), setting its index to its position.
+fun chkAddFuncLocal(name str, id int)
+  if name == ""
+    symA[id] = len(chkStartLocalIds)
+    push(chkStartLocalIds, id)
+    ret
+  end
+  if not has(chkFuncLocalsMap, name)
+    var empty list int = []
+    chkFuncLocalsMap[name] = empty
+  end
+  var locals = chkFuncLocalsMap[name]
+  symA[id] = len(locals)
+  push(locals, id)
+end
+
+fun chkAddStartLocal(id int)
+  chkAddFuncLocal("", id)
+end
+
+// Replace a function's locals list (accumulator helper: same locals
+// plus the $acc parameter inserted after the original params).
+fun chkSetFuncLocals(name str, locals list int)
+  chkFuncLocalsMap[name] = locals
+  for i in 0..len(locals)
+    symA[locals[i]] = i
+  end
+end
+
+// ------------------------------------------------------------------ errors
+
+fun chkErrorAt(node Node, msg str)
+  compileError(node.file, node.line, node.col, msg)
+end
+
+fun chkErrorIn(file str, line int, col int, msg str)
+  compileError(file, line, col, msg)
+end
+
+// ------------------------------------------------------------------ scopes
+
+fun chkPushScope()
+  var scope map str int = map()
+  if chkScopeDepth < len(chkScopes)
+    chkScopes[chkScopeDepth] = scope
+  else
+    push(chkScopes, scope)
+  end
+  chkScopeDepth += 1
+end
+
+fun chkPopScope()
+  chkScopeDepth -= 1
+end
+
+// Symbol id for name, or -1. Innermost scope first, then globals.
+fun chkLookup(name str) int
+  var i = chkScopeDepth - 1
+  while i >= 0
+    if has(chkScopes[i], name)
+      ret chkScopes[i][name]
+    end
+    i -= 1
+  end
+  if has(chkGlobalSym, name)
+    ret chkGlobalSym[name]
+  end
+  ret -1
+end
+
+// Did-you-mean over visible names. Candidate order matches the C++
+// checker: each scope's names sorted (std::map order), innermost
+// scope last in C++ iteration over scopes vector (outermost first),
+// then globals sorted, then function names sorted. First candidate
+// with the smallest edit distance (below 3) wins.
+fun chkSuggestion(name str) str
+  var candidates list str = []
+  for i in 0..chkScopeDepth
+    var names = keys(chkScopes[i])
+    sort(names)
+    for n in names
+      push(candidates, n)
+    end
+  end
+  var globalNames = keys(chkGlobalSym)
+  sort(globalNames)
+  for n in globalNames
+    push(candidates, n)
+  end
+  var funcNames = keys(chkFuncByName)
+  sort(funcNames)
+  for n in funcNames
+    push(candidates, n)
+  end
+  ret suggestionFor(name, candidates)
+end
+
+fun chkUnknownName(node Node)
+  var msg = "unknown name '" + node.name + "'"
+  var sug = chkSuggestion(node.name)
+  if sug != ""
+    msg = msg + " (did you mean '" + sug + "'?)"
+  end
+  chkErrorAt(node, msg)
+end
+
+// Declare a local in the innermost scope and the locals sink.
+// stmt is the declaring statement (for the error position).
+fun chkDeclareLocal(stmt Node, id int)
+  var scope = chkScopes[chkScopeDepth - 1]
+  if has(scope, symName[id])
+    chkErrorAt(stmt, "'" + symName[id] + "' is already declared in this block")
+  end
+  scope[symName[id]] = id
+  if chkLocalsSink == 1
+    chkAddStartLocal(id)
+  else if chkLocalsSink == 2
+    chkAddFuncLocal(chkCurrentFuncName, id)
+  end
+end
+
+// ------------------------------------------------------------------ types
+
+fun chkValidateType(t str, file str, line int, col int)
+  if isRecordType(t) and not has(chkRecordByName, t)
+    chkErrorIn(file, line, col, "unknown type '" + t + "'")
+  end
+  if isListType(t) or isMapType(t)
+    chkValidateType(elemType(t), file, line, col)
+  end
+end
+
+// Field type of a record type, or "" when the record has no such
+// field. Also sets chkFieldIndex.
+var chkFieldIndex = -1
+
+fun chkRecordFieldType(recordName str, fieldName str) str
+  chkFieldIndex = -1
+  if not has(chkRecordByName, recordName)
+    ret ""
+  end
+  var rec = chkRecords[chkRecordByName[recordName]]
+  for i in 0..len(rec.kids)
+    if rec.kids[i].name == fieldName
+      chkFieldIndex = i
+      ret rec.kids[i].decl
+    end
+  end
+  ret ""
+end
+
+// ------------------------------------------------------------------ modules
+
+// Module signatures encoded "param1,param2>ret" ("" params = none).
+fun chkInitModuleSigs()
+  if chkModuleSigsReady
+    ret
+  end
+  chkModuleSigsReady = true
+  chkModuleSigs["fs.read"] = "str>str"
+  chkModuleSigs["fs.write"] = "str,str>bool"
+  chkModuleSigs["fs.append"] = "str,str>bool"
+  chkModuleSigs["fs.exists"] = "str>bool"
+  chkModuleSigs["fs.remove"] = "str>bool"
+  chkModuleSigs["fs.list"] = "str>list str"
+  chkModuleSigs["fs.readBytes"] = "str>list int"
+  chkModuleSigs["fs.writeBytes"] = "str,list int>bool"
+  chkModuleSigs["fs.appendBytes"] = "str,list int>bool"
+  chkModuleSigs["fs.size"] = "str>int"
+  chkModuleSigs["fs.isDir"] = "str>bool"
+  chkModuleSigs["fs.mkdir"] = "str>bool"
+  chkModuleSigs["fs.join"] = "str,str>str"
+  chkModuleSigs["fs.dirname"] = "str>str"
+  chkModuleSigs["fs.basename"] = "str>str"
+  chkModuleSigs["fs.chmod"] = "str,int>bool"
+  chkModuleSigs["math.sqrt"] = "float>float"
+  chkModuleSigs["math.pow"] = "float,float>float"
+  chkModuleSigs["math.sin"] = "float>float"
+  chkModuleSigs["math.cos"] = "float>float"
+  chkModuleSigs["math.floor"] = "float>int"
+  chkModuleSigs["math.ceil"] = "float>int"
+  chkModuleSigs["math.round"] = "float>int"
+  chkModuleSigs["time.now"] = ">int"
+  chkModuleSigs["time.millis"] = ">int"
+  chkModuleSigs["time.sleep"] = "int>void"
+  chkModuleSigs["time.date"] = ">str"
+  chkModuleSigs["json.valid"] = "str>bool"
+  chkModuleSigs["json.get"] = "str,str>str"
+  chkModuleSigs["json.getInt"] = "str,str>int"
+  chkModuleSigs["json.getFloat"] = "str,str>float"
+  chkModuleSigs["json.getBool"] = "str,str>bool"
+  chkModuleSigs["json.escape"] = "str>str"
+  chkModuleSigs["json.quote"] = "str>str"
+  chkModuleSigs["net.get"] = "str>str"
+  chkModuleSigs["net.post"] = "str,str>str"
+  chkModuleSigs["str.split"] = "str,str>list str"
+  chkModuleSigs["str.trim"] = "str>str"
+  chkModuleSigs["str.contains"] = "str,str>bool"
+  chkModuleSigs["str.replace"] = "str,str,str>str"
+  chkModuleSigs["str.upper"] = "str>str"
+  chkModuleSigs["str.lower"] = "str>str"
+  chkModuleSigs["str.startsWith"] = "str,str>bool"
+  chkModuleSigs["str.endsWith"] = "str,str>bool"
+  chkModuleSigs["str.join"] = "list str,str>str"
+  chkModuleSigs["str.byte"] = "str,int>int"
+  chkModuleSigs["str.char"] = "int>str"
+  chkModuleSigs["str.slice"] = "str,int,int>str"
+  chkModuleSigs["str.indexOf"] = "str,str>int"
+  chkModuleSigs["str.repeat"] = "str,int>str"
+  chkModuleSigs["os.args"] = ">list str"
+  chkModuleSigs["os.exit"] = "int>void"
+  chkModuleSigs["os.env"] = "str>str"
+  chkModuleSigs["os.name"] = ">str"
+  chkModuleSigs["os.err"] = "str>void"
+  chkModuleSigs["os.cwd"] = ">str"
+  chkModuleSigs["bit.and"] = "int,int>int"
+  chkModuleSigs["bit.or"] = "int,int>int"
+  chkModuleSigs["bit.xor"] = "int,int>int"
+  chkModuleSigs["bit.shl"] = "int,int>int"
+  chkModuleSigs["bit.shr"] = "int,int>int"
+  chkModuleSigs["bit.ushr"] = "int,int>int"
+  chkModuleSigs["bit.not"] = "int>int"
+end
+
+fun chkModuleImported(node Node) bool
+  if has(chkFileImports, node.file)
+    var joined = chkFileImports[node.file]
+    if joined == ""
+      ret false
+    end
+    ret containsStr(str.split(joined, ","), node.name)
+  end
+  ret containsStr(chkProgImports, node.name)
+end
+
+// ------------------------------------------------------------------ bodies
+// Statement body extraction for the common.born AST encoding:
+//   If       kids = [cond, then..., ElseIf/Else nodes...]
+//   ElseIf   kids = [cond, body...]    Else  kids = body
+//   While    kids = [cond, body...]
+//   ForRange kids = [first, end, body...]
+//   ForList  kids = [iterable, body...]
+//   Try      a = try-body count, kids = [try..., Else node]
+
+fun chkSliceKids(node Node, from int, upto int) list Node
+  var result list Node = []
+  var i = from
+  while i < upto and i < len(node.kids)
+    push(result, node.kids[i])
+    i += 1
+  end
+  ret result
+end
+
+// Number of then-body statements in an If node.
+fun chkIfThenCount(node Node) int
+  var count = 0
+  var i = 1
+  while i < len(node.kids)
+    if node.kids[i].kind == "ElseIf" or node.kids[i].kind == "Else"
+      ret count
+    end
+    count += 1
+    i += 1
+  end
+  ret count
+end
+
+fun chkIfHasElse(node Node) bool
+  if len(node.kids) == 0
+    ret false
+  end
+  ret node.kids[len(node.kids) - 1].kind == "Else"
+end
+
+// Does this statement list return a value on every path? (C++
+// blockReturns: only the last statement matters.)
+fun chkBlockReturns(body list Node) bool
+  if len(body) == 0
+    ret false
+  end
+  var last = body[len(body) - 1]
+  if last.kind == "Ret" or last.kind == "Fail"
+    ret true
+  end
+  if last.kind == "Try"
+    var tryBody = chkSliceKids(last, 0, last.a)
+    var elseNode = last.kids[last.a]
+    ret chkBlockReturns(tryBody) and chkBlockReturns(elseNode.kids)
+  end
+  if last.kind == "If" and chkIfHasElse(last)
+    var thenCount = chkIfThenCount(last)
+    if not chkBlockReturns(chkSliceKids(last, 1, 1 + thenCount))
+      ret false
+    end
+    var i = 1 + thenCount
+    while i < len(last.kids)
+      var branch = last.kids[i]
+      if branch.kind == "ElseIf"
+        if not chkBlockReturns(chkSliceKids(branch, 1, len(branch.kids)))
+          ret false
+        end
+      else
+        if not chkBlockReturns(branch.kids)
+          ret false
+        end
+      end
+      i += 1
+    end
+    ret true
+  end
+  ret false
+end
+
+fun chkCheckBlock(body list Node)
+  for s in body
+    chkCheckStmt(s)
+  end
+end
+
+fun chkCheckScopedBlock(body list Node)
+  chkPushScope()
+  chkCheckBlock(body)
+  chkPopScope()
+end
+
+// ------------------------------------------------------------------ binary ops
+
+// Type of `a op b` for arithmetic ops (+ - * / %); errors otherwise.
+fun chkBinaryOpAt(node Node, op str, a str, b str) str
+  if op == "+" and a == "str" and b == "str"
+    ret "str"
+  end
+  if isNumeric(a) and isNumeric(b)
+    if op == "%" and (a == "float" or b == "float")
+      chkErrorAt(node, "% works on int values; use math functions for float")
+    end
+    if a == "float" or b == "float"
+      ret "float"
+    end
+    ret "int"
+  end
+  chkErrorAt(node, "cannot use '" + op + "' on " + typeStr(a) + " and " + typeStr(b))
+  ret "unknown"
+end
+
+// Type of one Binary node from its operand types.
+fun chkBinaryNodeType(node Node, a str, b str) str
+  var op = node.name
+  if op == "and" or op == "or"
+    if a != "bool" or b != "bool"
+      chkErrorAt(node, op + " needs bool values, got " + typeStr(a) + " and " + typeStr(b))
+    end
+    ret "bool"
+  end
+  if op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">="
+    var ok = isNumeric(a) and isNumeric(b)
+    if a == "str" and b == "str"
+      ok = true
+    end
+    if a == "bool" and b == "bool" and (op == "==" or op == "!=")
+      ok = true
+    end
+    if not ok
+      chkErrorAt(node, "cannot compare " + typeStr(a) + " and " + typeStr(b) + " with " + op)
+    end
+    ret "bool"
+  end
+  ret chkBinaryOpAt(node, op, a, b)
+end
+
+// ------------------------------------------------------------------ lvalues
+
+// Returns the target type; verifies the target can be assigned.
+fun chkCheckLvalue(node Node) str
+  if node.kind == "Ident"
+    var id = chkLookup(node.name)
+    if id < 0
+      chkUnknownName(node)
+    end
+    if symFix[id]
+      chkErrorAt(node, "'" + node.name + "' is fix and cannot be changed")
+    end
+    node.sym = id
+    node.typ = symType[id]
+    ret symType[id]
+  end
+  if node.kind == "Field" or node.kind == "Index"
+    // Walk a field/index chain iteratively (flat postfix chains
+    // can be thousands deep).
+    var spine list Node = []
+    var cur = node
+    while cur.kind == "Field" or cur.kind == "Index"
+      push(spine, cur)
+      cur = cur.kids[0]
+    end
+    var obj = chkCheckExpr(cur, "unknown")
+    var i = len(spine) - 1
+    while i >= 0
+      var n = spine[i]
+      if n.kind == "Field"
+        if not isRecordType(obj)
+          chkErrorAt(n, "cannot set a field on " + typeStr(obj))
+        end
+        var fieldType = chkRecordFieldType(obj, n.name)
+        if chkFieldIndex < 0
+          chkErrorAt(n, "type " + obj + " has no field '" + n.name + "'")
+        end
+        obj = fieldType
+      else
+        var idx = chkCheckExpr(n.kids[1], "unknown")
+        if isMapType(obj)
+          if idx != "str"
+            chkErrorAt(n, "map key must be str, got " + typeStr(idx))
+          end
+        else
+          if idx != "int"
+            chkErrorAt(n, "index must be int")
+          end
+          if obj == "str"
+            chkErrorAt(n, "strings cannot be changed by index; build a new string")
+          end
+          if not isListType(obj)
+            chkErrorAt(n, "cannot index " + typeStr(obj))
+          end
+        end
+        obj = elemType(obj)
+      end
+      n.typ = obj
+      i -= 1
+    end
+    ret obj
+  end
+  chkErrorAt(node, "left side of = must be a variable, field, or list item")
+  ret "unknown"
+end
+
+// ------------------------------------------------------------------ statements
+
+fun chkCheckStmt(s Node)
+  if s.kind == "VarDecl"
+    chkValidateType(s.decl, s.file, s.line, s.col)
+    var varType = s.decl
+    if len(s.kids) > 0
+      var initType = chkCheckExpr(s.kids[0], varType)
+      if varType == "unknown"
+        if initType == "unknown"
+          chkErrorAt(s, "cannot tell the type of '" + s.name + "'; write it like: var " + s.name + " list int = []")
+        end
+        varType = initType
+      else if not assignable(varType, initType)
+        chkErrorAt(s, "'" + s.name + "' is " + typeStr(varType) + " but the value is " + typeStr(initType))
+      end
+    end
+    if varType == "void"
+      chkErrorAt(s, "'" + s.name + "' cannot hold nothing")
+    end
+    var kind = "var"
+    if s.a == 1
+      kind = "fix"
+    end
+    var id = chkNewSymbol(s.name, varType, kind, s.a == 1)
+    s.sym = id
+    s.typ = varType
+    chkDeclareLocal(s, id)
+    ret
+  end
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    var targetType = chkCheckLvalue(s.kids[0])
+    var valueType = chkCheckExpr(s.kids[1], targetType)
+    if s.kind == "Assign"
+      if not assignable(targetType, valueType)
+        chkErrorAt(s, "cannot put " + typeStr(valueType) + " into " + typeStr(targetType))
+      end
+      s.typ = targetType
+    else
+      s.typ = chkBinaryOpAt(s, s.name, targetType, valueType)
+    end
+    ret
+  end
+  if s.kind == "Out"
+    if len(s.kids) > 0
+      var t = chkCheckExpr(s.kids[0], "unknown")
+      if t == "void"
+        chkErrorAt(s, "out cannot print nothing")
+      end
+      if isListType(t) or isMapType(t) or isRecordType(t)
+        chkErrorAt(s, "out cannot print a " + typeStr(t) + " directly; print its parts")
+      end
+    end
+    ret
+  end
+  if s.kind == "ExprStmt"
+    chkCheckExpr(s.kids[0], "unknown")
+    ret
+  end
+  if s.kind == "If"
+    var c = chkCheckExpr(s.kids[0], "unknown")
+    if c != "bool"
+      chkErrorAt(s, "if condition must be bool, got " + typeStr(c))
+    end
+    var thenCount = chkIfThenCount(s)
+    chkCheckScopedBlock(chkSliceKids(s, 1, 1 + thenCount))
+    var i = 1 + thenCount
+    while i < len(s.kids)
+      var branch = s.kids[i]
+      if branch.kind == "ElseIf"
+        var ec = chkCheckExpr(branch.kids[0], "unknown")
+        if ec != "bool"
+          chkErrorAt(s, "else if condition must be bool, got " + typeStr(ec))
+        end
+        chkCheckScopedBlock(chkSliceKids(branch, 1, len(branch.kids)))
+      else
+        chkCheckScopedBlock(branch.kids)
+      end
+      i += 1
+    end
+    ret
+  end
+  if s.kind == "While"
+    var c = chkCheckExpr(s.kids[0], "unknown")
+    if c != "bool"
+      chkErrorAt(s, "while condition must be bool, got " + typeStr(c))
+    end
+    chkLoopDepth += 1
+    chkCheckScopedBlock(chkSliceKids(s, 1, len(s.kids)))
+    chkLoopDepth -= 1
+    ret
+  end
+  if s.kind == "ForRange"
+    var a = chkCheckExpr(s.kids[0], "unknown")
+    var b = chkCheckExpr(s.kids[1], "unknown")
+    if a != "int" or b != "int"
+      chkErrorAt(s, "for range bounds must be int")
+    end
+    var id = chkNewSymbol(s.name, "int", "fix", true)
+    s.sym = id
+    s.typ = "int"
+    var hidden = chkNewSymbol("$end", "int", "var", false)
+    s.b = hidden
+    var strs list str = []
+    push(strs, "$end:" + str(hidden))
+    s.strs = strs
+    chkPushScope()
+    chkDeclareLocal(s, id)
+    if chkLocalsSink == 1
+      chkAddStartLocal(hidden)
+    else if chkLocalsSink == 2
+      chkAddFuncLocal(chkCurrentFuncName, hidden)
+    end
+    chkLoopDepth += 1
+    chkCheckBlock(chkSliceKids(s, 2, len(s.kids)))
+    chkLoopDepth -= 1
+    chkPopScope()
+    ret
+  end
+  if s.kind == "ForList"
+    var listType = chkCheckExpr(s.kids[0], "unknown")
+    if not isListType(listType) and not isMapType(listType)
+      chkErrorAt(s, "for can only loop over a range, a list, or a map, got " + typeStr(listType))
+    end
+    var elem = "str"
+    if isListType(listType)
+      elem = elemType(listType)
+    end
+    var id = chkNewSymbol(s.name, elem, "fix", true)
+    s.sym = id
+    s.typ = elem
+    var hiddenListType = listType
+    if isMapType(listType)
+      hiddenListType = "list str"
+    end
+    var hiddenList = chkNewSymbol("$list", hiddenListType, "var", false)
+    var hiddenIdx = chkNewSymbol("$index", "int", "var", false)
+    var hiddenLen = chkNewSymbol("$len", "int", "var", false)
+    var hiddenElems = chkNewSymbol("$elems", "int", "var", false)
+    s.b = hiddenList
+    var strs list str = []
+    push(strs, "$list:" + str(hiddenList))
+    push(strs, "$index:" + str(hiddenIdx))
+    push(strs, "$len:" + str(hiddenLen))
+    push(strs, "$elems:" + str(hiddenElems))
+    s.strs = strs
+    chkPushScope()
+    chkDeclareLocal(s, id)
+    if chkLocalsSink == 1
+      chkAddStartLocal(hiddenList)
+      chkAddStartLocal(hiddenIdx)
+      chkAddStartLocal(hiddenLen)
+      chkAddStartLocal(hiddenElems)
+    else if chkLocalsSink == 2
+      chkAddFuncLocal(chkCurrentFuncName, hiddenList)
+      chkAddFuncLocal(chkCurrentFuncName, hiddenIdx)
+      chkAddFuncLocal(chkCurrentFuncName, hiddenLen)
+      chkAddFuncLocal(chkCurrentFuncName, hiddenElems)
+    end
+    chkLoopDepth += 1
+    chkCheckBlock(chkSliceKids(s, 1, len(s.kids)))
+    chkLoopDepth -= 1
+    chkPopScope()
+    ret
+  end
+  if s.kind == "Try"
+    chkCheckScopedBlock(chkSliceKids(s, 0, s.a))
+    var id = chkNewSymbol(s.name, "str", "fix", true)
+    s.sym = id
+    s.typ = "str"
+    chkPushScope()
+    chkDeclareLocal(s, id)
+    chkCheckBlock(s.kids[s.a].kids)
+    chkPopScope()
+    ret
+  end
+  if s.kind == "Fail"
+    var t = chkCheckExpr(s.kids[0], "unknown")
+    if t != "str"
+      chkErrorAt(s, "fail needs a str message, got " + typeStr(t) + "; write: fail \"what went wrong\"")
+    end
+    ret
+  end
+  if s.kind == "Break"
+    if chkLoopDepth == 0
+      chkErrorAt(s, "break is only allowed inside a loop")
+    end
+    ret
+  end
+  if s.kind == "Continue"
+    if chkLoopDepth == 0
+      chkErrorAt(s, "continue is only allowed inside a loop")
+    end
+    ret
+  end
+  if s.kind == "Ret"
+    if chkInStart
+      if len(s.kids) > 0
+        var t = chkCheckExpr(s.kids[0], "unknown")
+        if t != "int"
+          chkErrorAt(s, "ret in start sets the exit code, so it must be int")
+        end
+      end
+    else
+      var fn = chkFuncs[chkCurrentFuncIdx]
+      var want = fn.decl
+      if want == "void"
+        if len(s.kids) > 0
+          chkErrorAt(s, "function '" + fn.name + "' returns nothing, so ret cannot have a value")
+        end
+      else
+        if len(s.kids) == 0
+          chkErrorAt(s, "function '" + fn.name + "' must ret a " + typeStr(want))
+        end
+        var t = chkCheckExpr(s.kids[0], want)
+        if not assignable(want, t)
+          chkErrorAt(s, "function '" + fn.name + "' must ret " + typeStr(want) + ", got " + typeStr(t))
+        end
+      end
+    end
+    ret
+  end
+end
+
+// ------------------------------------------------------------------ expressions
+
+fun chkCheckExpr(node Node, expected str) str
+  chkExprDepth += 1
+  if chkExprDepth > 4096
+    chkErrorAt(node, "expression is nested too deeply")
+  end
+  var result = chkCheckExprInner(node, expected)
+  node.typ = result
+  chkExprDepth -= 1
+  ret result
+end
+
+fun chkCheckExprInner(node Node, expected str) str
+  if node.kind == "IntLit"
+    ret "int"
+  end
+  if node.kind == "FloatLit"
+    ret "float"
+  end
+  if node.kind == "BoolLit"
+    ret "bool"
+  end
+  if node.kind == "StrLit"
+    ret "str"
+  end
+  if node.kind == "Interp"
+    for part in node.kids
+      var t = chkCheckExpr(part, "unknown")
+      if isListType(t) or isMapType(t) or isRecordType(t) or t == "void"
+        chkErrorAt(part, "cannot put a " + typeStr(t) + " inside a string")
+      end
+    end
+    ret "str"
+  end
+  if node.kind == "Ident"
+    var id = chkLookup(node.name)
+    if id < 0
+      chkUnknownName(node)
+    end
+    node.sym = id
+    ret symType[id]
+  end
+  if node.kind == "Ask"
+    if len(node.kids) > 0
+      var t = chkCheckExpr(node.kids[0], "unknown")
+      if t != "str"
+        chkErrorAt(node, "ask prompt must be str")
+      end
+    end
+    ret "str"
+  end
+  if node.kind == "ListLit"
+    if len(node.kids) == 0
+      if isListType(expected)
+        ret expected
+      end
+      ret "unknown"
+    end
+    var elemExpected = "unknown"
+    if isListType(expected)
+      elemExpected = elemType(expected)
+    end
+    var elem = chkCheckExpr(node.kids[0], elemExpected)
+    var i = 1
+    while i < len(node.kids)
+      var t = chkCheckExpr(node.kids[i], elem)
+      if assignable(elem, t)
+        i += 1
+        continue
+      end
+      if assignable(t, elem)
+        elem = t
+        i += 1
+        continue
+      end
+      chkErrorAt(node.kids[i], "list items must all have the same type; first is " + typeStr(elem) + ", this one is " + typeStr(t))
+      i += 1
+    end
+    ret "list " + elem
+  end
+  if node.kind == "RecordLit"
+    if not has(chkRecordByName, node.name)
+      chkErrorAt(node, "unknown type '" + node.name + "'")
+    end
+    var rec = chkRecords[chkRecordByName[node.name]]
+    var seen map str bool = map()
+    for i in 0..len(node.kids)
+      var fieldName = node.strs[i]
+      var want = chkRecordFieldType(node.name, fieldName)
+      if chkFieldIndex < 0
+        chkErrorAt(node, "type " + rec.name + " has no field '" + fieldName + "'")
+      end
+      if has(seen, fieldName)
+        chkErrorAt(node, "field '" + fieldName + "' is given twice")
+      end
+      seen[fieldName] = true
+      var got = chkCheckExpr(node.kids[i], want)
+      if not assignable(want, got)
+        chkErrorAt(node.kids[i], "field '" + fieldName + "' is " + typeStr(want) + " but the value is " + typeStr(got))
+      end
+    end
+    for f in rec.kids
+      if not has(seen, f.name)
+        chkErrorAt(node, "missing field '" + f.name + "' for type " + rec.name)
+      end
+    end
+    ret rec.name
+  end
+  if node.kind == "Field" or node.kind == "Index"
+    // Iterative field/index spine (flat postfix chains).
+    var spine list Node = []
+    var cur = node
+    while cur.kind == "Field" or cur.kind == "Index"
+      push(spine, cur)
+      cur = cur.kids[0]
+    end
+    var obj = chkCheckExpr(cur, "unknown")
+    var i = len(spine) - 1
+    while i >= 0
+      var n = spine[i]
+      if n.kind == "Field"
+        if not isRecordType(obj)
+          chkErrorAt(n, "cannot read a field from " + typeStr(obj))
+        end
+        var fieldType = chkRecordFieldType(obj, n.name)
+        if chkFieldIndex < 0
+          chkErrorAt(n, "type " + obj + " has no field '" + n.name + "'")
+        end
+        obj = fieldType
+      else
+        var idx = chkCheckExpr(n.kids[1], "unknown")
+        if isMapType(obj)
+          if idx != "str"
+            chkErrorAt(n, "map key must be str, got " + typeStr(idx))
+          end
+          obj = elemType(obj)
+        else
+          if idx != "int"
+            chkErrorAt(n, "index must be int")
+          end
+          if isListType(obj)
+            obj = elemType(obj)
+          else if obj == "str"
+            obj = "str"
+          else
+            chkErrorAt(n, "cannot index " + typeStr(obj))
+          end
+        end
+      end
+      n.typ = obj
+      i -= 1
+    end
+    ret obj
+  end
+  if node.kind == "Unary"
+    var t = chkCheckExpr(node.kids[0], "unknown")
+    if node.name == "not"
+      if t != "bool"
+        chkErrorAt(node, "not needs a bool, got " + typeStr(t))
+      end
+      ret "bool"
+    end
+    if not isNumeric(t)
+      chkErrorAt(node, "cannot negate " + typeStr(t))
+    end
+    ret t
+  end
+  if node.kind == "Binary"
+    // Iterative left spine: a flat chain (a + a + a + ...) is a
+    // left-deep tree thousands of nodes deep. Order matches the
+    // recursive walk: leftmost operand, then each right operand
+    // and its node.
+    var spine list Node = []
+    var cur = node
+    while cur.kind == "Binary"
+      push(spine, cur)
+      cur = cur.kids[0]
+    end
+    var left = chkCheckExpr(cur, "unknown")
+    var i = len(spine) - 1
+    while i >= 0
+      var n = spine[i]
+      var right = chkCheckExpr(n.kids[1], "unknown")
+      left = chkBinaryNodeType(n, left, right)
+      n.typ = left
+      i -= 1
+    end
+    ret left
+  end
+  if node.kind == "Call"
+    ret chkCheckCall(node, expected)
+  end
+  if node.kind == "ModuleCall"
+    if not chkModuleImported(node)
+      chkErrorAt(node, "module '" + node.name + "' is not imported; add: import " + node.name)
+    end
+    var key = node.name + "." + node.sval
+    // Numeric-generic math functions.
+    if key == "math.abs" or key == "math.min" or key == "math.max"
+      var want = 2
+      if key == "math.abs"
+        want = 1
+      end
+      if len(node.kids) != want
+        chkErrorAt(node, key + " takes " + str(want) + " argument(s)")
+      end
+      var a = chkCheckExpr(node.kids[0], "unknown")
+      if not isNumeric(a)
+        chkErrorAt(node, key + " needs a number")
+      end
+      var result = a
+      if want == 2
+        var b = chkCheckExpr(node.kids[1], "unknown")
+        if not isNumeric(b)
+          chkErrorAt(node, key + " needs numbers")
+        end
+        if a == "float" or b == "float"
+          result = "float"
+        end
+      end
+      ret result
+    end
+    if not has(chkModuleSigs, key)
+      chkErrorAt(node, "module '" + node.name + "' has no function '" + node.sval + "'")
+    end
+    var sig = chkModuleSigs[key]
+    var gt = str.indexOf(sig, ">")
+    var paramsPart = str.slice(sig, 0, gt)
+    var retType = str.slice(sig, gt + 1, len(sig))
+    var params list str = []
+    if paramsPart != ""
+      params = str.split(paramsPart, ",")
+    end
+    if len(node.kids) != len(params)
+      chkErrorAt(node, key + " takes " + str(len(params)) + " argument(s), got " + str(len(node.kids)))
+    end
+    for i in 0..len(node.kids)
+      var got = chkCheckExpr(node.kids[i], params[i])
+      if not assignable(params[i], got)
+        chkErrorAt(node.kids[i], key + " argument " + str(i + 1) + " must be " + typeStr(params[i]) + ", got " + typeStr(got))
+      end
+    end
+    ret retType
+  end
+  if node.kind == "ModuleConst"
+    if not chkModuleImported(node)
+      chkErrorAt(node, "module '" + node.name + "' is not imported; add: import " + node.name)
+    end
+    if node.name == "math" and (node.sval == "PI" or node.sval == "E")
+      ret "float"
+    end
+    chkErrorAt(node, "module '" + node.name + "' has no constant '" + node.sval + "'")
+    ret "unknown"
+  end
+  if node.kind == "Cond"
+    // Created by the optimizer after checking; never seen here.
+    ret node.typ
+  end
+  chkErrorAt(node, "unknown expression '" + node.kind + "'")
+  ret "unknown"
+end
+
+fun chkCheckCall(node Node, expected str) str
+  var name = node.name
+  // Built-in functions.
+  if name == "len"
+    if len(node.kids) != 1
+      chkErrorAt(node, "len takes 1 argument")
+    end
+    var t = chkCheckExpr(node.kids[0], "unknown")
+    if t != "str" and not isListType(t) and not isMapType(t)
+      chkErrorAt(node, "len works on str, list, and map, got " + typeStr(t))
+    end
+    ret "int"
+  end
+  if name == "lastError"
+    if len(node.kids) != 0
+      chkErrorAt(node, "lastError takes no arguments")
+    end
+    ret "str"
+  end
+  if name == "map"
+    if len(node.kids) != 0
+      chkErrorAt(node, "map takes no arguments: var m map str int = map()")
+    end
+    if not isMapType(expected)
+      chkErrorAt(node, "map() needs a map type; write: var m map str int = map()")
+    end
+    ret expected
+  end
+  if name == "has" or name == "erase"
+    if len(node.kids) != 2
+      chkErrorAt(node, name + " takes 2 arguments: " + name + "(map, key)")
+    end
+    var t = chkCheckExpr(node.kids[0], "unknown")
+    if not isMapType(t)
+      chkErrorAt(node, name + " needs a map first")
+    end
+    var k = chkCheckExpr(node.kids[1], "str")
+    if k != "str"
+      chkErrorAt(node.kids[1], "map key must be str")
+    end
+    ret "bool"
+  end
+  if name == "keys"
+    if len(node.kids) != 1
+      chkErrorAt(node, "keys takes 1 argument: keys(map)")
+    end
+    var t = chkCheckExpr(node.kids[0], "unknown")
+    if not isMapType(t)
+      chkErrorAt(node, "keys needs a map")
+    end
+    ret "list str"
+  end
+  if name == "sort"
+    if len(node.kids) != 1
+      chkErrorAt(node, "sort takes 1 argument: sort(list)")
+    end
+    var t = chkCheckExpr(node.kids[0], "unknown")
+    if not isListType(t)
+      chkErrorAt(node, "sort needs a list")
+    end
+    var ek = elemType(t)
+    if ek != "int" and ek != "float" and ek != "str" and ek != "bool"
+      chkErrorAt(node, "sort works on list int, list float, list str, and list bool")
+    end
+    ret "void"
+  end
+  if name == "push"
+    if len(node.kids) != 2
+      chkErrorAt(node, "push takes 2 arguments: push(list, value)")
+    end
+    var t = chkCheckExpr(node.kids[0], "unknown")
+    if not isListType(t)
+      chkErrorAt(node, "push needs a list first")
+    end
+    var v = chkCheckExpr(node.kids[1], elemType(t))
+    if not assignable(elemType(t), v)
+      chkErrorAt(node.kids[1], "list holds " + typeStr(elemType(t)) + ", cannot push " + typeStr(v))
+    end
+    ret "void"
+  end
+  if name == "int" or name == "float" or name == "str"
+    if len(node.kids) != 1
+      chkErrorAt(node, name + " takes 1 argument")
+    end
+    var t = chkCheckExpr(node.kids[0], "unknown")
+    if isListType(t) or isMapType(t) or isRecordType(t) or t == "void"
+      chkErrorAt(node, "cannot convert " + typeStr(t) + " with " + name + "()")
+    end
+    if name == "int"
+      ret "int"
+    end
+    if name == "float"
+      ret "float"
+    end
+    ret "str"
+  end
+  if not has(chkFuncByName, name)
+    if chkLookup(name) >= 0
+      chkErrorAt(node, "'" + name + "' is a variable, not a function")
+    end
+    chkUnknownName(node)
+  end
+  var fn = chkFuncs[chkFuncByName[name]]
+  if len(node.kids) != fn.a
+    chkErrorAt(node, "function '" + name + "' takes " + str(fn.a) + " argument(s), got " + str(len(node.kids)))
+  end
+  for i in 0..len(node.kids)
+    var paramType = fn.kids[i].decl
+    var got = chkCheckExpr(node.kids[i], paramType)
+    if not assignable(paramType, got)
+      chkErrorAt(node.kids[i], "argument " + str(i + 1) + " of '" + name + "' must be " + typeStr(paramType) + ", got " + typeStr(got))
+    end
+  end
+  ret fn.decl
+end
+
+// ------------------------------------------------------------------ program
+
+fun checkProgram(prog Program)
+  chkInitModuleSigs()
+  chkFuncs = prog.funcs
+  chkRecords = prog.records
+  chkGlobalsList = prog.globals
+  chkStartBody = prog.startBody
+  chkProgImports = stdImportsOf(prog)
+  chkFileImports = prog.fileImports
+  var emptySymName list str = []
+  symName = emptySymName
+  var emptySymType list str = []
+  symType = emptySymType
+  var emptySymKind list str = []
+  symKind = emptySymKind
+  var emptySymA list int = []
+  symA = emptySymA
+  var emptySymFix list bool = []
+  symFix = emptySymFix
+  var emptyFuncByName map str int = map()
+  chkFuncByName = emptyFuncByName
+  var emptyRecordByName map str int = map()
+  chkRecordByName = emptyRecordByName
+  var emptyGlobalSym map str int = map()
+  chkGlobalSym = emptyGlobalSym
+  var emptyFuncLocals map str list int = map()
+  chkFuncLocalsMap = emptyFuncLocals
+  var emptyStartLocals list int = []
+  chkStartLocalIds = emptyStartLocals
+  chkScopeDepth = 0
+  chkLoopDepth = 0
+  chkExprDepth = 0
+  for i in 0..len(chkFuncs)
+    chkFuncByName[chkFuncs[i].name] = i
+  end
+  for i in 0..len(chkRecords)
+    chkRecordByName[chkRecords[i].name] = i
+  end
+  // Validate record field types.
+  for rec in chkRecords
+    rec.typ = rec.name
+    for f in rec.kids
+      f.typ = f.decl
+      chkValidateType(f.decl, rec.file, rec.line, rec.col)
+    end
+  end
+  // Globals: declare all first (forward references allowed), then
+  // check initializers.
+  var gidx = 0
+  for g in chkGlobalsList
+    if has(chkGlobalSym, g.name)
+      chkErrorIn(g.file, g.line, g.col, "'" + g.name + "' is already declared")
+    end
+    if has(chkFuncByName, g.name) or has(chkRecordByName, g.name)
+      chkErrorIn(g.file, g.line, g.col, "'" + g.name + "' is already used by a function or type")
+    end
+    var kind = "global"
+    var id = chkNewSymbol(g.name, g.decl, kind, g.a == 1)
+    symA[id] = gidx
+    gidx += 1
+    g.sym = id
+    chkGlobalSym[g.name] = id
+  end
+  for g in chkGlobalsList
+    chkValidateType(g.decl, g.file, g.line, g.col)
+    var initType = chkCheckExpr(g.kids[0], g.decl)
+    if g.decl == "unknown"
+      if initType == "unknown"
+        chkErrorIn(g.file, g.line, g.col, "cannot tell the type of '" + g.name + "'; write it like: var " + g.name + " list int = []")
+      end
+      symType[g.sym] = initType
+      g.typ = initType
+    else if not assignable(g.decl, initType)
+      chkErrorIn(g.file, g.line, g.col, "'" + g.name + "' is " + typeStr(g.decl) + " but the value is " + typeStr(initType))
+    else
+      g.typ = g.decl
+    end
+  end
+  // Functions.
+  for fi in 0..len(chkFuncs)
+    var fn = chkFuncs[fi]
+    if fn.a > 8
+      chkErrorIn(fn.file, fn.line, fn.col, "function '" + fn.name + "' has more than 8 parameters")
+    end
+    for i in 0..fn.a
+      var p = fn.kids[i]
+      p.typ = p.decl
+      chkValidateType(p.decl, p.file, p.line, p.col)
+    end
+    chkValidateType(fn.decl, fn.file, fn.line, fn.col)
+    fn.typ = fn.decl
+    chkCurrentFuncName = fn.name
+    chkCurrentFuncIdx = fi
+    chkInStart = false
+    chkLocalsSink = 2
+    var emptyLocals list int = []
+    chkFuncLocalsMap[fn.name] = emptyLocals
+    chkScopeDepth = 0
+    chkPushScope()
+    var seen map str bool = map()
+    for i in 0..fn.a
+      var p = fn.kids[i]
+      if has(seen, p.name)
+        chkErrorIn(p.file, p.line, p.col, "parameter '" + p.name + "' is used twice")
+      end
+      seen[p.name] = true
+      var id = chkNewSymbol(p.name, p.decl, "param", false)
+      p.sym = id
+      chkScopes[chkScopeDepth - 1][p.name] = id
+      chkAddFuncLocal(fn.name, id)
+    end
+    var body = chkSliceKids(fn, fn.a, len(fn.kids))
+    chkCheckBlock(body)
+    if fn.decl != "void" and not chkBlockReturns(body)
+      chkErrorIn(fn.file, fn.line, fn.col, "function '" + fn.name + "' must ret a " + typeStr(fn.decl) + " on every path")
+    end
+    chkScopeDepth = 0
+  end
+  // Start block.
+  chkCurrentFuncName = ""
+  chkCurrentFuncIdx = -1
+  chkInStart = true
+  chkLocalsSink = 1
+  var emptyStart list int = []
+  chkStartLocalIds = emptyStart
+  chkScopeDepth = 0
+  chkPushScope()
+  chkCheckBlock(chkStartBody)
+  chkScopeDepth = 0
+  chkLocalsSink = 0
+end

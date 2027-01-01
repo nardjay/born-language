@@ -111,11 +111,24 @@ Detail in `SPEED-PLAN.md` (historical design note).
 - 148/148 tests; this was the recursion-speed step in Xay's
   order (complete, then recursion speed, then self-host)
 
-## Committed direction
+### Born 2.0.0 — self-hosted
 
-- **Next: self-hosting (Born 2.0).** Rewrite the compiler in Born;
-  C++ Born builds Born-Born, Born-Born builds itself, outputs must
-  match and tests must pass.
+- The compiler is written in Born (`src-born/`); the C++ compiler
+  is the bootstrap. Stage 2 == stage 3 byte-identical
+  (2,162,008 bytes, SHA-256 `2f517bad...`); Windows stage binary
+  verified under Wine, including compiling the whole compiler
+  under Wine to a byte-identical result
+- 154/154 tests with each compiler; 1,200 fuzz cases clean
+  against the Born compiler; compile speed about equal to the
+  C++ compiler (whole compiler 443.56 ms vs 434.35 ms median)
+- `fs.chmod` added to both compilers; per-file module imports
+  enforced by both (the one breaking change)
+- Honest gaps: Born-generated loop code is 2.45x slower than
+  C++-generated (no accumulator reassociation yet in the Born
+  code generator); recursive fib is still about 1.5x C. See
+  LIMITATIONS.md
+
+## Committed direction
 
 - **Speed stays a priority.** Future work must not regress runtime
   speed, compile time, or executable size without an explicit,
@@ -126,8 +139,11 @@ Detail in `SPEED-PLAN.md` (historical design note).
 - **Clean and small.** New features must fit Born's own syntax and
   avoid bloat, duplicate ways to do the same thing, and Rust-copy
   design.
-- **Self-hosting is next.** Completeness (1.4.0) and recursion
-  speed (1.5.0) are done, in Xay's order.
+- **Close the generated-code gaps.** Accumulator reassociation
+  and unsigned magic division in the Born code generator, so
+  Born-generated code matches the C++ compiler's on loops too.
+  Self-hosting (2.0.0) is done, in Xay's order: complete (1.4.0),
+  recursion speed (1.5.0), then self-host.
 
 ## Ideas, not committed
 
@@ -142,16 +158,16 @@ that keeps Born clean before they become roadmap commitments:
 - Additional platform support only if there is real user need and
   testing capacity
 
-## Later: Born 2.0 — self-hosting
-
-After everything above:
+## Born 2.0 — self-hosting (done)
 
 1. ~~Add only what Born still lacks to write a compiler in Born~~
    (done in 1.4.0)
-2. Rewrite the compiler in Born, piece by piece, tests green
-3. C++ compiler builds Born compiler; Born compiler builds itself;
-   outputs must match. That is the proof.
-4. C++ version stays as bootstrap in repo history
+2. ~~Rewrite the compiler in Born, piece by piece, tests green~~
+   (done in 2.0.0, `src-born/`)
+3. ~~C++ compiler builds Born compiler; Born compiler builds
+   itself; outputs must match. That is the proof.~~ (done:
+   stage 2 == stage 3 byte-identical)
+4. C++ version stays as the bootstrap compiler in the repo
 
 ## Not for now (Xay, 2027-01-01)
 

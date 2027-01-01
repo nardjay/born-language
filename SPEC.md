@@ -197,6 +197,10 @@ Rules:
   import order), then the main file's globals.
 - Compile errors in an imported file report that file and line.
 - A missing imported file is a compile error at the import line.
+- Standard library modules are per file: a file must `import fs`
+  itself to use `fs`, even if another file in the program imports
+  it. Using a module the file did not import is a compile error
+  naming the missing `import` line.
 
 ## 4. Types
 
@@ -702,6 +706,19 @@ import bit
 | `fs.join(a, b)`           | `str`       | Join two path parts with `/` as needed. |
 | `fs.dirname(path)`        | `str`       | Directory part of a path (`.` when there is none). |
 | `fs.basename(path)`       | `str`       | Final component of a path. |
+| `fs.chmod(path, mode)`    | `bool`      | Set file permissions. `mode` is a decimal number 0..4095 (see below). `true` on success. |
+
+`fs.chmod` takes a decimal permission number, because Born has
+no octal literals: `493` is rwxr-xr-x, `420` is rw-r--r--,
+`384` is rw-------, `256` is r--------. The value is the usual
+Unix permission bits (owner/group/other, read=4, write=2,
+execute=1 per digit) written in decimal. A mode outside 0..4095
+or a path containing a NUL byte is a failure (raises inside
+`try`, returns `false` outside, `lastError()` set), as is a
+missing file. On Windows there are no permission bits: only the
+owner-write bit (128) is applied, as the read-only attribute
+(clearing it makes the file read-only); the other bits are
+accepted and ignored, and `.exe` files run either way.
 
 ```text
 import fs

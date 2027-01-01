@@ -4,6 +4,55 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 2.0.0 — self-hosted
+
+The Born compiler is now written in Born (`src-born/`, about
+12,000 lines plus generated runtime data). The C++ compiler
+(`src/born.cpp`) remains as the bootstrap that builds it first.
+Both compilers accept the same language, pass the same 154 tests,
+and produce the same diagnostics; the Born compiler compiling
+itself reaches a byte-identical fixed point (stage 2 == stage 3,
+SHA-256 `2f517bad...`, 2,162,008 bytes; Windows stage binary
+2,215,936 bytes, verified under Wine including a full
+self-compile under Wine). Bootstrap instructions and the speed
+table are in README.md ("Self-hosting").
+
+- **`fs.chmod(path, mode) bool`** (both compilers). Mode is a
+  decimal permission number 0..4095 (`493` = rwxr-xr-x,
+  `420` = rw-r--r--, `384` = rw-------); Born has no octal
+  literals. Failure follows the usual rule: raises inside `try`,
+  returns `false` outside with `lastError()` set. On Windows only
+  the owner-write bit (128) maps, to the read-only attribute;
+  other bits are accepted and ignored. The Born compiler uses it
+  to mark its Linux output executable.
+- **Per-file module imports are now enforced by both compilers**
+  (the Born checker already did this; the C++ compiler now
+  matches). A file must `import fs` itself to use `fs`, even if
+  another file imports it. This is the one breaking change and
+  the reason for the major bump; the error message names the
+  missing `import` line.
+- **Compiler bug fixes found by self-hosting**, each with a
+  regression test: record literals whose field values are field
+  accesses were miscompiled by the Born code generator;
+  comparison results passed as the first two arguments could be
+  corrupted (`setcc` byte-register encoding, both compilers);
+  scaled-index addressing with certain registers (`rbp`/`r13`
+  base, `rsp`/`r12` index) encoded wrongly in both assemblers;
+  induction-variable strength reduction hoisted expressions
+  using locals declared inside the loop (both optimizers);
+  `WinHttpSetTimeouts` was classified into the wrong DLL by the
+  C++ compiler (now `winhttp.dll`, as in the Born compiler).
+- **Speed, stated plainly.** The Born compiler compiles about as
+  fast as the C++ one (whole-compiler compile 443.56 ms vs
+  434.35 ms median; small programs slightly faster). Generated
+  code matches on fib (1.01x) and list (1.06x) but loop-sum code
+  is 2.45x slower because the Born code generator does not yet
+  do accumulator reassociation; see LIMITATIONS.md for the full
+  gap list. Correctness is unaffected: 154/154 tests with each
+  compiler, 1,200 fuzz cases clean against the Born compiler.
+- Migration from 1.5.0: add any missing per-file `import` lines
+  (the compiler error tells you which). Nothing else changes.
+
 ## 1.5.0 — recursion and all-workload speed
 
 General compiler optimizations only; no benchmark special-casing,
