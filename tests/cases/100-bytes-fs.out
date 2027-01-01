@@ -1,0 +1,17 @@
+true
+4
+4
+0
+255
+true
+5
+true
+false
+true
+true
+a/b.txt
+a/b.txt
+a/b
+c.txt
+.
+fs.writeBytes: byte value out of range (must be 0 to 255)

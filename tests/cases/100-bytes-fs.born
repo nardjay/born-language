@@ -1,0 +1,27 @@
+import fs
+
+start
+  var bytes = [66, 0, 255, 10]
+  out fs.writeBytes("data.bin", bytes)
+  out fs.size("data.bin")
+  var back = fs.readBytes("data.bin")
+  out len(back)
+  out back[1]
+  out back[2]
+  out fs.appendBytes("data.bin", [65])
+  out fs.size("data.bin")
+  out fs.isDir(".")
+  out fs.isDir("data.bin")
+  out fs.mkdir("sub")
+  out fs.isDir("sub")
+  out fs.join("a", "b.txt")
+  out fs.join("a/", "b.txt")
+  out fs.dirname("a/b/c.txt")
+  out fs.basename("a/b/c.txt")
+  out fs.dirname("c.txt")
+  try
+    fs.writeBytes("bad.bin", [256])
+  else err
+    out err
+  end
+end

@@ -1,0 +1,56 @@
+// The tools a compiler written in Born needs, used together:
+// args, a map as symbol table, bit packing, byte-exact file IO.
+import os
+import bit
+import fs
+import str
+
+fun emit16(bytes list int, value int)
+  push(bytes, bit.and (value, 255))
+  push(bytes, bit.and (bit.shr(value, 8), 255))
+end
+
+start
+  var args = os.args()
+  out "args: {len(args)}"
+  out "os: {os.name()}"
+
+  // Symbol table: name -> address, like a compiler's.
+  var symbols map str int = map()
+  symbols["main"] = 4096
+  symbols["helper"] = 8192
+  symbols["main"] += 16
+  out "main at {symbols["main"]}"
+  out "has helper: {has(symbols, "helper")}"
+  for name in symbols
+    out "symbol {name} = {symbols[name]}"
+  end
+
+  // Emit a tiny binary: magic "BRN", a count, then addresses.
+  var bytes list int = []
+  push(bytes, str.byte("B", 0))
+  push(bytes, str.byte("R", 0))
+  push(bytes, str.byte("N", 0))
+  push(bytes, 0)
+  emit16(bytes, len(symbols))
+  for name in keys(symbols)
+    emit16(bytes, symbols[name])
+  end
+
+  var path = fs.join(".", "selfhost-demo.bin")
+  try
+    fs.writeBytes(path, bytes)
+    var back = fs.readBytes(path)
+    out "wrote {fs.size(path)} bytes, read {len(back)}"
+    out "magic ok: {back[0] == 66 and back[3] == 0}"
+    out "first addr: {bit.or(back[6], bit.shl(back[7], 8))}"
+    fs.remove(path)
+  else err
+    os.err("demo failed: {err}")
+    ret 1
+  end
+
+  var names = ["zebra", "apple", "mango"]
+  sort(names)
+  out str.join(names, ",")
+end

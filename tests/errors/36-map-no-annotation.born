@@ -1,0 +1,4 @@
+start
+  var m = map()
+  out len(m)
+end

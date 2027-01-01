@@ -4,6 +4,39 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 1.4.0 — complete for self-host
+
+Everything Born lacked to write its own compiler in Born, added
+cleanly; no recursion-speed or self-host rewrite work in this
+release (Xay's order: complete, then recursion speed, then
+self-host).
+
+- **`map str T` hash map.** `var m map str int = map()`, `m[key]`
+  read (missing key is a catchable runtime error) and write,
+  `m[key] += v`, `has(m, key)`, `erase(m, key)`, `keys(m)`,
+  `len(m)`, and `for k in m` in deterministic insertion order.
+  100k inserts + 100k lookups run in about 43 ms on the build VM.
+- **`import os`.** `os.args()` (arguments after the program name),
+  `os.env(name)`, `os.exit(code)`, `os.err(text)` (stderr),
+  `os.name()`, `os.cwd()`.
+- **`import bit`.** `bit.and/or/xor/not/shl/shr/ushr` on `int`;
+  functions, not operators, so logical `and/or/not` keep one
+  meaning. Shift counts outside 0..63 are a catchable error;
+  `shr` is arithmetic, `ushr` logical.
+- **Byte-exact file IO.** `fs.readBytes`/`writeBytes`/`appendBytes`
+  move `list int` bytes (0..255, validated) exactly, NUL bytes
+  included, plus `fs.size`, `fs.isDir`, `fs.mkdir`, and path tools
+  `fs.join`/`dirname`/`basename`.
+- **`sort(list)`** built in: stable, in place, for `list int`,
+  `list float` (NaN last), `list str`, and `list bool`.
+- **String tools.** `str.byte`, `str.char`, `str.slice` (clamped),
+  `str.indexOf`, `str.repeat`. For building large text, push parts
+  into a `list str` and `str.join` once (linear); repeated `+=`
+  concatenation copies each time.
+- **Proof:** `examples/selfhost-ready.born` uses args, a map symbol
+  table, bit packing, and byte IO together. 143/143 tests
+  (103 program cases, 36 compile-error cases, 4 tooling).
+
 ## 1.3.1 — safety audit and hardening
 
 - **Remote-crash fix.** A hostile HTTP server could segfault a Born

@@ -1,0 +1,22 @@
+start
+  var m map str int = map()
+  m["a"] = 1
+  m["b"] = 2
+  m["a"] += 10
+  out len(m)
+  out m["a"]
+  out has(m, "b")
+  out erase(m, "b")
+  out has(m, "b")
+  m["b"] = 3
+  for k in m
+    out "{k}={m[k]}"
+  end
+  var big map str int = map()
+  for i in 0..5000
+    big["key{i}"] = i * 2
+  end
+  out len(big)
+  out big["key4999"]
+  out big["key0"]
+end

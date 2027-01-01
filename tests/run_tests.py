@@ -16,6 +16,8 @@ Positive cases live in tests/cases/:
     NAME.stdin   text fed to standard input (default: empty)
     NAME.exit    expected exit code (default: 0)
     NAME.err     substring expected in stderr (for runtime errors)
+    NAME.args    command-line arguments, whitespace separated
+    The runner sets BORN_TEST_VALUE=born-test in the environment.
 
 Error cases live in tests/errors/:
     NAME.born    a program the compiler must reject
@@ -154,6 +156,11 @@ def run_case(born, source_path, net_usable, tls_usable=False):
     exit_text = read_optional(stem.with_suffix(".exit"))
     expected_exit = int(exit_text.strip()) if exit_text else 0
     expected_err = read_optional(stem.with_suffix(".err"))
+    args_text = read_optional(stem.with_suffix(".args")) or ""
+    prog_args = args_text.split()
+    if env is None:
+        env = dict(os.environ)
+    env["BORN_TEST_VALUE"] = "born-test"
     if expected_err is not None:
         expected_err = expected_err.rstrip("\n")
 
@@ -175,7 +182,7 @@ def run_case(born, source_path, net_usable, tls_usable=False):
                             f"\n{build.stdout}{build.stderr}".rstrip())
         try:
             run = subprocess.run(
-                [str(program)],
+                [str(program)] + prog_args,
                 input=stdin_text, capture_output=True, text=True,
                 timeout=RUN_TIMEOUT, cwd=workdir, env=env,
             )

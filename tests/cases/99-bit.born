@@ -1,0 +1,21 @@
+import bit
+
+start
+  out bit.and(12, 10)
+  out bit.or(12, 10)
+  out bit.xor(12, 10)
+  out bit.not(0)
+  out bit.shl(1, 10)
+  out bit.shr(-16, 2)
+  out bit.ushr(-16, 60)
+  try
+    out bit.shl(1, 64)
+  else err
+    out err
+  end
+  try
+    out bit.shr(1, -1)
+  else err
+    out err
+  end
+end

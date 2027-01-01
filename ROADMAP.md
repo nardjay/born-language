@@ -1,7 +1,8 @@
 # Born roadmap
 
 Direction from Xay (2027-01-01): Born must really be fast, not slow.
-Speed first. Self-hosting after everything else is done.
+Order set by Xay: complete the language for self-hosting first, then
+recursion speed, then self-hosting.
 
 Status labels are used literally below: **Done** means shipped in a
 release, **Committed** means Xay has approved it as direction, and
@@ -86,7 +87,24 @@ Detail in `SPEED-PLAN.md` (historical design note).
   natively on Windows; `tools/fuzz.py` fuzz harness
 - 135/135 tests, 1,200 fuzz cases clean, no speed regression
 
+### Born 1.4.0 — complete for self-host
+
+- `map str T` hash map (insertion-ordered keys), `import os`
+  (args/env/exit/stderr/cwd), `import bit` (and/or/xor/not/shifts),
+  byte-exact `fs` IO plus size/isDir/mkdir/path tools, `sort(list)`,
+  `str.byte/char/slice/indexOf/repeat`
+- Proof program `examples/selfhost-ready.born`; 143/143 tests;
+  map 100k insert+lookup about 43 ms; no speed regression
+- This was the completeness step only: no recursion-speed work and
+  no self-host rewrite yet, per Xay's order
+
 ## Committed direction
+
+- **Next: recursion speed.** Close the fib gap against C (about 2x)
+  with general optimizations, honest benchmarks, no tricks.
+- **Then: self-hosting (Born 2.0).** Rewrite the compiler in Born;
+  C++ Born builds Born-Born, Born-Born builds itself, outputs must
+  match and tests must pass.
 
 - **Speed stays a priority.** Future work must not regress runtime
   speed, compile time, or executable size without an explicit,
@@ -97,16 +115,14 @@ Detail in `SPEED-PLAN.md` (historical design note).
 - **Clean and small.** New features must fit Born's own syntax and
   avoid bloat, duplicate ways to do the same thing, and Rust-copy
   design.
-- **Self-hosting comes later.** It is the Born 2.0 direction, after
-  the language and tooling are complete enough; it is not the next
-  release by default.
+- **Self-hosting after recursion speed.** The language is now
+  complete enough (1.4.0); recursion speed is the step before it.
 
 ## Ideas, not committed
 
 These are candidates only. They need Xay's approval and a design
 that keeps Born clean before they become roadmap commitments:
 
-- Map/dictionary type, if it can stay clean
 - More real sample applications beyond examples and microbenchmarks
 - Benchmark memory measurements and results from independent
   machines
@@ -119,7 +135,8 @@ that keeps Born clean before they become roadmap commitments:
 
 After everything above:
 
-1. Add only what Born still lacks to write a compiler in Born
+1. ~~Add only what Born still lacks to write a compiler in Born~~
+   (done in 1.4.0)
 2. Rewrite the compiler in Born, piece by piece, tests green
 3. C++ compiler builds Born compiler; Born compiler builds itself;
    outputs must match. That is the proof.

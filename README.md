@@ -8,7 +8,7 @@ x86-64 machine code — a Windows `.exe` or a Linux ELF executable.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable.
 
-**Status:** Born 1.3.1 · MIT license · Windows and Linux · x86-64
+**Status:** Born 1.4.0 · MIT license · Windows and Linux · x86-64
 only · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
 
 ## Contents
@@ -110,22 +110,26 @@ raises them, and library failures are never silent.
 
 ## Features
 
-Implemented in 1.3.0 (nothing here is planned-only):
+Implemented (nothing here is planned-only):
 
 - Direct native x86-64 code generation: Windows PE and Linux ELF
   from the same source, same semantics.
 - `start/end`, `fun/ret`, `var/fix`, `if/else if/else`,
   `for` ranges and lists, `while`, `break/continue`.
-- `int`, `float`, `bool`, `str`, `list T`, user `type` records,
+- `int`, `float`, `bool`, `str`, `list T`, `map str T` (hash map,
+  insertion-ordered keys), user `type` records,
   nested lists, string interpolation, `out`, `ask`.
 - Multi-file programs: `import "helper.born"` shares functions,
   types, and constants across files, with clear errors for missing,
   circular, or duplicate definitions.
 - Explicit error handling: `try/else`, `fail`, `lastError()`.
-- Standard library by import: `fs` (files), `net` (HTTP and HTTPS
-  with certificate verification), `json`, `math`, `time`, `str`
-  (split/join/trim/contains/replace/upper/lower/startsWith/
-  endsWith).
+- Standard library by import: `fs` (files, byte-exact IO, paths),
+  `net` (HTTP and HTTPS with certificate verification), `json`,
+  `math`, `time`, `str` (split/join/trim/contains/replace/case/
+  byte/char/slice/indexOf/repeat), `os` (args, env, exit, stderr,
+  cwd), `bit` (and/or/xor/not/shifts). `sort(list)` is built in.
+  Together these are the tools a compiler written in Born needs;
+  see `examples/selfhost-ready.born`.
 - One-binary tooling: `born build`, `born check`, `born fmt`
   (canonical formatter, idempotent), and `--json` machine-readable
   diagnostics for editors, CI, and AI.
@@ -172,7 +176,7 @@ python3 tests/run_tests.py          # full suite (programs, errors, tooling)
 python3 benchmarks/run_benchmarks.py
 ```
 
-135 tests pass (97 program cases with exact expected output, 34
+143 tests pass (103 program cases with exact expected output, 36
 compile-error cases, 4 formatter/JSON tooling tests), including
 multi-file, error-handling, string-tool, and local HTTPS cases
 (trusted and untrusted certificates). The compiler is also
@@ -185,7 +189,7 @@ Measured on an AMD EPYC Linux VM, median of 11 runs, fair workloads
 (size from stdin so nothing is pre-computed); method and full tables
 in [benchmarks/RESULTS.md](benchmarks/RESULTS.md):
 
-| Workload | Born 1.3.0 (1.3.1 unchanged) | C (`gcc -O2`) | Born/C |
+| Workload | Born 1.3.0 (1.4.0 spot-checked, no regression) | C (`gcc -O2`) | Born/C |
 |---|---:|---:|---:|
 | fib(32), n from stdin | 15.64 ms | 7.67 ms | 2.04x |
 | loop sum 50M, n from stdin | 31.96 ms | 32.00 ms | 1.00x |

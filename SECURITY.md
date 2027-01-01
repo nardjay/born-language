@@ -46,7 +46,8 @@ not claim otherwise.
 
 - **No sandbox.** A Born program is a native executable with the
   full power of the user running it: it can read and write any
-  file that user can, and use the network, if the code does so.
+  file that user can, read its arguments and environment
+  (`os.args`/`os.env`), and use the network, if the code does so.
   Only run Born programs (source or compiled) from people you
   trust, exactly as with any other executable. Compiling a
   `.born` file is safe in the sense above; running the result is

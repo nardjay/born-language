@@ -23,7 +23,7 @@ A reader who follows this specification can write correct Born programs.
   interpreter in the way.
 - **Small core, tools by import.** The core language is deliberately
   small. Heavier tools live in importable standard library modules
-  (`fs`, `net`, `json`, `math`, `time`, `str`) and are only present
+  (`fs`, `net`, `json`, `math`, `time`, `str`, `os`, `bit`) and are only present
   when imported. A program can also be split across files with
   `import "helper.born"` (section 3.1).
 - **Clear errors.** Compile errors point at the exact position and
@@ -48,10 +48,11 @@ true false try fail
 
 Keywords cannot be used as variable, function, or type names.
 
-The built-in type names `int`, `float`, `bool`, `str`, and `list` are
-used in type annotations (section 4). The built-in functions `int(x)`,
-`float(x)`, `str(x)`, `len(x)`, and `push(xs, value)` are described in
-section 9.
+The built-in type names `int`, `float`, `bool`, `str`, `list`, and
+`map` are used in type annotations (section 4). The built-in
+functions `int(x)`, `float(x)`, `str(x)`, `len(x)`, `push(xs, value)`,
+`map()`, `has(m, key)`, `erase(m, key)`, `keys(m)`, and `sort(xs)`
+are described in section 9.
 
 ### 2.2 Comments
 
@@ -206,6 +207,7 @@ Rules:
 | `bool`     | boolean                          | `true`, `false`       |
 | `str`      | text string                      | `"hello"`             |
 | `list T`   | list of elements of type `T`     | `[1, 2, 3]`           |
+| `map str T`| hash map from `str` keys to `T`  | `map()` (see below)   |
 | record     | a `type` declared by the program | `Player { ... }`      |
 
 A list type is written `list` followed by the element type:
@@ -227,6 +229,26 @@ annotation:
 ```text
 var xs list int = []
 ```
+
+A map is created with `map()` and likewise needs its type written:
+
+```text
+var symbols map str int = map()
+symbols["main"] = 4096
+out symbols["main"]              // 4096
+out has(symbols, "helper")       // false
+```
+
+Map keys are always `str`; values can be any type, including lists,
+records, and other maps. Reading a missing key is a runtime error
+(section 11), catchable with `try`; test with `has` first when a key
+may be absent. Writing an existing key replaces its value.
+`erase(m, key)` removes a key and returns whether it was present.
+`keys(m)` returns the keys as a `list str`, and `for k in m` visits
+keys, both in deterministic insertion order (re-inserting an erased
+key puts it at the end). `len(m)` is the number of entries. Maps are
+hash tables: lookup and insert stay fast at compiler symbol-table
+sizes (100k entries is routine).
 
 Numeric promotion: when an `int` and a `float` are combined in an
 arithmetic or comparison operation, the `int` is promoted to `float`
@@ -346,6 +368,7 @@ out word[0]          // B (a 1-character str)
 
 - `xs[i]` reads element `i` of a list. `xs[i] = value` writes an
   element, and `xs[i] += value` and the other compound forms work too.
+- `m[key]` reads and writes a map entry; the key is a `str`.
 - `s[i]` reads character `i` of a string and returns a 1-character
   `str`.
 - An index outside the valid range is a runtime error (section 11).
@@ -428,7 +451,7 @@ The range bounds are `int` expressions. The loop variable is declared
 by the loop and is in scope inside the loop body.
 
 A `for` loop can also iterate over a list, visiting each element in
-order:
+order, or over a map, visiting its keys in insertion order:
 
 ```text
 var items = ["sword", "shield", "potion"]
@@ -615,8 +638,13 @@ These functions are always available; no import is needed.
 | `int(x)`          | Convert `x` to `int`: parses a `str`, truncates a `float`.    |
 | `float(x)`        | Convert `x` to `float`: parses a `str`, widens an `int`.      |
 | `str(x)`          | Convert a value to its text form.                              |
-| `len(x)`          | Length of a `str` (bytes) or a list (elements), as `int`.      |
+| `len(x)`          | Length of a `str` (bytes), a list (elements), or a map (entries), as `int`. |
 | `push(xs, value)` | Append `value` to the end of list `xs`.                        |
+| `map()`           | New empty map; needs a `map str T` annotation.                |
+| `has(m, key)`     | Whether map `m` has `key`.                                     |
+| `erase(m, key)`   | Remove `key` from map `m`; returns whether it was present.     |
+| `keys(m)`         | Map keys as `list str`, in insertion order.                    |
+| `sort(xs)`        | Sort list `xs` in place, ascending, stable. `list int`, `list float` (NaN last), `list str`, `list bool`. |
 | `lastError()`     | Message of the most recent library failure, or `""` if the last library call succeeded. |
 
 ```text
@@ -651,6 +679,8 @@ import json
 import math
 import time
 import str
+import os
+import bit
 ```
 
 ### 10.1 `fs` — files
@@ -663,6 +693,15 @@ import str
 | `fs.exists(path)`         | `bool`      | Whether the path exists.                          |
 | `fs.remove(path)`         | `bool`      | Delete the file. `true` on success.               |
 | `fs.list(dir)`            | `list str`  | Names of the entries in a directory. Failure raises in `try`, else returns an empty list. |
+| `fs.readBytes(path)`      | `list int`  | File contents as bytes (0..255), exactly, NUL bytes included. Failure like `fs.read`. |
+| `fs.writeBytes(path, bytes)` | `bool`   | Write `list int` bytes (each 0..255, validated) exactly. |
+| `fs.appendBytes(path, bytes)` | `bool`  | Append bytes exactly. |
+| `fs.size(path)`           | `int`       | File size in bytes; failure raises in `try`, else `-1`. |
+| `fs.isDir(path)`          | `bool`      | Whether the path is a directory. `false` is an answer, not a failure. |
+| `fs.mkdir(path)`          | `bool`      | Create a directory; `true` if it exists as a directory afterwards. |
+| `fs.join(a, b)`           | `str`       | Join two path parts with `/` as needed. |
+| `fs.dirname(path)`        | `str`       | Directory part of a path (`.` when there is none). |
+| `fs.basename(path)`       | `str`       | Final component of a path. |
 
 ```text
 import fs
@@ -804,6 +843,11 @@ as bytes.
 |-----------------------------|-------------|--------------------------------------------------|
 | `str.split(s, sep)`         | `list str`  | Parts of `s` separated by `sep`. Empty `sep` splits into single bytes. `split("", ",")` is `[""]`; `split("", "")` is `[]`. |
 | `str.join(parts, sep)`      | `str`       | `parts` joined with `sep` between them.          |
+| `str.byte(s, i)`            | `int`       | Byte at position `i` (0..255). Out of range is a runtime error. |
+| `str.char(code)`            | `str`       | 1-byte string for `code` 0..255; outside is a runtime error. |
+| `str.slice(s, start, end)`  | `str`       | Bytes `start` up to `end`, clamped to the string; never fails on range. |
+| `str.indexOf(s, sub)`       | `int`       | First position of `sub` in `s`, or `-1`. Empty `sub` is `0`. |
+| `str.repeat(s, n)`          | `str`       | `s` repeated `n` times; negative `n` is a runtime error. |
 | `str.trim(s)`               | `str`       | `s` without leading/trailing ASCII whitespace.   |
 | `str.contains(s, sub)`      | `bool`      | Whether `sub` occurs in `s`. Empty `sub` is `true`. |
 | `str.replace(s, from, to)`  | `str`       | `s` with every `from` replaced by `to`. Empty `from` returns `s` unchanged. |
@@ -822,6 +866,52 @@ start
   out str.upper("born")             // BORN
 end
 ```
+
+To build a large string, push parts into a `list str` and
+`str.join` once at the end: that is linear. Repeated `s += part`
+copies the whole string each time and is quadratic for many parts.
+
+### 10.7 `os` — process and environment
+
+| Function        | Returns     | Meaning                                          |
+|-----------------|-------------|--------------------------------------------------|
+| `os.args()`     | `list str`  | Command-line arguments after the program name. Empty when none. Byte strings (Windows: ANSI code page; quoted arguments with spaces are grouped). |
+| `os.env(name)`  | `str`       | Environment variable value, or `""` when unset (an answer, not a failure). |
+| `os.exit(code)` | —           | Exit the process immediately with `code`.         |
+| `os.err(text)`  | —           | Print `text` plus a newline to standard error.   |
+| `os.name()`     | `str`       | `"windows"` or `"linux"`, the target the program was built for. |
+| `os.cwd()`      | `str`       | Current working directory. Failure raises in `try`, else `""`. |
+
+```text
+import os
+
+start
+  var args = os.args()
+  if len(args) == 0
+    os.err("usage: app <file>")
+    os.exit(1)
+  end
+  out args[0]
+end
+```
+
+### 10.8 `bit` — bit operations
+
+Bit operations are functions, not operators, so the logical words
+`and`/`or`/`not` keep exactly one meaning.
+
+| Function          | Returns | Meaning                                       |
+|-------------------|---------|-----------------------------------------------|
+| `bit.and(a, b)`   | `int`   | Bitwise AND.                                  |
+| `bit.or(a, b)`    | `int`   | Bitwise OR.                                   |
+| `bit.xor(a, b)`   | `int`   | Bitwise XOR.                                  |
+| `bit.not(a)`      | `int`   | Bitwise NOT (all 64 bits flipped).            |
+| `bit.shl(a, n)`   | `int`   | Shift left by `n`.                            |
+| `bit.shr(a, n)`   | `int`   | Arithmetic shift right (sign extends).        |
+| `bit.ushr(a, n)`  | `int`   | Logical shift right (zeros enter).            |
+
+Shift counts must be 0..63. A count outside that range is a
+catchable runtime error, never silently masked.
 
 ## 11. Errors
 
@@ -849,7 +939,9 @@ files at 64 MiB. NUL bytes in source are rejected.
 Checked runtime conditions:
 
 - division by zero (int and float),
-- a list or string index outside the valid range,
+- a list or string index outside the valid range, a missing map
+  key, a shift count outside 0..63, or a byte/char code outside
+  0..255,
 - a `fail` statement,
 - a library failure (`fs`/`net`/`json`, section 7.8).
 
@@ -965,7 +1057,7 @@ funDecl     = "fun" ident "(" [ param { "," param } ] ")" [ type ]
 param       = ident type
 startBlock  = "start" { statement } "end"
 type        = "int" | "float" | "bool" | "str"
-            | "list" type | ident
+            | "list" type | "map" "str" type | ident
 
 statement   = varDecl | assign | compoundAssign | outStmt
             | ifStmt | forStmt | whileStmt | tryStmt | failStmt

@@ -1,0 +1,26 @@
+import str
+
+start
+  var xs = [5, 2, 9, 2, 7]
+  sort(xs)
+  out xs[0]
+  out xs[4]
+  var ws = ["pear", "apple", "fig"]
+  sort(ws)
+  out str.join(ws, ",")
+  var fs2 = [2.5, -1.0, 0.5]
+  sort(fs2)
+  out fs2[0]
+  out str.byte("ABC", 1)
+  out str.char(66)
+  out str.slice("hello world", 6, 11)
+  out str.slice("hello", 3, 99)
+  out str.indexOf("hello world", "world")
+  out str.indexOf("hello", "z")
+  out str.repeat("ab", 3)
+  try
+    out str.char(256)
+  else err
+    out err
+  end
+end

@@ -1,0 +1,4 @@
+start
+  var m map str int = map()
+  out m[1]
+end

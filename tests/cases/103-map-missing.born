@@ -1,0 +1,10 @@
+start
+  var m map str str = map()
+  m["x"] = "y"
+  try
+    out m["nope"]
+  else err
+    out err
+  end
+  out m["x"]
+end

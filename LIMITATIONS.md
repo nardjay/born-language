@@ -23,8 +23,8 @@ exactly what Born does and does not do.
   They have not yet been run on a physical Windows PC; that final
   check is still to do.
 - **Linux execution testing:** the full test suite runs on Linux:
-  135 tests passed, 0 failed (97 program cases with exact expected
-  stdout/exit code, 34 compile-error cases, 4 formatter/JSON tooling
+  143 tests passed, 0 failed (103 program cases with exact expected
+  stdout/exit code, 36 compile-error cases, 4 formatter/JSON tooling
   tests), 2027-01-01. The compiler is also fuzz-tested
   (`tools/fuzz.py`): malformed source must produce a clean error,
   never a crash or hang.
@@ -74,8 +74,15 @@ exactly what Born does and does not do.
   returns the byte at position `i` as a 1-character string. Text
   outside ASCII (for example UTF-8) passes through output and files
   unchanged, but indexing counts bytes, not characters.
-- **No list or record comparison.** `==` and ordering operators work
-  on numbers, strings, and bools, not on lists or records.
+- **No list, map, or record comparison.** `==` and ordering
+  operators work on numbers, strings, and bools, not on lists,
+  maps, or records.
+- **Map keys are `str` only** (`map str T`), iteration is insertion
+  order, and reading a missing key is a catchable runtime error
+  (use `has(m, key)` to test first). `os.args()` returns arguments
+  after the program name as byte strings (Windows: ANSI code page,
+  simplified quote parsing). Shift counts outside 0..63 are a
+  catchable runtime error, never silently masked.
 - **Statements are line-oriented.** An expression does not continue
   onto the next line, except inside parentheses, brackets, or braces.
 - **Multi-file programs, one namespace.** `import "helper.born"`
@@ -83,7 +90,7 @@ exactly what Born does and does not do.
   live in one program-wide namespace: two files cannot each define
   the same name. There is no package manager and no versioned
   dependency system. The standard library modules (`fs`, `net`,
-  `json`, `math`, `time`, `str`) are built in and brought in with
+  `json`, `math`, `time`, `str`, `os`, `bit`) are built in and brought in with
   `import`; a file must import a module itself to use it.
 - **No package manager, no GUI toolkit, no classes or OOP, no
   English-sentence syntax.** These are stated non-goals. Born

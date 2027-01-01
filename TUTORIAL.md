@@ -24,7 +24,7 @@ born --version
 ```
 
 ```text
-Born 1.3.1
+Born 1.4.0
 ```
 
 Create a file `hello.born`:
@@ -414,7 +414,57 @@ error in `try`, never silently accepted. On Linux, programs that
 use `net` link the system `libssl.so.3`; programs that do not use
 `net` have no library dependencies.
 
-## 10. Formatting and machine-readable errors
+## 10. Maps, args, bits, and bytes
+
+A `map str T` is a hash map with `str` keys — a compiler's symbol
+table is the classic use:
+
+```text
+start
+  var symbols map str int = map()
+  symbols["main"] = 4096
+  symbols["helper"] = 8192
+  out symbols["main"]
+  out has(symbols, "helper")
+  for name in symbols
+    out "{name} = {symbols[name]}"
+  end
+end
+```
+
+Reading a missing key is an error you can `try`; `has` tests first.
+Keys iterate in insertion order. `erase(m, key)` removes,
+`keys(m)` lists, `len(m)` counts. `sort(list)` sorts in place.
+
+Programs that take command-line arguments, report errors, and write
+binary files — like a compiler — use `os`, `bit`, and byte IO:
+
+```text
+import os
+import bit
+import fs
+
+start
+  var args = os.args()
+  if len(args) == 0
+    os.err("usage: app <output>")
+    os.exit(1)
+  end
+  var bytes = [66, 0, bit.and(300, 255)]
+  fs.writeBytes(args[0], bytes)
+  out fs.size(args[0])
+end
+```
+
+`os.env(name)`, `os.name()`, and `os.cwd()` round out `os`.
+`bit.and/or/xor/not/shl/shr/ushr` work on `int`; shift counts must
+be 0..63. `fs.readBytes` reads a file back as `list int` bytes,
+exactly, and `fs.join/dirname/basename/isDir/mkdir` handle paths.
+String extras: `str.byte`, `str.char`, `str.slice`, `str.indexOf`,
+`str.repeat`. The full combined demo is
+`examples/selfhost-ready.born`.
+
+## 11. Formatting and machine-readable errors
 
 `born fmt main.born` rewrites a file in the one canonical style
 (two-space indent, spaces around operators). It is idempotent and
@@ -429,7 +479,7 @@ $ born check --json main.born
 {"ok":false,"diagnostics":[{"file":"main.born","line":3,"column":7,"message":"unknown name 'coutn' (did you mean 'count'?)","suggestion":"count","source":"  out coutn"}]}
 ```
 
-## 11. Where to go next
+## 12. Where to go next
 
 - `examples/` — runnable programs for every feature, including
   `examples/modules/` for multi-file programs.

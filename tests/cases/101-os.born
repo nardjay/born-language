@@ -1,0 +1,13 @@
+import os
+import str
+
+start
+  var args = os.args()
+  out len(args)
+  out str.join(args, ",")
+  out os.env("BORN_TEST_VALUE")
+  out os.env("BORN_TEST_MISSING_XYZ") == ""
+  out len(os.name()) > 0
+  out len(os.cwd()) > 0
+  os.err("to stderr")
+end

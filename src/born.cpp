@@ -32,7 +32,7 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 1.3.1";
+static const char* kVersion = "Born 1.4.0";
 
 // Safety limits. The compiler must report a clean error, never crash
 // with a stack overflow, on hostile or generated input -- including on
@@ -108,7 +108,7 @@ static int editDistance(const std::string& a, const std::string& b) {
 
 // ------------------------------------------------------------------ types
 
-enum class TypeKind { Int, Float, Bool, Str, List, Record, Void, Unknown };
+enum class TypeKind { Int, Float, Bool, Str, List, Map, Record, Void, Unknown };
 
 struct Type {
   TypeKind kind = TypeKind::Unknown;
@@ -117,6 +117,9 @@ struct Type {
   static Type simple(TypeKind k) { Type t; t.kind = k; return t; }
   static Type listOf(Type e) {
     Type t; t.kind = TypeKind::List; t.elem = std::make_shared<Type>(e); return t;
+  }
+  static Type mapOf(Type e) {  // map str e: keys are always str
+    Type t; t.kind = TypeKind::Map; t.elem = std::make_shared<Type>(e); return t;
   }
   static Type recordOf(const std::string& name) {
     Type t; t.kind = TypeKind::Record; t.record = name; return t;
@@ -130,6 +133,7 @@ struct Type {
       case TypeKind::Str: return "str";
       case TypeKind::Void: return "nothing";
       case TypeKind::List: return "list " + (elem ? elem->str() : std::string("?"));
+      case TypeKind::Map: return "map str " + (elem ? elem->str() : std::string("?"));
       case TypeKind::Record: return record;
       default: return "?";
     }
@@ -138,7 +142,7 @@ struct Type {
 
 static bool typeEq(const Type& a, const Type& b) {
   if (a.kind != b.kind) return false;
-  if (a.kind == TypeKind::List)
+  if (a.kind == TypeKind::List || a.kind == TypeKind::Map)
     return a.elem && b.elem && typeEq(*a.elem, *b.elem);
   if (a.kind == TypeKind::Record) return a.record == b.record;
   return true;
@@ -577,6 +581,14 @@ struct Parser {
       Guard guard(*this, t);
       return Type::listOf(parseType());
     }
+    if (cur().kind == Tok::Ident && cur().text == "map") {
+      take();
+      Guard guard(*this, t);
+      Type key = parseType();
+      if (key.kind != TypeKind::Str)
+        error(t, "map keys are str; write: map str int");
+      return Type::mapOf(parseType());
+    }
     if (cur().kind != Tok::Ident) error(t, "expected a type (int, float, bool, str, list ..., or a type name)");
     std::string name = take().text;
     if (name == "int") return Type::simple(TypeKind::Int);
@@ -589,7 +601,7 @@ struct Parser {
     if (cur().kind != Tok::Ident) return false;
     const std::string& s = cur().text;
     return s == "int" || s == "float" || s == "bool" || s == "str" ||
-           s == "list" || (!s.empty() && std::isupper((unsigned char)s[0]));
+           s == "list" || s == "map" || (!s.empty() && std::isupper((unsigned char)s[0]));
   }
 
   // isMain: this is the program's main file (the only file that may
@@ -619,10 +631,10 @@ struct Parser {
           continue;
         }
         std::string mod = expectName("module");
-        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str"};
+        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit"};
         if (!known.count(mod))
           error(t, "unknown module '" + mod +
-                       "' (modules are: fs, net, json, math, time, str; "
+                       "' (modules are: fs, net, json, math, time, str, os, bit; "
                        "for your own file write: import \"helper.born\")");
         prog.imports.insert(mod);
         prog.importsByFile[file].insert(mod);
@@ -689,7 +701,7 @@ struct Parser {
     g.name = expectName("variable");
     if (startsType() && cur().text != "list")
       g.declaredType = parseType();
-    else if (cur().kind == Tok::Ident && cur().text == "list")
+    else if (cur().kind == Tok::Ident && cur().text == "list" || cur().text == "map")
       g.declaredType = parseType();
     expect(Tok::Assign, "'=' and a value (globals need an initial value)");
     g.init = parseExpr();
@@ -754,7 +766,7 @@ struct Parser {
       s->isFix = isKw("fix");
       take();
       s->name = expectName("variable");
-      if (cur().kind == Tok::Ident && cur().text == "list")
+      if (cur().kind == Tok::Ident && cur().text == "list" || cur().text == "map")
         s->declaredType = parseType();
       else if (startsType())
         s->declaredType = parseType();
@@ -1117,7 +1129,7 @@ struct Parser {
       take();
       std::string name = t.text;
       // Module call or constant: fs.read(...), math.PI
-      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str"};
+      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit"};
       if (modules.count(name) && cur().kind == Tok::Dot &&
           peekAt(1).kind == Tok::Ident) {
         take();  // dot
@@ -1227,7 +1239,7 @@ struct Checker {
                     const std::string& f = "") {
     if (t.kind == TypeKind::Record && !prog.records.count(t.record))
       errorIn(f, line, col, "unknown type '" + t.record + "'");
-    if (t.kind == TypeKind::List && t.elem) validateType(*t.elem, line, col, f);
+    if ((t.kind == TypeKind::List || t.kind == TypeKind::Map) && t.elem) validateType(*t.elem, line, col, f);
   }
 
   std::shared_ptr<Symbol> lookup(const std::string& name) {
@@ -1407,7 +1419,7 @@ struct Checker {
         if (s->expr) {
           Type t = checkExpr(s->expr, Type());
           if (t.kind == TypeKind::Void) errorAt(*s, "out cannot print nothing");
-          if (t.kind == TypeKind::List || t.kind == TypeKind::Record)
+          if (t.kind == TypeKind::List || t.kind == TypeKind::Map || t.kind == TypeKind::Record)
             errorAt(*s, "out cannot print a " + t.str() + " directly; print its parts");
         }
         break;
@@ -1460,14 +1472,19 @@ struct Checker {
       }
       case Stmt::ForList: {
         Type listType = checkExpr(s->expr, Type());
-        if (listType.kind != TypeKind::List)
-          errorAt(*s, "for can only loop over a range or a list, got " + listType.str());
+        if (listType.kind != TypeKind::List && listType.kind != TypeKind::Map)
+          errorAt(*s, "for can only loop over a range, a list, or a map, got " + listType.str());
         auto sym = std::make_shared<Symbol>();
-        sym->name = s->name; sym->type = *listType.elem;
+        sym->name = s->name;
+        sym->type = listType.kind == TypeKind::Map
+                        ? Type::simple(TypeKind::Str) : *listType.elem;
         sym->fix = true; sym->kind = Symbol::Local;
         s->symbol = sym;
         auto hiddenList = std::make_shared<Symbol>();
-        hiddenList->name = "$list"; hiddenList->type = listType;
+        hiddenList->name = "$list";
+        hiddenList->type = listType.kind == TypeKind::Map
+                               ? Type::listOf(Type::simple(TypeKind::Str))
+                               : listType;
         hiddenList->kind = Symbol::Local;
         s->hidden2 = hiddenList;
         auto hiddenIdx = std::make_shared<Symbol>();
@@ -1573,11 +1590,16 @@ struct Checker {
           obj = rec.fields[idx].second;
         } else {
           Type idx = checkExpr(node->args[1], Type());
-          if (idx.kind != TypeKind::Int) errorAt(*node, "index must be int");
-          if (obj.kind == TypeKind::Str)
-            errorAt(*node, "strings cannot be changed by index; build a new string");
-          if (obj.kind != TypeKind::List)
-            errorAt(*node, "cannot index " + obj.str());
+          if (obj.kind == TypeKind::Map) {
+            if (idx.kind != TypeKind::Str)
+              errorAt(*node, "map key must be str, got " + idx.str());
+          } else {
+            if (idx.kind != TypeKind::Int) errorAt(*node, "index must be int");
+            if (obj.kind == TypeKind::Str)
+              errorAt(*node, "strings cannot be changed by index; build a new string");
+            if (obj.kind != TypeKind::List)
+              errorAt(*node, "cannot index " + obj.str());
+          }
           obj = *obj.elem;
         }
         node->type = obj;
@@ -1617,6 +1639,7 @@ struct Checker {
     if (sigs.empty()) {
       auto T = [](TypeKind k) { return Type::simple(k); };
       auto listStr = Type::listOf(T(TypeKind::Str));
+      auto listInt = Type::listOf(T(TypeKind::Int));
       sigs["fs.read"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
       sigs["fs.write"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
       sigs["fs.append"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
@@ -1653,6 +1676,29 @@ struct Checker {
       sigs["str.startsWith"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
       sigs["str.endsWith"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
       sigs["str.join"] = {{listStr, T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["str.byte"] = {{T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["str.char"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["str.slice"] = {{T(TypeKind::Str), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["str.indexOf"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["str.repeat"] = {{T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["fs.readBytes"] = {{T(TypeKind::Str)}, listInt};
+      sigs["fs.writeBytes"] = {{T(TypeKind::Str), listInt}, T(TypeKind::Bool)};
+      sigs["fs.appendBytes"] = {{T(TypeKind::Str), listInt}, T(TypeKind::Bool)};
+      sigs["fs.size"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["fs.isDir"] = {{T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["fs.mkdir"] = {{T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["fs.join"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["fs.dirname"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["fs.basename"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["os.args"] = {{}, listStr};
+      sigs["os.exit"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["os.env"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["os.name"] = {{}, T(TypeKind::Str)};
+      sigs["os.err"] = {{T(TypeKind::Str)}, T(TypeKind::Void)};
+      sigs["os.cwd"] = {{}, T(TypeKind::Str)};
+      for (const char* f : {"and", "or", "xor", "shl", "shr", "ushr"})
+        sigs[std::string("bit.") + f] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["bit.not"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
     }
     return sigs;
   }
@@ -1695,7 +1741,7 @@ struct Checker {
       case Expr::Interp: {
         for (auto& part : e->args) {
           Type t = checkExpr(part, Type());
-          if (t.kind == TypeKind::List || t.kind == TypeKind::Record ||
+          if (t.kind == TypeKind::List || t.kind == TypeKind::Map || t.kind == TypeKind::Record ||
               t.kind == TypeKind::Void)
             errorAt(*part, "cannot put a " + t.str() + " inside a string");
         }
@@ -1781,10 +1827,16 @@ struct Checker {
             obj = rec.fields[idx].second;
           } else {
             Type idx = checkExpr(node->args[1], Type());
-            if (idx.kind != TypeKind::Int) errorAt(*node, "index must be int");
-            if (obj.kind == TypeKind::List) obj = *obj.elem;
-            else if (obj.kind == TypeKind::Str) obj = Type::simple(TypeKind::Str);
-            else errorAt(*node, "cannot index " + obj.str());
+            if (obj.kind == TypeKind::Map) {
+              if (idx.kind != TypeKind::Str)
+                errorAt(*node, "map key must be str, got " + idx.str());
+              obj = *obj.elem;
+            } else {
+              if (idx.kind != TypeKind::Int) errorAt(*node, "index must be int");
+              if (obj.kind == TypeKind::List) obj = *obj.elem;
+              else if (obj.kind == TypeKind::Str) obj = Type::simple(TypeKind::Str);
+              else errorAt(*node, "cannot index " + obj.str());
+            }
           }
           node->type = obj;
         }
@@ -1824,7 +1876,7 @@ struct Checker {
         break;
       }
       case Expr::Call: {
-        result = checkCall(e);
+        result = checkCall(e, expected);
         break;
       }
       case Expr::ModuleCall: {
@@ -1882,19 +1934,50 @@ struct Checker {
     return result;
   }
 
-  Type checkCall(ExprPtr e) {
+  Type checkCall(ExprPtr e, Type expected = Type()) {
     const std::string& name = e->text;
     // Built-in functions.
     if (name == "len") {
       if (e->args.size() != 1) errorAt(*e, "len takes 1 argument");
       Type t = checkExpr(e->args[0], Type());
-      if (t.kind != TypeKind::Str && t.kind != TypeKind::List)
-        errorAt(*e, "len works on str and list, got " + t.str());
+      if (t.kind != TypeKind::Str && t.kind != TypeKind::List &&
+          t.kind != TypeKind::Map)
+        errorAt(*e, "len works on str, list, and map, got " + t.str());
       return Type::simple(TypeKind::Int);
     }
     if (name == "lastError") {
       if (e->args.size() != 0) errorAt(*e, "lastError takes no arguments");
       return Type::simple(TypeKind::Str);
+    }
+    if (name == "map") {
+      if (e->args.size() != 0) errorAt(*e, "map takes no arguments: var m map str int = map()");
+      if (expected.kind != TypeKind::Map)
+        errorAt(*e, "map() needs a map type; write: var m map str int = map()");
+      return expected;
+    }
+    if (name == "has" || name == "erase") {
+      if (e->args.size() != 2) errorAt(*e, name + " takes 2 arguments: " + name + "(map, key)");
+      Type t = checkExpr(e->args[0], Type());
+      if (t.kind != TypeKind::Map) errorAt(*e, name + " needs a map first");
+      Type k = checkExpr(e->args[1], Type::simple(TypeKind::Str));
+      if (k.kind != TypeKind::Str) errorAt(*e->args[1], "map key must be str");
+      return Type::simple(TypeKind::Bool);
+    }
+    if (name == "keys") {
+      if (e->args.size() != 1) errorAt(*e, "keys takes 1 argument: keys(map)");
+      Type t = checkExpr(e->args[0], Type());
+      if (t.kind != TypeKind::Map) errorAt(*e, "keys needs a map");
+      return Type::listOf(Type::simple(TypeKind::Str));
+    }
+    if (name == "sort") {
+      if (e->args.size() != 1) errorAt(*e, "sort takes 1 argument: sort(list)");
+      Type t = checkExpr(e->args[0], Type());
+      if (t.kind != TypeKind::List) errorAt(*e, "sort needs a list");
+      TypeKind ek = t.elem->kind;
+      if (ek != TypeKind::Int && ek != TypeKind::Float &&
+          ek != TypeKind::Str && ek != TypeKind::Bool)
+        errorAt(*e, "sort works on list int, list float, list str, and list bool");
+      return Type::simple(TypeKind::Void);
     }
     if (name == "push") {
       if (e->args.size() != 2) errorAt(*e, "push takes 2 arguments: push(list, value)");
@@ -1908,7 +1991,7 @@ struct Checker {
     if (name == "int" || name == "float" || name == "str") {
       if (e->args.size() != 1) errorAt(*e, name + " takes 1 argument");
       Type t = checkExpr(e->args[0], Type());
-      if (t.kind == TypeKind::List || t.kind == TypeKind::Record ||
+      if (t.kind == TypeKind::List || t.kind == TypeKind::Map || t.kind == TypeKind::Record ||
           t.kind == TypeKind::Void)
         errorAt(*e, "cannot convert " + t.str() + " with " + name + "()");
       if (name == "int") return Type::simple(TypeKind::Int);
@@ -3586,9 +3669,13 @@ struct CodeGen {
     }
     // Entry point.
     a.label("_entry");
+    // Save the initial stack pointer: on Linux it points at
+    // argc/argv/envp, which rt_init records for os.args/os.env.
+    a.movRegReg(RAX, RSP);
     a.bytes({0x48, 0x83, 0xE4, 0xF0});  // and rsp, -16
     depth = 0;
-    callRuntime("rt_init", {}, false);
+    push(RAX);
+    callRuntime("rt_init", {false}, false);
     // Simulate the return-address slot a normal function entry would have,
     // so frame prologues land on the alignment invariant (body rsp % 16 == 0).
     a.subRegImm(RSP, 8);
@@ -3888,6 +3975,12 @@ struct CodeGen {
       push(RAX);
       genExpr(e->args[1]); push(RAX);
       callRuntime("rt_str_index", {false, false}, false);
+      return;
+    }
+    if (e->args[0]->type.kind == TypeKind::Map) {
+      push(RAX);
+      genExpr(e->args[1]); push(RAX);
+      callRuntime("rt_map_get", {false, false}, false);
       return;
     }
     push(RAX);
@@ -4324,6 +4417,31 @@ struct CodeGen {
       callRuntime("rt_last_error", {}, false);
       return;
     }
+    if (name == "map") {
+      callRuntime("rt_map_new", {}, false);
+      return;
+    }
+    if (name == "has" || name == "erase") {
+      genExpr(e->args[0]); push(RAX);
+      genExpr(e->args[1]); push(RAX);
+      callRuntime(name == "has" ? "rt_map_has" : "rt_map_erase",
+                  {false, false}, false);
+      return;
+    }
+    if (name == "keys") {
+      genExpr(e->args[0]); push(RAX);
+      callRuntime("rt_map_keys", {false}, false);
+      return;
+    }
+    if (name == "sort") {
+      genExpr(e->args[0]); push(RAX);
+      TypeKind ek = e->args[0]->type.elem->kind;
+      a.movRegImm64(RAX, ek == TypeKind::Float ? 1 : ek == TypeKind::Str ? 2 : 0);
+      push(RAX);
+      callRuntime("rt_list_sort", {false, false}, false);
+      a.movRegImm64(RAX, 0);
+      return;
+    }
     if (name == "push") {
       genExpr(e->args[0]); push(RAX);
       genExpr(e->args[1]);
@@ -4489,6 +4607,33 @@ struct CodeGen {
         {"str.startsWith", "rt_str_starts_with", {S, S}, B},
         {"str.endsWith", "rt_str_ends_with", {S, S}, B},
         {"str.join", "rt_str_join", {Type::listOf(S), S}, S},
+        {"str.byte", "rt_str_byte", {S, I}, I},
+        {"str.char", "rt_str_char", {I}, S},
+        {"str.slice", "rt_str_slice", {S, I, I}, S},
+        {"str.indexOf", "rt_str_index_of", {S, S}, I},
+        {"str.repeat", "rt_str_repeat", {S, I}, S},
+        {"fs.readBytes", "rt_fs_read_bytes", {S}, Type::listOf(I)},
+        {"fs.writeBytes", "rt_fs_write_bytes", {S, Type::listOf(I)}, B},
+        {"fs.appendBytes", "rt_fs_append_bytes", {S, Type::listOf(I)}, B},
+        {"fs.size", "rt_fs_size", {S}, I},
+        {"fs.isDir", "rt_fs_is_dir", {S}, B},
+        {"fs.mkdir", "rt_fs_mkdir", {S}, B},
+        {"fs.join", "rt_fs_join", {S, S}, S},
+        {"fs.dirname", "rt_fs_dirname", {S}, S},
+        {"fs.basename", "rt_fs_basename", {S}, S},
+        {"os.args", "rt_os_args", {}, Type::listOf(S)},
+        {"os.exit", "rt_os_exit", {I}, Type::simple(TypeKind::Void)},
+        {"os.env", "rt_os_env", {S}, S},
+        {"os.name", "rt_os_name", {}, S},
+        {"os.err", "rt_os_err", {S}, Type::simple(TypeKind::Void)},
+        {"os.cwd", "rt_os_cwd", {}, S},
+        {"bit.and", "rt_bit_and", {I, I}, I},
+        {"bit.or", "rt_bit_or", {I, I}, I},
+        {"bit.xor", "rt_bit_xor", {I, I}, I},
+        {"bit.not", "rt_bit_not", {I}, I},
+        {"bit.shl", "rt_bit_shl", {I, I}, I},
+        {"bit.shr", "rt_bit_shr", {I, I}, I},
+        {"bit.ushr", "rt_bit_ushr", {I, I}, I},
     };
     for (auto& row : table) {
       if (key == row.key) {
@@ -4512,6 +4657,9 @@ struct CodeGen {
         callRuntime("rt_list_new", {false}, false);
         break;
       }
+      case TypeKind::Map:
+        callRuntime("rt_map_new", {}, false);
+        break;
       case TypeKind::Record: {
         const RecordDecl& rec = prog.records[t.record];
         a.movRegImm64(RAX, (uint64_t)rec.fields.size() * 8);
@@ -4629,6 +4777,14 @@ struct CodeGen {
           pop(RCX);
           const RecordDecl& rec = prog.records[t->args[0]->type.record];
           a.store(RCX, rec.fieldIndex(t->text) * 8, RAX);
+        } else if (t->kind == Expr::Index &&
+                   t->args[0]->type.kind == TypeKind::Map) {
+          genExpr(t->args[0]); push(RAX);
+          genExpr(t->args[1]); push(RAX);
+          genExpr(s->expr);
+          genConvert(s->expr->type, t->type);
+          push(RAX);
+          callRuntime("rt_map_set", {false, false, false}, false);
         } else if (t->kind == Expr::Index) {
           genExpr(t->args[0]); push(RAX);
           genExpr(t->args[1]); push(RAX);
@@ -4699,6 +4855,20 @@ struct CodeGen {
           genCompoundOp(s->op, t->type, s->expr->type);
           pop(RCX);
           a.store(RCX, off, RAX);
+        } else if (t->kind == Expr::Index &&
+                   t->args[0]->type.kind == TypeKind::Map) {
+          genExpr(t->args[0]); push(RAX);       // map
+          genExpr(t->args[1]); push(RAX);       // key
+          a.loadRsp(RAX, 8); push(RAX);
+          a.loadRsp(RAX, 8); push(RAX);
+          callRuntime("rt_map_get", {false, false}, false);  // old
+          push(RAX);
+          genExpr(s->expr);
+          a.movRegReg(RCX, RAX);                // rhs
+          pop(RAX);                             // old
+          genCompoundOp(s->op, t->type, s->expr->type);
+          push(RAX);                            // new value
+          callRuntime("rt_map_set", {false, false, false}, false);
         } else if (t->kind == Expr::Index) {
           genExpr(t->args[0]); push(RAX);
           genExpr(t->args[1]); push(RAX);
@@ -4866,6 +5036,10 @@ struct CodeGen {
       }
       case Stmt::ForList: {
         genExpr(s->expr);
+        if (s->expr->type.kind == TypeKind::Map) {
+          push(RAX);
+          callRuntime("rt_map_keys", {false}, false);
+        }
         storeSymbol(s->hidden2);
         // Hoist the length when the body cannot change it: no calls
         // (push is a call) anywhere in the body means the list object

@@ -16,6 +16,7 @@
 //   str          pointer to Str { i64 len; char bytes[len]; char nul; }
 //   list         pointer to List { i64 len; i64 cap; u64* elems; }
 //   record       pointer to a block of 64-bit fields
+//   map str T    pointer to Map { len; cap; entries; slots; ... }
 //
 // Memory is arena allocated: one large region obtained from the OS at
 // startup, bump allocated, never individually freed. Born has no garbage
@@ -72,6 +73,11 @@ __declspec(dllimport) u64 WINAPI GetTickCount64(void);
 __declspec(dllimport) void WINAPI Sleep(DWORD);
 __declspec(dllimport) DWORD WINAPI SetFilePointer(HANDLE, long, long*, DWORD);
 __declspec(dllimport) void* WINAPI AddVectoredExceptionHandler(unsigned long, void*);
+__declspec(dllimport) char* WINAPI GetCommandLineA(void);
+__declspec(dllimport) char* WINAPI GetEnvironmentStringsA(void);
+__declspec(dllimport) DWORD WINAPI GetCurrentDirectoryA(DWORD, char*);
+__declspec(dllimport) BOOL WINAPI CreateDirectoryA(const char*, void*);
+__declspec(dllimport) BOOL WINAPI GetFileSizeEx(HANDLE, i64*);
 
 static HANDLE g_stdout;
 static HANDLE g_stdin;
@@ -354,7 +360,9 @@ static void install_stack_guard(void) {
 }
 #endif
 
-void rt_init(void) {
+static void* g_initial_stack;  // Linux: argc/argv/envp; for os.args/os.env
+void rt_init(void* initial_stack) {
+  g_initial_stack = initial_stack;
 #ifdef _WIN32
   g_stdout = GetStdHandle(-11);
   g_stdin = GetStdHandle(-10);
@@ -1098,6 +1106,487 @@ List* rt_fs_list(Str* dir) {
   sys6(3, fd, 0, 0, 0, 0, 0);
   clear_error();
   return out;
+}
+#endif
+
+
+// ---------------------------------------------------------------- map
+// map str T: hash table (open addressing) plus insertion-ordered
+// entries, so keys() and for-over-map are deterministic: insertion
+// order. Re-inserting an erased key puts it at the end. len is the
+// first field, like str and list, so len(m) reads it directly.
+
+typedef struct { Str* key; u64 val; int alive; } MapEntry;
+typedef struct {
+  i64 len; i64 cap; i64 entry_len; MapEntry* entries;
+  i64* slots; i64 slot_cap; i64 slot_used;  // slot: 0 empty, -1 tombstone, else entry index + 1
+} Map;
+
+static u64 map_hash(Str* k) {  // FNV-1a
+  u64 h = 1469598103934665603ULL;
+  for (i64 i = 0; i < k->len; i++) {
+    h ^= (u8)k->bytes[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+static int str_eq(Str* a, Str* b) {
+  return a->len == b->len && bytes_eq(a->bytes, b->bytes, (u64)a->len);
+}
+// Slot index for key, or -1 when absent. When insert_at is given and
+// the key is absent, *insert_at is where a new slot would go.
+static i64 map_find(Map* m, Str* key, i64* insert_at) {
+  u64 mask = (u64)m->slot_cap - 1;
+  u64 i = map_hash(key) & mask;
+  i64 first_tomb = -1;
+  for (;;) {
+    i64 slot = m->slots[i];
+    if (slot == 0) {
+      if (insert_at) *insert_at = first_tomb >= 0 ? first_tomb : (i64)i;
+      return -1;
+    }
+    if (slot == -1) { if (first_tomb < 0) first_tomb = (i64)i; }
+    else if (str_eq(m->entries[slot - 1].key, key)) return slot - 1;
+    i = (i + 1) & mask;
+  }
+}
+static void map_rehash(Map* m, i64 new_cap) {
+  i64* slots = (i64*)rt_alloc((u64)new_cap * 8);
+  for (i64 i = 0; i < new_cap; i++) slots[i] = 0;
+  i64* old = m->slots;
+  i64 old_cap = m->slot_cap;
+  m->slots = slots; m->slot_cap = new_cap; m->slot_used = 0;
+  (void)old; (void)old_cap;
+  for (i64 e = 0; e < m->entry_len; e++) {
+    if (!m->entries[e].alive) continue;
+    i64 at;
+    map_find(m, m->entries[e].key, &at);
+    m->slots[at] = e + 1;
+    m->slot_used++;
+  }
+}
+Map* rt_map_new(void) {
+  Map* m = (Map*)rt_alloc(sizeof(Map));
+  m->len = 0; m->cap = 16; m->entry_len = 0;
+  m->entries = (MapEntry*)rt_alloc((u64)m->cap * sizeof(MapEntry));
+  for (i64 i = 0; i < m->cap; i++) { m->entries[i].key = 0; m->entries[i].alive = 0; }
+  m->slot_cap = 32; m->slot_used = 0;
+  m->slots = (i64*)rt_alloc((u64)m->slot_cap * 8);
+  for (i64 i = 0; i < m->slot_cap; i++) m->slots[i] = 0;
+  return m;
+}
+static i64 map_entry_count(Map* m) { return m->entry_len; }
+void rt_map_set(Map* m, Str* key, u64 val) {
+  i64 at;
+  i64 found = map_find(m, key, &at);
+  if (found >= 0) { m->entries[found].val = val; clear_error(); return; }
+  if ((m->slot_used + 1) * 10 > m->slot_cap * 7) {
+    map_rehash(m, m->slot_cap * 2);
+    map_find(m, key, &at);
+  }
+  i64 n = map_entry_count(m);
+  if (n >= m->cap) {
+    i64 ncap = m->cap * 2;
+    MapEntry* ne = (MapEntry*)rt_alloc((u64)ncap * sizeof(MapEntry));
+    memcpy(ne, m->entries, (u64)m->cap * sizeof(MapEntry));
+    for (i64 i = m->cap; i < ncap; i++) { ne[i].key = 0; ne[i].alive = 0; }
+    m->entries = ne; m->cap = ncap;
+  }
+  // Copy the key: the caller's string may be a temporary, and map
+  // identity must not depend on it staying alive unchanged.
+  m->entries[n].key = rt_str_new(key->bytes, key->len);
+  m->entries[n].val = val;
+  m->entries[n].alive = 1;
+  if (m->slots[at] == 0) m->slot_used++;
+  m->slots[at] = n + 1;
+  m->entry_len++;
+  m->len++;
+  clear_error();
+}
+u64 rt_map_get(Map* m, Str* key) {
+  i64 found = map_find(m, key, 0);
+  if (found < 0) {
+    rt_fail(err_quoted("map key not found: '", key));
+    return 0;
+  }
+  clear_error();
+  return m->entries[found].val;
+}
+i64 rt_map_has(Map* m, Str* key) {
+  clear_error();
+  return map_find(m, key, 0) >= 0;
+}
+i64 rt_map_erase(Map* m, Str* key) {
+  clear_error();
+  u64 mask = (u64)m->slot_cap - 1;
+  u64 i = map_hash(key) & mask;
+  for (;;) {
+    i64 slot = m->slots[i];
+    if (slot == 0) return 0;
+    if (slot > 0 && str_eq(m->entries[slot - 1].key, key)) {
+      m->entries[slot - 1].alive = 0;
+      m->slots[i] = -1;  // tombstone keeps probe chains intact
+      m->len--;
+      return 1;
+    }
+    i = (i + 1) & mask;
+  }
+}
+List* rt_map_keys(Map* m) {
+  List* out = rt_list_new(m->len > 4 ? m->len : 4);
+  for (i64 e = 0; e < m->entry_len; e++)
+    if (m->entries[e].alive) rt_list_push(out, (u64)m->entries[e].key);
+  clear_error();
+  return out;
+}
+
+// ---------------------------------------------------------------- sort
+// Stable merge sort, in place. kind: 0 int/bool, 1 float, 2 str.
+// Float NaN sorts last; -0.0 and 0.0 compare equal.
+
+static int sort_cmp(u64 a, u64 b, i64 kind) {
+  if (kind == 2) return (int)rt_str_cmp((Str*)a, (Str*)b);
+  if (kind == 1) {
+    double x, y;
+    memcpy(&x, &a, 8); memcpy(&y, &b, 8);
+    int xn = x != x, yn = y != y;
+    if (xn || yn) return xn == yn ? 0 : xn ? 1 : -1;
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
+  return (i64)a < (i64)b ? -1 : (i64)a > (i64)b ? 1 : 0;
+}
+void rt_list_sort(List* l, i64 kind) {
+  clear_error();
+  i64 n = l->len;
+  if (n < 2) return;
+  u64* tmp = (u64*)rt_alloc((u64)n * 8);
+  for (i64 width = 1; width < n; width *= 2) {
+    for (i64 lo = 0; lo < n; lo += 2 * width) {
+      i64 mid = lo + width < n ? lo + width : n;
+      i64 hi = lo + 2 * width < n ? lo + 2 * width : n;
+      i64 i = lo, j = mid, k = lo;
+      while (i < mid && j < hi)
+        tmp[k++] = sort_cmp(l->elems[i], l->elems[j], kind) <= 0
+                       ? l->elems[i++] : l->elems[j++];
+      while (i < mid) tmp[k++] = l->elems[i++];
+      while (j < hi) tmp[k++] = l->elems[j++];
+    }
+    memcpy(l->elems, tmp, (u64)n * 8);
+  }
+}
+
+// ---------------------------------------------------------------- bit
+// Bit operations on int, as functions (bit.and and friends) so the
+// logical words and/or/not keep exactly one meaning. Shift counts
+// must be 0..63; anything else is a catchable runtime error, never
+// a silent mask. shr is arithmetic (sign extends), ushr is logical.
+
+i64 rt_bit_and(i64 a, i64 b) { clear_error(); return a & b; }
+i64 rt_bit_or(i64 a, i64 b) { clear_error(); return a | b; }
+i64 rt_bit_xor(i64 a, i64 b) { clear_error(); return a ^ b; }
+i64 rt_bit_not(i64 a) { clear_error(); return ~a; }
+static void check_shift(i64 n) {
+  if (n < 0 || n > 63) rt_error("shift count out of range (must be 0 to 63)");
+}
+i64 rt_bit_shl(i64 a, i64 n) { check_shift(n); clear_error(); return (i64)((u64)a << n); }
+i64 rt_bit_shr(i64 a, i64 n) { check_shift(n); clear_error(); return a >> n; }
+i64 rt_bit_ushr(i64 a, i64 n) { check_shift(n); clear_error(); return (i64)((u64)a >> n); }
+
+// ---------------------------------------------------------------- str tools 2
+
+i64 rt_str_byte(Str* s, i64 i) {
+  if (i < 0 || i >= s->len) rt_error("string index out of bounds");
+  clear_error();
+  return (u8)s->bytes[i];
+}
+Str* rt_str_char(i64 code) {
+  if (code < 0 || code > 255) rt_error("str.char code out of range (must be 0 to 255)");
+  char c = (char)code;
+  Str* out = rt_str_new(&c, 1);
+  clear_error();
+  return out;
+}
+Str* rt_str_slice(Str* s, i64 start, i64 end) {
+  // Clamped to the string: slice never fails on range, which is what
+  // lexer-style code wants. start past end gives "".
+  if (start < 0) start = 0;
+  if (end > s->len) end = s->len;
+  if (start > s->len) start = s->len;
+  if (end < start) end = start;
+  Str* out = rt_str_new(s->bytes + start, end - start);
+  clear_error();
+  return out;
+}
+i64 rt_str_index_of(Str* s, Str* sub) {
+  clear_error();
+  if (sub->len == 0) return 0;
+  for (i64 i = 0; i + sub->len <= s->len; i++)
+    if (bytes_eq(s->bytes + i, sub->bytes, (u64)sub->len)) return i;
+  return -1;
+}
+Str* rt_str_repeat(Str* s, i64 n) {
+  if (n < 0) rt_error("str.repeat count cannot be negative");
+  if (s->len > 0 && n > (i64)(1ULL << 40) / s->len) oom_throw();
+  Str* out = (Str*)rt_alloc(8 + (u64)(s->len * n) + 1);
+  out->len = s->len * n;
+  for (i64 i = 0; i < n; i++)
+    memcpy(out->bytes + i * s->len, s->bytes, (u64)s->len);
+  out->bytes[out->len] = 0;
+  clear_error();
+  return out;
+}
+
+// ---------------------------------------------------------------- fs bytes/paths
+// Bytes are list int with values 0..255: the same list a compiler
+// builds machine code in, written to disk exactly, NUL bytes and all.
+
+List* rt_fs_read_bytes(Str* path) {
+  Str* s = rt_fs_read(path);  // signals failure itself
+  List* out = rt_list_new(s->len > 4 ? s->len : 4);
+  if (g_last_error) return out;
+  for (i64 i = 0; i < s->len; i++) rt_list_push(out, (u8)s->bytes[i]);
+  clear_error();
+  return out;
+}
+static Str* bytes_to_str(List* bytes, const char* who) {
+  Str* s = (Str*)rt_alloc(8 + (u64)bytes->len + 1);
+  s->len = bytes->len;
+  for (i64 i = 0; i < bytes->len; i++) {
+    i64 v = (i64)bytes->elems[i];
+    if (v < 0 || v > 255) {
+      signal_error(err_detail_c(who, ": byte value out of range (must be 0 to 255)"));
+      return 0;
+    }
+    s->bytes[i] = (char)v;
+  }
+  s->bytes[s->len] = 0;
+  return s;
+}
+i64 rt_fs_write_bytes(Str* path, List* bytes) {
+  Str* s = bytes_to_str(bytes, "fs.writeBytes");
+  if (!s) return 0;
+  return rt_fs_write(path, s);
+}
+i64 rt_fs_append_bytes(Str* path, List* bytes) {
+  Str* s = bytes_to_str(bytes, "fs.appendBytes");
+  if (!s) return 0;
+  return rt_fs_append(path, s);
+}
+i64 rt_fs_size(Str* path) {
+  if (str_has_nul(path)) {
+    signal_error(str_from_cstr("fs.size: invalid path (embedded NUL)"));
+    return -1;
+  }
+#ifdef _WIN32
+  HANDLE h = CreateFileA(path->bytes, 0x80000000U, 1, 0, 3, 0x80, 0);
+  if (h == (HANDLE)-1) {
+    signal_error(err_quoted("fs.size: cannot open '", path));
+    return -1;
+  }
+  i64 size = -1;
+  int ok = GetFileSizeEx(h, &size) != 0;
+  CloseHandle(h);
+  if (!ok) {
+    signal_error(err_quoted("fs.size: cannot size '", path));
+    return -1;
+  }
+  clear_error();
+  return size;
+#else
+  // newfstatat(AT_FDCWD, path, &stat, 0); st_size at +48, st_mode at +24.
+  char st[144];
+  if (sys6(262, -100, (i64)path->bytes, (i64)st, 0, 0, 0) != 0) {
+    signal_error(err_quoted("fs.size: cannot open '", path));
+    return -1;
+  }
+  i64 size;
+  memcpy(&size, st + 48, 8);
+  clear_error();
+  return size;
+#endif
+}
+i64 rt_fs_is_dir(Str* path) {
+  if (str_has_nul(path)) {
+    signal_error(str_from_cstr("fs.isDir: invalid path (embedded NUL)"));
+    return 0;
+  }
+  clear_error();  // false is an answer, not a failure
+#ifdef _WIN32
+  DWORD a = GetFileAttributesA(path->bytes);
+  return a != 0xFFFFFFFFU && (a & 0x10) != 0;  // FILE_ATTRIBUTE_DIRECTORY
+#else
+  char st[144];
+  if (sys6(262, -100, (i64)path->bytes, (i64)st, 0, 0, 0) != 0) return 0;
+  u32 mode;
+  memcpy(&mode, st + 24, 4);
+  return (mode & 0170000) == 0040000;  // S_IFDIR
+#endif
+}
+i64 rt_fs_mkdir(Str* path) {
+  if (str_has_nul(path)) {
+    signal_error(str_from_cstr("fs.mkdir: invalid path (embedded NUL)"));
+    return 0;
+  }
+  if (rt_fs_is_dir(path)) { clear_error(); return 1; }
+#ifdef _WIN32
+  int ok = CreateDirectoryA(path->bytes, 0) != 0;
+#else
+  int ok = sys6(83, (i64)path->bytes, 0755, 0, 0, 0, 0) == 0;  // mkdir
+#endif
+  if (ok) clear_error();
+  else signal_error(err_quoted("fs.mkdir: cannot create directory '", path));
+  return ok;
+}
+static int is_sep(char c) { return c == '/' || c == '\\'; }
+Str* rt_fs_join(Str* a, Str* b) {
+  clear_error();
+  if (a->len == 0) return rt_str_new(b->bytes, b->len);
+  if (b->len == 0) return rt_str_new(a->bytes, a->len);
+  int need = !is_sep(a->bytes[a->len - 1]) && !is_sep(b->bytes[0]);
+  Str* out = (Str*)rt_alloc(8 + (u64)(a->len + b->len) + 2);
+  out->len = a->len + b->len + (need ? 1 : 0);
+  memcpy(out->bytes, a->bytes, (u64)a->len);
+  if (need) out->bytes[a->len] = '/';
+  memcpy(out->bytes + a->len + (need ? 1 : 0), b->bytes, (u64)b->len);
+  out->bytes[out->len] = 0;
+  return out;
+}
+Str* rt_fs_dirname(Str* path) {
+  clear_error();
+  i64 end = path->len;
+  while (end > 1 && is_sep(path->bytes[end - 1])) end--;
+  i64 i = end - 1;
+  while (i >= 0 && !is_sep(path->bytes[i])) i--;
+  if (i < 0) return rt_str_new(".", 1);
+  if (i == 0) return rt_str_new(path->bytes, 1);
+  return rt_str_new(path->bytes, i);
+}
+Str* rt_fs_basename(Str* path) {
+  clear_error();
+  i64 end = path->len;
+  while (end > 1 && is_sep(path->bytes[end - 1])) end--;
+  i64 i = end - 1;
+  while (i >= 0 && !is_sep(path->bytes[i])) i--;
+  return rt_str_new(path->bytes + i + 1, end - i - 1);
+}
+
+// ---------------------------------------------------------------- os
+
+void rt_os_exit(i64 code) { plat_exit((int)code); }
+void rt_os_err(Str* s) {
+  plat_write(2, s->bytes, (u64)s->len);
+  plat_write(2, "\n", 1);
+  clear_error();
+}
+Str* rt_os_name(void) {
+  clear_error();
+#ifdef _WIN32
+  return str_from_cstr("windows");
+#else
+  return str_from_cstr("linux");
+#endif
+}
+Str* rt_os_cwd(void) {
+#ifdef _WIN32
+  char* buf = (char*)rt_alloc(4096);
+  DWORD n = GetCurrentDirectoryA(4096, buf);
+  if (n == 0 || n >= 4096) {
+    signal_error(str_from_cstr("os.cwd: cannot read current directory"));
+    return rt_str_new("", 0);
+  }
+  clear_error();
+  return rt_str_new(buf, (i64)n);
+#else
+  char buf[4096];
+  i64 r = sys6(79, (i64)buf, sizeof(buf), 0, 0, 0, 0);  // getcwd
+  if (r <= 0) {
+    signal_error(str_from_cstr("os.cwd: cannot read current directory"));
+    return rt_str_new("", 0);
+  }
+  clear_error();
+  return str_from_cstr(buf);
+#endif
+}
+
+#ifdef _WIN32
+// Parse the Windows command line: whitespace separates, double
+// quotes group, backslash escapes a quote (simplified MSVC rules).
+// The program name (first token) is dropped. Bytes are the ANSI
+// code page, as with fs paths.
+List* rt_os_args(void) {
+  clear_error();
+  List* out = rt_list_new(8);
+  const char* p = GetCommandLineA();
+  int first = 1;
+  while (*p) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) break;
+    char* buf = (char*)rt_alloc(8192);
+    i64 n = 0;
+    int quoted = 0;
+    while (*p && (quoted || (*p != ' ' && *p != '\t'))) {
+      if (*p == '\\' && p[1] == '"') { if (n < 8191) buf[n++] = '"'; p += 2; continue; }
+      if (*p == '"') { quoted = !quoted; p++; continue; }
+      if (n < 8191) buf[n++] = *p;
+      p++;
+    }
+    if (first) first = 0;
+    else rt_list_push(out, (u64)rt_str_new(buf, n));
+  }
+  return out;
+}
+Str* rt_os_env(Str* name) {
+  if (str_has_nul(name)) {
+    signal_error(str_from_cstr("os.env: invalid name (embedded NUL)"));
+    return rt_str_new("", 0);
+  }
+  clear_error();  // missing is an answer: ""
+  const char* block = GetEnvironmentStringsA();
+  if (!block) return rt_str_new("", 0);
+  for (const char* e = block; *e; e += cstr_len(e) + 1) {
+    // Entries are NAME=value; names compare case-insensitively.
+    i64 i = 0;
+    while (i < name->len && e[i] && e[i] != '=') {
+      char a = e[i], b = name->bytes[i];
+      if (a >= 'a' && a <= 'z') a = (char)(a - 32);
+      if (b >= 'a' && b <= 'z') b = (char)(b - 32);
+      if (a != b) break;
+      i++;
+    }
+    if (i == name->len && e[i] == '=')
+      return str_from_cstr(e + i + 1);
+  }
+  return rt_str_new("", 0);
+}
+#else
+List* rt_os_args(void) {
+  clear_error();
+  List* out = rt_list_new(8);
+  if (!g_initial_stack) return out;
+  i64* sp = (i64*)g_initial_stack;
+  i64 argc = sp[0];
+  for (i64 i = 1; i < argc; i++)
+    rt_list_push(out, (u64)str_from_cstr((const char*)sp[1 + i]));
+  return out;
+}
+Str* rt_os_env(Str* name) {
+  if (str_has_nul(name)) {
+    signal_error(str_from_cstr("os.env: invalid name (embedded NUL)"));
+    return rt_str_new("", 0);
+  }
+  clear_error();
+  if (!g_initial_stack) return rt_str_new("", 0);
+  i64* sp = (i64*)g_initial_stack;
+  i64 argc = sp[0];
+  char** envp = (char**)(sp + 1 + argc + 1);
+  for (i64 i = 0; envp[i]; i++) {
+    const char* e = envp[i];
+    i64 j = 0;
+    while (j < name->len && e[j] && e[j] == name->bytes[j]) j++;
+    if (j == name->len && e[j] == '=')
+      return str_from_cstr(e + j + 1);
+  }
+  return rt_str_new("", 0);
 }
 #endif
 
