@@ -1,0 +1,7 @@
+start
+  out float("1e2147483647")
+  out float("-1e2147483647")
+  out float("1e-2147483647")
+  out float("0e2147483647")
+  out float("1.5e2")
+end

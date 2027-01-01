@@ -11,9 +11,11 @@ known limits plainly.
 
 ## 1. Install and first program
 
-Born ships as one compiler binary, `born.exe` on Windows or `born`
-on Linux. Put it somewhere on your `PATH`, or just use it from its
-folder.
+Born is one compiler binary, `born.exe` on Windows or `born` on
+Linux. There is no published GitHub Release yet: build it from
+source (see README.md) or use a release zip provided by the
+maintainer, checking the SHA-256 checksums inside it. Put the
+binary somewhere on your `PATH`, or just use it from its folder.
 
 Check it works:
 
@@ -22,7 +24,7 @@ born --version
 ```
 
 ```text
-Born 1.3.0
+Born 1.3.1
 ```
 
 Create a file `hello.born`:

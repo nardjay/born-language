@@ -1,0 +1,13 @@
+start
+  var c = 0
+  var i = 0
+  while i < 2000000
+    try
+      c += 1
+    else err
+      out "never"
+    end
+    i += 1
+  end
+  out c
+end

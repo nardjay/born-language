@@ -8,7 +8,7 @@ x86-64 machine code — a Windows `.exe` or a Linux ELF executable.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable.
 
-**Status:** Born 1.3.0 · MIT license · Windows and Linux · x86-64
+**Status:** Born 1.3.1 · MIT license · Windows and Linux · x86-64
 only · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
 
 ## Contents
@@ -26,8 +26,11 @@ only · [github.com/nardjay/born-language](https://github.com/nardjay/born-langu
 ## Quick start
 
 Prerequisites: the Born compiler binary (`born.exe` on Windows,
-`born` on Linux) from the release zip, or build it yourself in one
-command (below). No other installs are needed to write Born
+`born` on Linux). There is no published GitHub Release yet, so
+either build the compiler from source in one command (below) or
+use a release zip provided by the maintainer (verify it against
+the SHA-256 checksums inside the zip). No other installs are
+needed to write Born
 programs. On Linux, programs that use the `net` module also use the
 system OpenSSL (`libssl.so.3`, present on most systems).
 
@@ -169,18 +172,20 @@ python3 tests/run_tests.py          # full suite (programs, errors, tooling)
 python3 benchmarks/run_benchmarks.py
 ```
 
-125 tests pass (89 program cases with exact expected output, 32
+135 tests pass (97 program cases with exact expected output, 34
 compile-error cases, 4 formatter/JSON tooling tests), including
 multi-file, error-handling, string-tool, and local HTTPS cases
-(trusted and untrusted certificates). CI runs the suite on Linux
-and a build/smoke test on Windows
-([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+(trusted and untrusted certificates). The compiler is also
+fuzz-tested with `python3 tools/fuzz.py`. A GitHub Actions
+workflow (Linux suite, Windows build/smoke) is prepared in the
+release zip at `.github/workflows/ci.yml` but is not yet added
+to the GitHub repository, so CI does not run on GitHub yet.
 
 Measured on an AMD EPYC Linux VM, median of 11 runs, fair workloads
 (size from stdin so nothing is pre-computed); method and full tables
 in [benchmarks/RESULTS.md](benchmarks/RESULTS.md):
 
-| Workload | Born 1.3.0 | C (`gcc -O2`) | Born/C |
+| Workload | Born 1.3.0 (1.3.1 unchanged) | C (`gcc -O2`) | Born/C |
 |---|---:|---:|---:|
 | fib(32), n from stdin | 15.64 ms | 7.67 ms | 2.04x |
 | loop sum 50M, n from stdin | 31.96 ms | 32.00 ms | 1.00x |
@@ -202,6 +207,7 @@ using `net` on Linux also link `libssl.so.3`.
 | [TUTORIAL.md](TUTORIAL.md) | Learn Born end to end (humans and AI) |
 | [SPEC.md](SPEC.md) | Complete language reference (authoritative) |
 | [LIMITATIONS.md](LIMITATIONS.md) | Known limits and boundaries |
+| [SECURITY.md](SECURITY.md) | What Born protects, and what it does not |
 | [ROADMAP.md](ROADMAP.md) | What is done, what is next, with status |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build/test/benchmark the compiler |
@@ -226,7 +232,7 @@ Born uses semantic versioning. Within a major version, programs
 that compile keep compiling with the same meaning; new features
 arrive in minor releases, fixes in patch releases. A breaking
 change requires a major version bump and a migration note in
-[CHANGELOG.md](CHANGELOG.md). 1.3.0 is backward compatible with
+[CHANGELOG.md](CHANGELOG.md). 1.3.x is backward compatible with
 1.2.0 programs: library calls outside `try` keep their sentinel
 returns, and single-file programs work unchanged.
 

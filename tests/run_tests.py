@@ -4,9 +4,11 @@
 Usage:
     python3 tests/run_tests.py [--born PATH] [FILTER]
 
-Compiles every test program with the Born compiler (Linux target) and
-runs it in a fresh temporary working directory, so file tests never
-touch the repository and never see each other's files.
+Compiles every test program with the Born compiler for the host
+operating system (Linux target on Linux, Windows target with an .exe
+suffix on Windows) and runs it in a fresh temporary working
+directory, so file tests never touch the repository and never see
+each other's files.
 
 Positive cases live in tests/cases/:
     NAME.born    the program
@@ -57,6 +59,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+HOST_TARGET = "windows" if os.name == "nt" else "linux"
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 NET_PORT = 18791
 TLS_PORT = 18793
 NET_BODY = b"hello from server"
@@ -155,13 +159,13 @@ def run_case(born, source_path, net_usable, tls_usable=False):
 
     with tempfile.TemporaryDirectory(prefix="born-test-") as tmp:
         tmp_path = Path(tmp)
-        program = tmp_path / "program"
+        program = tmp_path / ("program" + EXE_SUFFIX)
         workdir = tmp_path / "cwd"
         workdir.mkdir()
         try:
             build = subprocess.run(
                 [str(born), "build", str(source_path), "-o", str(program),
-                 "--target", "linux"],
+                 "--target", HOST_TARGET],
                 capture_output=True, text=True, timeout=BUILD_TIMEOUT,
             )
         except subprocess.TimeoutExpired:
@@ -206,11 +210,11 @@ def run_error_case(born, source_path):
     expected_err = expected_err.rstrip("\n")
 
     with tempfile.TemporaryDirectory(prefix="born-test-") as tmp:
-        program = Path(tmp) / "program"
+        program = Path(tmp) / ("program" + EXE_SUFFIX)
         try:
             build = subprocess.run(
                 [str(born), "build", str(source_path), "-o", str(program),
-                 "--target", "linux"],
+                 "--target", HOST_TARGET],
                 capture_output=True, text=True, timeout=BUILD_TIMEOUT,
             )
         except subprocess.TimeoutExpired:
@@ -328,10 +332,10 @@ def main():
     elif os.environ.get("BORN"):
         born = Path(os.environ["BORN"]).resolve()
     else:
-        born = tests_dir.parent / "born"
+        born = tests_dir.parent / ("born" + EXE_SUFFIX)
     if not born.exists():
         print(f"error: compiler not found at {born}")
-        print("build it first: g++ -O2 -std=c++17 -o born src/born.cpp")
+        print("build it first: ./build.sh (Linux) or build.bat (Windows)")
         return 2
 
     cases = sorted((tests_dir / "cases").glob("*.born"))

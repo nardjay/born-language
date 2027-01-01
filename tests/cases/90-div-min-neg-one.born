@@ -1,0 +1,10 @@
+start
+  var min = 9223372036854775807 + 1
+  var neg = 0 - 1
+  out min / neg
+  out min % neg
+  var x = min
+  x /= neg
+  out x
+  out "alive"
+end

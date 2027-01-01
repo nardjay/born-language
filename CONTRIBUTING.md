@@ -33,7 +33,7 @@ build.bat                  :: Windows: MinGW g++ if present, else MSVC cl
 Check:
 
 ```sh
-./born --version           # Born 1.3.0
+./born --version           # Born 1.3.1
 ./born build examples/main.born -o main && ./main
 # hello Xay / 45 / 55
 ```
@@ -49,7 +49,10 @@ python3 tests/run_tests.py --born /path/to/born
 The suite compiles and runs program cases (`tests/cases/*.born`
 with exact `.out`/`.stdin`/`.exit`/`.err` expectations), checks
 compile-error cases (`tests/errors/`), and runs formatter/JSON
-tooling tests. It starts local HTTP (port 18791) and HTTPS (port
+tooling tests. It builds for the host operating system (Linux
+target on Linux, Windows target with `.exe` suffix on Windows),
+so it runs natively on both. On Windows, build first with
+`build.bat`, then run `python tests\run_tests.py`. It starts local HTTP (port 18791) and HTTPS (port
 18793, test certificate in `tests/tls/`) servers itself; if a port
 is busy with something else, those cases report `SKIP` visibly
 instead of failing. On Windows the trusted-HTTPS case is skipped
@@ -88,7 +91,7 @@ When you change `src/runtime.c`, regenerate:
 python3 tools/gen_runtime.py    # needs clang on PATH
 ```
 
-Verify the checked-in header is current (CI runs this):
+Verify the checked-in header is current:
 
 ```sh
 python3 tools/check_runtime.py
@@ -107,6 +110,7 @@ src/runtime.c         runtime library embedded into Born programs
 src/runtime_blobs.h   generated runtime machine code (do not edit)
 tools/gen_runtime.py  regenerates runtime_blobs.h from runtime.c
 tools/check_runtime.py  verifies runtime_blobs.h is current
+tools/fuzz.py           bounded compiler fuzz harness (see below)
 examples/             runnable programs (must stay born-fmt clean)
 tests/                test runner, cases, error cases, TLS fixture
 benchmarks/           Born/C/C++ workloads and RESULTS.md
@@ -150,3 +154,45 @@ Include:
 For a wrong-code bug, the program's expected vs actual output is
 the key detail. For a speed claim, include benchmark numbers from
 `benchmarks/run_benchmarks.py` on your machine.
+
+## Fuzzing
+
+```sh
+python3 tools/fuzz.py                 # 600 cases, deterministic seed
+python3 tools/fuzz.py --cases 5000    # longer run
+```
+
+Malformed source must produce a clean error: no crash, no hang, no
+`fmt` corruption of a rejected file, and `--json` output must
+always be valid JSON. Run it after parser/checker/codegen changes.
+
+## Release procedure
+
+1. Bump the version in `src/born.cpp` (`kVersion`) and sync
+   README.md, TUTORIAL.md, LIMITATIONS.md, ROADMAP.md, and
+   CHANGELOG.md in the same change. Claims must match reality:
+   do not say CI runs or a release exists until they do.
+2. Regenerate runtime blobs if `src/runtime.c` changed
+   (`python3 tools/gen_runtime.py`), then
+   `python3 tools/check_runtime.py`.
+3. Build on Linux (`./build.sh`) and run the full suite
+   (`python3 tests/run_tests.py`) plus `python3 tools/fuzz.py`.
+4. Spot-check benchmarks (`benchmarks/run_benchmarks.py`); report
+   numbers honestly in CHANGELOG.md/LIMITATIONS.md.
+5. Build the Windows compiler (`born.exe`) and sample (`main.exe`),
+   verify under Wine or on a physical Windows PC: `--version`,
+   compile and run `examples/main.born`
+   (`hello Xay` / `45` / `55`).
+6. Package `born-X.Y.Z.zip` from a clean tree (source, docs,
+   examples, tests, benchmarks, tools, assets, `.github/`,
+   `born.exe`, `main.exe`; no local tool downloads, no old zips).
+   Include `SHA256SUMS.txt` inside the zip with the SHA-256 of
+   `born.exe` and `main.exe`, and record the zip's own SHA-256 in
+   the release notes.
+7. Verify the zip from a clean extract: build, `--version`, run
+   the example, run the full test suite.
+8. Tag `vX.Y.Z`, publish the GitHub Release with the zip, its
+   SHA-256, and short notes — including the Linux note that
+   programs using `net` need system OpenSSL (`libssl.so.3`).
+   Until a release is actually published, docs must say to build
+   from source or use a maintainer-provided zip.

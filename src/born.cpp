@@ -11,6 +11,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <exception>
+#include <limits>
+#include <random>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -28,7 +32,28 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 1.3.0";
+static const char* kVersion = "Born 1.3.1";
+
+// Safety limits. The compiler must report a clean error, never crash
+// with a stack overflow, on hostile or generated input -- including on
+// Windows, where the main thread stack can be as small as 1-2 MB.
+// Measured on a 1 MB stack: ~400 nested parentheses or ~800 nested
+// blocks already overflow, so recursive nesting (parentheses, calls,
+// lists, unary/not, types, blocks, interpolation) is capped well
+// below that. Flat operator chains (a + a + a + ...) are different:
+// the parser builds them iteratively and the checker, optimizer, and
+// code generator walk the left spine iteratively, so they get a much
+// larger depth cap. Import chains recurse one Loader frame per file;
+// 512 was verified safe on a 1 MB stack.
+static const int kMaxNesting = 256;       // recursive parser nesting
+static const int kMaxExprDepth = 8192;    // AST depth (flat chains)
+static const int kMaxImportDepth = 512;   // import "file.born" chain
+static const size_t kMaxSourceBytes = 64u * 1024 * 1024;  // per file
+static const int kMaxCseNodes = 200;      // skip CSE above this size
+static const size_t kMaxFoldedString = 64u * 1024;  // concat folding
+// Generated images use 32-bit displacements and PE size fields; keep
+// the whole image comfortably below 2 GB.
+static const size_t kMaxImageBytes = 0x7E000000u;
 
 // ------------------------------------------------------------------ errors
 
@@ -56,16 +81,29 @@ static std::string sourceLineOf(const std::string& file, int line) {
   return "";
 }
 
+// Edit distance for did-you-mean suggestions. Only distances below 3
+// matter, so the result is capped at 3: candidates whose length
+// differs by more than 2 are skipped outright (a huge unknown name
+// must not allocate a quadratic matrix), DP values are capped at 3,
+// and only two rows are kept.
 static int editDistance(const std::string& a, const std::string& b) {
-  int n = (int)a.size(), m = (int)b.size();
-  std::vector<std::vector<int>> d(n + 1, std::vector<int>(m + 1));
-  for (int i = 0; i <= n; i++) d[i][0] = i;
-  for (int j = 0; j <= m; j++) d[0][j] = j;
-  for (int i = 1; i <= n; i++)
-    for (int j = 1; j <= m; j++)
-      d[i][j] = std::min({d[i - 1][j] + 1, d[i][j - 1] + 1,
-                          d[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)});
-  return d[n][m];
+  size_t n = a.size(), m = b.size();
+  if (n > m + 2 || m > n + 2) return 3;
+  std::vector<int> prev(m + 1), cur(m + 1);
+  for (size_t j = 0; j <= m; j++) prev[j] = std::min<int>((int)j, 3);
+  for (size_t i = 1; i <= n; i++) {
+    cur[0] = std::min<int>((int)i, 3);
+    int rowMin = cur[0];
+    for (size_t j = 1; j <= m; j++) {
+      int v = std::min({prev[j] + 1, cur[j - 1] + 1,
+                        prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)});
+      cur[j] = std::min(v, 3);
+      rowMin = std::min(rowMin, cur[j]);
+    }
+    if (rowMin >= 3) return 3;
+    prev.swap(cur);
+  }
+  return prev[m];
 }
 
 // ------------------------------------------------------------------ types
@@ -146,12 +184,17 @@ struct Lexer {
   size_t pos = 0;
   int line = 1, col = 1;
 
-  Lexer(std::string f, std::string s) : file(std::move(f)), src(std::move(s)) {
+  // registerSource is false for the interpolation sub-lexer: it lexes
+  // a fragment of a line, and must not overwrite the real source
+  // lines recorded for the file (later errors would lose their
+  // source line and caret).
+  Lexer(std::string f, std::string s, bool registerSource = true)
+      : file(std::move(f)), src(std::move(s)) {
     std::istringstream in(src);
     std::string l;
     while (std::getline(in, l)) lines.push_back(l);
     if (lines.empty()) lines.push_back("");
-    g_sourceLines[file] = lines;
+    if (registerSource) g_sourceLines[file] = lines;
   }
   std::string srcLine(int ln) const {
     if (ln >= 1 && ln <= (int)lines.size()) return lines[ln - 1];
@@ -337,6 +380,31 @@ struct Expr {
   std::vector<ExprPtr> args;       // operands / call args / list elements
   std::vector<std::pair<std::string, ExprPtr>> fields;  // record literal
   std::shared_ptr<Symbol> symbol;  // for Ident
+  int astDepth = 1;                // depth of this subtree (parser-set)
+
+  // A flat operator chain is a left-deep tree thousands of nodes
+  // deep; the default shared_ptr destructor chain would recurse
+  // that deep and overflow the stack. Dismantle uniquely-owned
+  // children iteratively instead. Shared children (optimizer
+  // substitution) are left for their other owner.
+  ~Expr() {
+    if (args.empty() && fields.empty()) return;
+    std::vector<ExprPtr> stack;
+    for (auto& a : args) stack.push_back(std::move(a));
+    for (auto& f : fields) stack.push_back(std::move(f.second));
+    args.clear();
+    fields.clear();
+    while (!stack.empty()) {
+      ExprPtr p = std::move(stack.back());
+      stack.pop_back();
+      if (!p || p.use_count() != 1) continue;
+      for (auto& a : p->args) stack.push_back(std::move(a));
+      for (auto& f : p->fields) stack.push_back(std::move(f.second));
+      p->args.clear();
+      p->fields.clear();
+      // p is released here with no children: shallow destruction.
+    }
+  }
 };
 
 struct Stmt;
@@ -430,9 +498,41 @@ struct Parser {
   Lexer& lexer;
   std::vector<Token> toks;
   size_t pos = 0;
+  int depth = 0;  // current recursive nesting (see kMaxNesting)
 
   Parser(std::string f, Lexer& lx, std::vector<Token> t)
       : file(std::move(f)), lexer(lx), toks(std::move(t)) {}
+
+  // RAII nesting guard: every recursive parse step (nested
+  // expression, block, type, unary/not) holds one of these, so the
+  // total parser stack stays bounded no matter how constructs mix.
+  struct Guard {
+    Parser& p;
+    Guard(Parser& pp, const Token& t) : p(pp) {
+      if (++p.depth > kMaxNesting)
+        p.error(t, "program is nested too deeply (limit " +
+                       std::to_string(kMaxNesting) +
+                       " levels); split it into smaller pieces");
+    }
+    ~Guard() { p.depth--; }
+  };
+  // Record the subtree depth of a finished node and enforce the AST
+  // depth cap. This is what bounds flat left-deep chains, which the
+  // nesting guard cannot see because the parser builds them in a
+  // loop. Children already carry their depths.
+  ExprPtr finish(ExprPtr e) {
+    int d = 1;
+    for (auto& a : e->args) d = std::max(d, a->astDepth + 1);
+    for (auto& f : e->fields) d = std::max(d, f.second->astDepth + 1);
+    e->astDepth = d;
+    if (d > kMaxExprDepth)
+      fail(file, e->line, e->col,
+           "expression is too deep (limit " +
+               std::to_string(kMaxExprDepth) +
+               " levels); split it into smaller pieces",
+           lexer.srcLine(e->line));
+    return e;
+  }
 
   const Token& cur() const { return toks[pos]; }
   const Token& peekAt(size_t off) const {
@@ -474,6 +574,7 @@ struct Parser {
     }
     if (cur().kind == Tok::Ident && cur().text == "list") {
       take();
+      Guard guard(*this, t);
       return Type::listOf(parseType());
     }
     if (cur().kind != Tok::Ident) error(t, "expected a type (int, float, bool, str, list ..., or a type name)");
@@ -629,6 +730,7 @@ struct Parser {
 
   // Statements until 'end' or 'else' (not consumed).
   std::vector<StmtPtr> parseBlock() {
+    Guard guard(*this, cur());
     std::vector<StmtPtr> body;
     skipNewlines();
     while (cur().kind != Tok::End && !isKw("end") && !isKw("else")) {
@@ -790,7 +892,10 @@ struct Parser {
     return e;
   }
 
-  ExprPtr parseExpr() { return parseOr(); }
+  ExprPtr parseExpr() {
+    Guard guard(*this, cur());
+    return parseOr();
+  }
   ExprPtr parseOr() {
     ExprPtr left = parseAnd();
     while (isKw("or")) {
@@ -798,7 +903,7 @@ struct Parser {
       auto e = makeExpr(Expr::Binary, t);
       e->text = "or";
       e->args = {left, parseAnd()};
-      left = e;
+      left = finish(e);
     }
     return left;
   }
@@ -809,17 +914,18 @@ struct Parser {
       auto e = makeExpr(Expr::Binary, t);
       e->text = "and";
       e->args = {left, parseNot()};
-      left = e;
+      left = finish(e);
     }
     return left;
   }
   ExprPtr parseNot() {
     if (isKw("not")) {
       Token t = take();
+      Guard guard(*this, t);
       auto e = makeExpr(Expr::Unary, t);
       e->text = "not";
       e->args = {parseNot()};
-      return e;
+      return finish(e);
     }
     return parseCompare();
   }
@@ -840,7 +946,7 @@ struct Parser {
       auto e = makeExpr(Expr::Binary, t);
       e->text = op;
       e->args = {left, parseAdd()};
-      left = e;
+      left = finish(e);
     }
   }
   ExprPtr parseAdd() {
@@ -850,7 +956,7 @@ struct Parser {
       auto e = makeExpr(Expr::Binary, t);
       e->text = t.kind == Tok::Plus ? "+" : "-";
       e->args = {left, parseMul()};
-      left = e;
+      left = finish(e);
     }
     return left;
   }
@@ -862,17 +968,18 @@ struct Parser {
       auto e = makeExpr(Expr::Binary, t);
       e->text = t.kind == Tok::Star ? "*" : t.kind == Tok::Slash ? "/" : "%";
       e->args = {left, parseUnary()};
-      left = e;
+      left = finish(e);
     }
     return left;
   }
   ExprPtr parseUnary() {
     if (cur().kind == Tok::Minus) {
       Token t = take();
+      Guard guard(*this, t);
       auto e = makeExpr(Expr::Unary, t);
       e->text = "-";
       e->args = {parseUnary()};
-      return e;
+      return finish(e);
     }
     return parsePostfix();
   }
@@ -885,7 +992,7 @@ struct Parser {
         auto f = makeExpr(Expr::Field, t);
         f->text = field;
         f->args = {e};
-        e = f;
+        e = finish(f);
       } else if (cur().kind == Tok::LBracket) {
         Token t = take();
         skipNewlines();
@@ -894,7 +1001,7 @@ struct Parser {
         expect(Tok::RBracket, "']'");
         auto ix = makeExpr(Expr::Index, t);
         ix->args = {e, idx};
-        e = ix;
+        e = finish(ix);
       } else break;
     }
     return e;
@@ -916,10 +1023,14 @@ struct Parser {
         e->args.push_back(lit);
       } else {
         // Parse the interpolation expression with a fresh lexer/parser.
-        Lexer subLexer(file, p.text);
+        // The sub-lexer must not overwrite the file's source lines,
+        // and the sub-parser inherits the nesting depth so nested
+        // interpolation cannot recurse past the limit.
+        Lexer subLexer(file, p.text, false);
         ExprPtr inner;
         try {
           Parser sub(file, subLexer, subLexer.run());
+          sub.depth = depth;
           inner = sub.parseExpr();
         } catch (const CompileError& err) {
           // Report interpolation errors on the string's own line. A common
@@ -941,7 +1052,7 @@ struct Parser {
         e->args.push_back(inner);
       }
     }
-    return e;
+    return finish(e);
   }
 
   ExprPtr parsePrimary() {
@@ -978,7 +1089,7 @@ struct Parser {
         skipNewlines();
         expect(Tok::RParen, "')' after ask prompt");
       }
-      return e;
+      return finish(e);
     }
     if (t.kind == Tok::LParen) {
       take(); skipNewlines();
@@ -1000,7 +1111,7 @@ struct Parser {
       }
       skipNewlines();
       expect(Tok::RBracket, "']' after list");
-      return e;
+      return finish(e);
     }
     if (t.kind == Tok::Ident && !kKeywords.count(t.text)) {
       take();
@@ -1015,7 +1126,7 @@ struct Parser {
           auto e = makeExpr(Expr::ModuleCall, t);
           e->text = name; e->text2 = member;
           e->args = parseCallArgs();
-          return e;
+          return finish(e);
         }
         auto e = makeExpr(Expr::ModuleConst, t);
         e->text = name; e->text2 = member;
@@ -1040,14 +1151,14 @@ struct Parser {
         }
         skipNewlines();
         expect(Tok::RBrace, "'}' after record fields");
-        return e;
+        return finish(e);
       }
       // Function call.
       if (cur().kind == Tok::LParen) {
         auto e = makeExpr(Expr::Call, t);
         e->text = name;
         e->args = parseCallArgs();
-        return e;
+        return finish(e);
       }
       auto e = makeExpr(Expr::Ident, t);
       e->text = name;
@@ -1090,6 +1201,7 @@ struct Checker {
   FuncDecl* currentFunc = nullptr;
   bool inStart = false;
   int loopDepth = 0;
+  int exprDepth = 0;  // checkExpr recursion guard (belt and braces)
   std::vector<std::shared_ptr<Symbol>>* localsSink = nullptr;
 
   Checker(std::string f, Program& p) : file(std::move(f)), prog(p) {}
@@ -1131,6 +1243,11 @@ struct Checker {
     std::string best;
     int bestDist = 3;
     auto consider = [&](const std::string& cand) {
+      // A suggestion must be within distance 2, so a candidate whose
+      // length differs by more cannot qualify; skipping it also
+      // keeps huge names out of the edit-distance DP entirely.
+      if (name.size() > cand.size() + 2 || cand.size() > name.size() + 2)
+        return;
       int d = editDistance(name, cand);
       if (d < bestDist) { bestDist = d; best = cand; }
     };
@@ -1434,26 +1551,38 @@ struct Checker {
       e->type = sym->type;
       return sym->type;
     }
-    if (e->kind == Expr::Field) {
-      Type obj = checkExpr(e->args[0], Type());
-      if (obj.kind != TypeKind::Record)
-        errorAt(*e, "cannot set a field on " + obj.str());
-      const RecordDecl& rec = prog.records[obj.record];
-      int idx = rec.fieldIndex(e->text);
-      if (idx < 0) errorAt(*e, "type " + obj.record + " has no field '" + e->text + "'");
-      e->type = rec.fields[idx].second;
-      return e->type;
-    }
-    if (e->kind == Expr::Index) {
-      Type obj = checkExpr(e->args[0], Type());
-      Type idx = checkExpr(e->args[1], Type());
-      if (idx.kind != TypeKind::Int) errorAt(*e, "index must be int");
-      if (obj.kind == TypeKind::Str)
-        errorAt(*e, "strings cannot be changed by index; build a new string");
-      if (obj.kind != TypeKind::List)
-        errorAt(*e, "cannot index " + obj.str());
-      e->type = *obj.elem;
-      return e->type;
+    if (e->kind == Expr::Field || e->kind == Expr::Index) {
+      // Walk a field/index chain (a.b.c, xs[0][1], mixes) iteratively:
+      // it can be thousands deep as a flat postfix chain.
+      std::vector<ExprPtr> spine;
+      ExprPtr cur = e;
+      while (cur->kind == Expr::Field || cur->kind == Expr::Index) {
+        spine.push_back(cur);
+        cur = cur->args[0];
+      }
+      Type obj = checkExpr(cur, Type());
+      for (size_t i = spine.size(); i-- > 0;) {
+        ExprPtr node = spine[i];
+        if (node->kind == Expr::Field) {
+          if (obj.kind != TypeKind::Record)
+            errorAt(*node, "cannot set a field on " + obj.str());
+          const RecordDecl& rec = prog.records[obj.record];
+          int idx = rec.fieldIndex(node->text);
+          if (idx < 0)
+            errorAt(*node, "type " + obj.record + " has no field '" + node->text + "'");
+          obj = rec.fields[idx].second;
+        } else {
+          Type idx = checkExpr(node->args[1], Type());
+          if (idx.kind != TypeKind::Int) errorAt(*node, "index must be int");
+          if (obj.kind == TypeKind::Str)
+            errorAt(*node, "strings cannot be changed by index; build a new string");
+          if (obj.kind != TypeKind::List)
+            errorAt(*node, "cannot index " + obj.str());
+          obj = *obj.elem;
+        }
+        node->type = obj;
+      }
+      return obj;
     }
     (void)compound;
     errorAt(*e, "left side of = must be a variable, field, or list item");
@@ -1534,7 +1663,29 @@ struct Checker {
     return prog.imports.count(e->text) > 0;
   }
 
+  // Type of one binary node from its operand types.
+  Type checkBinaryNode(const ExprPtr& e, Type a, Type b) {
+    const std::string& op = e->text;
+    if (op == "and" || op == "or") {
+      if (a.kind != TypeKind::Bool || b.kind != TypeKind::Bool)
+        errorAt(*e, op + " needs bool values, got " + a.str() + " and " + b.str());
+      return Type::simple(TypeKind::Bool);
+    }
+    if (op == "==" || op == "!=" || op == "<" || op == ">" ||
+        op == "<=" || op == ">=") {
+      bool ok = (a.isNumeric() && b.isNumeric()) ||
+                (a.kind == TypeKind::Str && b.kind == TypeKind::Str) ||
+                (a.kind == TypeKind::Bool && b.kind == TypeKind::Bool &&
+                 (op == "==" || op == "!="));
+      if (!ok) errorAt(*e, "cannot compare " + a.str() + " and " + b.str() + " with " + op);
+      return Type::simple(TypeKind::Bool);
+    }
+    return checkBinaryOpImpl(e->file, e->line, e->col, op, a, b);
+  }
+
   Type checkExpr(ExprPtr e, Type expected) {
+    if (++exprDepth > 4096)
+      errorAt(*e, "expression is nested too deeply");
     Type result;
     switch (e->kind) {
       case Expr::IntLit: result = Type::simple(TypeKind::Int); break;
@@ -1608,23 +1759,36 @@ struct Checker {
         result = Type::recordOf(rec.name);
         break;
       }
-      case Expr::Field: {
-        Type obj = checkExpr(e->args[0], Type());
-        if (obj.kind != TypeKind::Record)
-          errorAt(*e, "cannot read a field from " + obj.str());
-        const RecordDecl& rec = prog.records[obj.record];
-        int idx = rec.fieldIndex(e->text);
-        if (idx < 0) errorAt(*e, "type " + obj.record + " has no field '" + e->text + "'");
-        result = rec.fields[idx].second;
-        break;
-      }
+      case Expr::Field:
       case Expr::Index: {
-        Type obj = checkExpr(e->args[0], Type());
-        Type idx = checkExpr(e->args[1], Type());
-        if (idx.kind != TypeKind::Int) errorAt(*e, "index must be int");
-        if (obj.kind == TypeKind::List) result = *obj.elem;
-        else if (obj.kind == TypeKind::Str) result = Type::simple(TypeKind::Str);
-        else errorAt(*e, "cannot index " + obj.str());
+        // Iterative field/index spine (flat postfix chains).
+        std::vector<ExprPtr> spine;
+        ExprPtr cur = e;
+        while (cur->kind == Expr::Field || cur->kind == Expr::Index) {
+          spine.push_back(cur);
+          cur = cur->args[0];
+        }
+        Type obj = checkExpr(cur, Type());
+        for (size_t i = spine.size(); i-- > 0;) {
+          ExprPtr node = spine[i];
+          if (node->kind == Expr::Field) {
+            if (obj.kind != TypeKind::Record)
+              errorAt(*node, "cannot read a field from " + obj.str());
+            const RecordDecl& rec = prog.records[obj.record];
+            int idx = rec.fieldIndex(node->text);
+            if (idx < 0)
+              errorAt(*node, "type " + obj.record + " has no field '" + node->text + "'");
+            obj = rec.fields[idx].second;
+          } else {
+            Type idx = checkExpr(node->args[1], Type());
+            if (idx.kind != TypeKind::Int) errorAt(*node, "index must be int");
+            if (obj.kind == TypeKind::List) obj = *obj.elem;
+            else if (obj.kind == TypeKind::Str) obj = Type::simple(TypeKind::Str);
+            else errorAt(*node, "cannot index " + obj.str());
+          }
+          node->type = obj;
+        }
+        result = obj;
         break;
       }
       case Expr::Unary: {
@@ -1639,28 +1803,24 @@ struct Checker {
         break;
       }
       case Expr::Binary: {
-        const std::string& op = e->text;
-        if (op == "and" || op == "or") {
-          Type a = checkExpr(e->args[0], Type());
-          Type b = checkExpr(e->args[1], Type());
-          if (a.kind != TypeKind::Bool || b.kind != TypeKind::Bool)
-            errorAt(*e, op + " needs bool values, got " + a.str() + " and " + b.str());
-          result = Type::simple(TypeKind::Bool);
-          break;
+        // Iterative left spine: a flat chain (a + a + a + ...) is a
+        // left-deep tree thousands of nodes deep and must not be
+        // checked recursively. Order matches the recursive walk:
+        // leftmost operand, then each right operand and its node.
+        std::vector<ExprPtr> spine;
+        ExprPtr cur = e;
+        while (cur->kind == Expr::Binary) {
+          spine.push_back(cur);
+          cur = cur->args[0];
         }
-        Type a = checkExpr(e->args[0], Type());
-        Type b = checkExpr(e->args[1], Type());
-        if (op == "==" || op == "!=" || op == "<" || op == ">" ||
-            op == "<=" || op == ">=") {
-          bool ok = (a.isNumeric() && b.isNumeric()) ||
-                    (a.kind == TypeKind::Str && b.kind == TypeKind::Str) ||
-                    (a.kind == TypeKind::Bool && b.kind == TypeKind::Bool &&
-                     (op == "==" || op == "!="));
-          if (!ok) errorAt(*e, "cannot compare " + a.str() + " and " + b.str() + " with " + op);
-          result = Type::simple(TypeKind::Bool);
-          break;
+        Type left = checkExpr(cur, Type());
+        for (size_t i = spine.size(); i-- > 0;) {
+          ExprPtr node = spine[i];
+          Type right = checkExpr(node->args[1], Type());
+          left = checkBinaryNode(node, left, right);
+          node->type = left;
         }
-        result = checkBinaryOpImpl(e->file, e->line, e->col, op, a, b);
+        result = left;
         break;
       }
       case Expr::Call: {
@@ -1718,6 +1878,7 @@ struct Checker {
         break;
     }
     e->type = result;
+    exprDepth--;
     return result;
   }
 
@@ -2045,12 +2206,61 @@ struct Asm {
 // relative to the importing file. Built-in module imports (fs, net,
 // ...) stay per file: each file imports what it uses.
 
-static bool readFileText(const std::string& path, std::string& out) {
+// Read a source file. Only regular files are accepted: a directory,
+// FIFO, or device (for example /dev/zero) must error cleanly instead
+// of hanging or reading forever. Source size is capped, and a NUL
+// byte is rejected rather than silently truncating the program.
+// On failure returns false and sets err to a clear message.
+static bool readFileText(const std::string& path, std::string& out,
+                         std::string& err) {
+  std::error_code ec;
+  auto st = std::filesystem::status(path, ec);
+  if (ec || !std::filesystem::exists(st)) {
+    err = "cannot open " + path;
+    return false;
+  }
+  if (!std::filesystem::is_regular_file(st)) {
+    err = path + " is not a regular file";
+    return false;
+  }
+  auto size = std::filesystem::file_size(path, ec);
+  if (!ec && size > kMaxSourceBytes) {
+    err = path + " is too large (source limit is " +
+          std::to_string(kMaxSourceBytes / (1024 * 1024)) + " MiB)";
+    return false;
+  }
   std::ifstream in(path, std::ios::binary);
-  if (!in) return false;
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  out = ss.str();
+  if (!in) {
+    err = "cannot open " + path;
+    return false;
+  }
+  out.clear();
+  char buf[65536];
+  while (in) {
+    in.read(buf, sizeof(buf));
+    std::streamsize got = in.gcount();
+    if (got > 0) {
+      if (out.size() + (size_t)got > kMaxSourceBytes) {
+        err = path + " is too large (source limit is " +
+              std::to_string(kMaxSourceBytes / (1024 * 1024)) + " MiB)";
+        return false;
+      }
+      out.append(buf, (size_t)got);
+    }
+  }
+  if (in.bad()) {
+    err = "cannot read " + path;
+    return false;
+  }
+  size_t nul = out.find('\0');
+  if (nul != std::string::npos) {
+    int line = 1;
+    for (size_t i = 0; i < nul; i++)
+      if (out[i] == '\n') line++;
+    err = path + " contains a NUL byte at line " + std::to_string(line) +
+          " (Born source is plain text)";
+    return false;
+  }
   return true;
 }
 
@@ -2114,14 +2324,24 @@ struct Loader {
       }
     }
     if (done.count(canon)) return Program();
-    std::string source;
-    if (!readFileText(displayPath, source)) {
+    // stackCanon holds the main file plus the imports above this
+    // one, so this allows kMaxImportDepth imported files in a chain.
+    if ((int)stackCanon.size() > kMaxImportDepth) {
+      if (site)
+        fail(site->file, site->line, site->col,
+             "import chain is too deep (limit " +
+                 std::to_string(kMaxImportDepth) + " files)",
+             sourceLineOf(site->file, site->line));
+      fail(displayPath, 0, 0, "import chain is too deep", "");
+    }
+    std::string source, readErr;
+    if (!readFileText(displayPath, source, readErr)) {
       if (site)
         fail(site->file, site->line, site->col,
              "cannot open imported file '" + site->path + "' (looked for " +
-                 displayPath + ")",
+                 displayPath + "): " + readErr,
              sourceLineOf(site->file, site->line));
-      fail(displayPath, 0, 0, "cannot open " + displayPath, "");
+      fail(displayPath, 0, 0, readErr, "");
     }
     Lexer lexer(displayPath, source);
     Parser parser(displayPath, lexer, lexer.run());
@@ -2163,6 +2383,7 @@ struct Optimizer {
   Checker& checker;
   std::set<std::string> cyclic;  // functions that can reach themselves
   int cseCounter = 0;
+  int foldDepth = 0;  // fold recursion guard (belt and braces)
 
   Optimizer(Program& p, Checker& c) : prog(p), checker(c) {}
 
@@ -2196,60 +2417,110 @@ struct Optimizer {
     return false;
   }
 
-  static int nodeCount(const ExprPtr& e) {
-    int n = 1;
-    for (auto& a : e->args) n += nodeCount(a);
-    for (auto& f : e->fields) n += nodeCount(f.second);
+  // Iterative (flat chains are thousands deep); stops early once
+  // the count passes cap, since callers only compare to a threshold.
+  static int nodeCount(const ExprPtr& e, int cap = 1000000000) {
+    int n = 0;
+    std::vector<ExprPtr> stack = {e};
+    while (!stack.empty()) {
+      ExprPtr cur = stack.back();
+      stack.pop_back();
+      if (++n > cap) return n;
+      for (auto& a : cur->args) stack.push_back(a);
+      for (auto& f : cur->fields) stack.push_back(f.second);
+    }
     return n;
   }
   // Pure and cheap: no calls, input, indexing (bounds error), division
   // (zero error), allocation, or string building. Safe to duplicate or
   // evaluate in a different position relative to other pure expressions.
   static bool isPureSimple(const ExprPtr& e) {
-    switch (e->kind) {
-      case Expr::IntLit: case Expr::FloatLit: case Expr::BoolLit:
-      case Expr::Ident:
-        return true;
-      case Expr::Unary:
-        return isPureSimple(e->args[0]);
-      case Expr::Binary: {
-        if (e->text == "/" || e->text == "%") {
-          // Division by a nonzero constant cannot raise the runtime
-          // div-by-zero error, so it is pure. -1 is excluded: the
-          // INT64_MIN / -1 case must keep its original behavior.
-          ExprPtr r = e->args[1];
-          bool constDivisor =
-              (r->kind == Expr::IntLit && r->intVal != 0 && r->intVal != -1) ||
-              (r->kind == Expr::FloatLit && r->floatVal != 0.0);
-          if (!constDivisor) return false;
+    std::vector<ExprPtr> stack = {e};
+    while (!stack.empty()) {
+      ExprPtr cur = stack.back();
+      stack.pop_back();
+      switch (cur->kind) {
+        case Expr::IntLit: case Expr::FloatLit: case Expr::BoolLit:
+        case Expr::Ident:
+          break;
+        case Expr::Unary:
+        case Expr::Field:
+          stack.push_back(cur->args[0]);
+          break;
+        case Expr::Binary: {
+          if (cur->text == "/" || cur->text == "%") {
+            // Division by a nonzero constant cannot raise the runtime
+            // div-by-zero error, so it is pure. -1 is excluded: the
+            // INT64_MIN / -1 case must keep its original behavior.
+            ExprPtr r = cur->args[1];
+            bool constDivisor =
+                (r->kind == Expr::IntLit && r->intVal != 0 && r->intVal != -1) ||
+                (r->kind == Expr::FloatLit && r->floatVal != 0.0);
+            if (!constDivisor) return false;
+          }
+          if (cur->args[0]->type.kind == TypeKind::Str) return false;
+          stack.push_back(cur->args[0]);
+          stack.push_back(cur->args[1]);
+          break;
         }
-        if (e->args[0]->type.kind == TypeKind::Str) return false;
-        return isPureSimple(e->args[0]) && isPureSimple(e->args[1]);
+        case Expr::Cond:
+          for (auto& a : cur->args) stack.push_back(a);
+          break;
+        default:
+          return false;
       }
-      case Expr::Cond:
-        return isPureSimple(e->args[0]) && isPureSimple(e->args[1]) &&
-               isPureSimple(e->args[2]);
-      case Expr::Field:
-        return isPureSimple(e->args[0]);
-      default:
-        return false;
     }
+    return true;
   }
+  // Iterative post-order clone (a function body being inlined can
+  // contain a flat chain thousands of nodes deep).
   static ExprPtr clone(const ExprPtr& e,
                        const std::map<const Symbol*, ExprPtr>& subst) {
-    if (e->kind == Expr::Ident && e->symbol) {
-      auto it = subst.find(e->symbol.get());
-      if (it != subst.end()) return it->second;
+    struct Frame { ExprPtr node; size_t child; };
+    auto substHit = [&](const ExprPtr& x, ExprPtr& out) {
+      if (x->kind == Expr::Ident && x->symbol) {
+        auto it = subst.find(x->symbol.get());
+        if (it != subst.end()) { out = it->second; return true; }
+      }
+      return false;
+    };
+    ExprPtr hit;
+    if (substHit(e, hit)) return hit;
+    std::vector<Frame> stack = {{e, 0}};
+    std::vector<ExprPtr> results;
+    while (!stack.empty()) {
+      Frame& fr = stack.back();
+      size_t total = fr.node->args.size() + fr.node->fields.size();
+      if (fr.child < total) {
+        ExprPtr child = fr.child < fr.node->args.size()
+                            ? fr.node->args[fr.child]
+                            : fr.node->fields[fr.child - fr.node->args.size()].second;
+        fr.child++;
+        ExprPtr h;
+        if (substHit(child, h)) results.push_back(h);
+        else stack.push_back({child, 0});
+        continue;
+      }
+      auto c = std::make_shared<Expr>(*fr.node);
+      size_t base = results.size() - total;
+      for (size_t i = 0; i < c->args.size(); i++) c->args[i] = results[base + i];
+      for (size_t i = 0; i < c->fields.size(); i++)
+        c->fields[i].second = results[base + c->args.size() + i];
+      results.resize(base);
+      results.push_back(c);
+      stack.pop_back();
     }
-    auto c = std::make_shared<Expr>(*e);
-    for (auto& a : c->args) a = clone(a, subst);
-    for (auto& f : c->fields) f.second = clone(f.second, subst);
-    return c;
+    return results.back();
   }
   static void collectCalls(const ExprPtr& e, std::set<std::string>& out) {
-    if (e->kind == Expr::Call) out.insert(e->text);
-    for (auto& a : e->args) collectCalls(a, out);
-    for (auto& f : e->fields) collectCalls(f.second, out);
+    std::vector<ExprPtr> stack = {e};
+    while (!stack.empty()) {
+      ExprPtr cur = stack.back();
+      stack.pop_back();
+      if (cur->kind == Expr::Call) out.insert(cur->text);
+      for (auto& a : cur->args) stack.push_back(a);
+      for (auto& f : cur->fields) stack.push_back(f.second);
+    }
   }
   static void collectCallsStmt(const StmtPtr& s, std::set<std::string>& out) {
     if (s->expr) collectCalls(s->expr, out);
@@ -2297,20 +2568,21 @@ struct Optimizer {
   // recursive expansion; other calls could have side effects whose
   // order or count inlining would change).
   static bool isPureExceptSelf(const ExprPtr& e, const std::string& selfName) {
-    if (e->kind == Expr::Call) {
-      if (e->text != selfName) return false;
-      for (auto& a : e->args) if (!isPureSimple(a)) return false;
-      return true;
+    std::vector<ExprPtr> stack = {e};
+    while (!stack.empty()) {
+      ExprPtr cur = stack.back();
+      stack.pop_back();
+      if (cur->kind == Expr::Call) {
+        if (cur->text != selfName) return false;
+        for (auto& a : cur->args) if (!isPureSimple(a)) return false;
+      } else if (cur->kind == Expr::Cond || cur->kind == Expr::Binary ||
+                 cur->kind == Expr::Unary) {
+        for (auto& a : cur->args) stack.push_back(a);
+      } else if (!isPureSimple(cur)) {
+        return false;
+      }
     }
-    if (e->kind == Expr::Cond)
-      return isPureExceptSelf(e->args[0], selfName) &&
-             isPureExceptSelf(e->args[1], selfName) &&
-             isPureExceptSelf(e->args[2], selfName);
-    if (e->kind == Expr::Binary)
-      return isPureExceptSelf(e->args[0], selfName) &&
-             isPureExceptSelf(e->args[1], selfName);
-    if (e->kind == Expr::Unary) return isPureExceptSelf(e->args[0], selfName);
-    return isPureSimple(e);
+    return true;
   }
   // Reduce a statement list to one expression, or nullptr:
   //   var x = <pure>  ...rest   -> rest with x substituted
@@ -2319,6 +2591,9 @@ struct Optimizer {
   //   ret e                     -> e
   ExprPtr bodyToExpr(const std::vector<StmtPtr>& body, size_t i,
                      const std::string& selfName) {
+    // Only small bodies inline; this also bounds the recursion over
+    // a long statement list.
+    if (body.size() - i > 64) return nullptr;
     if (i >= body.size()) return nullptr;
     StmtPtr s = body[i];
     bool last = i + 1 == body.size();
@@ -2397,8 +2672,8 @@ struct Optimizer {
     ExprPtr bodyExpr = bodyToExpr(fn.body, 0, fn.name);
     if (!bodyExpr) return;
     if (!typeEq(bodyExpr->type, fn.returnType)) return;
+    if (nodeCount(bodyExpr, 40) > 40) return;
     if (!isPureExceptSelf(bodyExpr, fn.name)) return;
-    if (nodeCount(bodyExpr) > 40) return;
     if (countSelfCalls(bodyExpr, fn.name) < 2) return;
     if (fn.body.empty() || fn.body.back()->kind != Stmt::Ret) return;
     for (int depth = 0; depth < 2; depth++) {
@@ -2484,6 +2759,50 @@ struct Optimizer {
   }
 
   ExprPtr fold(ExprPtr e) {
+    if (++foldDepth > 4096)
+      throw CompileError{e->file, e->line, e->col,
+                         "expression is nested too deeply", "", ""};
+    ExprPtr result = foldInner(e);
+    foldDepth--;
+    return result;
+  }
+  ExprPtr foldInner(ExprPtr e) {
+    if (e->kind == Expr::Binary) {
+      // Iterative left spine (flat chains are thousands deep):
+      // fold the leftmost operand, then each node bottom-up with
+      // its folded right operand.
+      std::vector<ExprPtr> spine;
+      ExprPtr cur = e;
+      while (cur->kind == Expr::Binary) {
+        spine.push_back(cur);
+        cur = cur->args[0];
+      }
+      ExprPtr left = fold(cur);
+      for (size_t i = spine.size(); i-- > 0;) {
+        ExprPtr node = spine[i];
+        ExprPtr right = fold(node->args[1]);
+        node->args[0] = left;
+        node->args[1] = right;
+        left = foldBinaryNode(node, left, right);
+      }
+      return left;
+    }
+    if (e->kind == Expr::Field || e->kind == Expr::Index) {
+      std::vector<ExprPtr> spine;
+      ExprPtr cur = e;
+      while (cur->kind == Expr::Field || cur->kind == Expr::Index) {
+        spine.push_back(cur);
+        cur = cur->args[0];
+      }
+      ExprPtr base = fold(cur);
+      for (size_t i = spine.size(); i-- > 0;) {
+        ExprPtr node = spine[i];
+        if (node->kind == Expr::Index) node->args[1] = fold(node->args[1]);
+        node->args[0] = base;
+        base = node;
+      }
+      return base;
+    }
     for (auto& a : e->args) a = fold(a);
     for (auto& f : e->fields) f.second = fold(f.second);
 
@@ -2523,10 +2842,11 @@ struct Optimizer {
         return a->args[0];
       return e;
     }
-    if (e->kind != Expr::Binary) return e;
-
+    return e;
+  }
+  // Fold one binary node whose operands are already folded.
+  ExprPtr foldBinaryNode(ExprPtr e, ExprPtr l, ExprPtr r) {
     const std::string& op = e->text;
-    ExprPtr l = e->args[0], r = e->args[1];
 
     if (op == "and" || op == "or") {
       if (l->kind == Expr::BoolLit) {
@@ -2545,7 +2865,11 @@ struct Optimizer {
                      op == "<=" || op == ">=";
     // String literals.
     if (l->kind == Expr::StrLit && r->kind == Expr::StrLit) {
-      if (op == "+") return litStr(e, l->text + r->text);
+      // Cap folded string size: folding a long concat chain copies
+      // the growing string at every step (quadratic compile time).
+      // Above the cap the runtime concatenation does the work.
+      if (op == "+" && l->text.size() + r->text.size() <= kMaxFoldedString)
+        return litStr(e, l->text + r->text);
       if (isCompare) {
         int cmp = l->text.compare(r->text);
         bool v = op == "==" ? cmp == 0 : op == "!=" ? cmp != 0
@@ -2693,7 +3017,15 @@ struct Optimizer {
       cseBlock(s->body, locals);
       for (auto& ei : s->elseIfs) cseBlock(ei.second, locals);
       cseBlock(s->elseBody, locals);
-      if (s->kind != Stmt::While) {
+      // CSE keys are built per subexpression, which is quadratic on
+      // a huge statement expression (a + a + a + ... x2000 took
+      // seconds). Skip CSE entirely above a small node cap; the
+      // generated code is the same as without the optimization.
+      int stmtNodes = 0;
+      if (s->expr) stmtNodes += nodeCount(s->expr, kMaxCseNodes);
+      if (stmtNodes <= kMaxCseNodes && s->expr2)
+        stmtNodes += nodeCount(s->expr2, kMaxCseNodes);
+      if (s->kind != Stmt::While && stmtNodes <= kMaxCseNodes) {
         for (int iter = 0; iter < 6; iter++) {
           std::map<std::string, std::pair<int, ExprPtr>> occ;
           if (s->expr) collectSubexprs(s->expr, occ);
@@ -2734,10 +3066,16 @@ struct Optimizer {
       const std::vector<StmtPtr>& body,
       std::map<const Symbol*, int>& reads,
       std::set<const Symbol*>& writes) {
-    std::function<void(const ExprPtr&)> readExpr = [&](const ExprPtr& e) {
-      if (e->kind == Expr::Ident && e->symbol) reads[e->symbol.get()]++;
-      for (auto& a : e->args) readExpr(a);
-      for (auto& f : e->fields) readExpr(f.second);
+    auto readExpr = [&](const ExprPtr& e) {
+      std::vector<ExprPtr> stack = {e};
+      while (!stack.empty()) {
+        ExprPtr cur = stack.back();
+        stack.pop_back();
+        if (cur->kind == Expr::Ident && cur->symbol)
+          reads[cur->symbol.get()]++;
+        for (auto& a : cur->args) stack.push_back(a);
+        for (auto& f : cur->fields) stack.push_back(f.second);
+      }
     };
     std::function<void(const StmtPtr&)> walk = [&](const StmtPtr& s) {
       if (s->expr) readExpr(s->expr);
@@ -2789,18 +3127,47 @@ struct Optimizer {
         };
     find(body);
     if (copies.empty()) return;
-    std::function<ExprPtr(const ExprPtr&)> sub = [&](const ExprPtr& e) -> ExprPtr {
-      if (e->kind == Expr::Ident && e->symbol &&
-          copies.count(e->symbol.get())) {
-        auto c = std::make_shared<Expr>(*e);
-        c->symbol = copies[e->symbol.get()];
-        c->text = c->symbol->name;
-        return c;
+    // Iterative post-order substitution (flat chains are deep).
+    auto sub = [&](const ExprPtr& e) -> ExprPtr {
+      struct Frame { ExprPtr node; size_t child; };
+      auto leaf = [&](const ExprPtr& x, ExprPtr& out) {
+        if (x->kind == Expr::Ident && x->symbol &&
+            copies.count(x->symbol.get())) {
+          auto c = std::make_shared<Expr>(*x);
+          c->symbol = copies[x->symbol.get()];
+          c->text = c->symbol->name;
+          out = c;
+          return true;
+        }
+        return false;
+      };
+      ExprPtr hit;
+      if (leaf(e, hit)) return hit;
+      std::vector<Frame> stack = {{e, 0}};
+      std::vector<ExprPtr> results;
+      while (!stack.empty()) {
+        Frame& fr = stack.back();
+        size_t total = fr.node->args.size() + fr.node->fields.size();
+        if (fr.child < total) {
+          ExprPtr child = fr.child < fr.node->args.size()
+                              ? fr.node->args[fr.child]
+                              : fr.node->fields[fr.child - fr.node->args.size()].second;
+          fr.child++;
+          ExprPtr h;
+          if (leaf(child, h)) results.push_back(h);
+          else stack.push_back({child, 0});
+          continue;
+        }
+        auto c = std::make_shared<Expr>(*fr.node);
+        size_t base = results.size() - total;
+        for (size_t i = 0; i < c->args.size(); i++) c->args[i] = results[base + i];
+        for (size_t i = 0; i < c->fields.size(); i++)
+          c->fields[i].second = results[base + c->args.size() + i];
+        results.resize(base);
+        results.push_back(c);
+        stack.pop_back();
       }
-      auto c = std::make_shared<Expr>(*e);
-      for (auto& a : c->args) a = sub(a);
-      for (auto& f : c->fields) f.second = sub(f.second);
-      return c;
+      return results.back();
     };
     std::function<void(std::vector<StmtPtr>&)> apply =
         [&](std::vector<StmtPtr>& b) {
@@ -2889,6 +3256,7 @@ struct CodeGen {
   struct LoopLabels { std::string breakLabel, continueLabel; int tryDepth; };
   std::vector<LoopLabels> loopLabels;
   int tryDepth = 0;  // try blocks enclosing the current statement
+  int genDepth = 0;  // genExpr recursion guard (belt and braces)
   std::string returnLabel;
   Type currentReturn = Type::simple(TypeKind::Void);
   bool inStart = false;
@@ -3028,9 +3396,15 @@ struct CodeGen {
 
   static void countUsesExpr(const ExprPtr& e,
                             std::map<const Symbol*, int>& counts) {
-    if (e->kind == Expr::Ident && e->symbol) counts[e->symbol.get()]++;
-    for (auto& a : e->args) countUsesExpr(a, counts);
-    for (auto& f : e->fields) countUsesExpr(f.second, counts);
+    std::vector<ExprPtr> stack = {e};
+    while (!stack.empty()) {
+      ExprPtr cur = stack.back();
+      stack.pop_back();
+      if (cur->kind == Expr::Ident && cur->symbol)
+        counts[cur->symbol.get()]++;
+      for (auto& a : cur->args) stack.push_back(a);
+      for (auto& f : cur->fields) stack.push_back(f.second);
+    }
   }
   static void countUsesStmt(const StmtPtr& s,
                             std::map<const Symbol*, int>& counts) {
@@ -3062,10 +3436,14 @@ struct CodeGen {
   }
   // How many callee-saved temp registers binary-expression saving can
   // use at once (nesting depth of "save left across right" in genBinary).
-  int exprTempNeed(const ExprPtr& e) {
+  int exprTempNeed(const ExprPtr& e, int depth = 0) {
+    // Deep flat chains: reserving the maximum temp count is always
+    // safe (the general path can also push), so stop recursing.
+    if (depth > 256) return 2;
     int need = 0;
-    for (auto& a : e->args) need = std::max(need, exprTempNeed(a));
-    for (auto& f : e->fields) need = std::max(need, exprTempNeed(f.second));
+    for (auto& a : e->args) need = std::max(need, exprTempNeed(a, depth + 1));
+    for (auto& f : e->fields)
+      need = std::max(need, exprTempNeed(f.second, depth + 1));
     if (e->kind == Expr::Binary && e->text != "and" && e->text != "or" &&
         e->args[0]->type.kind != TypeKind::Str) {
       ExprPtr r = e->args[1];
@@ -3075,7 +3453,7 @@ struct CodeGen {
       bool simplePath = e->args[0]->type.kind == TypeKind::Int &&
                         r->type.kind == TypeKind::Int && isSimpleInt(r);
       if (!immPath && !simplePath)
-        need = std::max(need, 1 + exprTempNeed(r));
+        need = std::max(need, 1 + exprTempNeed(r, depth + 1));
     }
     return need;
   }
@@ -3325,7 +3703,8 @@ struct CodeGen {
            e->kind == Expr::BoolLit || e->kind == Expr::StrLit ||
            e->kind == Expr::Ident || e->kind == Expr::ModuleConst;
   }
-  bool isSimpleInt(ExprPtr e) {
+  bool isSimpleInt(ExprPtr e, int depth = 0) {
+    if (depth > 256) return false;
     if (e->type.kind != TypeKind::Int && e->type.kind != TypeKind::Bool)
       return false;
     switch (e->kind) {
@@ -3334,18 +3713,18 @@ struct CodeGen {
       case Expr::Field:
         return e->args[0]->kind == Expr::Ident;
       case Expr::Unary:
-        return isSimpleInt(e->args[0]);
+        return isSimpleInt(e->args[0], depth + 1);
       case Expr::Binary: {
         const std::string& op = e->text;
         if (op == "/" || op == "%" || op == "and" || op == "or")
           return false;
         ExprPtr l = e->args[0], r = e->args[1];
-        if (r->kind == Expr::IntLit) return isSimpleInt(l);
+        if (r->kind == Expr::IntLit) return isSimpleInt(l, depth + 1);
         if (l->kind == Expr::IntLit &&
             (op == "+" || op == "*" || op == "-" || isComparison(op)))
-          return isSimpleInt(r);
+          return isSimpleInt(r, depth + 1);
         if (r->kind == Expr::Ident || r->kind == Expr::Field)
-          return isSimpleInt(l) && isSimpleInt(r);
+          return isSimpleInt(l, depth + 1) && isSimpleInt(r, depth + 1);
         return false;
       }
       default:
@@ -3493,6 +3872,37 @@ struct CodeGen {
   }
 
   void genExpr(ExprPtr e) {
+    if (++genDepth > 4096) internalError("expression nested too deeply");
+    genExprInner(e);
+    genDepth--;
+  }
+  // One field/index step; the base value is already in rax.
+  void genFieldIndexNode(ExprPtr e) {
+    if (e->kind == Expr::Field) {
+      const RecordDecl& rec = prog.records[e->args[0]->type.record];
+      int idx = rec.fieldIndex(e->text);
+      a.load(RAX, RAX, idx * 8);
+      return;
+    }
+    if (e->args[0]->type.kind == TypeKind::Str) {
+      push(RAX);
+      genExpr(e->args[1]); push(RAX);
+      callRuntime("rt_str_index", {false, false}, false);
+      return;
+    }
+    push(RAX);
+    genExpr(e->args[1]);
+    pop(RCX);  // list in rcx, index in rax
+    std::string ok = newLabel("idx_ok");
+    // cmp rax, [rcx]  (unsigned: catches negative too)
+    a.rex(true, RAX, 0, RCX); a.byte(0x3B); a.modrm(0, RAX, RCX);
+    a.jcc(0x2, ok);  // below = in bounds
+    genRuntimeError("list index out of bounds");
+    a.label(ok);
+    a.load(RCX, RCX, 16);        // elems
+    a.loadSIB(RAX, RCX, RAX);
+  }
+  void genExprInner(ExprPtr e) {
     switch (e->kind) {
       case Expr::IntLit: a.movRegImm64(RAX, (uint64_t)e->intVal); break;
       case Expr::FloatLit: {
@@ -3565,33 +3975,17 @@ struct CodeGen {
         pop(RAX);
         break;
       }
-      case Expr::Field: {
-        genExpr(e->args[0]);
-        const RecordDecl& rec = prog.records[e->args[0]->type.record];
-        int idx = rec.fieldIndex(e->text);
-        a.load(RAX, RAX, idx * 8);
-        break;
-      }
+      case Expr::Field:
       case Expr::Index: {
-        if (e->args[0]->type.kind == TypeKind::Str) {
-          genExpr(e->args[0]); push(RAX);
-          genExpr(e->args[1]); push(RAX);
-          callRuntime("rt_str_index", {false, false}, false);
-          break;
+        // Iterative field/index spine (flat postfix chains).
+        std::vector<ExprPtr> spine;
+        ExprPtr cur = e;
+        while (cur->kind == Expr::Field || cur->kind == Expr::Index) {
+          spine.push_back(cur);
+          cur = cur->args[0];
         }
-        genExpr(e->args[0]); push(RAX);
-        genExpr(e->args[1]);
-        pop(RCX);  // list in rcx, index in rax
-        std::string ok = newLabel("idx_ok");
-        a.cmpRegReg(RAX, RCX);  // placeholder, replaced below
-        // cmp rax, [rcx]  (unsigned: catches negative too)
-        a.code.resize(a.code.size() - 3);
-        a.rex(true, RAX, 0, RCX); a.byte(0x3B); a.modrm(0, RAX, RCX);
-        a.jcc(0x2, ok);  // below = in bounds
-        genRuntimeError("list index out of bounds");
-        a.label(ok);
-        a.load(RCX, RCX, 16);        // elems
-        a.loadSIB(RAX, RCX, RAX);
+        genExpr(cur);
+        for (size_t i = spine.size(); i-- > 0;) genFieldIndexNode(spine[i]);
         break;
       }
       case Expr::Unary: {
@@ -3708,11 +4102,44 @@ struct CodeGen {
     }
   }
 
+  // rax = rax / rcx (op "/") or rax % rcx (op "%"); rcx is known
+  // nonzero. INT64_MIN / -1 would raise SIGFPE in idiv, so divisor
+  // -1 is handled directly: quotient wraps (neg, so MIN stays MIN)
+  // and remainder is 0. One compare and a predictable branch.
+  void genIdivMod(const std::string& op) {
+    std::string doIdiv = newLabel("idiv");
+    std::string done = newLabel("idiv_done");
+    a.cmpRegImm(RCX, -1);
+    a.jcc(0x5, doIdiv);  // jne
+    if (op == "%") a.xorRegReg(RAX, RAX);
+    else a.negReg(RAX);
+    a.jmpLabel(done);
+    a.label(doIdiv);
+    a.bytes({0x48, 0x99});              // cqo
+    a.bytes({0x48, 0xF7, 0xF9});        // idiv rcx
+    if (op == "%") a.movRegReg(RAX, RDX);
+    a.label(done);
+  }
+
   void genBinary(ExprPtr e) {
+    // Iterative left spine: a flat chain (a + a + a + ...) is a
+    // left-deep tree thousands of nodes deep. Evaluate the leftmost
+    // operand, then apply each node bottom-up with the running
+    // result in rax. Evaluation order is unchanged.
+    std::vector<ExprPtr> spine;
+    ExprPtr cur = e;
+    while (cur->kind == Expr::Binary) {
+      spine.push_back(cur);
+      cur = cur->args[0];
+    }
+    genExpr(cur);
+    for (size_t i = spine.size(); i-- > 0;) genBinaryNode(spine[i]);
+  }
+  // One binary node; the left operand value is already in rax.
+  void genBinaryNode(ExprPtr e) {
     const std::string& op = e->text;
     if (op == "and" || op == "or") {
       std::string done = newLabel("logic_done");
-      genExpr(e->args[0]);
       a.testRegReg(RAX, RAX);
       if (op == "and") {
         std::string isFalse = newLabel("logic_false");
@@ -3737,7 +4164,7 @@ struct CodeGen {
     bool isCompare = op == "==" || op == "!=" || op == "<" || op == ">" ||
                      op == "<=" || op == ">=";
     if (lt.kind == TypeKind::Str && rt.kind == TypeKind::Str) {
-      genExpr(e->args[0]); push(RAX);
+      push(RAX);
       genExpr(e->args[1]); push(RAX);
       if (op == "+") {
         callRuntime("rt_str_concat", {false, false}, false);
@@ -3751,14 +4178,13 @@ struct CodeGen {
     }
     bool floatOp = lt.kind == TypeKind::Float || rt.kind == TypeKind::Float;
     if (!floatOp && lt.kind == TypeKind::Int && rt.kind == TypeKind::Int) {
-      ExprPtr l = e->args[0], r = e->args[1];
+      ExprPtr r = e->args[1];
       // Right side is an immediate: no push/pop, one instruction.
       if (r->kind == Expr::IntLit && r->intVal >= -2147483648LL &&
           r->intVal <= 2147483647LL) {
         if ((op == "/" || op == "%") && r->intVal == 0) {
           // fall through: runtime div-by-zero error must fire
         } else {
-          genExpr(l);
           if (isCompare) {
             a.cmpRegImm(RAX, (int32_t)r->intVal);
             a.setcc(condCode(op));
@@ -3773,7 +4199,6 @@ struct CodeGen {
       // Right side is simple: evaluate it straight into rcx after the
       // left side, preserving evaluation order.
       if (isSimpleInt(r)) {
-        genExpr(l);
         genSimpleTo(RCX, RDX, r);
         if (isCompare) {
           a.cmpRegReg(RAX, RCX);
@@ -3789,14 +4214,12 @@ struct CodeGen {
           a.jcc(0x5, ok);
           genRuntimeError("division by zero");
           a.label(ok);
-          a.bytes({0x48, 0x99});
-          a.bytes({0x48, 0xF7, 0xF9});
-          if (op == "%") a.movRegReg(RAX, RDX);
+          genIdivMod(op);
         }
         return;
       }
     }
-    genExpr(e->args[0]);
+    // Left value is in rax; save it across the right side below.
     // Save the left value across the right side in a callee-saved temp
     // register when one is reserved; otherwise push/pop.
     int temp = tempDepth < (int)currentFrame.tempRegs.size()
@@ -3842,14 +4265,24 @@ struct CodeGen {
           a.movRegReg(RCX, RAX);
           a.bytes({0x0F, 0x9A, 0xC0, 0x0F, 0xB6, 0xC0});  // setp al; movzx eax,al
           a.orRegReg(RAX, RCX);
+        } else if (op == "<" || op == "<=") {
+          // ucomisd sets CF (and ZF) for unordered (NaN) operands,
+          // so plain setb/setbe would wrongly report true. Require
+          // not-parity as well, like == above.
+          a.setcc(op == "<" ? 0x2 : 0x6);
+          a.movRegReg(RCX, RAX);
+          a.bytes({0x0F, 0x9B, 0xC0, 0x0F, 0xB6, 0xC0});  // setnp al; movzx eax,al
+          a.andRegReg(RAX, RCX);
         } else {
-          a.setcc(op == "<" ? 0x2 : op == ">" ? 0x7 : op == "<=" ? 0x6 : 0x3);
+          // > and >= already read false for NaN (CF set).
+          a.setcc(op == ">" ? 0x7 : 0x3);
         }
         return;
       }
       if (op == "/") {
         std::string ok = newLabel("div_ok");
         a.movqRegXmm(RAX, 1);
+        a.shlRegImm(RAX, 1);  // drop the sign bit: -0.0 is zero too
         a.testRegReg(RAX, RAX);
         a.jcc(0x5, ok);
         genRuntimeError("division by zero");
@@ -3876,9 +4309,7 @@ struct CodeGen {
       a.jcc(0x5, ok);
       genRuntimeError("division by zero");
       a.label(ok);
-      a.bytes({0x48, 0x99});              // cqo
-      a.bytes({0x48, 0xF7, 0xF9});        // idiv rcx
-      if (op == "%") a.movRegReg(RAX, RDX);
+      genIdivMod(op);
     }
   }
 
@@ -4110,8 +4541,16 @@ struct CodeGen {
       else a.movqXmmReg(1, RCX);
       if (op == "/") {
         std::string ok = newLabel("div_ok");
-        a.testRegReg(RCX, RCX);
-        // Note: rcx holds float bits or int; zero check works for both.
+        if (rhsType.kind == TypeKind::Float) {
+          // rcx holds float bits; -0.0 must raise like +0.0, so
+          // test the bits with the sign dropped (in rdx, keeping
+          // rax and the xmm registers intact).
+          a.movRegReg(RDX, RCX);
+          a.shlRegImm(RDX, 1);
+          a.testRegReg(RDX, RDX);
+        } else {
+          a.testRegReg(RCX, RCX);  // rcx holds an int
+        }
         a.jcc(0x5, ok);
         genRuntimeError("division by zero");
         a.label(ok);
@@ -4130,8 +4569,7 @@ struct CodeGen {
       a.jcc(0x5, ok);
       genRuntimeError("division by zero");
       a.label(ok);
-      a.bytes({0x48, 0x99});
-      a.bytes({0x48, 0xF7, 0xF9});
+      genIdivMod(op);  // INT64_MIN / -1 wraps instead of SIGFPE
     }
   }
 
@@ -4399,14 +4837,30 @@ struct CodeGen {
         for (auto& st : s->body) genStmt(st);
         loopLabels.pop_back();
         a.label(inc);
-        if (s->symbol->reg >= 0) a.addRegImm(s->symbol->reg, 1);
-        else {
-          loadSymbol(s->symbol);
-          a.addRegImm(RAX, 1);
-          storeSymbol(s->symbol);
+        if (s->inclusive) {
+          // Inclusive range: stop when i == end BEFORE incrementing.
+          // Incrementing first would wrap INT64_MAX to INT64_MIN and
+          // loop forever for a..=INT64_MAX. Here i < end, so i + 1
+          // cannot pass end and the loop always continues.
+          emitCmp();
+          a.jcc(0x4, done);  // je: i == end, last iteration done
+          if (s->symbol->reg >= 0) a.addRegImm(s->symbol->reg, 1);
+          else {
+            loadSymbol(s->symbol);
+            a.addRegImm(RAX, 1);
+            storeSymbol(s->symbol);
+          }
+          a.jmpLabel(top);
+        } else {
+          if (s->symbol->reg >= 0) a.addRegImm(s->symbol->reg, 1);
+          else {
+            loadSymbol(s->symbol);
+            a.addRegImm(RAX, 1);
+            storeSymbol(s->symbol);
+          }
+          emitCmp();
+          a.jcc(0xC, top);  // jl
         }
-        emitCmp();
-        a.jcc(s->inclusive ? 0xE : 0xC, top);  // jle / jl
         a.label(done);
         break;
       }
@@ -4479,9 +4933,14 @@ struct CodeGen {
         std::string elseLabel = newLabel("try_else");
         std::string doneLabel = newLabel("try_done");
         int depthAtEntry = depth;
-        a.movRegImm64(RAX, 72);  // TryFrame size in the runtime
-        push(RAX);
-        callRuntime("rt_alloc", {false}, false);
+        // Allocate the 72-byte TryFrame on the stack (80 with
+        // padding, preserving alignment parity) instead of the
+        // arena: a try inside a long loop must not consume memory
+        // per iteration. The frame sits at [rsp, rsp+72) while the
+        // body runs; pushes and calls go below it.
+        a.subRegImm(RSP, 80);
+        depth += 10;
+        a.leaRegDisp(RAX, RSP, 0);  // frame pointer
         push(RAX);
         callRuntime("rt_try_enter", {false}, false);
         a.testRegReg(RAX, RAX);
@@ -4490,8 +4949,19 @@ struct CodeGen {
         for (auto& st : s->body) genStmt(st);
         tryDepth--;
         callRuntime("rt_try_pop", {}, false);
+        a.addRegImm(RSP, 80);  // reclaim the stack frame
+        depth = depthAtEntry;
         a.jmpLabel(doneLabel);
         a.label(elseLabel);
+        // Unwinding restored rsp to just before the rt_try_enter
+        // call: below the frame, callRuntime's alignment pad, and
+        // the Windows shadow space. Reclaim all of it.
+        {
+          int depthBeforeArgs = depthAtEntry + 10;
+          int pad = (depthBeforeArgs % 2 != 0) ? 8 : 0;
+          int shadow = target == Target::Windows ? 32 : 0;
+          a.addRegImm(RSP, 80 + pad + shadow);
+        }
         depth = depthAtEntry;
         callRuntime("rt_last_error", {}, false);
         storeSymbol(s->symbol);
@@ -4506,16 +4976,25 @@ struct CodeGen {
         callRuntime("rt_fail", {false}, false);
         break;
       }
-      case Stmt::Break:
-        for (int i = loopLabels.back().tryDepth; i < tryDepth; i++)
+      case Stmt::Break: {
+        int exiting = tryDepth - loopLabels.back().tryDepth;
+        for (int i = 0; i < exiting; i++)
           callRuntime("rt_try_pop", {}, false);
+        // Reclaim the stack TryFrames being exited (compile-time
+        // depth is unchanged: following statements are generated as
+        // if still inside the try).
+        if (exiting > 0) a.addRegImm(RSP, 80 * exiting);
         a.jmpLabel(loopLabels.back().breakLabel);
         break;
-      case Stmt::Continue:
-        for (int i = loopLabels.back().tryDepth; i < tryDepth; i++)
+      }
+      case Stmt::Continue: {
+        int exiting = tryDepth - loopLabels.back().tryDepth;
+        for (int i = 0; i < exiting; i++)
           callRuntime("rt_try_pop", {}, false);
+        if (exiting > 0) a.addRegImm(RSP, 80 * exiting);
         a.jmpLabel(loopLabels.back().continueLabel);
         break;
+      }
       case Stmt::Ret: {
         // Tail call: ret f(simple args) becomes epilogue + jump, so
         // deep tail recursion uses constant stack.
@@ -4550,6 +5029,7 @@ struct CodeGen {
           for (int i = 0; i < tryDepth; i++)
             callRuntime("rt_try_pop", {}, false);
           pop(RAX);
+          a.addRegImm(RSP, 80 * tryDepth);  // reclaim stack TryFrames
         }
         if (!inStart && depth == 0) {
           genEpilogue(currentFrame);
@@ -4566,8 +5046,16 @@ struct CodeGen {
   // directly where profitable; falls back to materializing the bool.
   void genJumpIfFalse(ExprPtr e, const std::string& label) {
     if (e->kind == Expr::Binary && e->text == "and") {
-      genJumpIfFalse(e->args[0], label);
-      genJumpIfFalse(e->args[1], label);
+      // Iterative and-spine: test operands left to right.
+      std::vector<ExprPtr> spine;
+      ExprPtr cur = e;
+      while (cur->kind == Expr::Binary && cur->text == "and") {
+        spine.push_back(cur);
+        cur = cur->args[0];
+      }
+      genJumpIfFalse(cur, label);
+      for (size_t i = spine.size(); i-- > 0;)
+        genJumpIfFalse(spine[i]->args[1], label);
       return;
     }
     if (e->kind == Expr::Binary && e->text == "or") {
@@ -4628,8 +5116,16 @@ struct CodeGen {
   }
   void genJumpIfTrue(ExprPtr e, const std::string& label) {
     if (e->kind == Expr::Binary && e->text == "or") {
-      genJumpIfTrue(e->args[0], label);
-      genJumpIfTrue(e->args[1], label);
+      // Iterative or-spine: test operands left to right.
+      std::vector<ExprPtr> spine;
+      ExprPtr cur = e;
+      while (cur->kind == Expr::Binary && cur->text == "or") {
+        spine.push_back(cur);
+        cur = cur->args[0];
+      }
+      genJumpIfTrue(cur, label);
+      for (size_t i = spine.size(); i-- > 0;)
+        genJumpIfTrue(spine[i]->args[1], label);
       return;
     }
     if (e->kind == Expr::Binary && e->text == "and") {
@@ -4677,6 +5173,11 @@ struct CodeGen {
 
   std::vector<uint8_t> buildImage() {
     genProgram();
+    // 32-bit displacements and PE size fields cannot describe an
+    // image near or above 2 GB; fail cleanly instead of truncating.
+    if (a.code.size() > kMaxImageBytes || data.size() > kMaxImageBytes ||
+        a.code.size() + data.size() > kMaxImageBytes)
+      internalError("program is too large to build (image would exceed 2 GB)");
     const RtBlob& rt = target == Target::Linux ? kRtLinuxBlob : kRtWindowsBlob;
     // Include only reachable runtime chunks: roots are the runtime
     // symbols user code calls plus rt_init; a chunk pulls in the
@@ -5028,6 +5529,9 @@ struct CodeGen {
                                 const std::vector<uint8_t>& imgData,
                                 size_t dataOffInImage,
                                 size_t dynOffInData, size_t dynSize) {
+    if (code.size() > kMaxImageBytes || imgData.size() > kMaxImageBytes ||
+        code.size() + imgData.size() > kMaxImageBytes)
+      internalError("program is too large to build (image would exceed 2 GB)");
     size_t codeOff = 0x1000;
     size_t dataOff = codeOff + dataOffInImage;
     size_t total = dataOff + imgData.size();
@@ -5085,6 +5589,10 @@ struct CodeGen {
                                const std::vector<uint8_t>& imgData,
                                size_t dataOffInImage,
                                uint32_t importDirRVA, uint32_t importDirSize) {
+    if (code.size() > kMaxImageBytes || imgData.size() > kMaxImageBytes ||
+        dataOffInImage > kMaxImageBytes ||
+        dataOffInImage + imgData.size() > kMaxImageBytes)
+      internalError("program is too large to build (image would exceed 2 GB)");
     size_t sectionSize = dataOffInImage + imgData.size();
     size_t rawSize = alignUp(sectionSize, 0x200);
     size_t headersSize = 0x200;
@@ -5113,7 +5621,7 @@ struct CodeGen {
     put32(img, opt + 60, (uint32_t)headersSize);     // SizeOfHeaders
     put16(img, opt + 68, 3);                         // console subsystem
     put16(img, opt + 70, 0x0100);                    // NX compatible
-    put64(img, opt + 72, 0x100000);                  // stack reserve
+    put64(img, opt + 72, 0x800000);                  // stack reserve: 8 MiB, matching the Linux default stack so recursion depth is the same on Windows (the PE default is ~1 MiB)
     put64(img, opt + 80, 0x1000);                    // stack commit
     put64(img, opt + 88, 0x100000);                  // heap reserve
     put64(img, opt + 96, 0x1000);                    // heap commit
@@ -5358,34 +5866,93 @@ static std::string formatSource(const std::string& source) {
 
 // ------------------------------------------------------------------ CLI
 
+static std::string truncateForDisplay(const std::string& s, size_t cap) {
+  if (s.size() <= cap) return s;
+  size_t end = cap;
+  while (end > 0 && ((unsigned char)s[end] & 0xC0) == 0x80) end--;
+  return s.substr(0, end) + "... (truncated)";
+}
+
 static void printError(const CompileError& e) {
+  std::string msg = truncateForDisplay(e.message, 500);
   if (e.line > 0) {
     fprintf(stderr, "%s:%d:%d: error: %s\n", e.file.c_str(), e.line, e.col,
-            e.message.c_str());
+            msg.c_str());
     if (!e.sourceLine.empty()) {
-      fprintf(stderr, "  %s\n", e.sourceLine.c_str());
-      fprintf(stderr, "  %*s^\n", e.col > 0 ? e.col - 1 : 0, "");
+      // Cap the displayed line; show a window around the column so
+      // the caret still points at the right place on huge lines.
+      const std::string& line = e.sourceLine;
+      if (line.size() <= 200) {
+        fprintf(stderr, "  %s\n", line.c_str());
+        fprintf(stderr, "  %*s^\n", e.col > 0 ? e.col - 1 : 0, "");
+      } else {
+        size_t colIdx = e.col > 0 ? (size_t)e.col - 1 : 0;
+        if (colIdx > line.size()) colIdx = line.size();
+        size_t start = colIdx > 80 ? colIdx - 80 : 0;
+        if (start + 200 > line.size()) start = line.size() - 200;
+        std::string prefix = start > 0 ? "..." : "";
+        std::string suffix = start + 200 < line.size() ? "..." : "";
+        fprintf(stderr, "  %s%s%s\n", prefix.c_str(),
+                line.substr(start, 200).c_str(), suffix.c_str());
+        fprintf(stderr, "  %*s^\n",
+                (int)(prefix.size() + (colIdx - start)), "");
+      }
     }
   } else {
-    fprintf(stderr, "%s: error: %s\n", e.file.c_str(), e.message.c_str());
+    fprintf(stderr, "%s: error: %s\n", e.file.c_str(), msg.c_str());
   }
 }
 
+// JSON string escaping. Invalid UTF-8 bytes (a source file can
+// contain arbitrary bytes in a name or string) are replaced with
+// U+FFFD so the output is always valid JSON.
 static std::string jsonEscape(const std::string& s) {
   std::string out;
-  for (unsigned char c : s) {
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = (unsigned char)s[i];
     switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20) {
-          char buf[8];
-          snprintf(buf, sizeof(buf), "\\u%04x", c);
-          out += buf;
-        } else out += (char)c;
+      case '"': out += "\\\""; i++; continue;
+      case '\\': out += "\\\\"; i++; continue;
+      case '\n': out += "\\n"; i++; continue;
+      case '\r': out += "\\r"; i++; continue;
+      case '\t': out += "\\t"; i++; continue;
+      default: break;
+    }
+    if (c < 0x20) {
+      char buf[8];
+      snprintf(buf, sizeof(buf), "\\u%04x", c);
+      out += buf;
+      i++;
+      continue;
+    }
+    if (c < 0x80) {
+      out += (char)c;
+      i++;
+      continue;
+    }
+    // Validate a multi-byte UTF-8 sequence.
+    size_t len = 0;
+    uint32_t cp = 0, minCp = 0;
+    if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; minCp = 0x80; }
+    else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; minCp = 0x800; }
+    else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; minCp = 0x10000; }
+    bool valid = len > 0 && i + len <= s.size();
+    if (valid) {
+      for (size_t j = 1; j < len; j++) {
+        unsigned char cc = (unsigned char)s[i + j];
+        if ((cc & 0xC0) != 0x80) { valid = false; break; }
+        cp = (cp << 6) | (cc & 0x3F);
+      }
+    }
+    if (valid && (cp < minCp || cp > 0x10FFFF ||
+                  (cp >= 0xD800 && cp <= 0xDFFF)))
+      valid = false;
+    if (valid) {
+      out.append(s, i, len);
+      i += len;
+    } else {
+      out += "\\ufffd";
+      i++;
     }
   }
   return out;
@@ -5403,6 +5970,9 @@ static void printJsonError(const CompileError& e) {
   else printf("\"%s\"", jsonEscape(e.suggestion).c_str());
   printf(",\"source\":\"%s\"}]}\n", jsonEscape(e.sourceLine).c_str());
 }
+static void printJsonErrorMessage(const std::string& msg) {
+  printJsonError(CompileError{"", 0, 0, msg, "", ""});
+}
 
 static void printUsage() {
   printf("%s\n\n", kVersion);
@@ -5419,19 +5989,112 @@ static void printUsage() {
   printf("machine-readable diagnostics for tools and AI.\n");
 }
 
-int main(int argc, char** argv) {
+// Do two paths name the same file? equivalent() catches symlinks and
+// hard links when both exist; otherwise compare canonical forms.
+static bool samePath(const std::string& a, const std::string& b) {
+  std::error_code ec;
+  if (std::filesystem::exists(a, ec) && std::filesystem::exists(b, ec)) {
+    std::error_code ec2;
+    if (std::filesystem::equivalent(a, b, ec2) && !ec2) return true;
+  }
+  auto canon = [](const std::string& p) {
+    std::error_code e1, e2;
+    return std::filesystem::weakly_canonical(
+               std::filesystem::absolute(p, e1), e2)
+        .string();
+  };
+  return canon(a) == canon(b);
+}
+
+// Write all bytes and report failure (a full disk or /dev/full must
+// not look like success). Checks the stream after write, flush, and
+// close.
+static bool writeFileChecked(const std::string& path, const char* data,
+                             size_t size) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) return false;
+  out.write(data, (std::streamsize)size);
+  out.flush();
+  if (!out) return false;
+  out.close();
+  return !out.fail();
+}
+
+// Rewrite a file atomically: write a temp file in the same
+// directory, then rename over the original. On any failure the
+// original is untouched and the temp file is removed.
+static bool writeFileAtomic(const std::string& path,
+                            const std::string& content, std::string& err) {
+  std::error_code ec;
+  auto st = std::filesystem::status(path, ec);
+  if (!ec && (st.permissions() & std::filesystem::perms::owner_write) ==
+                 std::filesystem::perms::none) {
+    err = "cannot write " + path + " (read-only)";
+    return false;
+  }
+  std::filesystem::path p(path);
+  std::filesystem::path dir = p.parent_path();
+  if (dir.empty()) dir = ".";
+  std::random_device rd;
+  uint64_t seed = ((uint64_t)rd() << 32) ^ rd() ^
+                  (uint64_t)std::chrono::steady_clock::now()
+                      .time_since_epoch()
+                      .count();
+  std::filesystem::path tmp;
+  for (int attempt = 0; attempt < 100; attempt++) {
+    tmp = dir / (p.filename().string() + ".fmt-tmp-" +
+                 std::to_string(seed + (uint64_t)attempt));
+    if (!std::filesystem::exists(tmp, ec)) break;
+    tmp.clear();
+  }
+  if (tmp.empty()) {
+    err = "cannot write " + path;
+    return false;
+  }
+  if (!writeFileChecked(tmp.string(), content.data(), content.size())) {
+    std::filesystem::remove(tmp, ec);
+    err = "cannot write " + path;
+    return false;
+  }
+  if (!ec) std::filesystem::permissions(tmp, st.permissions(), ec);
+  std::filesystem::rename(tmp, p, ec);
+  if (ec) {
+    std::error_code ec2;
+    std::filesystem::remove(tmp, ec2);
+    err = "cannot write " + path;
+    return false;
+  }
+  return true;
+}
+
+static int runMain(int argc, char** argv, bool json) {
+  auto cliFail = [&](const std::string& msg, bool usage = false) {
+    // CLI-level errors honor --json too: one JSON object on stdout.
+    if (json) {
+      printJsonErrorMessage(msg);
+    } else {
+      fprintf(stderr, "%s\n", msg.c_str());
+      if (usage) {
+        fprintf(stderr, "\n");
+        printUsage();
+      }
+    }
+    return 2;
+  };
   if (argc < 2) { printUsage(); return 2; }
   std::string cmd = argv[1];
-  if (cmd == "--version" || cmd == "version") { printf("%s\n", kVersion); return 0; }
-  if (cmd == "--help" || cmd == "help" || cmd == "-h") { printUsage(); return 0; }
-  if (cmd != "build" && cmd != "check" && cmd != "fmt") {
-    fprintf(stderr, "unknown command '%s'\n\n", cmd.c_str());
-    printUsage();
-    return 2;
+  if (cmd == "--version" || cmd == "version") {
+    if (argc > 2)
+      return cliFail(std::string("unknown option '") + argv[2] +
+                     "' for --version");
+    printf("%s\n", kVersion);
+    return 0;
   }
+  if (cmd == "--help" || cmd == "help" || cmd == "-h") { printUsage(); return 0; }
+  if (cmd != "build" && cmd != "check" && cmd != "fmt")
+    return cliFail("unknown command '" + cmd + "'", true);
   std::string sourcePath;
   std::string outputPath;
-  bool json = false;
   bool fmtCheck = false;
 #ifdef _WIN32
   Target target = Target::Windows;
@@ -5440,80 +6103,68 @@ int main(int argc, char** argv) {
 #endif
   for (int i = 2; i < argc; i++) {
     std::string arg = argv[i];
-    if (arg == "-o" && i + 1 < argc) outputPath = argv[++i];
-    else if (arg == "--target" && i + 1 < argc) {
+    if (arg == "-o") {
+      if (cmd != "build")
+        return cliFail("unknown option '-o' for born " + cmd);
+      if (i + 1 >= argc) return cliFail("-o needs an output path");
+      outputPath = argv[++i];
+    } else if (arg == "--target") {
+      if (cmd != "build")
+        return cliFail("unknown option '--target' for born " + cmd);
+      if (i + 1 >= argc) return cliFail("--target needs windows or linux");
       std::string t = argv[++i];
       if (t == "windows") target = Target::Windows;
       else if (t == "linux") target = Target::Linux;
-      else {
-        fprintf(stderr, "unknown target '%s' (use windows or linux)\n", t.c_str());
-        return 2;
-      }
-    } else if (arg == "--json") json = true;
-    else if (arg == "--check" && cmd == "fmt") fmtCheck = true;
-    else if (!arg.empty() && arg[0] != '-' && sourcePath.empty())
+      else return cliFail("unknown target '" + t + "' (use windows or linux)");
+    } else if (arg == "--json") {
+      json = true;
+    } else if (arg == "--check" && cmd == "fmt") {
+      fmtCheck = true;
+    } else if (!arg.empty() && arg[0] != '-' && sourcePath.empty()) {
       sourcePath = arg;
-    else {
-      fprintf(stderr, "unknown option '%s'\n", arg.c_str());
-      return 2;
+    } else {
+      return cliFail("unknown option '" + arg + "'");
     }
   }
-  if (sourcePath.empty()) {
-    fprintf(stderr, "missing source file\n\n");
-    printUsage();
-    return 2;
-  }
+  if (sourcePath.empty()) return cliFail("missing source file", true);
 
-  try {
-    if (cmd == "fmt") {
-      std::string source;
-      if (!readFileText(sourcePath, source))
-        fail(sourcePath, 0, 0, "cannot open " + sourcePath, "");
-      // The file must parse; never reformat a broken file.
-      Lexer lexer(sourcePath, source);
-      Parser parser(sourcePath, lexer, lexer.run());
-      parser.parseProgram(true, false);
-      std::string formatted = formatSource(source);
-      if (fmtCheck) {
-        if (formatted != source) {
-          CompileError e{sourcePath, 0, 0,
-                         sourcePath + " is not formatted; run: born fmt " +
-                             sourcePath,
-                         "", ""};
-          if (json) printJsonError(e);
-          else fprintf(stderr, "%s\n", e.message.c_str());
-          return 1;
-        }
-        if (json) printJsonOk();
-        else printf("%s: formatted\n", sourcePath.c_str());
-        return 0;
-      }
+  if (cmd == "fmt") {
+    std::string source, readErr;
+    if (!readFileText(sourcePath, source, readErr))
+      fail(sourcePath, 0, 0, readErr, "");
+    // The file must parse; never reformat a broken file. Depth
+    // limits apply here too, and the file is left unchanged.
+    Lexer lexer(sourcePath, source);
+    Parser parser(sourcePath, lexer, lexer.run());
+    parser.parseProgram(true, false);
+    std::string formatted = formatSource(source);
+    if (fmtCheck) {
       if (formatted != source) {
-        std::ofstream out(sourcePath, std::ios::binary);
-        if (!out) fail(sourcePath, 0, 0, "cannot write " + sourcePath, "");
-        out << formatted;
-        out.close();
-        if (!json) printf("formatted %s\n", sourcePath.c_str());
-      } else if (!json) {
-        printf("%s: already formatted\n", sourcePath.c_str());
+        CompileError e{sourcePath, 0, 0,
+                       sourcePath + " is not formatted; run: born fmt " +
+                           sourcePath,
+                       "", ""};
+        if (json) printJsonError(e);
+        else fprintf(stderr, "%s\n", e.message.c_str());
+        return 1;
       }
       if (json) printJsonOk();
+      else printf("%s: formatted\n", sourcePath.c_str());
       return 0;
     }
+    if (formatted != source) {
+      std::string writeErr;
+      if (!writeFileAtomic(sourcePath, formatted, writeErr))
+        fail(sourcePath, 0, 0, writeErr, "");
+      if (!json) printf("formatted %s\n", sourcePath.c_str());
+    } else if (!json) {
+      printf("%s: already formatted\n", sourcePath.c_str());
+    }
+    if (json) printJsonOk();
+    return 0;
+  }
 
-    Loader loader;
-    Program prog = loader.load(sourcePath, true, nullptr);
-    Checker checker(sourcePath, prog);
-    checker.run();
-    if (cmd == "check") {
-      if (json) printJsonOk();
-      else printf("%s: ok\n", sourcePath.c_str());
-      return 0;
-    }
-    Optimizer optimizer(prog, checker);
-    optimizer.run();
-    CodeGen gen(prog, checker, target);
-    std::vector<uint8_t> image = gen.buildImage();
+  if (cmd == "build") {
     if (outputPath.empty()) {
       std::filesystem::path p(sourcePath);
       std::string stem = p.stem().string();
@@ -5521,26 +6172,90 @@ int main(int argc, char** argv) {
       if (target == Target::Windows) out += ".exe";
       outputPath = out.string();
     }
-    std::ofstream out(outputPath, std::ios::binary);
-    if (!out) {
-      fprintf(stderr, "cannot write %s\n", outputPath.c_str());
-      return 1;
+    // Never destroy the source: an extensionless source's default
+    // output, or an explicit -o naming the source, is an error.
+    if (samePath(outputPath, sourcePath))
+      fail(sourcePath, 0, 0,
+           "output path '" + outputPath +
+               "' is the same file as the source; refusing to "
+               "overwrite it (use -o with a different name)",
+           "");
+    std::error_code ec;
+    if (std::filesystem::is_directory(outputPath, ec))
+      fail(outputPath, 0, 0, "cannot write " + outputPath + " (it is a directory)", "");
+  }
+
+  Loader loader;
+  Program prog = loader.load(sourcePath, true, nullptr);
+  if (cmd == "build") {
+    // The output must not overwrite an imported file either.
+    for (auto& kv : g_sourceLines) {
+      if (samePath(outputPath, kv.first))
+        fail(kv.first, 0, 0,
+             "output path '" + outputPath +
+                 "' is the same file as a source file; refusing to "
+                 "overwrite it (use -o with a different name)",
+             "");
     }
-    out.write((const char*)image.data(), (std::streamsize)image.size());
-    out.close();
+  }
+  Checker checker(sourcePath, prog);
+  checker.run();
+  if (cmd == "check") {
+    if (json) printJsonOk();
+    else printf("%s: ok\n", sourcePath.c_str());
+    return 0;
+  }
+  Optimizer optimizer(prog, checker);
+  optimizer.run();
+  CodeGen gen(prog, checker, target);
+  std::vector<uint8_t> image = gen.buildImage();
+  if (!writeFileChecked(outputPath, (const char*)image.data(), image.size()))
+    fail(outputPath, 0, 0, "cannot write " + outputPath, "");
 #ifndef _WIN32
+  {
     std::error_code ec;
     std::filesystem::permissions(
         outputPath,
         std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
             std::filesystem::perms::others_exec,
         std::filesystem::perm_options::add, ec);
+  }
 #endif
-    if (json) printJsonOk();
-    return 0;
+  if (json) printJsonOk();
+  return 0;
+}
+
+int main(int argc, char** argv) {
+  // Pre-scan for --json so even CLI-level errors (unknown flag or
+  // target, missing file) emit one JSON object on stdout. Values of
+  // -o/--target are not flags.
+  bool json = false;
+  for (int i = 1; i < argc; i++) {
+    std::string arg = argv[i];
+    if (arg == "-o" || arg == "--target") { i++; continue; }
+    if (arg == "--json") json = true;
+  }
+  try {
+    return runMain(argc, argv, json);
   } catch (const CompileError& e) {
     if (json) printJsonError(e);
     else printError(e);
+    return 1;
+  } catch (const std::bad_alloc&) {
+    if (json)
+      printf("{\"ok\":false,\"diagnostics\":[{\"file\":\"\",\"line\":0,"
+             "\"column\":0,\"message\":\"out of memory\",\"suggestion\":null,"
+             "\"source\":\"\"}]}\n");
+    else
+      fprintf(stderr, "error: out of memory\n");
+    return 1;
+  } catch (const std::exception& e) {
+    if (json) printJsonErrorMessage(std::string("internal error: ") + e.what());
+    else fprintf(stderr, "error: internal error: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    if (json) printJsonErrorMessage("internal error");
+    else fprintf(stderr, "error: internal error\n");
     return 1;
   }
 }

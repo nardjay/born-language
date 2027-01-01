@@ -1,0 +1,103 @@
+# Born — Security
+
+What Born protects, what it does not, and how to use it safely.
+Stated plainly, like [LIMITATIONS.md](LIMITATIONS.md).
+
+Born has **not** had an independent security audit. The maintainers
+ran their own safety audit and hardening pass for 1.3.1 (compiler
+fuzzing with sanitizers, runtime edge-case testing, code review);
+that is not the same as an external audit, and this document does
+not claim otherwise.
+
+## What Born protects
+
+- **Memory safety of Born code.** Born has no pointers, no manual
+  memory management, and no way to write outside a list or string:
+  index access is bounds-checked (negative, huge, and `== len`
+  indexes are clean runtime errors, catchable with `try`). Type
+  checking happens at compile time.
+- **Checked arithmetic traps.** Division/remainder by zero (int and
+  float, including `-0.0`) is a runtime error, not a crash.
+  `INT64_MIN / -1` wraps like other overflow instead of trapping.
+- **Explicit failures.** Library failures (`fs`/`net`/`json`) are
+  catchable with `try ... else err ... end`; the `else` block is
+  required, so an error cannot be silently swallowed. Outside
+  `try`, `lastError()` holds the most recent failure message, and
+  every successful library call clears it.
+- **TLS verification is always on.** HTTPS (`net.get`/`net.post`
+  with an `https://` URL) verifies the certificate chain and the
+  hostname — WinHTTP on Windows, system OpenSSL on Linux. There is
+  no option to disable verification, and an untrusted or
+  wrong-host certificate is a failure, never silently accepted.
+- **Untrusted input is bounded.** Malformed source code produces a
+  clean compile error (the compiler is fuzz-tested; see
+  `tools/fuzz.py`): nesting depth, expression depth, import depth,
+  and source size are capped. At runtime, malformed JSON, malformed
+  URLs (control characters, CRLF, bad ports/hosts are rejected),
+  malformed HTTP responses (including oversized chunk sizes), and
+  huge numeric text (`float("1e2147483647")`) fail cleanly and
+  quickly instead of crashing or hanging. Network responses have an
+  overall deadline.
+- **Stack overflow is a clean error.** Unbounded recursion ends
+  with `runtime error: stack overflow` and exit code 1 instead of
+  a segfault.
+
+## What Born does not protect
+
+- **No sandbox.** A Born program is a native executable with the
+  full power of the user running it: it can read and write any
+  file that user can, and use the network, if the code does so.
+  Only run Born programs (source or compiled) from people you
+  trust, exactly as with any other executable. Compiling a
+  `.born` file is safe in the sense above; running the result is
+  running native code.
+- **Integer overflow wraps.** Arithmetic wraps modulo 2^64, as in
+  C, and is not checked. Overflow cannot corrupt memory (indexes
+  are still bounds-checked), but it can silently produce wrong
+  numbers. Be careful with money, sizes, and counters near
+  `9223372036854775807`.
+- **Arena memory growth.** Programs allocate from a 512 MiB arena
+  with no garbage collector. A program that allocates without
+  bound grows until it hits the arena limit, then fails with a
+  catchable `out of memory` error. There is no per-program memory
+  limit option.
+- **No resource limits.** Born does not limit CPU time, file size,
+  or network use of a running program. A program can loop forever
+  (including tail recursion, which is optimized to a loop) or
+  read a huge file until the arena fills.
+- **Paths are not confined.** `fs` paths and module imports can
+  use `../` and absolute paths. Born does not restrict a program
+  to its own directory.
+- **Plain HTTP is plain.** `http://` URLs are not encrypted and
+  the server is not authenticated. Use `https://` for anything
+  sensitive. DNS resolution for plain HTTP on Linux is ordinary
+  unauthenticated DNS.
+- **Float conversions saturate.** `int(x)` for very large, infinite,
+  or NaN `x` yields `-9223372036854775808`; `int("...")` of an
+  out-of-range number wraps. These are documented semantics, not
+  errors.
+
+## Safe-use guidance
+
+- Treat `.born` files and Born-built executables like any other
+  code/executable: review before running, especially code that
+  imports `fs` or `net`.
+- Prefer `https://` URLs; never work around a certificate failure
+  by falling back to HTTP.
+- Wrap file/network/JSON work in `try ... else err ... end` and
+  show or log `err`.
+- Validate numbers from input before using them as sizes, indexes,
+  or money; remember overflow wraps.
+- Keep the compiler updated; safety fixes land in patch releases
+  (see [CHANGELOG.md](CHANGELOG.md)).
+
+## Reporting a security issue
+
+Open a GitHub issue on
+[github.com/nardjay/born-language](https://github.com/nardjay/born-language)
+with: Born version (`born --version`), operating system, the
+smallest `.born` program that shows the problem, the exact
+command, and the full output. For anything that looks exploitable,
+say so in the title so it is handled first. There is no private
+security contact or bounty at this stage; issues are public, so
+leave out personal data and credentials in repros.

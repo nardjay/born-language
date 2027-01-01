@@ -1,0 +1,20 @@
+import json
+start
+  try
+    out json.get("\{\"k\":\"v\"} GARBAGE", "k")
+  else err
+    out "caught trailing"
+  end
+  try
+    out json.get("\{\"k\":\"v\",}", "k")
+  else err
+    out "caught comma"
+  end
+  try
+    out json.get("\{\"k\":\"v\"", "k")
+  else err
+    out "caught unterminated"
+  end
+  out json.get("\{\"k\":\"v\"}", "k")
+  out json.valid("\{\"k\":\"v\"}")
+end

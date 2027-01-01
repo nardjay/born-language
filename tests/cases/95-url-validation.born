@@ -1,0 +1,18 @@
+import net
+start
+  try
+    out net.get("http://127.0.0.1:4294986187/ok")
+  else err
+    out "caught port"
+  end
+  try
+    out net.get("http://bad_host/ok")
+  else err
+    out "caught host"
+  end
+  try
+    out net.get("http://127.0.0.1:80abc/ok")
+  else err
+    out "caught port text"
+  end
+end

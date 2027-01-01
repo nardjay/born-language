@@ -58,7 +58,9 @@ Detail in `SPEED-PLAN.md` (historical design note).
   replace, upper, lower, startsWith, endsWith)
 - Tooling in one binary: `born fmt` and `--json` diagnostics
 - `TUTORIAL.md`, reorganized README, `CHANGELOG.md`,
-  `CONTRIBUTING.md`, GitHub Actions CI, runtime-blob consistency
+  `CONTRIBUTING.md`, a prepared GitHub Actions workflow (in the
+  release zip, not yet added to the GitHub repository, so CI does
+  not run on GitHub yet), runtime-blob consistency
   check, and historical labels on the design-plan documents
 - 125/125 tests: 89 program cases, 32 compile-error cases, and
   4 formatter/JSON tooling tests
@@ -68,6 +70,21 @@ Detail in `SPEED-PLAN.md` (historical design note).
 - Windows compiler and programs verified under Wine, including
   multi-file, formatter, JSON diagnostics, HTTP, and local HTTPS;
   physical Windows PC verification is still outstanding
+
+### Born 1.3.1 — safety audit and hardening
+
+- Own safety audit (compiler fuzzing with sanitizers, runtime
+  edge-case testing, code review) plus external documentation
+  audits; every reproduced issue fixed with regression tests
+- Remote chunked-encoding segfault, URL CRLF/NUL/port injection,
+  `INT64_MIN / -1` crash, NaN comparison, range-at-INT64_MAX hang,
+  float-parse hang, JSON strictness, and compiler depth/CSE/write
+  robustness fixed; stack overflow is a clean runtime error
+- `SECURITY.md` added; README/Tutorial claims corrected (CI
+  workflow prepared in the zip but not yet in the GitHub
+  repository; no published GitHub Release yet); test runner runs
+  natively on Windows; `tools/fuzz.py` fuzz harness
+- 135/135 tests, 1,200 fuzz cases clean, no speed regression
 
 ## Committed direction
 

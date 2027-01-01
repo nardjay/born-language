@@ -1,0 +1,18 @@
+start
+  var big = 1e308 * 10.0
+  var nan = big - big
+  out nan == nan
+  out nan != nan
+  out nan < 1.0
+  out nan <= 1.0
+  out 1.0 < nan
+  out 1.0 <= nan
+  out nan > 1.0
+  out nan >= 1.0
+  var nz = 0.0 * (0 - 1.0)
+  try
+    out 1.0 / nz
+  else err
+    out "caught {err}"
+  end
+end

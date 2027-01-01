@@ -1,0 +1,12 @@
+import fs
+import json
+start
+  out fs.read("missing.txt") == ""
+  out lastError() != ""
+  var names = fs.list(".")
+  out lastError() == ""
+  out fs.exists("missing.txt")
+  out lastError() == ""
+  out json.valid("\{\}")
+  out lastError() == ""
+end

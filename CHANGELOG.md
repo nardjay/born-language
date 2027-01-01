@@ -4,6 +4,51 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 1.3.1 — safety audit and hardening
+
+- **Remote-crash fix.** A hostile HTTP server could segfault a Born
+  client with an oversized chunked-encoding size. Chunk sizes are
+  now overflow-checked; malformed chunk framing, bad status lines,
+  and short `Content-Length` bodies are catchable errors, and
+  responses have an overall 30-second deadline.
+- **URL and path validation.** URLs with control characters (CRLF
+  request injection), NUL bytes, overflowing ports, or invalid
+  hosts are rejected. `fs`/`net` paths containing NUL are rejected
+  instead of silently truncating to a different file.
+- **No more arithmetic crashes.** `INT64_MIN / -1` wraps instead of
+  SIGFPE; float division by `-0.0` is division by zero; NaN
+  comparisons are all false except `!=`; an inclusive range ending
+  at `INT64_MAX` terminates; unbounded recursion ends with a clean
+  `runtime error: stack overflow`. Windows programs now reserve an
+  8 MiB stack, matching Linux recursion depth.
+- **Compiler robustness.** Deeply nested or chained source, deep
+  import chains, huge files, NUL bytes, directories/FIFOs as
+  input, and out-of-memory during compilation all produce clean
+  errors instead of crashes or hangs. A compile-time blowup in the
+  optimizer (CSE on huge expressions) is capped. Write failures
+  are reported (no silent success on a full disk); `born fmt`
+  writes via a temp file and never corrupts a rejected file;
+  `--json` always emits valid JSON, including for CLI errors; the
+  compiler refuses to overwrite its own source file.
+- **Library strictness.** `json.get*` validates the whole document
+  (trailing garbage now fails, matching `json.valid`), long JSON
+  keys are handled without a fixed buffer, `fs.read` on a
+  directory is an error, `float("1e2147483647")` returns `inf`
+  immediately instead of hanging, and every successful library
+  call clears `lastError()`. DNS responses are validated
+  (randomized transaction ID, source and ID checked).
+- **Docs made truthful.** README/Tutorial no longer claim a
+  running CI or a published release zip: the workflow is prepared
+  in the zip pending addition to the repository, and there is no
+  GitHub Release yet (build from source or use a maintainer zip
+  with SHA-256 checksums). New `SECURITY.md`. Test runner builds
+  for the host OS, so it runs natively on Windows. New bounded
+  fuzz harness: `python3 tools/fuzz.py`.
+- 135/135 tests (97 program cases, 34 compile-error cases,
+  4 tooling), plus 1,200 fuzz cases with no crashes, hangs,
+  corruption, or invalid JSON. No speed regression (see
+  LIMITATIONS.md).
+
 ## 1.3.0 — completeness pack
 
 - **Multi-file programs.** `import "helper.born"` shares functions,
@@ -26,8 +71,9 @@ compiling with the same meaning.
   (idempotent, `--check` mode) and `--json` machine-readable
   diagnostics for `build`/`check`/`fmt`.
 - **Docs and project health.** `TUTORIAL.md`, reorganized README,
-  `CONTRIBUTING.md`, this changelog, GitHub Actions CI (Linux tests,
-  Windows build/smoke), runtime-blob consistency check
+  `CONTRIBUTING.md`, this changelog, a prepared GitHub Actions
+  workflow (in the release zip; not yet added to the GitHub
+  repository), runtime-blob consistency check
   (`tools/check_runtime.py`), historical labels on the design-plan
   documents. (External audit items folded in; the compiler is not
   split into modules in this release.)

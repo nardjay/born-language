@@ -23,9 +23,11 @@ exactly what Born does and does not do.
   They have not yet been run on a physical Windows PC; that final
   check is still to do.
 - **Linux execution testing:** the full test suite runs on Linux:
-  125 tests passed, 0 failed (89 program cases with exact expected
-  stdout/exit code, 32 compile-error cases, 4 formatter/JSON tooling
-  tests), 2027-01-01.
+  135 tests passed, 0 failed (97 program cases with exact expected
+  stdout/exit code, 34 compile-error cases, 4 formatter/JSON tooling
+  tests), 2027-01-01. The compiler is also fuzz-tested
+  (`tools/fuzz.py`): malformed source must produce a clean error,
+  never a crash or hang.
 - **Fixed load address for Windows programs.** Born's PE output has no
   relocation section, so Windows loads it at its preferred image base
   (`0x140000000`). This is normal for a standalone executable; it only
@@ -103,7 +105,16 @@ exactly what Born does and does not do.
   unchanged.
 - There are no exception objects, error codes, or stack traces: an
   error is a message string. That is a deliberate small design.
-- Integer overflow wraps modulo 2^64, as in C. It is not checked.
+- Integer overflow wraps modulo 2^64, as in C. It is not checked
+  (including `INT64_MIN / -1`, which wraps instead of trapping).
+  Overflow cannot corrupt memory — indexes stay bounds-checked —
+  but it can silently produce wrong numbers. See SECURITY.md.
+- **Depth limits.** Source nesting is capped at 256 levels,
+  expression depth at 8192, import chains at 512 files, and source
+  files at 64 MiB; past those the compiler reports a clean error
+  instead of crashing. JSON nesting is capped at 200 levels.
+  Unbounded runtime recursion ends with
+  `runtime error: stack overflow`, exit code 1.
 
 ## Performance, stated plainly
 

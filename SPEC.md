@@ -839,7 +839,10 @@ main.born:5:7: error: unknown name 'nme' (did you mean 'name'?)
 
 A program with compile errors produces no executable. With `--json`
 (section 13) the same diagnostic is printed as one JSON object for
-tools and AI.
+tools and AI. Malformed input always produces a clean error, never
+a compiler crash: source nesting is capped at 256 levels,
+expression depth at 8192, import chains at 512 files, and source
+files at 64 MiB. NUL bytes in source are rejected.
 
 ### 11.2 Runtime errors and failures
 
@@ -856,7 +859,12 @@ print `runtime error: <message>` and exit with code 1; library
 failures return their sentinel value and set `lastError()`. A
 program that finishes normally exits with code 0, unless `ret` in
 `start` sets a different code (section 7.7). Integer overflow wraps
-modulo 2^64 and is not an error.
+modulo 2^64 and is not an error, including `INT64_MIN / -1`
+(result `INT64_MIN`; `%` gives 0). Comparisons with NaN are false,
+except `!=`, which is true. Unbounded recursion ends with
+`runtime error: stack overflow` and exit code 1. `int(x)` for very
+large, infinite, or NaN float `x` gives `-9223372036854775808`;
+`int("...")` of an out-of-range number wraps. See SECURITY.md.
 
 ## 12. Memory model
 
