@@ -1,0 +1,9 @@
+// Loop sum with bound from input.
+start
+  var n = int(ask)
+  var total = 0
+  for i in 0..n
+    total += i
+  end
+  out total
+end

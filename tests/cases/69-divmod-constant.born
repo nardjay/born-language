@@ -1,0 +1,15 @@
+start
+  var xs = [100, -100, 7, -7, 0, 1, -1, 9223372036854775807, -9223372036854775807, 123456789, -987654321]
+  for x in xs
+    out x / 7
+    out x % 7
+    out x / -7
+    out x % -7
+    out x / 100000
+    out x % 100000
+    out x / 2
+    out x % 2
+    out x / 97
+    out x % 97
+  end
+end

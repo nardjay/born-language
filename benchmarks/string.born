@@ -1,0 +1,9 @@
+// String building by repeated concatenation, count from input.
+start
+  var n = int(ask)
+  var s = ""
+  for i in 0..n
+    s += "born!"
+  end
+  out len(s)
+end

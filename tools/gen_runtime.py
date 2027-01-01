@@ -34,24 +34,24 @@ class Blob:
     def __init__(self):
         self.code = bytearray()
         self.data = bytearray()
-        self.symbols = {}   # name -> (section, offset)
-        self.relocs = []    # (patch_section, patch_offset, kind, target_section, target_offset, import_name, addend)
+        self.symbols = {}   # name -> (section, offset, chunk)
+        self.relocs = []    # (patch_section, patch_offset, kind, target_section, target_offset, import_name, addend, patch_chunk, target_chunk)
+        self.chunks = []    # (section, offset, size, alignment); one per
+                            # function/data section so the compiler can
+                            # include only reachable runtime parts
 
     def place_section(self, name, content, size, alignment):
-        """Returns (section_id, base_offset) for an allocatable section."""
-        if name == ".text":
-            base = align(len(self.code), max(alignment, 16))
-            self.code.extend(b"\x90" * (base - len(self.code)))
-            self.code.extend(content)
-            if len(self.code) < base + size:
-                self.code.extend(b"\x00" * (base + size - len(self.code)))
-            return 0, base
-        base = align(len(self.data), max(alignment, 16))
-        self.data.extend(b"\x00" * (base - len(self.data)))
-        self.data.extend(content)
-        if len(self.data) < base + size:
-            self.data.extend(b"\x00" * (base + size - len(self.data)))
-        return 1, base
+        """Returns (section_id, base_offset, chunk_index)."""
+        is_code = name == ".text" or name.startswith(".text.")
+        buf = self.code if is_code else self.data
+        base = align(len(buf), max(alignment, 16))
+        buf.extend((b"\x90" if is_code else b"\x00") * (base - len(buf)))
+        buf.extend(content)
+        if len(buf) < base + size:
+            buf.extend(b"\x00" * (base + size - len(buf)))
+        chunk = len(self.chunks)
+        self.chunks.append((0 if is_code else 1, base, size, alignment))
+        return (0 if is_code else 1), base, chunk
 
 
 def parse_elf(path):
@@ -97,8 +97,8 @@ def parse_elf(path):
         name = sym_name(name_off) if name_off else ""
         symbols.append((name, shndx, value))
         if name and shndx in placed:
-            sec, base = placed[shndx]
-            blob.symbols[name] = (sec, base + value)
+            sec, base, chunk = placed[shndx]
+            blob.symbols[name] = (sec, base + value, chunk)
 
     # Relocations.
     for s in sections:
@@ -107,7 +107,7 @@ def parse_elf(path):
         target_sec = s["info"]
         if target_sec not in placed:
             continue
-        patch_sec, patch_base = placed[target_sec]
+        patch_sec, patch_base, patch_chunk = placed[target_sec]
         count = s["size"] // s["entsize"]
         for i in range(count):
             off = s["offset"] + i * s["entsize"]
@@ -117,7 +117,7 @@ def parse_elf(path):
             name, shndx, value = symbols[r_sym]
             if shndx not in placed:
                 raise SystemExit(f"relocation to unplaced symbol {name!r}")
-            tsec, tbase = placed[shndx]
+            tsec, tbase, tchunk = placed[shndx]
             target_off = tbase + value
             if r_type in (2, 4):      # PC32, PLT32: S + A - P
                 kind, addend = REL32, r_addend
@@ -128,7 +128,8 @@ def parse_elf(path):
             else:
                 raise SystemExit(f"unsupported ELF relocation type {r_type}")
             blob.relocs.append((patch_sec, patch_base + r_offset, kind,
-                                tsec, target_off, "", addend))
+                                tsec, target_off, "", addend,
+                                patch_chunk, tchunk))
     return blob
 
 
@@ -178,19 +179,20 @@ def parse_coff(path):
         if not (s["chars"] & 0x40000000 or s["chars"] & 0x80000000 or s["chars"] & 0x20):
             continue
         content = raw[s["rawptr"]:s["rawptr"] + s["rawsize"]] if s["rawptr"] else b""
-        placed[idx + 1] = blob.place_section(s["name"], content, s["size"], s["align"])
+        sec_name = ".text" if s["name"].startswith(".text") else s["name"]
+        placed[idx + 1] = blob.place_section(sec_name, content, s["size"], s["align"])
 
     for name, secnum, value in symbols:
         if name and secnum in placed:
-            sec, base = placed[secnum]
+            sec, base, chunk = placed[secnum]
             if name not in blob.symbols:
-                blob.symbols[name] = (sec, base + value)
+                blob.symbols[name] = (sec, base + value, chunk)
 
     for idx, s in enumerate(sections):
         secnum = idx + 1
         if secnum not in placed or s["nrel"] == 0:
             continue
-        patch_sec, patch_base = placed[secnum]
+        patch_sec, patch_base, patch_chunk = placed[secnum]
         content = blob.code if patch_sec == 0 else blob.data
         for r in range(s["nrel"]):
             off = s["relptr"] + r * 10
@@ -203,24 +205,27 @@ def parse_coff(path):
                 if r_type != 0x04:
                     raise SystemExit(f"unsupported import relocation type {r_type}")
                 blob.relocs.append((patch_sec, patch_off, REL32, 2, 0,
-                                    name[6:], stored - 4))
+                                    name[6:], stored - 4, patch_chunk, -1))
                 continue
             if ssec not in placed:
                 raise SystemExit(f"relocation to unplaced symbol {name!r}")
-            tsec, tbase = placed[ssec]
+            tsec, tbase, tchunk = placed[ssec]
             target_off = tbase + value
             if r_type == 0x04:        # REL32: S + stored - (P + 4)
                 stored = struct.unpack_from("<i", content, patch_off)[0]
                 blob.relocs.append((patch_sec, patch_off, REL32, tsec,
-                                    target_off, "", stored - 4))
+                                    target_off, "", stored - 4,
+                                    patch_chunk, tchunk))
             elif r_type == 0x01:      # ADDR64: S + stored
                 stored = struct.unpack_from("<q", content, patch_off)[0]
                 blob.relocs.append((patch_sec, patch_off, ADDR64, tsec,
-                                    target_off, "", stored))
+                                    target_off, "", stored,
+                                    patch_chunk, tchunk))
             elif r_type == 0x03:      # ADDR32NB: RVA
                 stored = struct.unpack_from("<i", content, patch_off)[0]
                 blob.relocs.append((patch_sec, patch_off, ADDR32, tsec,
-                                    target_off, "", stored))
+                                    target_off, "", stored,
+                                    patch_chunk, tchunk))
             else:
                 raise SystemExit(f"unsupported COFF relocation type {r_type}")
     return blob
@@ -234,19 +239,24 @@ def emit_blob(f, name, blob):
         f.write("};\n")
     byte_array(f"k{name}Code", blob.code)
     byte_array(f"k{name}Data", blob.data)
+    f.write(f"static const RtChunk k{name}Chunks[] = {{\n")
+    for sec, off, size, alignment in blob.chunks:
+        f.write(f"  {{{sec}, {off}, {size}, {alignment}}},\n")
+    f.write("};\n")
     f.write(f"static const RtSymbol k{name}Symbols[] = {{\n")
-    for sym, (sec, off) in sorted(blob.symbols.items()):
+    for sym, (sec, off, chunk) in sorted(blob.symbols.items()):
         if sym.startswith("rt_"):
-            f.write(f'  {{"{sym}", {sec}, {off}}},\n')
+            f.write(f'  {{"{sym}", {sec}, {off}, {chunk}}},\n')
     f.write("};\n")
     f.write(f"static const RtReloc k{name}Relocs[] = {{\n")
-    for patch_sec, patch_off, kind, tsec, toff, imp, addend in blob.relocs:
-        f.write(f'  {{{patch_sec}, {patch_off}, {kind}, {tsec}, {toff}, "{imp}", {addend}}},\n')
+    for patch_sec, patch_off, kind, tsec, toff, imp, addend, pchunk, tchunk in blob.relocs:
+        f.write(f'  {{{patch_sec}, {patch_off}, {kind}, {tsec}, {toff}, "{imp}", {addend}, {pchunk}, {tchunk}}},\n')
     f.write("};\n")
     f.write(f"static const RtBlob k{name}Blob = {{k{name}Code, sizeof(k{name}Code), "
             f"k{name}Data, sizeof(k{name}Data), k{name}Symbols, "
             f"sizeof(k{name}Symbols) / sizeof(RtSymbol), k{name}Relocs, "
-            f"sizeof(k{name}Relocs) / sizeof(RtReloc)}};\n\n")
+            f"sizeof(k{name}Relocs) / sizeof(RtReloc), k{name}Chunks, "
+            f"sizeof(k{name}Chunks) / sizeof(RtChunk)}};\n\n")
 
 
 def main():
@@ -254,9 +264,11 @@ def main():
     win_obj = os.path.join(TMP, "runtime_win.o")
     subprocess.run(["clang", "-O2", "-ffreestanding", "-nostdlib",
                     "-fno-stack-protector", "-fPIC", "-mcmodel=small",
+                    "-ffunction-sections", "-fdata-sections",
                     "-c", SRC, "-o", linux_obj], check=True)
     subprocess.run(["clang", "-O2", "-ffreestanding", "-nostdlib",
                     "-fno-stack-protector", "--target=x86_64-windows-msvc",
+                    "-ffunction-sections", "-fdata-sections",
                     "-c", SRC, "-o", win_obj], check=True)
     linux = parse_elf(linux_obj)
     win = parse_coff(win_obj)
@@ -264,14 +276,19 @@ def main():
         f.write("// Generated by tools/gen_runtime.py from src/runtime.c.\n")
         f.write("// Do not edit by hand. Regenerate: python3 tools/gen_runtime.py\n")
         f.write("#pragma once\n#include <cstddef>\n#include <cstdint>\n\n")
-        f.write("struct RtSymbol { const char* name; int section; uint32_t offset; };\n")
+        f.write("struct RtChunk { int section; uint32_t offset; uint32_t size;\n")
+        f.write("                 uint32_t alignment; };\n")
+        f.write("struct RtSymbol { const char* name; int section; uint32_t offset;\n")
+        f.write("                  int chunk; };\n")
         f.write("struct RtReloc { int patchSection; uint32_t patchOffset; int kind;\n")
         f.write("                 int targetSection; uint32_t targetOffset;\n")
-        f.write("                 const char* importName; int64_t addend; };\n")
+        f.write("                 const char* importName; int64_t addend;\n")
+        f.write("                 int patchChunk; int targetChunk; };\n")
         f.write("struct RtBlob {\n  const unsigned char* code; size_t codeLen;\n")
         f.write("  const unsigned char* data; size_t dataLen;\n")
         f.write("  const RtSymbol* symbols; size_t symbolCount;\n")
-        f.write("  const RtReloc* relocs; size_t relocCount;\n};\n\n")
+        f.write("  const RtReloc* relocs; size_t relocCount;\n")
+        f.write("  const RtChunk* chunks; size_t chunkCount;\n};\n\n")
         emit_blob(f, "RtLinux", linux)
         emit_blob(f, "RtWindows", win)
     print(f"linux: code={len(linux.code)} data={len(linux.data)} "

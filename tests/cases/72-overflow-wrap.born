@@ -1,0 +1,9 @@
+start
+  var big = 9223372036854775807
+  out big + 1
+  var min = big + 1
+  out min / -1
+  out min % -1
+  out min - 1
+  out big * 2
+end

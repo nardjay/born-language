@@ -2,9 +2,12 @@
 """Reproducible Born vs C vs C++ benchmarks.
 
 Workloads (identical algorithms in each language):
-  1. loop10m  -- sum 0 .. 10,000,000 - 1 in a loop, print the result
-  2. fib30    -- recursive fib(30), print the result
-  3. compile  -- time to compile the fib program
+  Fair workloads take their size from stdin, so no compiler can
+  pre-compute the answer: fib-input, loop-input, nested loops,
+  call-heavy, list push/sum, string building, record access, and
+  empty-program startup. The original loop10m/fib30 rows (constant
+  size) and compile time are kept for continuity; gcc/g++ constant-
+  fold the loop10m sum, so that row is not a loop-speed comparison.
 
 Method:
   * C is built with `gcc -O2`, C++ with `g++ -O2`, Born with
@@ -45,9 +48,25 @@ ROOT_DIR = BENCH_DIR.parent
 BORN = ROOT_DIR / "born"
 
 WORKLOADS = [
-    # (key, label, source stem, expected stdout)
-    ("loop", "loop10m (sum 0..9,999,999)", "loop", "49999995000000"),
-    ("fib", "fib30 (recursive fib(30))", "fib", "832040"),
+    # (key, label, source stem, stdin, expected stdout)
+    ("fib-input", "fib-input (fib(32), n from stdin)", "fib-input",
+     "32\n", "2178309"),
+    ("loop-input", "loop-input (sum 0..n-1, n=50M from stdin)",
+     "loop-input", "50000000\n", "1249999975000000"),
+    ("nested", "nested loops (3000x3000, n from stdin)", "nested",
+     "3000\n", "431999815"),
+    ("calls", "call-heavy (20M small calls, n from stdin)", "calls",
+     "20000000\n", "1790014900657"),
+    ("list", "list push/sum (2M, n from stdin)", "list",
+     "2000000\n", "999000000"),
+    ("string", "string building (8000 concats, n from stdin)", "string",
+     "8000\n", "40000"),
+    ("record", "record access (1M records, n from stdin)", "record",
+     "1000000\n", "497999997"),
+    ("empty", "empty program (startup)", "empty", "", ""),
+    ("loop", "loop10m (sum 0..9,999,999, constant)", "loop", "",
+     "49999995000000"),
+    ("fib", "fib30 (recursive fib(30), constant)", "fib", "", "832040"),
 ]
 LANGUAGES = ["Born", "C", "C++"]
 SOURCE_EXT = {"Born": ".born", "C": ".c", "C++": ".cpp"}
@@ -82,10 +101,11 @@ def ensure_born_compiler():
     run_checked(["g++", "-O2", "-std=c++17", "-o", str(BORN), str(source)])
 
 
-def time_command(command):
+def time_command(command, stdin=""):
     """Wall time of one whole-process run, in milliseconds."""
     start = time.perf_counter()
-    result = subprocess.run(command, stdout=subprocess.DEVNULL,
+    result = subprocess.run(command, input=stdin.encode(),
+                            stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, timeout=300)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     if result.returncode != 0:
@@ -149,7 +169,7 @@ def markdown_tables(runtime, compile_time, sizes, runs):
     lines.append("")
     lines.append("| Workload | Born (ms) | C (ms) | C++ (ms) | Born / C |")
     lines.append("|---|---:|---:|---:|---:|")
-    for key, label, _stem, _expected in WORKLOADS:
+    for key, label, _stem, _stdin, _expected in WORKLOADS:
         r = runtime[key]
         lines.append(
             f"| {label} | {fmt_ms(r['Born']['median'])} | "
@@ -165,7 +185,7 @@ def markdown_tables(runtime, compile_time, sizes, runs):
     lines.append("")
     lines.append("| Workload | Born | C | C++ |")
     lines.append("|---|---|---|---|")
-    for key, label, _stem, _expected in WORKLOADS:
+    for key, label, _stem, _stdin, _expected in WORKLOADS:
         r = runtime[key]
         lines.append(
             f"| {label} | {fmt_ms(r['Born']['min'])} - {fmt_ms(r['Born']['max'])} | "
@@ -181,7 +201,7 @@ def markdown_tables(runtime, compile_time, sizes, runs):
     lines.append("")
     lines.append("| Program | Born | C | C++ |")
     lines.append("|---|---:|---:|---:|")
-    for key, label, stem, _expected in WORKLOADS:
+    for key, label, stem, _stdin, _expected in WORKLOADS:
         s = sizes[key]
         lines.append(f"| {stem} | {s['Born']:,} | {s['C']:,} | {s['C++']:,} |")
     return "\n".join(lines)
@@ -200,20 +220,30 @@ Every number below comes from that run; re-run the script to reproduce.
 
 ## Workloads
 
-Identical algorithms in Born, C, and C++ (`loop.*` and `fib.*` in this
-directory):
+Identical algorithms in Born, C, and C++ (one `.born`/`.c`/`.cpp`
+triple per workload in this directory). Fair workloads read their
+size from stdin, so no compiler can pre-compute the answer:
 
-1. **loop10m** — sum 0 to 9,999,999 in a loop and print the result
-   (`49999995000000`).
-2. **fib30** — recursive `fib(30)` and print the result (`832040`).
-3. **compile** — time to compile the fib program: `born build` vs
-   `gcc -O2` vs `g++ -O2`.
+- **fib-input** — recursive fib(32), n from stdin.
+- **loop-input** — sum 0..n-1, n=50,000,000 from stdin.
+- **nested** — 3000x3000 nested loops, `(i*31+j) % 97` summed.
+- **calls** — 20M calls to a small multi-statement function.
+- **list** — push 2M ints into a list, then sum by iteration.
+- **string** — 8000 concatenations of `"born!"`, print length.
+  The C/C++ version does the same naive realloc-and-copy each time.
+- **record** — create 1M records in a list, sum fields.
+  The C/C++ version heap-allocates each record the same way.
+- **empty** — empty program; whole-process startup cost.
+- **loop10m / fib30** — original constant-size rows, kept for
+  continuity. gcc/g++ constant-fold the loop10m sum (see below).
+- **compile** — time to compile the fib program: `born build` vs
+  `gcc -O2` vs `g++ -O2`.
 
 ## Method
 
 - C built with `gcc -O2`, C++ with `g++ -O2`, Born with
   `born build --target linux` (native Linux ELF).
-- Outputs verified before timing: all six programs printed exactly the
+- Outputs verified before timing: every program printed exactly the
   expected value. Timing only started after verification passed.
 - {runs} timed whole-process runs per program, plus 1 discarded warm-up
   run each. Each run is timed with Python `time.perf_counter()` around
@@ -272,7 +302,7 @@ def main():
         sizes = {}      # workload key -> language -> bytes
 
         # Build everything, then verify outputs before any timing.
-        for key, _label, stem, _expected in WORKLOADS:
+        for key, _label, stem, _stdin, _expected in WORKLOADS:
             sizes[key] = {}
             for language in LANGUAGES:
                 source = BENCH_DIR / f"{stem}{SOURCE_EXT[language]}"
@@ -281,9 +311,10 @@ def main():
                 binaries[(key, language)] = output
                 sizes[key][language] = output.stat().st_size
 
-        for key, label, _stem, expected in WORKLOADS:
+        for key, label, _stem, stdin, expected in WORKLOADS:
             for language in LANGUAGES:
-                out = run_checked([str(binaries[(key, language)])]).stdout.strip()
+                out = run_checked([str(binaries[(key, language)])],
+                                  input=stdin).stdout.strip()
                 if out != expected:
                     raise SystemExit(
                         f"output mismatch: {label} in {language} printed "
@@ -292,14 +323,14 @@ def main():
 
         # Runtime: one warm-up each, then interleaved timed rounds.
         runtime = {}
-        for key, _label, _stem, _expected in WORKLOADS:
+        for key, _label, _stem, stdin, _expected in WORKLOADS:
             for language in LANGUAGES:
-                time_command([str(binaries[(key, language)])])  # warm-up
+                time_command([str(binaries[(key, language)])], stdin)  # warm-up
             samples = {language: [] for language in LANGUAGES}
             for _ in range(args.runs):
                 for language in LANGUAGES:
                     samples[language].append(
-                        time_command([str(binaries[(key, language)])]))
+                        time_command([str(binaries[(key, language)])], stdin))
             runtime[key] = {language: summarise(samples[language])
                             for language in LANGUAGES}
 

@@ -28,7 +28,7 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 1.1.0";
+static const char* kVersion = "Born 1.2.0";
 
 // ------------------------------------------------------------------ errors
 
@@ -311,7 +311,7 @@ using ExprPtr = std::shared_ptr<Expr>;
 struct Expr {
   enum Kind {
     IntLit, FloatLit, BoolLit, StrLit, Interp, Ident, ListLit, RecordLit,
-    Call, ModuleCall, ModuleConst, Field, Index, Unary, Binary, Ask
+    Call, ModuleCall, ModuleConst, Field, Index, Unary, Binary, Ask, Cond
   } kind;
   int line = 1, col = 1;
   Type type;                       // filled by checker
@@ -349,6 +349,7 @@ struct Stmt {
   std::shared_ptr<Symbol> symbol;        // declared / loop variable
   std::shared_ptr<Symbol> hidden;        // hidden end/index variable (loops)
   std::shared_ptr<Symbol> hidden2;       // hidden list variable (for-list)
+  std::shared_ptr<Symbol> hidden3;       // hidden list length (for-list)
 };
 
 struct Param { std::string name; Type type; int line, col; };
@@ -1268,11 +1269,16 @@ struct Checker {
         hiddenIdx->name = "$index"; hiddenIdx->type = Type::simple(TypeKind::Int);
         hiddenIdx->kind = Symbol::Local;
         s->hidden = hiddenIdx;
+        auto hiddenLen = std::make_shared<Symbol>();
+        hiddenLen->name = "$len"; hiddenLen->type = Type::simple(TypeKind::Int);
+        hiddenLen->kind = Symbol::Local;
+        s->hidden3 = hiddenLen;
         scopes.push_back({});
         declareLocal(*s, sym);
         if (localsSink) {
           hiddenList->index = (int)localsSink->size(); localsSink->push_back(hiddenList);
           hiddenIdx->index = (int)localsSink->size(); localsSink->push_back(hiddenIdx);
+          hiddenLen->index = (int)localsSink->size(); localsSink->push_back(hiddenLen);
         }
         loopDepth++;
         checkBlock(s->body);
@@ -1580,6 +1586,10 @@ struct Checker {
           errorAt(*e, "module '" + e->text + "' has no constant '" + e->text2 + "'");
         break;
       }
+      case Expr::Cond:
+        // Created by the optimizer after checking; never seen here.
+        result = e->type;
+        break;
     }
     e->type = result;
     return result;
@@ -1710,6 +1720,23 @@ struct Asm {
   }
   void shlRegImm(int r, int imm) {
     rex(true, 0, 0, r); byte(0xC1); modrm(3, 4, r); byte((uint8_t)imm);
+  }
+  void sarRegImm(int r, int imm) {
+    rex(true, 0, 0, r); byte(0xC1); modrm(3, 7, r); byte((uint8_t)imm);
+  }
+  void mulReg(int r) {  // unsigned mul r/m64: rdx:rax = rax * r
+    rex(true, 0, 0, r); byte(0xF7); modrm(3, 4, r);
+  }
+  void imulOneReg(int r) {  // signed imul r/m64: rdx:rax = rax * r
+    rex(true, 0, 0, r); byte(0xF7); modrm(3, 5, r);
+  }
+  void andRegImm(int reg, int32_t imm) { aluRegImm(4, reg, imm); }
+  // lea dst, [base + index]
+  void leaRegBaseIndex(int dst, int base, int index) {
+    rex(true, dst, index, base);
+    byte(0x8D);
+    modrm(0, dst, 4);
+    byte((uint8_t)((0 << 6) | ((index & 7) << 3) | (base & 7)));
   }
   // lea dst, [src + disp]
   void leaRegDisp(int dst, int src, int32_t disp) {
@@ -1880,17 +1907,22 @@ struct Asm {
 //
 // Semantics-preserving passes run after type checking, before codegen:
 // constant folding, algebraic identities that keep the non-constant side,
-// short-circuit folding, and inlining of small non-recursive functions
-// whose body is a single `ret` expression. Folding never removes a
+// short-circuit folding, inlining of small non-recursive functions
+// (including multi-statement bodies that reduce to a conditional
+// expression), and bounded recursive expansion of self-recursive
+// functions (one call site inlined into the function itself, twice).
+// Folding never removes a
 // runtime error: division/remainder by zero and the INT64_MIN / -1 case
 // are left for the runtime exactly as before, and integer arithmetic
 // wraps modulo 2^64 exactly as the generated code does.
 
 struct Optimizer {
   Program& prog;
+  Checker& checker;
   std::set<std::string> cyclic;  // functions that can reach themselves
+  int cseCounter = 0;
 
-  explicit Optimizer(Program& p) : prog(p) {}
+  Optimizer(Program& p, Checker& c) : prog(p), checker(c) {}
 
   static ExprPtr litInt(const ExprPtr& at, int64_t v) {
     auto e = std::make_shared<Expr>();
@@ -1939,10 +1971,22 @@ struct Optimizer {
       case Expr::Unary:
         return isPureSimple(e->args[0]);
       case Expr::Binary: {
-        if (e->text == "/" || e->text == "%") return false;
+        if (e->text == "/" || e->text == "%") {
+          // Division by a nonzero constant cannot raise the runtime
+          // div-by-zero error, so it is pure. -1 is excluded: the
+          // INT64_MIN / -1 case must keep its original behavior.
+          ExprPtr r = e->args[1];
+          bool constDivisor =
+              (r->kind == Expr::IntLit && r->intVal != 0 && r->intVal != -1) ||
+              (r->kind == Expr::FloatLit && r->floatVal != 0.0);
+          if (!constDivisor) return false;
+        }
         if (e->args[0]->type.kind == TypeKind::Str) return false;
         return isPureSimple(e->args[0]) && isPureSimple(e->args[1]);
       }
+      case Expr::Cond:
+        return isPureSimple(e->args[0]) && isPureSimple(e->args[1]) &&
+               isPureSimple(e->args[2]);
       case Expr::Field:
         return isPureSimple(e->args[0]);
       default:
@@ -1998,7 +2042,146 @@ struct Optimizer {
     }
   }
 
-  // Try to inline a call to a small non-recursive single-`ret` function.
+
+  static ExprPtr makeCond(const ExprPtr& cond, const ExprPtr& thenE,
+                          const ExprPtr& elseE) {
+    auto e = std::make_shared<Expr>();
+    e->kind = Expr::Cond; e->line = cond->line; e->col = cond->col;
+    e->type = thenE->type;
+    e->args = {cond, thenE, elseE};
+    return e;
+  }
+  // Pure except for calls to `selfName` with pure arguments (used for
+  // recursive expansion; other calls could have side effects whose
+  // order or count inlining would change).
+  static bool isPureExceptSelf(const ExprPtr& e, const std::string& selfName) {
+    if (e->kind == Expr::Call) {
+      if (e->text != selfName) return false;
+      for (auto& a : e->args) if (!isPureSimple(a)) return false;
+      return true;
+    }
+    if (e->kind == Expr::Cond)
+      return isPureExceptSelf(e->args[0], selfName) &&
+             isPureExceptSelf(e->args[1], selfName) &&
+             isPureExceptSelf(e->args[2], selfName);
+    if (e->kind == Expr::Binary)
+      return isPureExceptSelf(e->args[0], selfName) &&
+             isPureExceptSelf(e->args[1], selfName);
+    if (e->kind == Expr::Unary) return isPureExceptSelf(e->args[0], selfName);
+    return isPureSimple(e);
+  }
+  // Reduce a statement list to one expression, or nullptr:
+  //   var x = <pure>  ...rest   -> rest with x substituted
+  //   if c  ret a  end  ...rest -> Cond(c, a, rest)
+  //   if c ret a else ret b end -> Cond(c, a, b)
+  //   ret e                     -> e
+  ExprPtr bodyToExpr(const std::vector<StmtPtr>& body, size_t i,
+                     const std::string& selfName) {
+    if (i >= body.size()) return nullptr;
+    StmtPtr s = body[i];
+    bool last = i + 1 == body.size();
+    if (s->kind == Stmt::Ret) {
+      if (!last || !s->expr) return nullptr;
+      return s->expr;
+    }
+    if (s->kind == Stmt::VarDecl) {
+      if (!s->expr || last) return nullptr;
+      if (!typeEq(s->expr->type, s->symbol->type)) return nullptr;
+      if (!isPureExceptSelf(s->expr, selfName)) return nullptr;
+      // A declaration whose initializer contains a self-call would be
+      // duplicated by substitution; keep those out.
+      std::set<std::string> calls;
+      collectCalls(s->expr, calls);
+      if (!calls.empty()) return nullptr;
+      ExprPtr rest = bodyToExpr(body, i + 1, selfName);
+      if (!rest) return nullptr;
+      std::map<const Symbol*, ExprPtr> subst;
+      subst[s->symbol.get()] = s->expr;
+      return clone(rest, subst);
+    }
+    if (s->kind == Stmt::If && s->elseIfs.empty()) {
+      if (s->body.size() != 1 || s->body[0]->kind != Stmt::Ret ||
+          !s->body[0]->expr)
+        return nullptr;
+      if (!isPureExceptSelf(s->expr, selfName)) return nullptr;
+      std::set<std::string> calls;
+      collectCalls(s->expr, calls);
+      if (!calls.empty()) return nullptr;  // condition must stay call-free
+      if (s->hasElse) {
+        if (!last || s->elseBody.size() != 1 ||
+            s->elseBody[0]->kind != Stmt::Ret || !s->elseBody[0]->expr)
+          return nullptr;
+        if (!typeEq(s->body[0]->expr->type, s->elseBody[0]->expr->type))
+          return nullptr;
+        return makeCond(s->expr, s->body[0]->expr, s->elseBody[0]->expr);
+      }
+      if (last) return nullptr;
+      ExprPtr rest = bodyToExpr(body, i + 1, selfName);
+      if (!rest) return nullptr;
+      if (!typeEq(s->body[0]->expr->type, rest->type)) return nullptr;
+      return makeCond(s->expr, s->body[0]->expr, rest);
+    }
+    return nullptr;
+  }
+  static int countSelfCalls(const ExprPtr& e, const std::string& name) {
+    int n = (e->kind == Expr::Call && e->text == name) ? 1 : 0;
+    for (auto& a : e->args) n += countSelfCalls(a, name);
+    for (auto& f : e->fields) n += countSelfCalls(f.second, name);
+    return n;
+  }
+  static bool containsCond(const ExprPtr& e) {
+    if (e->kind == Expr::Cond) return true;
+    for (auto& a : e->args) if (containsCond(a)) return true;
+    return false;
+  }
+  // Find the last (rightmost) self-call node in an expression tree.
+  static ExprPtr* findLastSelfCall(ExprPtr& e, const std::string& name) {
+    ExprPtr* found = nullptr;
+    for (auto& a : e->args) {
+      if (ExprPtr* inner = findLastSelfCall(a, name)) found = inner;
+    }
+    if (found) return found;
+    if (e->kind == Expr::Call && e->text == name) return &e;
+    return nullptr;
+  }
+  // Bounded recursive expansion: inline one self-call site into the
+  // function itself, twice. Each expansion removes one level of calls
+  // on that branch (the remaining calls get smaller arguments), at the
+  // cost of a duplicated guard test. Only for small self-recursive
+  // functions with at least two self-calls whose body reduces to a
+  // conditional expression; measured in benchmarks (fib).
+  void expandRecursive(FuncDecl& fn) {
+    if (fn.returnType.kind == TypeKind::Void) return;
+    ExprPtr bodyExpr = bodyToExpr(fn.body, 0, fn.name);
+    if (!bodyExpr) return;
+    if (!typeEq(bodyExpr->type, fn.returnType)) return;
+    if (!isPureExceptSelf(bodyExpr, fn.name)) return;
+    if (nodeCount(bodyExpr) > 40) return;
+    if (countSelfCalls(bodyExpr, fn.name) < 2) return;
+    if (fn.body.empty() || fn.body.back()->kind != Stmt::Ret) return;
+    for (int depth = 0; depth < 2; depth++) {
+      ExprPtr& finalExpr = fn.body.back()->expr;
+      if (!finalExpr || nodeCount(finalExpr) > 120) return;
+      ExprPtr* site = findLastSelfCall(finalExpr, fn.name);
+      if (!site) return;
+      ExprPtr call = *site;
+      if (call->args.size() != fn.params.size()) return;
+      bool ok = true;
+      for (size_t i = 0; i < call->args.size(); i++)
+        if (!isPureSimple(call->args[i]) ||
+            !typeEq(call->args[i]->type, fn.params[i].type))
+          ok = false;
+      if (!ok) return;
+      std::map<const Symbol*, ExprPtr> subst;
+      for (size_t i = 0; i < call->args.size() && i < fn.localsInOrder.size();
+           i++)
+        subst[fn.localsInOrder[i].get()] = call->args[i];
+      *site = clone(bodyExpr, subst);
+    }
+  }
+
+  // Try to inline a call to a small non-recursive function whose body
+  // reduces to one (possibly conditional) expression.
   // Arguments must be pure/simple (so duplicating or reordering them is
   // unobservable) or there is at most one argument; types must match the
   // parameters exactly so no conversion is lost.
@@ -2006,15 +2189,15 @@ struct Optimizer {
     auto it = prog.functions.find(e->text);
     if (it == prog.functions.end() || cyclic.count(e->text)) return nullptr;
     FuncDecl& fn = it->second;
-    if (fn.body.size() != 1 || fn.body[0]->kind != Stmt::Ret ||
-        !fn.body[0]->expr)
-      return nullptr;
     if (fn.returnType.kind == TypeKind::Void) return nullptr;
     if (!typeEq(fn.returnType, e->type)) return nullptr;
-    if (nodeCount(fn.body[0]->expr) > 40) return nullptr;
+    ExprPtr bodyExpr = bodyToExpr(fn.body, 0, fn.name);
+    if (!bodyExpr) return nullptr;
+    if (!typeEq(bodyExpr->type, fn.returnType)) return nullptr;
+    if (nodeCount(bodyExpr) > 60) return nullptr;
     // The body must be pure: otherwise inlining could move argument
     // evaluation across the body's side effects (or vice versa).
-    if (!isPureSimple(fn.body[0]->expr)) return nullptr;
+    if (!isPureSimple(bodyExpr)) return nullptr;
     if (e->args.size() != fn.params.size()) return nullptr;
     bool allPure = true;
     for (size_t i = 0; i < e->args.size(); i++) {
@@ -2022,6 +2205,7 @@ struct Optimizer {
       if (!isPureSimple(e->args[i])) allPure = false;
     }
     if (!allPure && e->args.size() > 1) return nullptr;
+    if (!allPure && containsCond(bodyExpr)) return nullptr;
     if (!allPure && e->args.size() == 1) {
       // A single impure argument may be used at most once, in place.
       int uses = 0;
@@ -2033,7 +2217,7 @@ struct Optimizer {
         for (auto& a : x->args) count(a);
         for (auto& f : x->fields) count(f.second);
       };
-      count(fn.body[0]->expr);
+      count(bodyExpr);
       if (uses != 1) return nullptr;
       // No other variable reads: the impure argument must not move
       // relative to a global read inside the body.
@@ -2046,14 +2230,14 @@ struct Optimizer {
         for (auto& a : x->args) scan(a);
         for (auto& f : x->fields) scan(f.second);
       };
-      scan(fn.body[0]->expr);
+      scan(bodyExpr);
       if (otherIdent) return nullptr;
     }
     std::map<const Symbol*, ExprPtr> subst;
     for (size_t i = 0; i < e->args.size() && i < fn.localsInOrder.size(); i++)
       subst[fn.localsInOrder[i].get()] = e->args[i];
-    ExprPtr body = clone(fn.body[0]->expr, subst);
-    if (nodeCount(body) > 80) return nullptr;
+    ExprPtr body = clone(bodyExpr, subst);
+    if (nodeCount(body) > 120) return nullptr;
     return fold(body);
   }
 
@@ -2061,6 +2245,11 @@ struct Optimizer {
     for (auto& a : e->args) a = fold(a);
     for (auto& f : e->fields) f.second = fold(f.second);
 
+    if (e->kind == Expr::Cond) {
+      if (e->args[0]->kind == Expr::BoolLit)
+        return e->args[0]->boolVal ? e->args[1] : e->args[2];
+      return e;
+    }
     if (e->kind == Expr::Call) {
       // Built-in conversions / length of literals.
       if (e->args.size() == 1) {
@@ -2204,11 +2393,239 @@ struct Optimizer {
     foldStmts(s->elseBody);
   }
 
+
+  // ---- common subexpression elimination, copy propagation, dead stores
+  static std::string exprKey(const ExprPtr& e) {
+    std::string k = std::to_string((int)e->kind) + ":" + e->text + ":" +
+                    std::to_string(e->intVal) + ":" +
+                    (e->boolVal ? "1" : "0") + ":";
+    uint64_t fb;
+    memcpy(&fb, &e->floatVal, 8);
+    k += std::to_string(fb) + ":";
+    if (e->symbol) k += std::to_string((uintptr_t)e->symbol.get());
+    k += "(";
+    for (auto& a : e->args) k += exprKey(a) + ",";
+    for (auto& f : e->fields) k += f.first + "=" + exprKey(f.second) + ",";
+    return k + ")";
+  }
+  static bool containsFieldIndex(const ExprPtr& e) {
+    if (e->kind == Expr::Field || e->kind == Expr::Index) return true;
+    for (auto& a : e->args) if (containsFieldIndex(a)) return true;
+    for (auto& f : e->fields) if (containsFieldIndex(f.second)) return true;
+    return false;
+  }
+  static void collectSubexprs(
+      const ExprPtr& e,
+      std::map<std::string, std::pair<int, ExprPtr>>& occ) {
+    if (nodeCount(e) >= 3 && isPureSimple(e) && !containsFieldIndex(e)) {
+      auto& slot = occ[exprKey(e)];
+      slot.first++;
+      slot.second = e;
+    }
+    for (auto& a : e->args) collectSubexprs(a, occ);
+    for (auto& f : e->fields) collectSubexprs(f.second, occ);
+  }
+  static ExprPtr replaceSubexpr(const ExprPtr& e, const std::string& key,
+                                const std::shared_ptr<Symbol>& sym) {
+    if (exprKey(e) == key) {
+      auto id = std::make_shared<Expr>();
+      id->kind = Expr::Ident; id->line = e->line; id->col = e->col;
+      id->text = sym->name; id->symbol = sym; id->type = e->type;
+      return id;
+    }
+    auto c = std::make_shared<Expr>(*e);
+    for (auto& a : c->args) a = replaceSubexpr(a, key, sym);
+    for (auto& f : c->fields) f.second = replaceSubexpr(f.second, key, sym);
+    return c;
+  }
+  // Extract repeated pure subexpressions of one statement into a fresh
+  // local computed just before it. Pure means evaluating it once,
+  // unconditionally, is unobservable. While conditions are skipped:
+  // they re-evaluate per iteration. This is what makes inlined
+  // multi-statement functions cheap (their locals would otherwise be
+  // recomputed at every use).
+  void cseBlock(std::vector<StmtPtr>& body,
+                std::vector<std::shared_ptr<Symbol>>& locals) {
+    std::vector<StmtPtr> out;
+    for (auto& s : body) {
+      cseBlock(s->body, locals);
+      for (auto& ei : s->elseIfs) cseBlock(ei.second, locals);
+      cseBlock(s->elseBody, locals);
+      if (s->kind != Stmt::While) {
+        for (int iter = 0; iter < 6; iter++) {
+          std::map<std::string, std::pair<int, ExprPtr>> occ;
+          if (s->expr) collectSubexprs(s->expr, occ);
+          if (s->expr2) collectSubexprs(s->expr2, occ);
+          std::string bestKey;
+          ExprPtr bestExpr;
+          int bestSaving = 0;
+          for (auto& kv : occ) {
+            if (kv.second.first < 2) continue;
+            int saving = (kv.second.first - 1) * (nodeCount(kv.second.second) - 1);
+            if (saving > bestSaving) {
+              bestSaving = saving; bestKey = kv.first; bestExpr = kv.second.second;
+            }
+          }
+          if (!bestExpr) break;
+          auto sym = std::make_shared<Symbol>();
+          sym->name = "$cse" + std::to_string(cseCounter++);
+          sym->type = bestExpr->type;
+          sym->kind = Symbol::Local;
+          sym->index = (int)locals.size();
+          locals.push_back(sym);
+          auto decl = std::make_shared<Stmt>();
+          decl->kind = Stmt::VarDecl;
+          decl->line = s->line; decl->col = s->col;
+          decl->name = sym->name;
+          decl->symbol = sym;
+          decl->expr = bestExpr;
+          out.push_back(decl);
+          if (s->expr) s->expr = replaceSubexpr(s->expr, bestKey, sym);
+          if (s->expr2) s->expr2 = replaceSubexpr(s->expr2, bestKey, sym);
+        }
+      }
+      out.push_back(s);
+    }
+    body = out;
+  }
+  static void collectReadsWrites(
+      const std::vector<StmtPtr>& body,
+      std::map<const Symbol*, int>& reads,
+      std::set<const Symbol*>& writes) {
+    std::function<void(const ExprPtr&)> readExpr = [&](const ExprPtr& e) {
+      if (e->kind == Expr::Ident && e->symbol) reads[e->symbol.get()]++;
+      for (auto& a : e->args) readExpr(a);
+      for (auto& f : e->fields) readExpr(f.second);
+    };
+    std::function<void(const StmtPtr&)> walk = [&](const StmtPtr& s) {
+      if (s->expr) readExpr(s->expr);
+      if (s->expr2) readExpr(s->expr2);
+      if (s->target) {
+        if (s->target->kind == Expr::Ident && s->target->symbol) {
+          writes.insert(s->target->symbol.get());
+          if (s->kind == Stmt::CompoundAssign) reads[s->target->symbol.get()]++;
+        } else {
+          readExpr(s->target);
+        }
+      }
+      if (s->kind == Stmt::ForRange || s->kind == Stmt::ForList) {
+        if (s->symbol) writes.insert(s->symbol.get());
+        reads[s->symbol.get()]++;
+      }
+      for (auto& b : s->body) walk(b);
+      for (auto& ei : s->elseIfs) {
+        readExpr(ei.first);
+        for (auto& b : ei.second) walk(b);
+      }
+      for (auto& b : s->elseBody) walk(b);
+    };
+    for (auto& s : body) walk(s);
+  }
+  // var x = y where neither x nor y is ever assigned: reads of x
+  // become reads of y (the declaration then dies as a dead store).
+  void copyPropagate(std::vector<StmtPtr>& body) {
+    std::map<const Symbol*, int> reads;
+    std::set<const Symbol*> writes;
+    collectReadsWrites(body, reads, writes);
+    std::map<const Symbol*, std::shared_ptr<Symbol>> copies;
+    std::function<void(const std::vector<StmtPtr>&)> find =
+        [&](const std::vector<StmtPtr>& b) {
+          for (auto& s : b) {
+            if (s->kind == Stmt::VarDecl && s->expr &&
+                s->expr->kind == Expr::Ident && s->expr->symbol &&
+                s->symbol && !writes.count(s->symbol.get()) &&
+                !writes.count(s->expr->symbol.get()) &&
+                s->symbol->kind == Symbol::Local &&
+                s->expr->symbol->kind == Symbol::Local &&
+                typeEq(s->symbol->type, s->expr->symbol->type))
+              copies[s->symbol.get()] = s->expr->symbol;
+            find(s->body);
+            for (auto& ei : s->elseIfs) find(ei.second);
+            find(s->elseBody);
+          }
+        };
+    find(body);
+    if (copies.empty()) return;
+    std::function<ExprPtr(const ExprPtr&)> sub = [&](const ExprPtr& e) -> ExprPtr {
+      if (e->kind == Expr::Ident && e->symbol &&
+          copies.count(e->symbol.get())) {
+        auto c = std::make_shared<Expr>(*e);
+        c->symbol = copies[e->symbol.get()];
+        c->text = c->symbol->name;
+        return c;
+      }
+      auto c = std::make_shared<Expr>(*e);
+      for (auto& a : c->args) a = sub(a);
+      for (auto& f : c->fields) f.second = sub(f.second);
+      return c;
+    };
+    std::function<void(std::vector<StmtPtr>&)> apply =
+        [&](std::vector<StmtPtr>& b) {
+          for (auto& s : b) {
+            // Do not rewrite the copy declaration itself.
+            bool isCopyDecl = s->kind == Stmt::VarDecl && s->symbol &&
+                              copies.count(s->symbol.get());
+            if (!isCopyDecl && s->expr) s->expr = sub(s->expr);
+            if (s->expr2) s->expr2 = sub(s->expr2);
+            if (s->target && s->target->kind != Expr::Ident)
+              s->target = sub(s->target);
+            apply(s->body);
+            for (auto& ei : s->elseIfs) {
+              ei.first = sub(ei.first);
+              apply(ei.second);
+            }
+            apply(s->elseBody);
+          }
+        };
+    apply(body);
+  }
+  // Remove declarations/assignments to locals that are never read,
+  // when the value computation is pure.
+  void deadStores(std::vector<StmtPtr>& body) {
+    std::map<const Symbol*, int> reads;
+    std::set<const Symbol*> writes;
+    collectReadsWrites(body, reads, writes);
+    std::function<void(std::vector<StmtPtr>&)> prune =
+        [&](std::vector<StmtPtr>& b) {
+          std::vector<StmtPtr> out;
+          for (auto& s : b) {
+            prune(s->body);
+            for (auto& ei : s->elseIfs) prune(ei.second);
+            prune(s->elseBody);
+            bool dead = false;
+            if (s->kind == Stmt::VarDecl && s->symbol &&
+                reads[s->symbol.get()] == 0 &&
+                (!s->expr || isPureSimple(s->expr)))
+              dead = true;
+            if (s->kind == Stmt::Assign && s->target &&
+                s->target->kind == Expr::Ident && s->target->symbol &&
+                s->target->symbol->kind == Symbol::Local &&
+                reads[s->target->symbol.get()] == 0 && s->expr &&
+                isPureSimple(s->expr))
+              dead = true;
+            if (!dead) out.push_back(s);
+          }
+          b = out;
+        };
+    prune(body);
+  }
+
   void run() {
     computeCyclic();
+    for (auto& name : prog.functionOrder)
+      if (cyclic.count(name)) expandRecursive(prog.functions[name]);
     for (auto& g : prog.globals) g.init = fold(g.init);
     foldStmts(prog.startBody);
     for (auto& name : prog.functionOrder) foldStmts(prog.functions[name].body);
+    copyPropagate(prog.startBody);
+    cseBlock(prog.startBody, checker.startLocals);
+    deadStores(prog.startBody);
+    for (auto& name : prog.functionOrder) {
+      FuncDecl& fn = prog.functions[name];
+      copyPropagate(fn.body);
+      cseBlock(fn.body, fn.localsInOrder);
+      deadStores(fn.body);
+    }
   }
 };
 
@@ -2357,25 +2774,132 @@ struct CodeGen {
   // Assign registers/stack slots to a function's locals; returns frame info.
   struct FrameInfo {
     std::vector<int> savedRegs;
+    std::vector<int> tempRegs;  // callee-saved scratch for saving across calls
     int alloc = 0;
     int slotCount = 0;
   };
   FrameInfo currentFrame;  // frame of the function/start being generated
-  FrameInfo assignLocals(std::vector<std::shared_ptr<Symbol>>& locals) {
+  int tempDepth = 0;
+
+  static void countUsesExpr(const ExprPtr& e,
+                            std::map<const Symbol*, int>& counts) {
+    if (e->kind == Expr::Ident && e->symbol) counts[e->symbol.get()]++;
+    for (auto& a : e->args) countUsesExpr(a, counts);
+    for (auto& f : e->fields) countUsesExpr(f.second, counts);
+  }
+  static void countUsesStmt(const StmtPtr& s,
+                            std::map<const Symbol*, int>& counts) {
+    if (s->expr) countUsesExpr(s->expr, counts);
+    if (s->expr2) countUsesExpr(s->expr2, counts);
+    if (s->target) {
+      countUsesExpr(s->target, counts);
+      if (s->kind == Stmt::CompoundAssign && s->target->kind == Expr::Ident &&
+          s->target->symbol)
+        counts[s->target->symbol.get()]++;
+    }
+    if (s->kind == Stmt::ForRange && s->symbol) {
+      counts[s->symbol.get()] += 3;
+      if (s->hidden && s->expr2->kind != Expr::IntLit)
+        counts[s->hidden.get()] += 3;
+    }
+    if (s->kind == Stmt::ForList) {
+      if (s->symbol) counts[s->symbol.get()] += 2;
+      if (s->hidden) counts[s->hidden.get()] += 4;
+      if (s->hidden2) counts[s->hidden2.get()] += 4;
+      if (s->hidden3) counts[s->hidden3.get()] += 4;
+    }
+    for (auto& b : s->body) countUsesStmt(b, counts);
+    for (auto& ei : s->elseIfs) {
+      countUsesExpr(ei.first, counts);
+      for (auto& b : ei.second) countUsesStmt(b, counts);
+    }
+    for (auto& b : s->elseBody) countUsesStmt(b, counts);
+  }
+  // How many callee-saved temp registers binary-expression saving can
+  // use at once (nesting depth of "save left across right" in genBinary).
+  int exprTempNeed(const ExprPtr& e) {
+    int need = 0;
+    for (auto& a : e->args) need = std::max(need, exprTempNeed(a));
+    for (auto& f : e->fields) need = std::max(need, exprTempNeed(f.second));
+    if (e->kind == Expr::Binary && e->text != "and" && e->text != "or" &&
+        e->args[0]->type.kind != TypeKind::Str) {
+      ExprPtr r = e->args[1];
+      bool immPath = r->kind == Expr::IntLit &&
+                     e->args[0]->type.kind == TypeKind::Int &&
+                     r->type.kind == TypeKind::Int;
+      bool simplePath = e->args[0]->type.kind == TypeKind::Int &&
+                        r->type.kind == TypeKind::Int && isSimpleInt(r);
+      if (!immPath && !simplePath)
+        need = std::max(need, 1 + exprTempNeed(r));
+    }
+    return need;
+  }
+  int stmtTempNeed(const StmtPtr& s) {
+    int need = 0;
+    if (s->expr) need = std::max(need, exprTempNeed(s->expr));
+    if (s->expr2) need = std::max(need, exprTempNeed(s->expr2));
+    if (s->target) need = std::max(need, exprTempNeed(s->target));
+    for (auto& b : s->body) need = std::max(need, stmtTempNeed(b));
+    for (auto& ei : s->elseIfs) {
+      need = std::max(need, exprTempNeed(ei.first));
+      for (auto& b : ei.second) need = std::max(need, stmtTempNeed(b));
+    }
+    for (auto& b : s->elseBody) need = std::max(need, stmtTempNeed(b));
+    return need;
+  }
+
+  FrameInfo assignLocals(std::vector<std::shared_ptr<Symbol>>& locals,
+                         const std::vector<StmtPtr>& body,
+                         size_t paramCount = 0) {
     static const int pool[5] = {RBX, 12, 13, 14, 15};
     FrameInfo fi;
-    int slot = 0;
-    for (size_t i = 0; i < locals.size(); i++) {
-      if (i < 5) {
-        locals[i]->reg = pool[i];
-        locals[i]->slot = -1;
-        fi.savedRegs.push_back(pool[i]);
+    std::map<const Symbol*, int> counts;
+    for (auto& st : body) countUsesStmt(st, counts);
+    int tempNeed = 0;
+    for (auto& st : body) tempNeed = std::max(tempNeed, stmtTempNeed(st));
+    tempNeed = std::min(tempNeed, 2);
+    // Hottest locals get registers; unused locals get no register (and
+    // unused parameters are not even stored). Reserve temp registers
+    // from the pool when expression saving can use them.
+    std::vector<size_t> order(locals.size());
+    for (size_t i = 0; i < locals.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+      int cx = counts[locals[x].get()], cy = counts[locals[y].get()];
+      if (cx != cy) return cx > cy;
+      return x < y;
+    });
+    int usedLocals = 0;
+    for (auto& sym : locals) if (counts[sym.get()] > 0) usedLocals++;
+    int regBudget = std::min(5, usedLocals);
+    if (tempNeed > 0 && regBudget >= 5) regBudget = 4;
+    int tempBudget = std::min(tempNeed, 5 - regBudget);
+    std::set<int> usedPool;
+    int poolIdx = 0;
+    for (size_t idx : order) {
+      auto& sym = locals[idx];
+      if (counts[sym.get()] > 0 && poolIdx < regBudget) {
+        sym->reg = pool[poolIdx++];
+        sym->slot = -1;
+        usedPool.insert(sym->reg);
+      } else if (idx < paramCount && counts[sym.get()] == 0) {
+        sym->reg = -2;  // unused parameter: never stored
+        sym->slot = -1;
       } else {
-        locals[i]->reg = -1;
-        locals[i]->slot = slot++;
+        sym->reg = -1;
+        sym->slot = -1;  // assigned below
       }
     }
+    for (int i = 0; i < 5 && (int)fi.tempRegs.size() < tempBudget; i++) {
+      if (!usedPool.count(pool[i])) {
+        fi.tempRegs.push_back(pool[i]);
+        usedPool.insert(pool[i]);
+      }
+    }
+    int slot = 0;
+    for (auto& sym : locals)
+      if (sym->reg == -1) sym->slot = slot++;
     fi.slotCount = slot;
+    for (int r : pool) if (usedPool.count(r)) fi.savedRegs.push_back(r);
     int k = (int)fi.savedRegs.size();
     fi.alloc = ((slot * 8 + 15) / 16) * 16 + (k % 2 ? 8 : 0);
     return fi;
@@ -2387,6 +2911,7 @@ struct CodeGen {
   // even number needs one extra 8-byte slot.
   void genPrologue(const FrameInfo& fi) {
     currentFrame = fi;
+    tempDepth = 0;
     savedCount = (int)fi.savedRegs.size();
     if (fi.slotCount == 0) {
       for (int r : fi.savedRegs) a.pushReg(r);
@@ -2449,13 +2974,13 @@ struct CodeGen {
     }
     // Start block.
     {
-      FrameInfo fi = assignLocals(checker.startLocals);
+      FrameInfo fi = assignLocals(checker.startLocals, prog.startBody);
       genPrologue(fi);
       inStart = true;
       currentReturn = Type::simple(TypeKind::Int);
       returnLabel = newLabel("start_exit");
       for (auto& s : prog.startBody) genStmt(s);
-      a.movRegImm64(RAX, 0);
+      if (!blockTerminates(prog.startBody)) a.movRegImm64(RAX, 0);
       a.label(returnLabel);
       genEpilogue(fi);
       // Exit with code in rax.
@@ -2492,19 +3017,19 @@ struct CodeGen {
       if (!reachable.count(name)) continue;
       FuncDecl& fn = prog.functions[name];
       a.label("fun:" + name);
-      FrameInfo fi = assignLocals(fn.localsInOrder);
+      FrameInfo fi = assignLocals(fn.localsInOrder, fn.body, fn.params.size());
       genPrologue(fi);
       static const int paramRegs[8] = {RDI, RSI, RDX, RCX, 8, 9, 10, 11};
       for (size_t i = 0; i < fn.params.size(); i++) {
         auto sym = fn.localsInOrder[i];
         if (sym->reg >= 0) a.movRegReg(sym->reg, paramRegs[i]);
-        else a.store(RBP, localDisp(sym), paramRegs[i]);
+        else if (sym->reg == -1) a.store(RBP, localDisp(sym), paramRegs[i]);
       }
       inStart = false;
       currentReturn = fn.returnType;
       returnLabel = newLabel("ret");
       for (auto& s : fn.body) genStmt(s);
-      a.movRegImm64(RAX, 0);
+      if (!blockTerminates(fn.body)) a.movRegImm64(RAX, 0);
       a.label(returnLabel);
       genEpilogue(fi);
       a.ret();
@@ -2642,6 +3167,16 @@ struct CodeGen {
         bool cmp = isComparison(op);
         if (r->kind == Expr::IntLit &&
             r->intVal >= -2147483648LL && r->intVal <= 2147483647LL) {
+          // Direct from a register local: lea reg, [local + imm].
+          if (l->kind == Expr::Ident && l->symbol &&
+              l->symbol->kind == Symbol::Local && l->symbol->reg >= 0 &&
+              !cmp && (op == "+" || op == "-")) {
+            int64_t disp = op == "+" ? r->intVal : -r->intVal;
+            if (disp >= -2147483648LL && disp <= 2147483647LL) {
+              a.leaRegDisp(reg, l->symbol->reg, (int32_t)disp);
+              return;
+            }
+          }
           genSimpleTo(reg, scratch, l);
           if (cmp) {
             a.cmpRegImm(reg, (int32_t)r->intVal);
@@ -2813,6 +3348,17 @@ struct CodeGen {
         break;
       }
       case Expr::Binary: genBinary(e); break;
+      case Expr::Cond: {
+        std::string elseLabel = newLabel("cond_else");
+        std::string doneLabel = newLabel("cond_done");
+        genJumpIfFalse(e->args[0], elseLabel);
+        genExpr(e->args[1]);
+        a.jmpLabel(doneLabel);
+        a.label(elseLabel);
+        genExpr(e->args[2]);
+        a.label(doneLabel);
+        break;
+      }
       case Expr::Call: genCall(e); break;
       case Expr::ModuleCall: genModuleCall(e); break;
       case Expr::ModuleConst: {
@@ -2821,6 +3367,85 @@ struct CodeGen {
         a.movRegImm64(RAX, bits);
         break;
       }
+    }
+  }
+
+
+  // Signed division/remainder by a nonzero constant without idiv.
+  // Input in rax, result in rax. Uses rcx, rdx, r8, r9.
+  // Granlund-Montgomery: for |d| > 1 not a power of two, with
+  // l = floor(log2|d|) and magic = ceil(2^(64+l)/|d|) - 2^64
+  // (negative), q = ((mulhi(magic, x) + x) >> l) + (x < 0 ? 1 : 0)
+  // is x/|d| truncated toward zero, with no 64-bit overflow in the
+  // add. Verified against idiv semantics in tests (edge values
+  // included). INT64_MIN / -1 wraps, % -1 is 0.
+  void genDivModConst(const std::string& op, int64_t d) {
+    if (d == 1) {
+      if (op == "%") a.xorRegReg(RAX, RAX);
+      return;
+    }
+    if (d == -1) {
+      if (op == "%") a.xorRegReg(RAX, RAX);
+      else a.negReg(RAX);
+      return;
+    }
+    uint64_t ad = d < 0 ? (uint64_t)(-(d + 1)) + 1 : (uint64_t)d;
+    if ((ad & (ad - 1)) == 0 && ad <= 0x80000000ULL) {  // power of two
+      int shift = 0;
+      while ((1ULL << shift) < ad) shift++;
+      if (op == "/") {
+        a.movRegReg(RCX, RAX);
+        a.sarRegImm(RCX, 63);
+        a.andRegImm(RCX, (int32_t)(ad - 1));
+        a.addRegReg(RAX, RCX);
+        a.sarRegImm(RAX, shift);
+        if (d < 0) a.negReg(RAX);
+      } else {
+        a.movRegReg(RCX, RAX);
+        a.sarRegImm(RCX, 63);          // sign mask
+        a.xorRegReg(RAX, RCX);
+        a.subRegReg(RAX, RCX);         // |x|
+        a.andRegImm(RAX, (int32_t)(ad - 1));
+        a.xorRegReg(RAX, RCX);
+        a.subRegReg(RAX, RCX);         // apply sign
+      }
+      return;
+    }
+    if (ad == (1ULL << 63)) {  // d == INT64_MIN
+      // x / d is 1 only for x == INT64_MIN, else 0; x % d is x,
+      // or 0 for x == INT64_MIN.
+      a.movRegImm64(RCX, 1ULL << 63);
+      a.cmpRegReg(RAX, RCX);
+      if (op == "/") {
+        a.setcc(0x4);  // sete
+      } else {
+        std::string done = newLabel("divmod_done");
+        a.jcc(0x5, done);  // jne: keep x
+        a.xorRegReg(RAX, RAX);
+        a.label(done);
+      }
+      return;
+    }
+    int l = 63 - __builtin_clzll(ad);  // floor(log2(ad))
+    unsigned __int128 num = (unsigned __int128)1 << (64 + l);
+    uint64_t magic = (uint64_t)((num + ad - 1) / ad - ((unsigned __int128)1 << 64));
+    if (op == "%") a.movRegReg(9, RAX);   // save x
+    a.movRegReg(RCX, RAX);
+    a.movRegImm64(RAX, magic);
+    a.imulOneReg(RCX);                    // rdx = mulhi(magic, x)
+    a.leaRegBaseIndex(RAX, RDX, RCX);     // lea rax, [rdx + rcx]
+    a.sarRegImm(RAX, l);
+    a.movRegReg(8, RCX);
+    a.sarRegImm(8, 63);
+    a.andRegImm(8, 1);
+    a.addRegReg(RAX, 8);                  // q = x / |d| truncated
+    if (op == "/") {
+      if (d < 0) a.negReg(RAX);
+    } else {
+      if (ad <= 0x7FFFFFFFULL) a.imulRegImm(RCX, RAX, (int32_t)ad);
+      else { a.movRegImm64(RCX, ad); a.imulRegReg(RCX, RAX); }
+      a.movRegReg(RAX, 9);
+      a.subRegReg(RAX, RCX);              // r = x - q*d
     }
   }
 
@@ -2870,15 +3495,21 @@ struct CodeGen {
       ExprPtr l = e->args[0], r = e->args[1];
       // Right side is an immediate: no push/pop, one instruction.
       if (r->kind == Expr::IntLit && r->intVal >= -2147483648LL &&
-          r->intVal <= 2147483647LL && op != "/" && op != "%") {
-        genExpr(l);
-        if (isCompare) {
-          a.cmpRegImm(RAX, (int32_t)r->intVal);
-          a.setcc(condCode(op));
+          r->intVal <= 2147483647LL) {
+        if ((op == "/" || op == "%") && r->intVal == 0) {
+          // fall through: runtime div-by-zero error must fire
         } else {
-          genImmOp(RAX, op, r->intVal);
+          genExpr(l);
+          if (isCompare) {
+            a.cmpRegImm(RAX, (int32_t)r->intVal);
+            a.setcc(condCode(op));
+          } else if (op == "/" || op == "%") {
+            genDivModConst(op, r->intVal);
+          } else {
+            genImmOp(RAX, op, r->intVal);
+          }
+          return;
         }
-        return;
       }
       // Right side is simple: evaluate it straight into rcx after the
       // left side, preserving evaluation order.
@@ -2907,10 +3538,22 @@ struct CodeGen {
       }
     }
     genExpr(e->args[0]);
-    push(RAX);
-    genExpr(e->args[1]);
+    // Save the left value across the right side in a callee-saved temp
+    // register when one is reserved; otherwise push/pop.
+    int temp = tempDepth < (int)currentFrame.tempRegs.size()
+                   ? currentFrame.tempRegs[tempDepth] : -1;
+    if (temp >= 0) {
+      a.movRegReg(temp, RAX);
+      tempDepth++;
+      genExpr(e->args[1]);
+      tempDepth--;
+    } else {
+      push(RAX);
+      genExpr(e->args[1]);
+    }
     if (!floatOp && (op == "+" || op == "*" || op == "==" || op == "!=")) {
-      pop(RCX);  // rax = right, rcx = left; commutative
+      if (temp >= 0) a.movRegReg(RCX, temp);
+      else pop(RCX);  // rax = right, rcx = left; commutative
       if (op == "+") a.addRegReg(RAX, RCX);
       else if (op == "*") a.imulRegReg(RAX, RCX);
       else {
@@ -2920,7 +3563,8 @@ struct CodeGen {
       return;
     }
     a.movRegReg(RCX, RAX);
-    pop(RAX);
+    if (temp >= 0) a.movRegReg(RAX, temp);
+    else pop(RAX);
     if (floatOp) {
       if (lt.kind == TypeKind::Int) { a.cvtsi2sd(0, RAX); }
       else a.movqXmmReg(0, RAX);
@@ -3219,6 +3863,22 @@ struct CodeGen {
     }
   }
 
+  static bool blockTerminates(const std::vector<StmtPtr>& body) {
+    if (body.empty()) return false;
+    const StmtPtr& last = body.back();
+    if (last->kind == Stmt::Ret || last->kind == Stmt::Break ||
+        last->kind == Stmt::Continue)
+      return true;
+    if (last->kind == Stmt::If && last->hasElse) {
+      if (!blockTerminates(last->body) || !blockTerminates(last->elseBody))
+        return false;
+      for (auto& ei : last->elseIfs)
+        if (!blockTerminates(ei.second)) return false;
+      return true;
+    }
+    return false;
+  }
+
   void genStmt(StmtPtr s) {
     switch (s->kind) {
       case Stmt::VarDecl: {
@@ -3387,7 +4047,7 @@ struct CodeGen {
               std::string next2 = newLabel("if_next");
               genJumpIfFalse(ei.first, next2);
               for (auto& st : ei.second) genStmt(st);
-              a.jmpLabel(done);
+              if (!blockTerminates(ei.second)) a.jmpLabel(done);
               a.label(next2);
             }
             if (s->hasElse)
@@ -3400,13 +4060,13 @@ struct CodeGen {
         std::string next = newLabel("if_next");
         genJumpIfFalse(s->expr, next);
         for (auto& st : s->body) genStmt(st);
-        a.jmpLabel(done);
+        if (!blockTerminates(s->body)) a.jmpLabel(done);
         a.label(next);
         for (auto& ei : s->elseIfs) {
           std::string next2 = newLabel("if_next");
           genJumpIfFalse(ei.first, next2);
           for (auto& st : ei.second) genStmt(st);
-          a.jmpLabel(done);
+          if (!blockTerminates(ei.second)) a.jmpLabel(done);
           a.label(next2);
         }
         if (s->hasElse)
@@ -3479,14 +4139,31 @@ struct CodeGen {
       case Stmt::ForList: {
         genExpr(s->expr);
         storeSymbol(s->hidden2);
+        // Hoist the length when the body cannot change it: no calls
+        // (push is a call) anywhere in the body means the list object
+        // cannot grow during iteration.
+        std::set<std::string> bodyCalls;
+        for (auto& st : s->body) Optimizer::collectCallsStmt(st, bodyCalls);
+        bool hoistLen = bodyCalls.empty() && s->hidden3;
+        if (hoistLen) {
+          loadSymbol(s->hidden2);
+          a.load(RAX, RAX, 0);
+          storeSymbol(s->hidden3);
+        }
         a.movRegImm64(RAX, 0);
         storeSymbol(s->hidden);
         std::string top = newLabel("for_top");
         std::string inc = newLabel("for_inc");
         std::string done = newLabel("for_done");
         auto emitCmp = [&]() {
+          if (hoistLen && s->hidden->reg >= 0 && s->hidden3->reg >= 0) {
+            a.cmpRegReg(s->hidden->reg, s->hidden3->reg);
+            return;
+          }
           loadSymbol(s->hidden);       // index
-          if (s->hidden2->reg >= 0) {
+          if (hoistLen && s->hidden3->reg >= 0) {
+            a.cmpRegReg(RAX, s->hidden3->reg);
+          } else if (s->hidden2->reg >= 0) {
             a.load(RCX, s->hidden2->reg, 0);
             a.cmpRegReg(RAX, RCX);
           } else {
@@ -3531,6 +4208,28 @@ struct CodeGen {
         a.jmpLabel(loopLabels.back().second);
         break;
       case Stmt::Ret: {
+        // Tail call: ret f(simple args) becomes epilogue + jump, so
+        // deep tail recursion uses constant stack.
+        if (!inStart && depth == 0 && s->expr &&
+            s->expr->kind == Expr::Call &&
+            prog.functions.count(s->expr->text)) {
+          FuncDecl& callee = prog.functions[s->expr->text];
+          bool ok = s->expr->args.size() <= 3 &&
+                    s->expr->args.size() == callee.params.size() &&
+                    typeEq(callee.returnType, currentReturn);
+          for (size_t i = 0; ok && i < s->expr->args.size(); i++)
+            ok = typeEq(s->expr->args[i]->type, callee.params[i].type) &&
+                 (isSimpleInt(s->expr->args[i]) ||
+                  isSimpleLeaf(s->expr->args[i]));
+          if (ok) {
+            static const int paramRegs[3] = {RDI, RSI, RDX};
+            for (size_t i = 0; i < s->expr->args.size(); i++)
+              genSimpleTo(paramRegs[i], RCX, s->expr->args[i]);
+            genEpilogue(currentFrame);
+            a.jmpLabel("fun:" + s->expr->text);
+            break;
+          }
+        }
         if (s->expr) {
           genExpr(s->expr);
           genConvert(s->expr->type, currentReturn);
@@ -3664,19 +4363,62 @@ struct CodeGen {
   std::vector<uint8_t> buildImage() {
     genProgram();
     const RtBlob& rt = target == Target::Linux ? kRtLinuxBlob : kRtWindowsBlob;
+    // Include only reachable runtime chunks: roots are the runtime
+    // symbols user code calls plus rt_init; a chunk pulls in the
+    // chunks its relocations point at. Small programs stay small.
+    std::map<std::string, const RtSymbol*> rtSymByName;
+    for (size_t i = 0; i < rt.symbolCount; i++)
+      rtSymByName[rt.symbols[i].name] = &rt.symbols[i];
+    std::vector<bool> chunkUsed(rt.chunkCount, false);
+    std::vector<int> work;
+    auto markChunk = [&](int c) {
+      if (c >= 0 && !chunkUsed[c]) { chunkUsed[c] = true; work.push_back(c); }
+    };
+    if (auto it = rtSymByName.find("rt_init"); it != rtSymByName.end())
+      markChunk(it->second->chunk);
+    for (auto& fx : a.fixups)
+      if (fx.kind == Fixup::RuntimeSym) {
+        auto it = rtSymByName.find(fx.name);
+        if (it != rtSymByName.end()) markChunk(it->second->chunk);
+      }
+    while (!work.empty()) {
+      int c = work.back(); work.pop_back();
+      for (size_t i = 0; i < rt.relocCount; i++)
+        if (rt.relocs[i].patchChunk == c && rt.relocs[i].targetSection != 2)
+          markChunk(rt.relocs[i].targetChunk);
+    }
+    // Compact used chunks, preserving order and alignment.
+    std::vector<uint32_t> chunkNewOff(rt.chunkCount, 0);
+    std::vector<uint8_t> rtCode, rtData;
+    for (size_t i = 0; i < rt.chunkCount; i++) {
+      if (!chunkUsed[i]) continue;
+      const RtChunk& ch = rt.chunks[i];
+      std::vector<uint8_t>& buf = ch.section == 0 ? rtCode : rtData;
+      const unsigned char* src = ch.section == 0 ? rt.code : rt.data;
+      size_t alignment = ch.section == 0 ? 16 : std::max<uint32_t>(ch.alignment, 8);
+      size_t base = alignUp(buf.size(), alignment);
+      buf.resize(base, ch.section == 0 ? 0x90 : 0);
+      chunkNewOff[i] = (uint32_t)base;
+      buf.insert(buf.end(), src + ch.offset, src + ch.offset + ch.size);
+    }
+    auto remapRt = [&](int chunk, uint32_t oldOff) -> uint32_t {
+      return chunkNewOff[chunk] + (oldOff - rt.chunks[chunk].offset);
+    };
     std::map<std::string, uint32_t> rtSymbols;
     for (size_t i = 0; i < rt.symbolCount; i++)
-      rtSymbols[rt.symbols[i].name] = rt.symbols[i].offset;
+      if (chunkUsed[rt.symbols[i].chunk])
+        rtSymbols[rt.symbols[i].name] =
+            remapRt(rt.symbols[i].chunk, rt.symbols[i].offset);
 
     std::vector<uint8_t> code = a.code;
     size_t rtCodeOff = alignUp(code.size(), 16);
     code.resize(rtCodeOff, 0x90);
-    code.insert(code.end(), rt.code, rt.code + rt.codeLen);
+    code.insert(code.end(), rtCode.begin(), rtCode.end());
 
     std::vector<uint8_t> imgData = data;
     size_t rtDataOff = alignUp(imgData.size(), 16);
     imgData.resize(rtDataOff, 0);
-    imgData.insert(imgData.end(), rt.data, rt.data + rt.dataLen);
+    imgData.insert(imgData.end(), rtData.begin(), rtData.end());
 
     // Windows imports are appended to the data area.
     std::map<std::string, uint64_t> importSlotVA;  // filled below for PE
@@ -3702,7 +4444,7 @@ struct CodeGen {
       std::set<std::string> importNames;
       importNames.insert("ExitProcess");
       for (size_t i = 0; i < rt.relocCount; i++)
-        if (rt.relocs[i].targetSection == 2)
+        if (rt.relocs[i].targetSection == 2 && chunkUsed[rt.relocs[i].patchChunk])
           importNames.insert(rt.relocs[i].importName);
       static const std::set<std::string> ws2 = {
           "WSAStartup", "socket", "connect", "send", "recv",
@@ -3778,15 +4520,19 @@ struct CodeGen {
       int32_t disp = (int32_t)(targetVA + fx.addend - (patchVA + 4));
       memcpy(code.data() + fx.offset, &disp, 4);
     }
-    // Patch runtime relocations.
+    // Patch runtime relocations in included chunks.
     for (size_t i = 0; i < rt.relocCount; i++) {
       const RtReloc& r = rt.relocs[i];
+      if (!chunkUsed[r.patchChunk]) continue;
       uint64_t targetVA;
-      if (r.targetSection == 0) targetVA = codeVA + rtCodeOff + r.targetOffset;
-      else if (r.targetSection == 1) targetVA = dataVA + rtDataOff + r.targetOffset;
+      if (r.targetSection == 0)
+        targetVA = codeVA + rtCodeOff + remapRt(r.targetChunk, r.targetOffset);
+      else if (r.targetSection == 1)
+        targetVA = dataVA + rtDataOff + remapRt(r.targetChunk, r.targetOffset);
       else targetVA = importSlotVA[r.importName];
       std::vector<uint8_t>& patchBuf = r.patchSection == 0 ? code : imgData;
-      size_t patchOff = (r.patchSection == 0 ? rtCodeOff : rtDataOff) + r.patchOffset;
+      size_t patchOff = (r.patchSection == 0 ? rtCodeOff : rtDataOff) +
+                        remapRt(r.patchChunk, r.patchOffset);
       uint64_t patchVA = (r.patchSection == 0 ? codeVA : dataVA) + patchOff;
       if (r.kind == 0) {  // REL32: target + addend - patchVA
         int32_t v = (int32_t)(targetVA + r.addend - patchVA);
@@ -3974,7 +4720,7 @@ int main(int argc, char** argv) {
     Program prog = parser.parseProgram();
     Checker checker(sourcePath, lexer, prog);
     checker.run();
-    if (cmd == "build") { Optimizer optimizer(prog); optimizer.run(); }
+    if (cmd == "build") { Optimizer optimizer(prog, checker); optimizer.run(); }
     if (cmd == "check") {
       printf("%s: ok\n", sourcePath.c_str());
       return 0;

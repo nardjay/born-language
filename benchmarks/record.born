@@ -1,0 +1,18 @@
+// Record creation and field access, count from input.
+type Player
+  hp int
+  score int
+end
+
+start
+  var n = int(ask)
+  var party list Player = []
+  for i in 0..n
+    push(party, Player { hp: i % 100, score: i % 7 })
+  end
+  var total = 0
+  for p in party
+    total += p.hp * 10 + p.score
+  end
+  out total
+end

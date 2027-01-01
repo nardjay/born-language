@@ -1,0 +1,13 @@
+// List push then sum, count from input.
+start
+  var n = int(ask)
+  var xs list int = []
+  for i in 0..n
+    push(xs, i % 1000)
+  end
+  var total = 0
+  for v in xs
+    total += v
+  end
+  out total
+end

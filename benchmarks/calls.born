@@ -1,0 +1,19 @@
+// Call-heavy: a small multi-statement function in a hot loop.
+fun step(x int) int
+  var y = x * 3 + 1
+  if y % 2 == 0
+    ret y / 2
+  end
+  ret y
+end
+
+start
+  var n = int(ask)
+  var total = 0
+  var x = 1
+  for i in 0..n
+    x = step(x % 100000)
+    total += x
+  end
+  out total
+end

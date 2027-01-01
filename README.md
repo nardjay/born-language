@@ -221,23 +221,34 @@ of bounds — print a clear message and exit with code 1.
 ## Tests and benchmarks
 
 ```sh
-python3 tests/run_tests.py        # 86 tests: programs + compile errors
+python3 tests/run_tests.py        # 94 tests: programs + compile errors
 python3 benchmarks/run_benchmarks.py
 ```
 
-Born 1.1.0 is a speed release: constant folding, inlining of small
-non-recursive functions, leaner call frames, arguments evaluated
-straight into registers, immediate operands, rotated loops, and
-dead-function elimination. Language semantics are unchanged.
+Born 1.2.0 is the second speed release: tail-call optimization,
+multi-statement inlining, bounded recursive expansion, common
+subexpression elimination, copy propagation, dead-store elimination,
+division/remainder by constant without `idiv`, register allocation by
+use count with callee-saved temporaries, for-list length hoisting, and
+a split runtime so programs only include the runtime parts they use.
+Language semantics are unchanged.
 
-Measured on an AMD EPYC 9D64 Linux VM (median of 11 runs, 2027-01-01;
-method and full tables in [benchmarks/RESULTS.md](benchmarks/RESULTS.md)):
-recursive fib(30) takes Born 7.71 ms against 3.64 ms for C (`gcc -O2`)
-and 3.60 ms for C++; compiling the fib program takes Born 3.92 ms
-against 114 ms for gcc and 165 ms for g++. In a same-session comparison
-against Born 1.0.0, fib(30) improved from 12.6 ms to 7.54 ms. The
-loop-10M row and why it reads the way it does are explained in the
-results file.
+Measured on an AMD EPYC Linux VM (median of 11 runs, 2027-01-01;
+method and full tables in [benchmarks/RESULTS.md](benchmarks/RESULTS.md)).
+Fair workloads read their size from stdin so no compiler can
+pre-compute the answer: recursive fib(32) takes Born 15.99 ms against
+7.98 ms for C (`gcc -O2`) and 7.90 ms for C++; the fair 50M loop is
+32.04 ms against 32.07/32.02 ms (about 1.0x C); call-heavy is 1.30x C;
+string building and record access are faster than C (0.70x and 0.50x).
+Compiling the fib program takes Born 4.33 ms against 114 ms for gcc
+and 165 ms for g++. Same-session A/B against Born 1.1.0 (interleaved
+runs): fib(32) 19.31 -> 11.05 ms, call-heavy 340 -> 198 ms, nested
+loops 34.96 -> 18.81 ms. Executables shrank from about 77 KB to about
+8.4 KB for small programs (16.8 KB for the stdin-reading benchmark
+programs, against about 16 KB for C/C++). The remaining gap is
+stated plainly: Born is still about 2x slower than C on recursive
+fib, because gcc largely transforms that recursion into iteration
+while Born runs it as written.
 
 Windows `.exe` output and the Windows `born.exe` compiler were executed
 and verified under Wine; a run on a physical Windows PC is still to do.

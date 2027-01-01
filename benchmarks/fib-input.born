@@ -1,0 +1,12 @@
+// fib with n from input: compiler cannot pre-compute the answer.
+fun fib(n int) int
+  if n < 2
+    ret n
+  end
+  ret fib(n - 1) + fib(n - 2)
+end
+
+start
+  var n = int(ask)
+  out fib(n)
+end

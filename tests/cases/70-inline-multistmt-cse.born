@@ -1,0 +1,37 @@
+var counter = 0
+
+fun bump() int
+  counter += 1
+  ret counter
+end
+
+fun step(x int) int
+  var y = x * 3 + 1
+  if y % 2 == 0
+    ret y / 2
+  end
+  ret y
+end
+
+fun clampScore(x int) int
+  var y = x + 10
+  if y > 100
+    ret 100
+  end
+  if y < 0
+    ret 0
+  end
+  ret y
+end
+
+start
+  out step(1)
+  out step(2)
+  out step(bump())
+  out counter
+  out clampScore(95)
+  out clampScore(-20)
+  out clampScore(5)
+  var a = 6
+  out (a * a + 3) + (a * a + 3)
+end

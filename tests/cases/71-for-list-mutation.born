@@ -1,0 +1,17 @@
+start
+  var items = [1, 2, 3]
+  var seen = 0
+  for item in items
+    seen += item
+    if len(items) < 6
+      push(items, item + 10)
+    end
+  end
+  out seen
+  out len(items)
+  var total = 0
+  for item in items
+    total += item
+  end
+  out total
+end

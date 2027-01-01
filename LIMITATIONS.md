@@ -21,7 +21,7 @@ exactly what Born does and does not do.
   resulting `main.exe` (`hello Xay` / `45` / `55`). They have not yet
   been run on a physical Windows PC; that final check is still to do.
 - **Linux execution testing:** the full test suite runs on Linux:
-  86 tests passed, 0 failed (66 program cases with exact expected
+  94 tests passed, 0 failed (74 program cases with exact expected
   stdout/exit code, 20 compile-error cases), 2027-01-01.
 - **Fixed load address for Windows programs.** Born's PE output has no
   relocation section, so Windows loads it at its preferred image base
@@ -83,35 +83,47 @@ exactly what Born does and does not do.
 
 ## Performance, stated plainly
 
-Measured on the build VM (AMD EPYC 9D64, Linux, median of 11 runs,
-2027-01-01; full method in `benchmarks/RESULTS.md`):
+Measured on the build VM (AMD EPYC, Linux, median of 11 runs,
+2027-01-01; full method and tables in `benchmarks/RESULTS.md`).
+Fair workloads read their size from stdin, so no compiler can
+pre-compute the answer:
 
-| Workload | Born | C (`gcc -O2`) | C++ (`g++ -O2`) |
-|---|---:|---:|---:|
-| loop 10M sum | 7.54 ms | 1.54 ms | 1.47 ms |
-| recursive fib(30) | 7.71 ms | 3.64 ms | 3.60 ms |
-| compile the fib program | 3.92 ms | 114.46 ms | 164.74 ms |
+| Workload | Born 1.2.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+|---|---:|---:|---:|---:|
+| fib(32), n from stdin | 15.99 ms | 7.98 ms | 7.90 ms | 2.01x |
+| loop sum 50M, n from stdin | 32.04 ms | 32.07 ms | 32.02 ms | 1.00x |
+| nested loops 3000x3000 | 31.93 ms | 16.07 ms | 31.89 ms | 1.99x |
+| call-heavy 20M small calls | 214.81 ms | 164.92 ms | 164.68 ms | 1.30x |
+| list push/sum 2M | 32.41 ms | 32.38 ms | 32.46 ms | 1.00x |
+| string building 8000 concats | 114.67 ms | 164.90 ms | 164.97 ms | 0.70x |
+| record access 1M | 32.44 ms | 64.49 ms | 64.65 ms | 0.50x |
+| empty program startup | 1.37 ms | 1.41 ms | 1.46 ms | 0.97x |
+| compile the fib program | 4.33 ms | 114.50 ms | 165.05 ms | 0.04x |
 
-- The C/C++ loop figures mostly measure process start-up, because
-  `-O2` evaluates the constant-bound sum at compile time; the Born
-  figure includes executing the loop. Read that row as an optimizer
-  comparison, not raw loop throughput.
-- Born 1.1.0 added constant folding, inlining of small non-recursive
-  functions, leaner call frames, register-direct arguments, immediate
-  operands, loop rotation, and dead-function elimination. In a
-  same-session comparison, fib(30) improved from 12.6 ms (1.0.0) to
-  7.54 ms (1.1.0) and the 10M loop from 6.07 ms to 5.88 ms; compile
-  time stayed about the same. (The 1.0.0 table published earlier was
-  measured under heavier machine load, so absolute numbers across
-  releases are not directly comparable; the same-session figures are.)
-- On fib(30) Born is still about 2.1x slower than `gcc -O2` in wall
-  time. Part of that gap is that gcc largely transforms the C recursion
+- The build VM throttles CPU in roughly 16 ms slices, so medians
+  cluster at multiples of about 16 ms; read small differences with
+  care. Same-session interleaved A/B against Born 1.1.0 measured:
+  fib(32) 19.31 -> 11.05 ms, call-heavy 340.24 -> 197.86 ms, nested
+  loops 34.96 -> 18.81 ms, list 32.90 -> 30.55 ms, record
+  31.48 -> 30.30 ms, fair loop about unchanged (28.12 -> 28.62 ms,
+  already at C speed).
+- Born 1.2.0 added tail-call optimization, multi-statement inlining,
+  bounded recursive expansion (depth 2; depth 3 measured slower and
+  was rejected), common subexpression elimination, copy propagation,
+  dead-store elimination, division/remainder by constant without
+  `idiv`, register allocation by use count, callee-saved temporaries
+  for saving across calls, for-list length hoisting when the body
+  cannot change the list, and a split runtime.
+- On recursive fib Born is still about 2x slower than `gcc -O2`.
+  Part of that gap is that gcc largely transforms the C recursion
   into iteration (its fib body is mostly a loop), while Born runs
-  the recursion as written; Born has no
-  recursion-to-iteration transform, no partial inlining (measured,
-  did not help), and no advanced optimization passes yet.
-- Compiling is about 29x faster than gcc and 42x faster than g++ on
+  the recursion as written; Born has no recursion-to-iteration
+  transform. The 1.2 target of fib at 1.0-1.3x C was not reached.
+  The fair-loop target (1.0-1.2x C) was reached, compile time stayed
+  under 10 ms, and small programs are now about 8.4 KB.
+- Compiling is about 26x faster than gcc and 38x faster than g++ on
   this program.
-- Born executables are about 77 KB (the full standard library runtime
-  is included in every program), against about 16 KB for the C/C++
-  benchmark programs.
+- Born executables include only the runtime parts they use: about
+  8.4 KB for small programs, 16.8 KB for programs that read stdin,
+  against about 16 KB for the C/C++ benchmark programs. Programs
+  using `fs`/`net` include those parts and are larger.

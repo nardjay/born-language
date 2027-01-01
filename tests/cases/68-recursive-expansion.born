@@ -1,0 +1,30 @@
+fun fib(n int) int
+  if n < 2
+    ret n
+  end
+  ret fib(n - 1) + fib(n - 2)
+end
+
+fun trib(n int) int
+  if n < 3
+    ret n
+  end
+  ret trib(n - 1) + trib(n - 2) + trib(n - 3)
+end
+
+fun ack(m int, n int) int
+  if m == 0
+    ret n + 1
+  end
+  if n == 0
+    ret ack(m - 1, 1)
+  end
+  ret ack(m - 1, ack(m, n - 1))
+end
+
+start
+  out fib(20)
+  out trib(15)
+  out ack(2, 3)
+  out ack(3, 3)
+end

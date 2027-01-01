@@ -1,0 +1,26 @@
+fun countdown(n int, acc int) int
+  if n == 0
+    ret acc
+  end
+  ret countdown(n - 1, acc + 1)
+end
+
+fun isEven(n int) int
+  if n == 0
+    ret 1
+  end
+  ret isOdd(n - 1)
+end
+
+fun isOdd(n int) int
+  if n == 0
+    ret 0
+  end
+  ret isEven(n - 1)
+end
+
+start
+  out countdown(10000000, 0)
+  out isEven(1000000)
+  out isOdd(1000000)
+end

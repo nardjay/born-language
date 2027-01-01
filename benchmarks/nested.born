@@ -1,0 +1,11 @@
+// Nested loops with size from input.
+start
+  var n = int(ask)
+  var total = 0
+  for i in 0..n
+    for j in 0..n
+      total += (i * 31 + j) % 97
+    end
+  end
+  out total
+end

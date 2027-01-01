@@ -1,0 +1,9 @@
+start
+  var a = 40
+  var b = a
+  var unused = a * 99
+  out b + 2
+  var c = 1
+  c = 2
+  out c
+end
