@@ -154,12 +154,28 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   CI/Release (maintainer steps), arena/no GC, byte strings,
   IPv4-only, fib about 1.3-2x C depending on workload size
 
+### Born 2.3.0 — win the fib benchmark
+
+- Full recursive expansion (every self-call site, up to four
+  rounds, 512-node cap) plus lazy pure-call CSE within one
+  statement execution, in both compilers; no benchmark
+  special-casing and no cross-call memo table
+- Recursive fib, the last fair workload behind C, is now ahead:
+  fib(32) 0.20x C in the median-of-11 suite and 0.50-0.55 ms vs
+  C 5.77-6.03 ms in dedicated median-of-15 runs; fib(34)
+  0.63-0.64 ms vs C 13.54-13.60 ms. Every other fair workload is
+  at or ahead of C/C++ in the same suite
+- 169/169 tests with each compiler, 1,200 fuzz cases clean,
+  stage 2 == stage 3 byte-identical, Wine-verified Windows build
+- Remaining production gaps: physical PC verification, CI/Release
+  (maintainer steps), arena/no GC, byte strings, IPv4-only
+
 ## Committed direction
 
 - **Speed stays a priority.** Future work must not regress runtime
   speed, compile time, or executable size without an explicit,
-  measured reason. Recursive fib (about 1.5x C) remains the
-  clearest known gap against C.
+  measured reason. As of 2.3.0 every fair benchmark workload is at
+  or ahead of C/C++ on the build VM; keep it that way.
 - **Windows and Linux, x86-64 only for now.** No Mac and no Android
   until Xay changes that decision.
 - **Clean and small.** New features must fit Born's own syntax and
@@ -169,7 +185,8 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   CI and a published release, then only measured, clean
   additions. Self-hosting is done, in Xay's order: complete
   (1.4.0), recursion speed (1.5.0), then self-host (2.0.0),
-  loop parity + production pack (2.1.0), runtime in Born (2.2.0).
+  loop parity + production pack (2.1.0), runtime in Born (2.2.0),
+  fib benchmark win (2.3.0).
 
 ## Ideas, not committed
 

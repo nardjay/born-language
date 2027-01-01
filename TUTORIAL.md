@@ -24,7 +24,7 @@ born --version
 ```
 
 ```text
-Born 2.2.0
+Born 2.3.0
 ```
 
 Create a file `hello.born`:

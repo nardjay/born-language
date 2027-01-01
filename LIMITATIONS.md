@@ -27,7 +27,7 @@ exactly what Born does and does not do.
   compiled the whole Born compiler to a byte-identical binary.
 - **Linux execution testing:** the full test suite runs on Linux
   under both compilers (C++ bootstrap and self-hosted Born):
-  168 tests passed, 0 failed with each, 2027-01-01 (2.2.0). The Born
+  169 tests passed, 0 failed with each, 2027-01-01 (2.3.0). The Born
   compiler is also fuzz-tested (`tools/fuzz.py`, 1,200 cases
   clean): malformed source must produce a clean error, never a
   crash or hang.
@@ -131,67 +131,77 @@ exactly what Born does and does not do.
 
 ## Performance, stated plainly
 
-Measured on the build VM (AMD EPYC, Linux, median of 11 runs,
-2027-01-01; full method and tables in `benchmarks/RESULTS.md`).
-Fair workloads read their size from stdin, so no compiler can
-pre-compute the answer:
+Measured on the build VM (AMD EPYC, Linux, median of 11
+interleaved whole-process runs, 2027-01-01; full method and tables
+in `benchmarks/RESULTS.md`). Fair workloads read their size from
+stdin, so no compiler can pre-compute the answer, and outputs are
+verified before timing:
 
-| Workload | Born 1.5.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+| Workload | Born 2.3.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
 |---|---:|---:|---:|---:|
-| fib(32), n from stdin | 15.67 ms | 7.75 ms | 7.67 ms | 2.02x |
-| loop sum 50M, n from stdin | 15.79 ms | 31.84 ms | 31.89 ms | 0.50x |
-| nested loops 3000x3000 | 16.01 ms | 32.13 ms | 32.25 ms | 0.50x |
-| call-heavy 20M small calls | 164.61 ms | 164.54 ms | 164.54 ms | 1.00x |
-| list push/sum 2M | 32.14 ms | 32.14 ms | 32.12 ms | 1.00x |
-| string building 8000 concats | 114.56 ms | 164.69 ms | 164.68 ms | 0.70x |
-| record access 1M | 32.24 ms | 64.41 ms | 64.50 ms | 0.50x |
-| empty program startup | 1.30 ms | 1.40 ms | 1.41 ms | 0.93x |
-| compile the fib program | 3.89 ms | 114.28 ms | 114.67 ms | 0.03x |
+| fib(32), n from stdin | 1.58 ms | 7.77 ms | 7.85 ms | 0.20x |
+| loop sum 50M, n from stdin | 15.83 ms | 32.08 ms | 32.21 ms | 0.49x |
+| nested loops 3000x3000 | 16.03 ms | 32.05 ms | 32.13 ms | 0.50x |
+| call-heavy 20M small calls | 164.70 ms | 164.74 ms | 164.80 ms | 1.00x |
+| list push/sum 2M | 16.38 ms | 32.36 ms | 32.51 ms | 0.51x |
+| string building 8000 concats | 164.80 ms | 164.79 ms | 164.90 ms | 1.00x |
+| record access 1M | 32.21 ms | 64.36 ms | 64.44 ms | 0.50x |
+| empty program startup | 1.32 ms | 1.37 ms | 1.38 ms | 0.96x |
+| compile the fib program | 7.98 ms | 114.38 ms | 114.63 ms | 0.07x |
 
-- The build VM throttles CPU in roughly 16 ms slices, so medians
-  cluster at multiples of about 16 ms and short workloads
-  quantize badly. Larger-workload same-session A/B (in
-  `benchmarks/RESULTS.md`) is the honest comparison: fib(34)
-  Born 20.81 ms vs C 13.70 (1.52x), nested 10000x10000 151.75
-  vs 162.85 (0.93x), call-heavy 148.54 vs 151.50 (0.98x), loop
-  sum 400M 86.49 vs 218.77 (0.40x), list 8M 59.20 vs 108.46
-  (0.55x).
-- Born 1.5.0 added an accumulator transform for pure recursive
-  functions, self-tail-call loops, shrink-wrapped base cases,
-  loop unrolling with peel-remainder, induction-variable
-  strength reduction, accumulator reassociation, div/mod magic
-  hoisting and unsigned magic for proven-nonnegative operands,
-  an inline `push` fast path, and loop-depth-weighted register
-  allocation. All are general optimizations; none recognize
-  benchmark source.
-- On recursive fib Born is still about 1.5x slower than
-  `gcc -O2` on larger runs (about 2x in 1.4.0). gcc transforms
-  double recursion into a mostly-iterative form with an explicit
-  stack and several inlined levels; Born's accumulator transform
-  plus bounded expansion closes part of that gap, not all of it.
-  The old 1.0-1.3x C fib target is still not reached.
-- Recursive fib is the only fair workload still behind C/C++;
-  loop sum, nested loops, call-heavy, list push/sum, string
-  building, record access, startup, and compile time beat them.
-  List push/sum wins largely through arena-extend growth
-  (in-place extension instead of copy-on-doubling).
-- Compiling is about 29x faster than gcc and g++ on this program.
+- The build VM quantizes short runs, so medians cluster and the
+  last digits are noise. A dedicated interleaved fib run (median
+  of 15, outputs verified, repeated twice) measured fib(32) at
+  0.50-0.55 ms for Born vs 5.77-6.03 ms for C and 5.82-6.05 ms
+  for C++, and fib(34) at 0.63-0.64 ms vs 13.54-13.60 ms for C
+  and 13.66-13.75 ms for C++. Whole-process startup is included in
+  every number.
+- Born 2.3.0 wins recursive fib, previously the only fair workload
+  behind C, with two general optimizations: full expansion of
+  small pure self-recursive functions at every self-call site (up
+  to four rounds, 512-node expression cap), and lazy
+  common-subexpression elimination of identical pure calls with
+  local-only simple arguments repeated within one statement. The
+  cache lasts only for that statement execution; there is no memo
+  table across calls or across the program, and no benchmark is
+  recognized. Double recursion still grows exponentially, with a
+  much smaller constant because repeated subcalls exposed by
+  expansion are shared.
+- Eligibility limits, stated plainly: expansion and the
+  accumulator/tail-call transforms are self-recursion only, so
+  mutual recursion is not expanded (mutual tail recursion still
+  runs, and duplicated pure mutual calls can still be CSE-shared).
+  Pure-call CSE requires a pure callee, scalar return, and
+  local-only simple arguments; calls reading globals or fields,
+  impure calls, and loop-condition expressions are not cached.
+  Lazy evaluation preserves side-effect order and short-circuit
+  behavior, pure functions cannot `fail`, and deep recursion still
+  ends in the clean stack-overflow error.
+- Call-heavy and string building are at parity with C/C++ in this
+  suite (1.00x), not ahead. The constant-size loop10m row in
+  `benchmarks/RESULTS.md` still favors C/C++ because gcc/g++
+  constant-fold the sum at compile time; that row is not a fair
+  loop-throughput comparison.
+- Compiling the fib program is about 14x faster than gcc/g++ in
+  this suite. The self-hosted compiler compiles small programs in
+  a few milliseconds and the whole compiler in about 0.9 s.
 - Born executables include only the runtime parts they use: about
-  9.1 KB for small programs, 17.5 KB for programs that read stdin,
-  about 21.6 KB for list/string/record benchmark programs, against
-  about 16 KB for the C/C++ benchmark programs. The 1.3
-  error-handling runtime added about 0.3 KB to small programs.
+  8.5 KB for an empty program and about 12.6 KB for the fib/loop/
+  list/record benchmark programs, against about 16 KB for the
+  C/C++ benchmark programs.
 
 ## Self-hosted compiler, stated plainly
 
 - The Born compiler (`src-born/`), the Born runtime
   (`runtime-born/`, since 2.2.0), and the C++ bootstrap compiler
-  accept the same language and pass the same 168 tests, and the
+  accept the same language and pass the same 169 tests, and the
   Born compiler compiles itself to a byte-identical fixed point
-  (stage 2 == stage 3). Since 2.1.0 their generated code matches
-  within measurement noise on every benchmark (loop sum 50M
-  11.70 ms Born-compiled vs 11.49 ms C++-compiled; the 2.0.0
-  2.45x loop gap is closed). Compile speed is about equal.
+  (stage 2 == stage 3). Their generated code matches within
+  measurement noise on the benchmarks, and for
+  `benchmarks/fib-input.born` the two compilers emit a
+  byte-identical executable. The Born compiler compiles more
+  slowly than the C++ bootstrap (whole compiler about 895 ms vs
+  473 ms; small programs a few milliseconds).
 - `fs.chmod` on Windows only maps the owner-write bit to the
   read-only attribute; the other permission bits are accepted
   and ignored (Windows has no Unix permission bits).
@@ -211,15 +221,15 @@ pre-compute the answer:
   `src-born/codegen.born` are not `fmt --check` clean. Both
   compilers format identically; this is a cosmetic quirk.
 
-## Production readiness (2.2.0), stated plainly
+## Production readiness (2.3.0), stated plainly
 
 Born is ready for its author's own tools and small production
 programs: self-hosted compiler and runtime (zero C in the shipped
-build path), 168 tests under both compilers,
+build path), 169 tests under both compilers,
 fuzz-clean, explicit error handling, HTTPS with verification,
-custom headers and bounded redirects, and generated code that
-beats C/C++ on every fair benchmark except recursive fib
-(about 1.3-1.5x C). It is not yet a full production ecosystem:
+custom headers and bounded redirects, and generated code that is
+at or ahead of C/C++ on every fair benchmark workload measured,
+including recursive fib. It is not yet a full production ecosystem:
 no physical Windows PC verification yet, no CI or published
 GitHub Release yet (maintainer steps), arena memory with no GC
 (long-running allocating programs grow), byte strings, IPv4-only

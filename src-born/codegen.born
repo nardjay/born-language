@@ -147,6 +147,9 @@ var cgParamTypes list str = []
 var cgSavedRegs list int = []
 var cgTempRegs list int = []
 var cgSlotCount int = 0
+var cgCacheBase int = 0
+var cgCacheCount int = 0
+var cgCallCache map str int = map()
 var cgTempDepth int = 0
 var cgLoopOrdinal int = 0
 
@@ -919,6 +922,173 @@ fun cgSortLocals(lo int, hi int)
   cgSortLocals(i, hi)
 end
 
+
+// Lazy pure-call CSE: identical calls to a pure function (marked
+// b=1 by the optimizer) with local-only simple arguments, repeated
+// within one statement's expressions, are computed once. The first
+// occurrence to execute fills a frame cache slot; later ones load
+// it. Lazy evaluation preserves semantics exactly. Flags are
+// cleared each time the statement executes.
+fun cgExprKey(e Node) str
+  var parts list str = []
+  push(parts, e.kind)
+  push(parts, ":")
+  push(parts, e.name)
+  push(parts, ":")
+  push(parts, e.sval)
+  push(parts, ":")
+  push(parts, str(e.ival))
+  push(parts, ":")
+  push(parts, str(cgFloatBits(e.fval)))
+  push(parts, ":")
+  push(parts, str(e.sym))
+  push(parts, "(")
+  for i in 0..len(e.kids)
+    if e.kind == "RecordLit"
+      push(parts, e.strs[i])
+      push(parts, "=")
+    end
+    push(parts, cgExprKey(e.kids[i]))
+    push(parts, ",")
+  end
+  push(parts, ")")
+  ret str.join(parts, "")
+end
+
+fun cgCacheableCall(e Node) bool
+  if e.kind != "Call"
+    ret false
+  end
+  if not has(cgFuncIndex, e.name)
+    ret false
+  end
+  if cgProg.funcs[cgFuncIndex[e.name]].b != 1
+    ret false
+  end
+  if e.typ != "int" and e.typ != "bool" and e.typ != "float"
+    ret false
+  end
+  for a in e.kids
+    if not cgIsPureSimple(a)
+      ret false
+    end
+    // Arguments must read locals only.
+    var stack list Node = []
+    push(stack, a)
+    var top = 1
+    while top > 0
+      top -= 1
+      var cur = stack[top]
+      if cur.kind == "Field"
+        ret false
+      end
+      if cur.kind == "Ident" and (cur.sym < 0 or symKindOf(cur.sym) == "global")
+        ret false
+      end
+      for kid in cur.kids
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+    end
+  end
+  ret true
+end
+
+var cgCacheCounts map str int = map()
+var cgCacheOrder list str = []
+
+fun cgCollectCacheable(e Node)
+  if cgCacheableCall(e)
+    var key = cgExprKey(e)
+    if not has(cgCacheCounts, key)
+      push(cgCacheOrder, key)
+      cgCacheCounts[key] = 0
+    end
+    cgCacheCounts[key] = cgCacheCounts[key] + 1
+  end
+  for kid in e.kids
+    cgCollectCacheable(kid)
+  end
+end
+
+// The statement's main expression slot (C++ Stmt.expr), or a
+// kind-"" node when it has none.
+fun cgStmtExpr(s Node) Node
+  if s.kind == "VarDecl" or s.kind == "Out" or s.kind == "ExprStmt" or s.kind == "Fail" or s.kind == "Ret"
+    if len(s.kids) > 0
+      ret s.kids[0]
+    end
+    ret makeNode("", 0, 0, "")
+  end
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    ret s.kids[1]
+  end
+  if s.kind == "If" or s.kind == "While" or s.kind == "ForList" or s.kind == "ForRange"
+    ret s.kids[0]
+  end
+  ret makeNode("", 0, 0, "")
+end
+
+fun cgCacheNeedStmt(s Node) int
+  if s.kind == "While" or s.kind == "ForRange" or s.kind == "ForList"
+    ret 0
+  end
+  cgCacheCounts = map()
+  cgCacheOrder = []
+  var e = cgStmtExpr(s)
+  if e.kind != ""
+    cgCollectCacheable(e)
+  end
+  var n = 0
+  for key in cgCacheOrder
+    if cgCacheCounts[key] >= 2
+      n += 1
+    end
+  end
+  if n > 16
+    n = 16
+  end
+  ret n
+end
+
+fun cgCacheNeed(body list Node) int
+  var need = 0
+  var stack list Node = []
+  for s in body
+    push(stack, s)
+  end
+  var top = len(stack)
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cgIsStmtKind(cur.kind)
+      var n = cgCacheNeedStmt(cur)
+      if n > need
+        need = n
+      end
+    end
+    for kid in cur.kids
+      if cgIsStmtKind(kid.kind) or kid.kind == "ElseIf" or kid.kind == "Else"
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+    end
+  end
+  ret need
+end
+
+fun cgCacheDisp(entry int, which int) int
+  ret 0 - (len(cgSavedRegs) + 1 + cgCacheBase + entry * 2 + which) * 8
+end
+
 fun cgAssignLocals(body list Node, paramCount int)
   var forceStack = cgContainsTry(body)
   var pool = [3, 12, 13, 14, 15]
@@ -929,8 +1099,8 @@ fun cgAssignLocals(body list Node, paramCount int)
       tempNeed = n
     end
   end
-  if tempNeed > 2
-    tempNeed = 2
+  if tempNeed > 3
+    tempNeed = 3
   end
   cgSortOrder = []
   var i = 0
@@ -999,6 +1169,9 @@ fun cgAssignLocals(body list Node, paramCount int)
     end
     i += 1
   end
+  cgCacheBase = slot
+  cgCacheCount = cgCacheNeed(body)
+  slot += cgCacheCount * 2
   cgSlotCount = slot
   cgSavedRegs = []
   i = 0
@@ -1734,17 +1907,18 @@ fun cgGenBinaryNode(e Node)
     cgGenExpr(e.kids[1])
   end
   if not floatOp and (op == "+" or op == "*" or op == "==" or op == "!=")
+    var leftReg = ASM_RCX
     if temp >= 0
-      asmMovRegReg(ASM_RCX, temp)
+      leftReg = temp
     else
       cgPop(ASM_RCX)
     end
     if op == "+"
-      asmAddRegReg(ASM_RAX, ASM_RCX)
+      asmAddRegReg(ASM_RAX, leftReg)
     else if op == "*"
-      asmImulRegReg(ASM_RAX, ASM_RCX)
+      asmImulRegReg(ASM_RAX, leftReg)
     else
-      asmCmpRegReg(ASM_RAX, ASM_RCX)
+      asmCmpRegReg(ASM_RAX, leftReg)
       asmSetcc(cgCondCode(op))
     end
     ret
@@ -1892,7 +2066,22 @@ fun cgGenJumpIfFalse(e Node, label str)
       end
     end
     var emitted = false
-    if l.kind == "Ident" and not cgIsGlobalSym(l.sym, l.name) and cgSymReg(l.sym, l.name) >= 0
+    // (local +/- imm) cmp imm == local cmp imm': one cmp on the
+    // register, no lea into rax first.
+    if l.kind == "Binary" and (l.name == "+" or l.name == "-") and l.kids[0].kind == "Ident" and not cgIsGlobalSym(l.kids[0].sym, l.kids[0].name) and cgSymReg(l.kids[0].sym, l.kids[0].name) >= 0 and l.kids[1].kind == "IntLit" and r.kind == "IntLit"
+      var off = l.kids[1].ival
+      if l.name == "-"
+        off = 0 - off
+      end
+      var k = r.ival - off
+      // Overflow of k wraps in int64; only use the short form when
+      // both literals are int32-sized so k cannot wrap past int64.
+      if l.kids[1].ival >= -2147483648 and l.kids[1].ival <= 2147483647 and r.ival >= -2147483648 and r.ival <= 2147483647 and k >= -2147483648 and k <= 2147483647
+        asmCmpRegImm(cgSymReg(l.kids[0].sym, l.kids[0].name), k)
+        emitted = true
+      end
+    end
+    if not emitted and l.kind == "Ident" and not cgIsGlobalSym(l.sym, l.name) and cgSymReg(l.sym, l.name) >= 0
       if r.kind == "IntLit" and r.ival >= -2147483648 and r.ival <= 2147483647
         asmCmpRegImm(cgSymReg(l.sym, l.name), r.ival)
         emitted = true
@@ -1900,6 +2089,11 @@ fun cgGenJumpIfFalse(e Node, label str)
         asmCmpRegReg(cgSymReg(l.sym, l.name), cgSymReg(r.sym, r.name))
         emitted = true
       end
+    end
+    if not emitted and r.kind == "IntLit" and r.ival >= -2147483648 and r.ival <= 2147483647
+      cgGenExpr(l)
+      asmCmpRegImm(ASM_RAX, r.ival)
+      emitted = true
     end
     if not emitted and cgIsSimpleInt(r)
       cgGenExpr(l)
@@ -1986,7 +2180,11 @@ fun cgGenExpr(e Node)
   if cgGenDepth > 4096
     cgInternal("expression nested too deeply")
   end
-  cgGenExprInner(e)
+  if cgIsSimpleInt(e)
+    cgGenSimpleTo(ASM_RAX, ASM_RCX, e)
+  else
+    cgGenExprInner(e)
+  end
   cgGenDepth -= 1
 end
 
@@ -2507,6 +2705,26 @@ fun cgRestoreMagic()
 end
 
 fun cgGenCall(e Node)
+  if cgCacheableCall(e) and has(cgCallCache, cgExprKey(e))
+    var entry = cgCallCache[cgExprKey(e)]
+    var hit = cgNewLabel("cache_hit")
+    var done = cgNewLabel("cache_done")
+    asmLoad(ASM_RCX, ASM_RBP, cgCacheDisp(entry, 1))
+    asmTestRegReg(ASM_RCX, ASM_RCX)
+    asmJcc(5, hit)
+    cgGenCallInner(e)
+    asmStore(ASM_RBP, cgCacheDisp(entry, 0), ASM_RAX)
+    asmStoreImm(ASM_RBP, cgCacheDisp(entry, 1), 1)
+    asmJmpLabel(done)
+    asmLabel(hit)
+    asmLoad(ASM_RAX, ASM_RBP, cgCacheDisp(entry, 0))
+    asmLabel(done)
+    ret
+  end
+  cgGenCallInner(e)
+end
+
+fun cgGenCallInner(e Node)
   var name = e.name
   if name == "len"
     cgGenExpr(e.kids[0])
@@ -3674,6 +3892,30 @@ fun cgGenBlock(body list Node)
 end
 
 fun cgGenStmt(s Node)
+  // Pure-call CSE scope is one statement's own expressions.
+  cgCacheCounts = map()
+  cgCacheOrder = []
+  if s.kind != "While" and s.kind != "ForRange" and s.kind != "ForList"
+    var e = cgStmtExpr(s)
+    if e.kind != ""
+      cgCollectCacheable(e)
+    end
+  end
+  var savedCache = cgCallCache
+  cgCallCache = map()
+  var entry = 0
+  for key in cgCacheOrder
+    if cgCacheCounts[key] >= 2 and entry < cgCacheCount
+      cgCallCache[key] = entry
+      asmStoreImm(ASM_RBP, cgCacheDisp(entry, 1), 0)
+      entry += 1
+    end
+  end
+  cgGenStmtInner(s)
+  cgCallCache = savedCache
+end
+
+fun cgGenStmtInner(s Node)
   if s.kind == "VarDecl"
     var reg = cgSymReg(s.sym, s.name)
     var declType = s.decl

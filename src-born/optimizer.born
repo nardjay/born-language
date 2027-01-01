@@ -5,8 +5,10 @@
 //
 // Passes, in the C++ run() order:
 //   1. bounded recursive expansion of self-recursive functions
-//      (one self-call site inlined into the function itself, three
-//      rounds as in the C++ loop; fib-style double recursion)
+//      (every self-call site inlined into the function itself, up
+//      to four rounds; fib-style double recursion. Repeated
+//      identical subcalls this exposes are computed once by
+//      codegen's lazy pure-call CSE)
 //   2. accumulator (sibling-call) transform: pure int functions
 //      returning f(a) + e / f(a) * e get a helper f$acc(params,
 //      $acc) whose recursive step is a tail call, and the original
@@ -584,27 +586,11 @@ end
 
 var optExpandFn Node = makeNode("", 0, 0, "")
 var optExpandBodyExpr Node = makeNode("", 0, 0, "")
-var optExpandReplaced = false
 var optExpandAbort = false
 
-// Replace the last (rightmost) self-call in e with the cloned body
-// expression. RecordLit field values are not searched, matching
-// the C++ findLastSelfCall (which walks args only, not fields).
-fun optReplaceLastSelfCall(e Node) Node
-  if e.kind != "RecordLit"
-    var i = len(e.kids) - 1
-    while i >= 0
-      var newKid = optReplaceLastSelfCall(e.kids[i])
-      if optExpandAbort
-        ret e
-      end
-      if optExpandReplaced
-        e.kids[i] = newKid
-        ret e
-      end
-      i -= 1
-    end
-  end
+// Replace every self-call in e with the cloned body expression
+// (RecordLit kids are the field values, as in the C++ fields).
+fun optExpandAllCalls(e Node) Node
   if e.kind == "Call" and e.name == optExpandFn.name
     if len(e.kids) != optExpandFn.a
       optExpandAbort = true
@@ -619,14 +605,20 @@ fun optReplaceLastSelfCall(e Node) Node
       end
       subst[str(param.sym)] = e.kids[i]
     end
-    optExpandReplaced = true
     ret optClone(optExpandBodyExpr, subst)
+  end
+  for i in 0..len(e.kids)
+    e.kids[i] = optExpandAllCalls(e.kids[i])
+    if optExpandAbort
+      ret e
+    end
   end
   ret e
 end
 
-// Bounded recursive expansion: inline one self-call site into the
-// function itself, three rounds. Only for small self-recursive
+// Bounded recursive expansion: inline every self-call site into
+// the function itself, up to four rounds, stopping once the
+// expression passes a node cap. Only for small self-recursive
 // functions with at least two self-calls whose body reduces to a
 // conditional expression.
 fun optExpandRecursive(fn Node)
@@ -653,23 +645,27 @@ fun optExpandRecursive(fn Node)
   if len(body) == 0 or body[len(body) - 1].kind != "Ret"
     ret
   end
+  // Snapshot: bodyExpr shares nodes with the final return
+  // expression, so without a deep copy each expansion round would
+  // expand the already-expanded tree again (exponential compile
+  // time on three-way recursion).
+  var emptySubst map str Node = map()
+  bodyExpr = optClone(bodyExpr, emptySubst)
   optExpandFn = fn
   optExpandBodyExpr = bodyExpr
-  for depth in 0..3
+  for depth in 0..4
     var finalStmt = body[len(body) - 1]
     if len(finalStmt.kids) == 0
       ret
     end
-    if optNodeCount(finalStmt.kids[0], 1000000) > 120
+    if optNodeCount(finalStmt.kids[0], 512) > 512
       ret
     end
-    optExpandReplaced = false
     optExpandAbort = false
-    var newExpr = optReplaceLastSelfCall(finalStmt.kids[0])
-    if optExpandAbort or not optExpandReplaced
+    finalStmt.kids[0] = optExpandAllCalls(finalStmt.kids[0])
+    if optExpandAbort
       ret
     end
-    finalStmt.kids[0] = newExpr
   end
 end
 
@@ -1943,6 +1939,12 @@ fun optComputePure()
       end
     end
   end
+  // Mark pure functions for codegen's lazy pure-call CSE.
+  for fn in optProg.funcs
+    if has(optPure, fn.name)
+      fn.b = 1
+    end
+  end
 end
 
 var optAccCall Node = makeNode("", 0, 0, "")
@@ -2226,6 +2228,7 @@ fun optAccumulatorTransform(fn Node) bool
   push(optProg.funcs, helper)
   optFuncByName[accName] = len(optProg.funcs) - 1
   optPure[accName] = true
+  helper.b = 1
   ret true
 end
 

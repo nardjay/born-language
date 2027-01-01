@@ -32,7 +32,7 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 2.2.0";
+static const char* kVersion = "Born 2.3.0";
 // The raw module (raw memory / syscall / OS-call intrinsics) exists
 // only so the Born-written runtime (runtime-born/) can be compiled.
 // It is enabled solely by `born emit-runtime`; normal programs that
@@ -457,6 +457,7 @@ struct FuncDecl {
   int line = 1, col = 1;
   std::string file;
   std::vector<std::shared_ptr<Symbol>> localsInOrder;  // filled by checker
+  bool pure = false;  // optimizer purity analysis (codegen CSE)
 };
 
 struct RecordDecl {
@@ -2938,12 +2939,16 @@ struct Optimizer {
     if (e->kind == Expr::Call && e->text == name) return &e;
     return nullptr;
   }
-  // Bounded recursive expansion: inline one self-call site into the
-  // function itself, twice. Each expansion removes one level of calls
-  // on that branch (the remaining calls get smaller arguments), at the
-  // cost of a duplicated guard test. Only for small self-recursive
-  // functions with at least two self-calls whose body reduces to a
-  // conditional expression; measured in benchmarks (fib).
+  // Bounded recursive expansion: inline every self-call site into
+  // the function itself, up to four rounds. Each round removes one
+  // level of calls on every branch (the remaining calls get smaller
+  // arguments), at the cost of duplicated guard tests and code
+  // size, so expansion stops once the expression passes a node
+  // cap. Only for small self-recursive functions with at least two
+  // self-calls whose body reduces to a conditional expression.
+  // Expanding every branch (rather than one) also exposes repeated
+  // identical subcalls -- fib(n-6) reached by several paths --
+  // which codegen's lazy pure-call CSE then computes once.
   void expandRecursive(FuncDecl& fn) {
     if (fn.returnType.kind == TypeKind::Void) return;
     ExprPtr bodyExpr = bodyToExpr(fn.body, 0, fn.name);
@@ -2953,24 +2958,34 @@ struct Optimizer {
     if (!isPureExceptSelf(bodyExpr, fn.name)) return;
     if (countSelfCalls(bodyExpr, fn.name) < 2) return;
     if (fn.body.empty() || fn.body.back()->kind != Stmt::Ret) return;
-    for (int depth = 0; depth < 3; depth++) {
+    // Snapshot: bodyExpr shares nodes with the final return
+    // expression, so without a deep copy each expansion round
+    // would expand the already-expanded tree again (exponential
+    // compile time on three-way recursion).
+    bodyExpr = clone(bodyExpr, {});
+    std::function<bool(ExprPtr&)> expandAll = [&](ExprPtr& e) -> bool {
+      if (!e) return true;
+      if (e->kind == Expr::Call && e->text == fn.name) {
+        if (e->args.size() != fn.params.size()) return false;
+        for (size_t i = 0; i < e->args.size(); i++)
+          if (!isPureSimple(e->args[i]) ||
+              !typeEq(e->args[i]->type, fn.params[i].type))
+            return false;
+        std::map<const Symbol*, ExprPtr> subst;
+        for (size_t i = 0; i < e->args.size() &&
+                            i < fn.localsInOrder.size(); i++)
+          subst[fn.localsInOrder[i].get()] = e->args[i];
+        e = clone(bodyExpr, subst);
+        return true;
+      }
+      for (auto& a : e->args) if (!expandAll(a)) return false;
+      for (auto& f : e->fields) if (!expandAll(f.second)) return false;
+      return true;
+    };
+    for (int depth = 0; depth < 4; depth++) {
       ExprPtr& finalExpr = fn.body.back()->expr;
-      if (!finalExpr || nodeCount(finalExpr) > 120) return;
-      ExprPtr* site = findLastSelfCall(finalExpr, fn.name);
-      if (!site) return;
-      ExprPtr call = *site;
-      if (call->args.size() != fn.params.size()) return;
-      bool ok = true;
-      for (size_t i = 0; i < call->args.size(); i++)
-        if (!isPureSimple(call->args[i]) ||
-            !typeEq(call->args[i]->type, fn.params[i].type))
-          ok = false;
-      if (!ok) return;
-      std::map<const Symbol*, ExprPtr> subst;
-      for (size_t i = 0; i < call->args.size() && i < fn.localsInOrder.size();
-           i++)
-        subst[fn.localsInOrder[i].get()] = call->args[i];
-      *site = clone(bodyExpr, subst);
+      if (!finalExpr || nodeCount(finalExpr, 512) > 512) return;
+      if (!expandAll(finalExpr)) return;
     }
   }
 
@@ -3654,6 +3669,7 @@ struct Optimizer {
         }
       }
     }
+    for (auto& name : pureFuncs) prog.functions[name].pure = true;
   }
   // If e is `f(a) op rest` or `rest op f(a)` with op + or *, fill
   // call/rest/op and return true.
@@ -3847,6 +3863,7 @@ struct Optimizer {
     prog.functions[accName] = helper;
     prog.functionOrder.push_back(accName);
     pureFuncs.insert(accName);
+    prog.functions[accName].pure = true;
     return true;
   }
 
@@ -4201,6 +4218,83 @@ struct CodeGen {
   std::vector<LoopLabels> loopLabels;
   int tryDepth = 0;  // try blocks enclosing the current statement
   std::map<uint64_t, int> magicRegs;  // hoisted div/mod magic -> r10/r11
+
+  // Lazy pure-call CSE: identical calls to a pure function with
+  // local-only simple arguments, repeated within one statement's
+  // expressions, are computed once. The first occurrence to execute
+  // fills a frame cache slot; later occurrences load it. Lazy (not
+  // hoisted) evaluation preserves semantics exactly: a call that
+  // would not have executed still does not, and the first executed
+  // occurrence runs in its original position. Pure functions read
+  // only their arguments (purity analysis forbids globals), and
+  // local argument values cannot change during one expression, so
+  // a cached result is always the value a fresh call would return.
+  // Flags are cleared each time the statement executes, so loops
+  // and tail-call iterations never see a stale entry.
+  std::map<std::string, int> callCache;  // expr key -> cache entry
+  bool cacheableCall(const ExprPtr& e) {
+    if (!e || e->kind != Expr::Call) return false;
+    auto it = prog.functions.find(e->text);
+    if (it == prog.functions.end() || !it->second.pure) return false;
+    if (e->type.kind != TypeKind::Int && e->type.kind != TypeKind::Bool &&
+        e->type.kind != TypeKind::Float) return false;
+    for (auto& a : e->args) {
+      if (!Optimizer::isPureSimple(a)) return false;
+      // Arguments must read locals only: a global or field could be
+      // changed by another subexpression between the two calls.
+      std::vector<ExprPtr> stack = {a};
+      while (!stack.empty()) {
+        ExprPtr cur = stack.back();
+        stack.pop_back();
+        if (cur->kind == Expr::Field) return false;
+        if (cur->kind == Expr::Ident &&
+            (!cur->symbol || cur->symbol->kind != Symbol::Local))
+          return false;
+        for (auto& k : cur->args) stack.push_back(k);
+        for (auto& f : cur->fields) stack.push_back(f.second);
+      }
+    }
+    return true;
+  }
+  void collectCacheable(const ExprPtr& e,
+                        std::map<std::string, int>& counts,
+                        std::vector<std::string>& order) {
+    if (!e) return;
+    if (cacheableCall(e)) {
+      std::string key = Optimizer::exprKey(e);
+      if (!counts.count(key)) order.push_back(key);
+      counts[key]++;
+    }
+    for (auto& a : e->args) collectCacheable(a, counts, order);
+    for (auto& f : e->fields) collectCacheable(f.second, counts, order);
+  }
+  int cacheNeedStmt(const StmtPtr& s) {
+    // Loop conditions re-evaluate per iteration; their own
+    // expressions are not cached (body statements still are).
+    if (s->kind == Stmt::While || s->kind == Stmt::ForRange ||
+        s->kind == Stmt::ForList) return 0;
+    std::map<std::string, int> counts;
+    std::vector<std::string> order;
+    if (s->expr) collectCacheable(s->expr, counts, order);
+    if (s->expr2) collectCacheable(s->expr2, counts, order);
+    int n = 0;
+    for (auto& kv : counts) if (kv.second >= 2) n++;
+    return std::min(n, 16);
+  }
+  int cacheNeed(const std::vector<StmtPtr>& body) {
+    int need = 0;
+    for (auto& s : body) {
+      need = std::max(need, cacheNeedStmt(s));
+      need = std::max(need, cacheNeed(s->body));
+      need = std::max(need, cacheNeed(s->elseBody));
+      for (auto& ei : s->elseIfs)
+        need = std::max(need, cacheNeed(ei.second));
+    }
+    return need;
+  }
+  int cacheDisp(int entry, int which) {  // which: 0 value, 1 flag
+    return -(savedCount + 1 + currentFrame.cacheBase + entry * 2 + which) * 8;
+  }
   std::set<const Symbol*> nonnegVars;  // loop vars proven >= 0 in body
   std::string currentFuncName;
   std::string funcTopLabel;
@@ -4346,6 +4440,8 @@ struct CodeGen {
     std::vector<int> tempRegs;  // callee-saved scratch for saving across calls
     int alloc = 0;
     int slotCount = 0;
+    int cacheBase = 0;   // first pure-call cache slot
+    int cacheCount = 0;  // pure-call cache entries in this frame
   };
   FrameInfo currentFrame;  // frame of the function/start being generated
   int tempDepth = 0;
@@ -4476,7 +4572,7 @@ struct CodeGen {
     for (auto& st : body) countUsesStmt(st, counts);
     int tempNeed = 0;
     for (auto& st : body) tempNeed = std::max(tempNeed, stmtTempNeed(st));
-    tempNeed = std::min(tempNeed, 2);
+    tempNeed = std::min(tempNeed, 3);
     // Hottest locals get registers; unused locals get no register (and
     // unused parameters are not even stored). Reserve temp registers
     // from the pool when expression saving can use them.
@@ -4520,6 +4616,9 @@ struct CodeGen {
     int slot = 0;
     for (auto& sym : locals)
       if (sym->reg == -1) sym->slot = slot++;
+    fi.cacheBase = slot;
+    fi.cacheCount = cacheNeed(body);
+    slot += fi.cacheCount * 2;
     fi.slotCount = slot;
     for (int r : pool) if (usedPool.count(r)) fi.savedRegs.push_back(r);
     int k = (int)fi.savedRegs.size();
@@ -5126,6 +5225,7 @@ struct CodeGen {
 
   void genExpr(ExprPtr e) {
     if (++genDepth > 4096) internalError("expression nested too deeply");
+    if (isSimpleInt(e)) { genSimpleTo(RAX, RCX, e); genDepth--; return; }
     genExprInner(e);
     genDepth--;
   }
@@ -5575,12 +5675,12 @@ struct CodeGen {
       genExpr(e->args[1]);
     }
     if (!floatOp && (op == "+" || op == "*" || op == "==" || op == "!=")) {
-      if (temp >= 0) a.movRegReg(RCX, temp);
-      else pop(RCX);  // rax = right, rcx = left; commutative
-      if (op == "+") a.addRegReg(RAX, RCX);
-      else if (op == "*") a.imulRegReg(RAX, RCX);
+      int leftReg = temp >= 0 ? temp : RCX;
+      if (temp < 0) pop(RCX);  // rax = right, leftReg = left; commutative
+      if (op == "+") a.addRegReg(RAX, leftReg);
+      else if (op == "*") a.imulRegReg(RAX, leftReg);
       else {
-        a.cmpRegReg(RAX, RCX);
+        a.cmpRegReg(RAX, leftReg);
         a.setcc(condCode(op));
       }
       return;
@@ -5655,6 +5755,28 @@ struct CodeGen {
   }
 
   void genCall(ExprPtr e) {
+    if (cacheableCall(e)) {
+      auto cit = callCache.find(Optimizer::exprKey(e));
+      if (cit != callCache.end()) {
+        int entry = cit->second;
+        std::string hit = newLabel("cache_hit");
+        std::string done = newLabel("cache_done");
+        a.load(RCX, RBP, cacheDisp(entry, 1));
+        a.testRegReg(RCX, RCX);
+        a.jcc(0x5, hit);  // jne: already computed in this statement
+        genCallInner(e);
+        a.store(RBP, cacheDisp(entry, 0), RAX);
+        a.storeImm(RBP, cacheDisp(entry, 1), 1);
+        a.jmpLabel(done);
+        a.label(hit);
+        a.load(RAX, RBP, cacheDisp(entry, 0));
+        a.label(done);
+        return;
+      }
+    }
+    genCallInner(e);
+  }
+  void genCallInner(ExprPtr e) {
     const std::string& name = e->text;
     if (name == "len") {
       genExpr(e->args[0]);
@@ -6487,6 +6609,31 @@ struct CodeGen {
   }
 
   void genStmt(StmtPtr s) {
+    // Pure-call CSE scope is one statement's own expressions:
+    // assign cache entries to duplicated pure calls and clear
+    // their flags, so every execution of the statement starts
+    // with an empty cache.
+    std::map<std::string, int> counts;
+    std::vector<std::string> order;
+    if (s->kind != Stmt::While && s->kind != Stmt::ForRange &&
+        s->kind != Stmt::ForList) {
+      if (s->expr) collectCacheable(s->expr, counts, order);
+      if (s->expr2) collectCacheable(s->expr2, counts, order);
+    }
+    std::map<std::string, int> savedCache = callCache;
+    callCache.clear();
+    int entry = 0;
+    for (auto& key : order) {
+      if (counts[key] >= 2 && entry < currentFrame.cacheCount) {
+        callCache[key] = entry;
+        a.storeImm(RBP, cacheDisp(entry, 1), 0);
+        entry++;
+      }
+    }
+    genStmtInner(s);
+    callCache = savedCache;
+  }
+  void genStmtInner(StmtPtr s) {
     switch (s->kind) {
       case Stmt::VarDecl: {
         if (s->expr && s->symbol->kind == Symbol::Local &&
@@ -7269,6 +7416,22 @@ struct CodeGen {
       }
       // Fast path: local register compared with immediate/register.
       bool emitted = false;
+      // (local +/- imm) cmp imm  ==  local cmp imm' : one cmp on the
+      // register, no lea into rax first.
+      if (l->kind == Expr::Binary && (l->text == "+" || l->text == "-") &&
+          l->args[0]->kind == Expr::Ident && l->args[0]->symbol &&
+          l->args[0]->symbol->kind == Symbol::Local &&
+          l->args[0]->symbol->reg >= 0 &&
+          l->args[1]->kind == Expr::IntLit &&
+          r->kind == Expr::IntLit) {
+        __int128 off = l->text == "+" ? l->args[1]->intVal
+                                      : -(__int128)l->args[1]->intVal;
+        __int128 k = (__int128)r->intVal - off;
+        if (k >= -2147483648LL && k <= 2147483647LL) {
+          a.cmpRegImm(l->args[0]->symbol->reg, (int32_t)k);
+          emitted = true;
+        }
+      }
       if (l->kind == Expr::Ident && l->symbol &&
           l->symbol->kind == Symbol::Local && l->symbol->reg >= 0) {
         if (r->kind == Expr::IntLit && r->intVal >= -2147483648LL &&
@@ -7280,6 +7443,12 @@ struct CodeGen {
           a.cmpRegReg(l->symbol->reg, r->symbol->reg);
           emitted = true;
         }
+      }
+      if (!emitted && r->kind == Expr::IntLit &&
+          r->intVal >= -2147483648LL && r->intVal <= 2147483647LL) {
+        genExpr(l);
+        a.cmpRegImm(RAX, (int32_t)r->intVal);
+        emitted = true;
       }
       if (!emitted && isSimpleInt(r)) {
         genExpr(l);

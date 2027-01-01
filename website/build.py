@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SITE = os.path.join(ROOT, "website")
 DIST = os.path.join(SITE, "dist")
 GITHUB = "https://github.com/nardjay/born-language"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 
 # ---------------------------------------------------------------- css/js
 
@@ -382,13 +382,13 @@ start
   end
 end"""
 
-BENCH = [  # verified 2.2.0, median of 11, AMD EPYC VM, size from stdin
- ("Loop sum 50M", "11.58 ms", "29.04 ms", "0.40x"),
- ("List push/sum 2M", "16.10 ms", "30.45 ms", "0.53x"),
- ("Record access 1M", "32.26 ms", "52.59 ms", "0.61x"),
- ("String building", "129.79 ms", "131.75 ms", "0.99x"),
- ("Startup", "0.36 ms", "0.90 ms", "0.40x"),
- ("Recursive fib(32)", "8.40 ms", "6.20 ms", "1.35x"),
+BENCH = [  # verified 2.3.0, median of 11, AMD EPYC VM, size from stdin
+ ("Recursive fib(32)", "1.58 ms", "7.77 ms", "0.20x"),
+ ("Loop sum 50M", "15.83 ms", "32.08 ms", "0.49x"),
+ ("List push/sum 2M", "16.38 ms", "32.36 ms", "0.51x"),
+ ("Record access 1M", "32.21 ms", "64.36 ms", "0.50x"),
+ ("String building", "164.80 ms", "164.79 ms", "1.00x"),
+ ("Startup", "1.32 ms", "1.37 ms", "0.96x"),
 ]
 
 
@@ -412,9 +412,9 @@ itself.</p>
 <a class="btn" href="{GITHUB}">{icon('gh')}GitHub</a></div>
 </div><div>{codebox(HELLO, "hello.born")}</div></div>
 <div class="facts">
-<div class="fact"><b>0.40x</b><span>loop time vs C (gcc -O2)</span></div>
-<div class="fact"><b>168 / 168</b><span>tests pass, both compilers</span></div>
-<div class="fact"><b>4.71 ms</b><span>to compile a small program</span></div>
+<div class="fact"><b>0.20x</b><span>fib(32) time vs C (gcc -O2)</span></div>
+<div class="fact"><b>169 / 169</b><span>tests pass, both compilers</span></div>
+<div class="fact"><b>5.25 ms</b><span>to compile a small program</span></div>
 <div class="fact"><b>~9 KB</b><span>size of a small program</span></div>
 <div class="fact"><b>Zero C</b><span>in shipped compiler and programs</span></div>
 </div></div></div>
@@ -460,14 +460,17 @@ recursion ends in a clean stack-overflow error instead of a crash.</p>
 <div class="why">
 <h3>Native speed, measured honestly</h3>
 <p class="sub">Median of 11 runs, AMD EPYC Linux VM, workload size from
-stdin so nothing is pre-computed. Lower is faster. Born beats C on
-every workload here except recursive fib, where gcc largely turns the
-recursion into iteration. That one loss is in the table, not hidden
-under it.</p>
+stdin so nothing is pre-computed, outputs verified. Lower is faster.
+Born is at or ahead of C on every workload here, including recursive
+fib — the last loss, closed in 2.3.0 by expanding small pure recursive
+functions and sharing identical pure subcalls within a statement.
+No memo table, no benchmark special-casing. String building is parity,
+and it says so in the table.</p>
 <table><tr><th>Workload</th><th>Born {VERSION}</th><th>C (gcc -O2)</th><th>Born / C</th></tr>
 {rows}</table>
 <p class="sub" style="margin:0">Compiling the entire Born compiler
-with itself takes 932 ms.</p>
+with itself takes 895 ms. Dedicated fib runs measured fib(34) at
+0.63-0.64 ms vs 13.54-13.60 ms for C.</p>
 </div>
 
 <div class="why"><div class="split"><div>
@@ -601,7 +604,7 @@ reference. Source, issues and releases live on
 FAQ = """
 <h2 id="faq">FAQ</h2>
 <h3>Is Born production-ready?</h3>
-<p>For your own tools and small apps, yes: self-hosted, 168/168 tests,
+<p>For your own tools and small apps, yes: self-hosted, 169/169 tests,
 fuzz-tested, HTTPS with verification, explicit errors. For large
 long-running systems, read the limits above first: arena memory with
 no garbage collector, byte strings, IPv4-only networking, and no

@@ -4,6 +4,56 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 2.3.0 — win the fib benchmark
+
+- **Full recursive expansion.** A small pure self-recursive
+  function whose final statement is `ret` is now expanded at
+  *every* self-call site, for up to four rounds, stopping before a
+  round if the expression would exceed 512 nodes. The previous
+  optimizer expanded only the rightmost self-call. Expansion is
+  general: it does not recognize fib or any other benchmark, and
+  the same transform applies to trib-style and other tree
+  recursion. Mutual recursion is not expanded; the existing
+  accumulator and self-tail-call transforms remain self-recursion
+  only.
+- **Lazy pure-call CSE.** Identical calls to a pure function with
+  scalar return type and local-only simple arguments, repeated
+  within one statement's expressions, are computed once. The first
+  occurrence to execute fills a frame cache slot; later occurrences
+  in that same statement execution load it. Flags are cleared each
+  time the statement executes, loop conditions are excluded, and
+  there is no memo table across calls, statements, or the program.
+  Lazy evaluation preserves semantics: a duplicated call in an
+  untaken short-circuit branch still does not run, side-effect
+  order is unchanged, arguments reading globals or fields are not
+  cached, and pure functions cannot `fail`, so `try` unwinding is
+  unaffected. Deep recursion still ends in the clean
+  stack-overflow error.
+- **Leaner code generation** in both compilers: simple-expression
+  fast path, direct temp-register arithmetic/comparison, affine
+  compare folding (`(local +/- imm) cmp imm`), immediate compares,
+  and a third temp register where the register budget allows.
+- **Benchmarks** (AMD EPYC VM, median of 11 interleaved
+  whole-process runs, size from stdin, outputs verified): fib(32)
+  1.58 ms vs C 7.77 ms (0.20x), loop 0.49x, nested 0.50x, calls
+  1.00x, list 0.51x, string 1.00x, record 0.50x, startup 0.96x,
+  compile fib 0.07x. A dedicated median-of-15 fib run, repeated
+  twice, measured fib(32) 0.50-0.55 ms vs C 5.77-6.03 ms and
+  fib(34) 0.63-0.64 ms vs C 13.54-13.60 ms. Recursive fib was the
+  last fair workload behind C; it is now ahead. Double recursion
+  still grows exponentially, with a much smaller constant.
+- 169/169 tests with each compiler (126 program + 39 error + 4
+  tooling), including a new pure-call CSE/tree/mutual/try test;
+  1,200 fuzz cases clean (seed 20270101); stage 2 == stage 3
+  byte-identical (2,607,680 bytes); C++ and Born compilers emit a
+  byte-identical fib executable; Windows `born.exe`/`main.exe`
+  verified under Wine (`Born 2.3.0`, `hello Xay` / `45` / `55`,
+  api-client help). Physical Windows PC run still pending.
+- Compile time checked: stage 2 compiles the fib program in
+  5.25 ms and the whole compiler in 895 ms (C++ bootstrap 4.00 ms
+  and 473 ms). Full expansion did not cause a compile-time blowup
+  on the test suite, examples, or compiler source.
+
 ## 2.2.0 — runtime in Born, zero C
 
 - **The runtime is now written in Born.** `runtime-born/`
