@@ -29,9 +29,8 @@ Windows and Linux · x86-64 only · [github.com/nardjay/born-language](https://g
 
 Prerequisites: the Born compiler binary (`born.exe` on Windows,
 `born` on Linux). There is no published GitHub Release yet, so
-either build the compiler from source in one command (below) or
-use a release zip provided by the maintainer (verify it against
-the SHA-256 checksums inside the zip). No other installs are
+build the compiler from source in one command (below). No
+official binary download is published yet. No other installs are
 needed to write Born
 programs. On Linux, programs that use the `net` module also use the
 system OpenSSL (`libssl.so.3`, present on most systems).
@@ -247,9 +246,9 @@ python3 benchmarks/run_benchmarks.py
 ```
 
 154 tests pass with both the C++ bootstrap compiler and the
-self-hosted Born compiler (108 program cases with exact expected
-output, 37 compile-error cases, 4 formatter/JSON tooling tests,
-plus multi-file cases), including
+self-hosted Born compiler (113 program cases with exact expected
+output, including multi-file cases, 37 compile-error cases, and
+4 formatter/JSON tooling tests; 113 + 37 + 4 = 154), including
 multi-file, error-handling, string-tool, and local HTTPS cases
 (trusted and untrusted certificates). The compiler is also
 fuzz-tested with `python3 tools/fuzz.py`. A GitHub Actions
