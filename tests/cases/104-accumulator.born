@@ -1,0 +1,42 @@
+fun fib(n int) int
+  if n < 2
+    ret n
+  end
+  ret fib(n - 1) + fib(n - 2)
+end
+
+fun fact(n int) int
+  if n < 2
+    ret 1
+  end
+  ret n * fact(n - 1)
+end
+
+fun sumTo(n int) int
+  if n == 0
+    ret 0
+  end
+  ret sumTo(n - 1) + n
+end
+
+fun isEven(n int) int
+  if n == 0
+    ret 1
+  end
+  ret isOdd(n - 1)
+end
+
+fun isOdd(n int) int
+  if n == 0
+    ret 0
+  end
+  ret isEven(n - 1)
+end
+
+start
+  out fib(20)
+  out fact(15)
+  out sumTo(100000)
+  out isEven(100000)
+  out isOdd(99999)
+end

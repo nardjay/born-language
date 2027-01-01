@@ -1,0 +1,14 @@
+var counter = 0
+
+fun counted(n int) int
+  counter += 1
+  if n == 0
+    ret counter
+  end
+  ret counted(n - 1) + counter
+end
+
+start
+  out counted(5)
+  out counter
+end

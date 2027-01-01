@@ -1,6 +1,6 @@
 # Born benchmark results
 
-Measured 2027-01-01 08:35 UTC by `run_benchmarks.py` in this directory.
+Measured 2027-01-01 10:17 UTC by `run_benchmarks.py` in this directory.
 Every number below comes from that run; re-run the script to reproduce.
 
 ## Results
@@ -9,48 +9,48 @@ Median wall time over 11 timed runs per program (plus 1 discarded warm-up run ea
 
 | Workload | Born (ms) | C (ms) | C++ (ms) | Born / C |
 |---|---:|---:|---:|---:|
-| fib-input (fib(32), n from stdin) | 15.64 | 7.67 | 7.66 | 2.04x |
-| loop-input (sum 0..n-1, n=50M from stdin) | 31.96 | 32.00 | 31.98 | 1.00x |
-| nested loops (3000x3000, n from stdin) | 31.90 | 15.86 | 15.95 | 2.01x |
-| call-heavy (20M small calls, n from stdin) | 214.79 | 164.72 | 164.73 | 1.30x |
-| list push/sum (2M, n from stdin) | 32.20 | 32.30 | 32.25 | 1.00x |
-| string building (8000 concats, n from stdin) | 114.64 | 164.84 | 165.08 | 0.70x |
-| record access (1M records, n from stdin) | 32.22 | 64.34 | 64.44 | 0.50x |
-| empty program (startup) | 1.41 | 1.36 | 1.42 | 1.04x |
-| loop10m (sum 0..9,999,999, constant) | 7.84 | 1.82 | 1.52 | 4.32x |
-| fib30 (recursive fib(30), constant) | 7.63 | 3.65 | 3.51 | 2.09x |
-| compile fib program | 3.89 | 114.33 | 114.72 | 0.03x |
+| fib-input (fib(32), n from stdin) | 15.67 | 7.75 | 7.67 | 2.02x |
+| loop-input (sum 0..n-1, n=50M from stdin) | 15.79 | 31.84 | 31.89 | 0.50x |
+| nested loops (3000x3000, n from stdin) | 16.01 | 32.13 | 32.25 | 0.50x |
+| call-heavy (20M small calls, n from stdin) | 164.61 | 164.54 | 164.54 | 1.00x |
+| list push/sum (2M, n from stdin) | 32.14 | 32.14 | 32.12 | 1.00x |
+| string building (8000 concats, n from stdin) | 114.56 | 164.69 | 164.68 | 0.70x |
+| record access (1M records, n from stdin) | 32.24 | 64.41 | 64.50 | 0.50x |
+| empty program (startup) | 1.30 | 1.40 | 1.41 | 0.93x |
+| loop10m (sum 0..9,999,999, constant) | 3.36 | 1.35 | 1.38 | 2.48x |
+| fib30 (recursive fib(30), constant) | 3.48 | 3.54 | 3.55 | 0.98x |
+| compile fib program | 3.89 | 114.28 | 114.67 | 0.03x |
 
 Spread of the timed runs (min - max, ms):
 
 | Workload | Born | C | C++ |
 |---|---|---|---|
-| fib-input (fib(32), n from stdin) | 15.55 - 15.84 | 7.53 - 7.89 | 7.52 - 7.84 |
-| loop-input (sum 0..n-1, n=50M from stdin) | 31.83 - 32.71 | 31.89 - 32.26 | 31.81 - 32.28 |
-| nested loops (3000x3000, n from stdin) | 31.81 - 32.01 | 15.77 - 32.51 | 15.72 - 31.91 |
-| call-heavy (20M small calls, n from stdin) | 214.63 - 269.17 | 164.52 - 165.09 | 164.60 - 165.19 |
-| list push/sum (2M, n from stdin) | 32.00 - 64.56 | 32.14 - 32.42 | 32.07 - 32.40 |
-| string building (8000 concats, n from stdin) | 114.40 - 328.08 | 114.53 - 272.68 | 164.81 - 265.15 |
-| record access (1M records, n from stdin) | 32.08 - 67.80 | 64.27 - 64.54 | 64.36 - 64.93 |
-| empty program (startup) | 1.29 - 1.62 | 1.33 - 1.63 | 1.31 - 1.74 |
-| loop10m (sum 0..9,999,999, constant) | 7.41 - 54.22 | 1.36 - 7.66 | 1.33 - 2.53 |
-| fib30 (recursive fib(30), constant) | 7.45 - 63.86 | 3.41 - 7.93 | 3.45 - 7.77 |
-| compile fib program | 3.76 - 8.68 | 114.20 - 190.94 | 114.47 - 229.51 |
+| fib-input (fib(32), n from stdin) | 8.46 - 59.47 | 7.53 - 39.22 | 7.47 - 17.67 |
+| loop-input (sum 0..n-1, n=50M from stdin) | 15.61 - 16.14 | 31.71 - 64.17 | 31.75 - 64.31 |
+| nested loops (3000x3000, n from stdin) | 15.73 - 65.86 | 15.82 - 65.91 | 15.73 - 36.31 |
+| call-heavy (20M small calls, n from stdin) | 164.48 - 214.88 | 164.48 - 164.72 | 164.43 - 214.56 |
+| list push/sum (2M, n from stdin) | 31.89 - 32.27 | 32.04 - 32.29 | 32.01 - 32.52 |
+| string building (8000 concats, n from stdin) | 114.41 - 164.77 | 164.63 - 165.30 | 164.56 - 214.90 |
+| record access (1M records, n from stdin) | 32.07 - 32.36 | 64.24 - 64.61 | 64.41 - 114.65 |
+| empty program (startup) | 1.27 - 1.48 | 1.30 - 1.47 | 1.29 - 1.52 |
+| loop10m (sum 0..9,999,999, constant) | 3.34 - 3.58 | 1.30 - 1.47 | 1.28 - 1.51 |
+| fib30 (recursive fib(30), constant) | 3.36 - 7.56 | 3.43 - 3.82 | 3.41 - 3.66 |
+| compile fib program | 3.76 - 8.05 | 114.13 - 114.89 | 114.28 - 164.78 |
 
 Binary sizes (bytes):
 
 | Program | Born | C | C++ |
 |---|---:|---:|---:|
-| fib-input | 17,120 | 16,104 | 16,112 |
-| loop-input | 17,120 | 16,072 | 16,080 |
-| nested | 17,120 | 16,072 | 16,072 |
-| calls | 17,120 | 16,072 | 16,072 |
-| list | 21,216 | 16,160 | 16,160 |
-| string | 21,248 | 16,160 | 16,168 |
-| record | 21,216 | 16,160 | 16,168 |
-| empty | 8,728 | 15,776 | 15,776 |
-| loop | 8,728 | 15,968 | 15,968 |
-| fib | 8,728 | 15,992 | 16,000 |
+| fib-input | 17,456 | 16,104 | 16,112 |
+| loop-input | 17,456 | 16,072 | 16,080 |
+| nested | 17,456 | 16,072 | 16,072 |
+| calls | 17,456 | 16,072 | 16,072 |
+| list | 21,552 | 16,160 | 16,160 |
+| string | 21,584 | 16,160 | 16,168 |
+| record | 21,552 | 16,160 | 16,168 |
+| empty | 9,072 | 15,776 | 15,776 |
+| loop | 9,072 | 15,968 | 15,968 |
+| fib | 9,072 | 15,992 | 16,000 |
 
 ## Workloads
 
@@ -97,45 +97,12 @@ start-up, while the Born figure includes executing the loop. Read that
 row as a compiler-optimization comparison, not as raw loop throughput.
 The fib row runs the same recursive computation in all three languages.
 
-## Reading these numbers: 1.3.0 vs 1.2.0
-
-Born 1.3.0 added multi-file programs, explicit error handling,
-HTTPS, string tools, `born fmt`, and JSON diagnostics. The point of
-this run was to prove those features did not regress speed.
-
-- Official ratios are essentially unchanged from 1.2.0: fair loop
-  1.00x C, list 1.00x, call-heavy 1.30x, string 0.70x, record
-  0.50x. Recursive fib remains about 2x C (2.04x here, 2.01x in
-  1.2.0); nested loops 2.01x (1.99x in 1.2.0); empty startup 1.04x
-  (0.97x in 1.2.0). Those small movements are within this VM's
-  noise.
-- Compile time improved in this run: 3.89 ms vs 4.33 ms in 1.2.0,
-  still about 29x faster than gcc/g++ on the fib program.
-- Same-session interleaved A/B against the 1.2.0 compiler (median
-  of 11) measured no speed change: fib-input 11.02 -> 11.45 ms,
-  loop-input 27.78 -> 27.79 ms, calls 190.20 -> 190.19 ms, nested
-  18.26 -> 18.49 ms, compile fib 2.88 -> 2.99 ms. Absolute A/B
-  numbers differ from the official table because machine load
-  differed; the A/B comparison is the regression check.
-- Binary sizes grew honestly: small programs 8,392 -> 8,728 bytes
-  (+336), stdin-reading benchmarks 16,752 -> 17,120 bytes (+368),
-  and list/string/record benchmarks to about 21.2 KB (about
-  +4.4 KB, crossing an ELF page boundary as error-handling runtime
-  chunks are pulled in). The Windows sample `main.exe` is 4,608
-  bytes.
-- On Linux, programs that use `net` now dynamically link
-  `libssl.so.3` for HTTPS. Programs that do not use `net` remain
-  fully static with no library dependencies.
-- The build VM throttles CPU in roughly 16 ms slices, so medians
-  cluster near multiples of about 16 ms. Read small differences
-  with care; independent machines would strengthen these numbers.
-
 ## Machine
 
-- Date: 2027-01-01 08:35 UTC
+- Date: 2027-01-01 10:17 UTC
 - System: Linux htch-runtime 7.0.0-58-generic x86_64
 - CPU: AMD EPYC 9D25 126-Core Processor
-- Born compiler: Born 1.3.0
+- Born compiler: Born 1.5.0
 - gcc: gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
 - g++: g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
 - Python (timing harness): 3.12.3
@@ -147,3 +114,32 @@ cd benchmarks
 python3 run_benchmarks.py                  # print the tables
 python3 run_benchmarks.py --write-results  # also rewrite this file
 ```
+
+## Larger workloads (1.5.0, same-session interleaved A/B)
+
+The build VM throttles CPU in roughly 16 ms slices, so the table
+above quantizes badly at these sizes (a 15 ms and a 20 ms program
+can both report 16 or 32 ms). The rows below use larger inputs so
+runtimes are far above one slice; median of 7-11 interleaved
+whole-process runs, outputs verified identical. Born 1.4.0 is the
+previous release built from its zip.
+
+| Workload | Born 1.5.0 | Born 1.4.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+|---|---:|---:|---:|---:|---:|
+| fib(34), n from stdin | 20.81 | 26.95 | 13.70 | 13.65 | 1.52x |
+| nested 10000x10000 | 151.75 | 218.64 | 162.85 | 165.47 | 0.93x |
+| call-heavy 20M | 148.54 | 191.02 | 151.50 | 152.79 | 0.98x |
+| loop sum 400M | 86.49 | 220.36 | 218.77 | 217.97 | 0.40x |
+| list push/sum 8M | 59.20 | 118.65 | 108.46 | 106.49 | 0.55x |
+
+Stated plainly: in 1.5.0 Born beats C and C++ on nested loops,
+loop sum, call-heavy, list push/sum, string building, record
+access, startup, and compile time, and is still slower only on
+recursive fib (about 1.5x C, improved from about 2x). List
+push/sum wins largely because a list grown by pushes extends its
+arena block in place instead of copying on every doubling (the
+C/C++ versions malloc + memcpy + leak); at 20M elements Born
+runs 152 ms vs C 362 ms and no longer runs out of arena. gcc
+turns double recursion into a mostly-iterative form with an
+explicit stack; Born's accumulator transform plus bounded
+expansion closes part of that gap, not all of it.

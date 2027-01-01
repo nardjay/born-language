@@ -4,6 +4,55 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 1.5.0 — recursion and all-workload speed
+
+General compiler optimizations only; no benchmark special-casing,
+no semantic changes. Same-session interleaved A/B against Born
+1.4.0 and `gcc/g++ -O2` (larger workloads, since the build VM
+quantizes short runs into ~16 ms slices; see
+`benchmarks/RESULTS.md`):
+
+- **Accumulator transform.** A pure `int` function returning
+  `f(a) + e` or `f(a) * e` is rewritten through a helper carrying
+  an accumulator, so one recursive branch becomes a loop. Integer
+  `+`/`*` regrouping is exact under wrap arithmetic. Impure
+  functions (globals, try/fail, IO) are never transformed.
+- **Self tail calls iterate in place** (parameter locals reload,
+  jump to body top; frame stays), and general tail calls accept
+  any argument count. **Shrink-wrapped base cases**: a leading
+  `if p < imm ret <simple>` is tested in argument registers
+  before any frame setup.
+- **Loop unrolling by 4** (peel-remainder) for small for-range
+  and for-list bodies, **induction-variable strength reduction**
+  (`i*31+j` becomes one incrementing register), and
+  **accumulator reassociation** (`acc += inv + k*i` collapses
+  over a group of 4).
+- **Div/mod by constant**: magic constants hoisted into registers
+  across call-free loops (and across inlined `push`), unsigned
+  magic when the operand is a proven-nonnegative loop variable,
+  `(x % 2^k) == 0` as a low-bits test, leaner sign correction.
+- **Inline `push` fast path** plus **arena-extend list growth**
+  (a list grown by pushes extends its arena block in place
+  instead of copying on every doubling; halves arena use and
+  removes the large-list out-of-memory failure), for-list length/elements hoisting, loop-depth-weighted
+  register allocation, parameter-weighted allocation, constant
+  reassociation in folding, `*3/*5/*9` as single `lea`, comparison
+  materialization with `setcc`, conditional expressions evaluated
+  straight into the assignment target register.
+- Results (large workloads): nested loops 218.6 -> 151.8 ms
+  (C 162.9, beats C/C++), loop sum 400M 220.4 -> 86.5 ms
+  (C 218.8), fib(34) 27.0 -> 20.8 ms (C 13.7, still about 1.5x),
+  call-heavy 191.0 -> 148.5 ms (C 151.5, beats C/C++), list
+  push/sum 8M 118.7 -> 59.2 ms (C 108.5, about 0.55x).
+  String/record/startup/compile already beat C and still do.
+  Recursive fib is the only workload still behind C.
+- Rejected on measurement: accumulator transform alone or before
+  expansion (slower), recursive expansion depth 4-5 (no gain),
+  expanding accumulator helpers further (no gain).
+- 148/148 tests (5 new: accumulator/mutual recursion, side-effect
+  order, try inside recursion, unroll edges, clean stack
+  overflow). Safety behavior from 1.3.1 unchanged.
+
 ## 1.4.0 — complete for self-host
 
 Everything Born lacked to write its own compiler in Born, added

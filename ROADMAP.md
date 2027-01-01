@@ -98,25 +98,36 @@ Detail in `SPEED-PLAN.md` (historical design note).
 - This was the completeness step only: no recursion-speed work and
   no self-host rewrite yet, per Xay's order
 
+### Born 1.5.0 — recursion and all-workload speed
+
+- Accumulator transform, self-tail-call loops, shrink-wrapped
+  base cases, loop unrolling, induction-variable strength
+  reduction, accumulator reassociation, div/mod magic hoisting
+  and unsigned magic, inline push fast path; all general, all
+  measured same-session against 1.4.0 and gcc/g++ -O2
+- Every fair workload except recursive fib now beats C/C++ on
+  larger runs; fib improved from about 2x to about 1.5x C
+  (honest remaining gap, see benchmarks/RESULTS.md)
+- 148/148 tests; this was the recursion-speed step in Xay's
+  order (complete, then recursion speed, then self-host)
+
 ## Committed direction
 
-- **Next: recursion speed.** Close the fib gap against C (about 2x)
-  with general optimizations, honest benchmarks, no tricks.
-- **Then: self-hosting (Born 2.0).** Rewrite the compiler in Born;
+- **Next: self-hosting (Born 2.0).** Rewrite the compiler in Born;
   C++ Born builds Born-Born, Born-Born builds itself, outputs must
   match and tests must pass.
 
 - **Speed stays a priority.** Future work must not regress runtime
   speed, compile time, or executable size without an explicit,
-  measured reason. Recursive fib remains the clearest known gap
-  against C.
+  measured reason. Recursive fib (about 1.5x C) remains the
+  clearest known gap against C.
 - **Windows and Linux, x86-64 only for now.** No Mac and no Android
   until Xay changes that decision.
 - **Clean and small.** New features must fit Born's own syntax and
   avoid bloat, duplicate ways to do the same thing, and Rust-copy
   design.
-- **Self-hosting after recursion speed.** The language is now
-  complete enough (1.4.0); recursion speed is the step before it.
+- **Self-hosting is next.** Completeness (1.4.0) and recursion
+  speed (1.5.0) are done, in Xay's order.
 
 ## Ideas, not committed
 

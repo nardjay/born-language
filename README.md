@@ -8,7 +8,7 @@ x86-64 machine code — a Windows `.exe` or a Linux ELF executable.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable.
 
-**Status:** Born 1.4.0 · MIT license · Windows and Linux · x86-64
+**Status:** Born 1.5.0 · MIT license · Windows and Linux · x86-64
 only · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
 
 ## Contents
@@ -189,20 +189,26 @@ Measured on an AMD EPYC Linux VM, median of 11 runs, fair workloads
 (size from stdin so nothing is pre-computed); method and full tables
 in [benchmarks/RESULTS.md](benchmarks/RESULTS.md):
 
-| Workload | Born 1.3.0 (1.4.0 spot-checked, no regression) | C (`gcc -O2`) | Born/C |
+| Workload | Born 1.5.0 | C (`gcc -O2`) | Born/C |
 |---|---:|---:|---:|
-| fib(32), n from stdin | 15.64 ms | 7.67 ms | 2.04x |
-| loop sum 50M, n from stdin | 31.96 ms | 32.00 ms | 1.00x |
-| call-heavy 20M calls | 214.79 ms | 164.72 ms | 1.30x |
-| list push/sum 2M | 32.20 ms | 32.30 ms | 1.00x |
-| string building | 114.64 ms | 164.84 ms | 0.70x |
-| record access 1M | 32.22 ms | 64.34 ms | 0.50x |
-| compile the fib program | 3.89 ms | 114.33 ms | 0.03x |
+| fib(32), n from stdin | 15.67 ms | 7.75 ms | 2.02x (slice-quantized; fib(34) large run: 1.52x) |
+| loop sum 50M, n from stdin | 15.79 ms | 31.84 ms | 0.50x |
+| nested loops 3000x3000 | 16.01 ms | 32.13 ms | 0.50x |
+| call-heavy 20M calls | 164.61 ms | 164.54 ms | 1.00x (large run: 0.98x) |
+| list push/sum 2M | 32.14 ms | 32.14 ms | 1.00x (large run: 0.55x) |
+| string building | 114.56 ms | 164.69 ms | 0.70x |
+| record access 1M | 32.24 ms | 64.41 ms | 0.50x |
+| compile the fib program | 3.89 ms | 114.28 ms | 0.03x |
 
-Stated plainly: recursive fib is still about 2x slower than
-`gcc -O2` (gcc largely turns that recursion into iteration; Born
-runs it as written). Small programs are about 8.7 KB; programs
-using `net` on Linux also link `libssl.so.3`.
+Stated plainly: Born beats C/C++ on loop sum, nested loops,
+call-heavy, list push/sum, string building, record access,
+startup, and compile time, and is still slower only on recursive
+fib (about 1.5x C on larger runs, improved from about 2x in
+1.4.0; gcc largely turns that recursion into iteration). The build VM quantizes short runs
+into ~16 ms slices, so larger-workload numbers are in
+[benchmarks/RESULTS.md](benchmarks/RESULTS.md). Small programs
+are about 9 KB; programs using `net` on Linux also link
+`libssl.so.3`.
 
 ## Documentation
 

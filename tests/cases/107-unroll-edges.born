@@ -1,0 +1,19 @@
+start
+  for n in 0..10
+    var total = 0
+    for i in 0..n
+      total += i * 3
+    end
+    out total
+  end
+  var xs list int = []
+  for i in 0..9
+    push(xs, i)
+  end
+  var sum = 0
+  for v in xs
+    sum += v
+  end
+  out sum
+  out len(xs)
+end

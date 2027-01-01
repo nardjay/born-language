@@ -130,42 +130,48 @@ Measured on the build VM (AMD EPYC, Linux, median of 11 runs,
 Fair workloads read their size from stdin, so no compiler can
 pre-compute the answer:
 
-| Workload | Born 1.3.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+| Workload | Born 1.5.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
 |---|---:|---:|---:|---:|
-| fib(32), n from stdin | 15.64 ms | 7.67 ms | 7.66 ms | 2.04x |
-| loop sum 50M, n from stdin | 31.96 ms | 32.00 ms | 31.98 ms | 1.00x |
-| nested loops 3000x3000 | 31.90 ms | 15.86 ms | 15.95 ms | 2.01x |
-| call-heavy 20M small calls | 214.79 ms | 164.72 ms | 164.73 ms | 1.30x |
-| list push/sum 2M | 32.20 ms | 32.30 ms | 32.25 ms | 1.00x |
-| string building 8000 concats | 114.64 ms | 164.84 ms | 165.08 ms | 0.70x |
-| record access 1M | 32.22 ms | 64.34 ms | 64.44 ms | 0.50x |
-| empty program startup | 1.41 ms | 1.36 ms | 1.42 ms | 1.04x |
-| compile the fib program | 3.89 ms | 114.33 ms | 114.72 ms | 0.03x |
+| fib(32), n from stdin | 15.67 ms | 7.75 ms | 7.67 ms | 2.02x |
+| loop sum 50M, n from stdin | 15.79 ms | 31.84 ms | 31.89 ms | 0.50x |
+| nested loops 3000x3000 | 16.01 ms | 32.13 ms | 32.25 ms | 0.50x |
+| call-heavy 20M small calls | 164.61 ms | 164.54 ms | 164.54 ms | 1.00x |
+| list push/sum 2M | 32.14 ms | 32.14 ms | 32.12 ms | 1.00x |
+| string building 8000 concats | 114.56 ms | 164.69 ms | 164.68 ms | 0.70x |
+| record access 1M | 32.24 ms | 64.41 ms | 64.50 ms | 0.50x |
+| empty program startup | 1.30 ms | 1.40 ms | 1.41 ms | 0.93x |
+| compile the fib program | 3.89 ms | 114.28 ms | 114.67 ms | 0.03x |
 
 - The build VM throttles CPU in roughly 16 ms slices, so medians
-  cluster at multiples of about 16 ms; read small differences with
-  care. Same-session interleaved A/B of 1.3.0 against 1.2.0
-  measured no speed change: fib(32) 11.02 -> 11.45 ms, fair loop
-  27.78 -> 27.79 ms, call-heavy 190.20 -> 190.19 ms, nested loops
-  18.26 -> 18.49 ms, compile fib 2.88 -> 2.99 ms (all within
-  noise). 1.3 added features without regressing speed.
-- Born 1.2.0 added tail-call optimization, multi-statement inlining,
-  bounded recursive expansion (depth 2; depth 3 measured slower and
-  was rejected), common subexpression elimination, copy propagation,
-  dead-store elimination, division/remainder by constant without
-  `idiv`, register allocation by use count, callee-saved temporaries
-  for saving across calls, for-list length hoisting when the body
-  cannot change the list, and a split runtime.
-- On recursive fib Born is still about 2x slower than `gcc -O2`.
-  Part of that gap is that gcc largely transforms the C recursion
-  into iteration (its fib body is mostly a loop), while Born runs
-  the recursion as written; Born has no recursion-to-iteration
-  transform. The 1.2 target of fib at 1.0-1.3x C was not reached.
-  The fair-loop target (1.0-1.2x C) was reached, compile time stayed
-  under 10 ms, and small programs are about 8.7 KB.
+  cluster at multiples of about 16 ms and short workloads
+  quantize badly. Larger-workload same-session A/B (in
+  `benchmarks/RESULTS.md`) is the honest comparison: fib(34)
+  Born 20.81 ms vs C 13.70 (1.52x), nested 10000x10000 151.75
+  vs 162.85 (0.93x), call-heavy 148.54 vs 151.50 (0.98x), loop
+  sum 400M 86.49 vs 218.77 (0.40x), list 8M 59.20 vs 108.46
+  (0.55x).
+- Born 1.5.0 added an accumulator transform for pure recursive
+  functions, self-tail-call loops, shrink-wrapped base cases,
+  loop unrolling with peel-remainder, induction-variable
+  strength reduction, accumulator reassociation, div/mod magic
+  hoisting and unsigned magic for proven-nonnegative operands,
+  an inline `push` fast path, and loop-depth-weighted register
+  allocation. All are general optimizations; none recognize
+  benchmark source.
+- On recursive fib Born is still about 1.5x slower than
+  `gcc -O2` on larger runs (about 2x in 1.4.0). gcc transforms
+  double recursion into a mostly-iterative form with an explicit
+  stack and several inlined levels; Born's accumulator transform
+  plus bounded expansion closes part of that gap, not all of it.
+  The old 1.0-1.3x C fib target is still not reached.
+- Recursive fib is the only fair workload still behind C/C++;
+  loop sum, nested loops, call-heavy, list push/sum, string
+  building, record access, startup, and compile time beat them.
+  List push/sum wins largely through arena-extend growth
+  (in-place extension instead of copy-on-doubling).
 - Compiling is about 29x faster than gcc and g++ on this program.
 - Born executables include only the runtime parts they use: about
-  8.7 KB for small programs, 17.1 KB for programs that read stdin,
-  about 21.2 KB for list/string/record benchmark programs, against
+  9.1 KB for small programs, 17.5 KB for programs that read stdin,
+  about 21.6 KB for list/string/record benchmark programs, against
   about 16 KB for the C/C++ benchmark programs. The 1.3
   error-handling runtime added about 0.3 KB to small programs.

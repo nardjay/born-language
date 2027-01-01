@@ -1,0 +1,10 @@
+fun deep(n int) int
+  if n == 0
+    ret 0
+  end
+  ret deep(n - 1) * 2 + 1
+end
+
+start
+  out deep(10000000)
+end

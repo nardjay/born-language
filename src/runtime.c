@@ -618,9 +618,21 @@ List* rt_list_new(i64 cap) {
 void rt_list_push(List* l, u64 v) {
   if (l->len >= l->cap) {
     i64 ncap = l->cap * 2;
-    u64* ne = (u64*)rt_alloc((u64)ncap * 8);
-    memcpy(ne, l->elems, (u64)l->len * 8);
-    l->elems = ne; l->cap = ncap;
+    // Arena-extend: if the elements block is the most recent arena
+    // allocation, grow it in place instead of allocating a new
+    // block and copying. This removes the O(n) total copying and
+    // halves arena use for a list grown by pushes.
+    u64 old_bytes = ((u64)l->cap * 8 + 15) & ~15ULL;
+    u64 new_bytes = ((u64)ncap * 8 + 15) & ~15ULL;
+    if ((u8*)l->elems + old_bytes == g_heap &&
+        new_bytes - old_bytes <= (u64)(g_heap_end - g_heap)) {
+      g_heap += new_bytes - old_bytes;
+      l->cap = ncap;
+    } else {
+      u64* ne = (u64*)rt_alloc((u64)ncap * 8);
+      memcpy(ne, l->elems, (u64)l->len * 8);
+      l->elems = ne; l->cap = ncap;
+    }
   }
   l->elems[l->len++] = v;
 }
