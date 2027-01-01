@@ -7002,7 +7002,7 @@ struct CodeGen {
           importNames.insert(rt.relocs[i].importName);
       static const std::set<std::string> ws2 = {
           "WSAStartup", "socket", "connect", "send", "recv",
-          "closesocket", "getaddrinfo", "freeaddrinfo"};
+          "closesocket", "getaddrinfo", "freeaddrinfo", "setsockopt"};
       static const std::set<std::string> winhttp = {
           "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest",
           "WinHttpSendRequest", "WinHttpReceiveResponse",

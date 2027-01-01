@@ -488,7 +488,9 @@ $ born check --json main.born
 ## 12. Where to go next
 
 - `examples/` — runnable programs for every feature, including
-  `examples/modules/` for multi-file programs.
+  `examples/modules/` for multi-file programs and
+  `examples/apps/api-client/` for a real-world sample app
+  (weather, exchange rates, JSON over HTTPS).
 - [SPEC.md](SPEC.md) — the complete language reference.
 - [LIMITATIONS.md](LIMITATIONS.md) — known limits, stated plainly.
 - [benchmarks/RESULTS.md](benchmarks/RESULTS.md) — measured speed

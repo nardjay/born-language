@@ -295,6 +295,7 @@ are about 9 KB; programs using `net` on Linux also link
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build/test/benchmark the compiler |
 | [benchmarks/RESULTS.md](benchmarks/RESULTS.md) | Benchmark method and numbers |
 | [examples/](examples/) | Runnable programs for every feature |
+| [examples/apps/api-client/](examples/apps/api-client/) | Sample app: weather/fx/JSON API client in Born |
 | [RESEARCH-NOTES.md](RESEARCH-NOTES.md) | Design research behind 1.3 |
 | [SPEED-PLAN.md](SPEED-PLAN.md), [SYNTAX-PLAN.md](SYNTAX-PLAN.md) | Historical design notes (see headers) |
 

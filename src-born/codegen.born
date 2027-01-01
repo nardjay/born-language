@@ -4510,7 +4510,7 @@ end
 // winhttp.dll here; the C++ table omits it and files it under
 // kernel32.dll, which would fail to load on Windows.
 fun cgDllOf(name str) str
-  if name == "WSAStartup" or name == "socket" or name == "connect" or name == "send" or name == "recv" or name == "closesocket" or name == "getaddrinfo" or name == "freeaddrinfo"
+  if name == "WSAStartup" or name == "socket" or name == "connect" or name == "send" or name == "recv" or name == "closesocket" or name == "getaddrinfo" or name == "freeaddrinfo" or name == "setsockopt"
     ret "ws2_32.dll"
   end
   if name == "WinHttpOpen" or name == "WinHttpConnect" or name == "WinHttpOpenRequest" or name == "WinHttpSendRequest" or name == "WinHttpReceiveResponse" or name == "WinHttpQueryDataAvailable" or name == "WinHttpReadData" or name == "WinHttpCloseHandle" or name == "WinHttpSetTimeouts"

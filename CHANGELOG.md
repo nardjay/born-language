@@ -4,6 +4,19 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## Unreleased
+
+- **Sample app:** `examples/apps/api-client/` — weather, exchange
+  rates, and a generic JSON GET in one Born file (no-key HTTPS
+  endpoints, `try/else` errors). Verified against a local
+  HTTP/HTTPS fixture server on Linux and Windows/Wine; public
+  endpoints unverified from the build VM (outbound blocked).
+- **Windows HTTP fix:** `setsockopt` was imported from
+  `kernel32.dll` instead of `ws2_32.dll` in both compilers, so
+  plain-HTTP programs crashed on Windows. Found by running the
+  sample app under Wine; fixed in `src/born.cpp` and
+  `src-born/codegen.born`.
+
 ## 2.0.0 — self-hosted
 
 The Born compiler is now written in Born (`src-born/`, about

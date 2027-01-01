@@ -1,0 +1,342 @@
+// api-client: a small real-world API client written in Born.
+//
+// Commands:
+//   api-client weather [city]        current weather (default: manila)
+//   api-client fx [FROM] [TO] [AMT]  exchange rate (default: USD PHP 1)
+//   api-client get <url>             GET any URL, pretty-print JSON
+//   api-client help
+//
+// Endpoints (no API key, no custom headers needed):
+//   weather: https://api.open-meteo.com/v1/forecast
+//   fx:      https://open.er-api.com/v6/latest/<FROM>
+//
+// For testing, API_CLIENT_WEATHER_BASE / API_CLIENT_FX_BASE can
+// point the base URL at a local server. Errors are handled with
+// try/else: a clear message on stderr and a nonzero exit code,
+// never a crash and never silent.
+
+import net
+import json
+import str
+import os
+
+fun usage()
+  out "api-client - a small API client written in Born"
+  out ""
+  out "usage:"
+  out "  api-client weather [city]         current weather (default manila)"
+  out "  api-client fx [FROM] [TO] [AMT]   exchange rate (default USD PHP 1)"
+  out "  api-client get <url>              GET a URL, pretty-print JSON"
+  out "  api-client help                   this help"
+  out ""
+  out "cities: manila cebu davao baguio iloilo cagayan tokyo singapore"
+end
+
+fun baseUrl(envName str, fallback str) str
+  var base = os.env(envName)
+  if base == ""
+    ret fallback
+  end
+  if str.endsWith(base, "/")
+    base = str.slice(base, 0, len(base) - 1)
+  end
+  ret base
+end
+
+fun fetchJson(url str) str
+  var body = net.get(url)
+  if not json.valid(body)
+    fail "response is not valid JSON ({len(body)} bytes)"
+  end
+  ret body
+end
+
+// Returns "lat|lon|Label", or "" for an unknown city.
+fun cityCoords(city str) str
+  if city == "manila"
+    ret "14.5995|120.9842|Manila"
+  end
+  if city == "cebu"
+    ret "10.3157|123.8854|Cebu City"
+  end
+  if city == "davao"
+    ret "7.1907|125.4553|Davao City"
+  end
+  if city == "baguio"
+    ret "16.4023|120.5960|Baguio"
+  end
+  if city == "iloilo"
+    ret "10.7202|122.5621|Iloilo City"
+  end
+  if city == "cagayan"
+    ret "8.4542|124.6319|Cagayan de Oro"
+  end
+  if city == "tokyo"
+    ret "35.6762|139.6503|Tokyo"
+  end
+  if city == "singapore"
+    ret "1.3521|103.8198|Singapore"
+  end
+  ret ""
+end
+
+fun weatherText(code int) str
+  if code == 0
+    ret "clear sky"
+  end
+  if code == 1 or code == 2
+    ret "partly cloudy"
+  end
+  if code == 3
+    ret "overcast"
+  end
+  if code == 45 or code == 48
+    ret "fog"
+  end
+  if code >= 51 and code <= 57
+    ret "drizzle"
+  end
+  if code >= 61 and code <= 67
+    ret "rain"
+  end
+  if code >= 71 and code <= 77
+    ret "snow"
+  end
+  if code >= 80 and code <= 82
+    ret "rain showers"
+  end
+  if code >= 95
+    ret "thunderstorm"
+  end
+  ret "code {code}"
+end
+
+fun cmdWeather(args list str) int
+  var city = "manila"
+  if len(args) > 1
+    city = str.lower(args[1])
+  end
+  var coords = cityCoords(city)
+  if coords == ""
+    os.err("unknown city: {city}")
+    os.err("cities: manila cebu davao baguio iloilo cagayan tokyo singapore")
+    ret 2
+  end
+  var parts = str.split(coords, "|")
+  var base = baseUrl("API_CLIENT_WEATHER_BASE", "https://api.open-meteo.com")
+  var url = base + "/v1/forecast?latitude=" + parts[0]
+  url += "&longitude=" + parts[1]
+  url += "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+  url += "&timezone=auto"
+  try
+    var doc = fetchJson(url)
+    var current = json.get(doc, "current")
+    var temp = json.getFloat(current, "temperature_2m")
+    var humidity = json.getInt(current, "relative_humidity_2m")
+    var code = json.getInt(current, "weather_code")
+    var wind = json.getFloat(current, "wind_speed_10m")
+    var when = json.get(current, "time")
+    out "{parts[2]} weather ({when})"
+    out "  {temp} C, {weatherText(code)}"
+    out "  humidity {humidity}%, wind {wind} km/h"
+  else err
+    os.err("weather failed: {err}")
+    ret 1
+  end
+  ret 0
+end
+
+fun isCurrency(code str) bool
+  if len(code) != 3
+    ret false
+  end
+  for i in 0..3
+    var b = str.byte(code, i)
+    if b < 65 or b > 90
+      ret false
+    end
+  end
+  ret true
+end
+
+fun isAmount(text str) bool
+  if text == ""
+    ret false
+  end
+  var dots = 0
+  var digits = 0
+  for i in 0..len(text)
+    var b = str.byte(text, i)
+    if b == 46
+      dots += 1
+    else
+      if b < 48 or b > 57
+        ret false
+      end
+      digits += 1
+    end
+  end
+  ret dots <= 1 and digits > 0
+end
+
+fun cmdFx(args list str) int
+  var from = "USD"
+  var to = "PHP"
+  var amount = 1.0
+  if len(args) > 1
+    from = str.upper(args[1])
+  end
+  if len(args) > 2
+    to = str.upper(args[2])
+  end
+  if len(args) > 3
+    if not isAmount(args[3])
+      os.err("bad amount: {args[3]}")
+      ret 2
+    end
+    amount = float(args[3])
+  end
+  if not isCurrency(from) or not isCurrency(to)
+    os.err("currency codes are 3 letters, like USD or PHP")
+    ret 2
+  end
+  var base = baseUrl("API_CLIENT_FX_BASE", "https://open.er-api.com")
+  var url = base + "/v6/latest/" + from
+  try
+    var doc = fetchJson(url)
+    if json.get(doc, "result") != "success"
+      var why = json.get(doc, "error-type")
+      fail "rate API error: {why}"
+    end
+    var rates = json.get(doc, "rates")
+    var rate = json.getFloat(rates, to)
+    out "{amount} {from} = {amount * rate} {to}"
+    out "  rate: 1 {from} = {rate} {to}"
+    var updated = json.get(doc, "time_last_update_utc")
+    out "  updated: {updated}"
+  else err
+    os.err("fx failed: {err}")
+    ret 1
+  end
+  ret 0
+end
+
+// Small JSON pretty-printer: indent objects/arrays, keep strings
+// (including escapes) exactly as they are.
+fun prettyJson(text str) str
+  var lines list str = []
+  var cur = ""
+  var depth = 0
+  var inString = false
+  var escaped = false
+  for i in 0..len(text)
+    var ch = str.slice(text, i, i + 1)
+    if inString
+      cur += ch
+      if escaped
+        escaped = false
+      else
+        if ch == "\\"
+          escaped = true
+        else
+          if ch == "\""
+            inString = false
+          end
+        end
+      end
+    else
+      if ch == "\""
+        inString = true
+        cur += ch
+      else
+        if ch == "\{" or ch == "["
+          cur += ch
+          push(lines, cur)
+          depth += 1
+          cur = str.repeat("  ", depth)
+        else
+          if ch == "\}" or ch == "]"
+            push(lines, cur)
+            depth -= 1
+            cur = str.repeat("  ", depth) + ch
+          else
+            if ch == ","
+              cur += ch
+              push(lines, cur)
+              cur = str.repeat("  ", depth)
+            else
+              if ch == ":"
+                cur += ": "
+              else
+                if ch != " " and ch != "\n" and ch != "\t" and ch != "\r"
+                  cur += ch
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  if str.trim(cur) != ""
+    push(lines, cur)
+  end
+  // Drop lines that are only indent (empty object/array case).
+  var kept list str = []
+  for line in lines
+    if str.trim(line) != ""
+      push(kept, line)
+    end
+  end
+  ret str.join(kept, "\n")
+end
+
+fun cmdGet(args list str) int
+  if len(args) < 2
+    os.err("usage: api-client get <url>")
+    ret 2
+  end
+  var url = args[1]
+  if not str.startsWith(url, "http://") and not str.startsWith(url, "https://")
+    os.err("url must start with http:// or https://")
+    ret 2
+  end
+  try
+    var body = net.get(url)
+    os.err("received {len(body)} bytes")
+    if json.valid(body)
+      out prettyJson(body)
+    else
+      out body
+    end
+  else err
+    os.err("get failed: {err}")
+    ret 1
+  end
+  ret 0
+end
+
+start
+  var args = os.args()
+  if len(args) == 0
+    usage()
+    ret 2
+  end
+  var cmd = str.lower(args[0])
+  if cmd == "help" or cmd == "--help" or cmd == "-h"
+    usage()
+    ret 0
+  end
+  if cmd == "weather"
+    ret cmdWeather(args)
+  end
+  if cmd == "fx"
+    ret cmdFx(args)
+  end
+  if cmd == "get"
+    ret cmdGet(args)
+  end
+  os.err("unknown command: {args[0]}")
+  usage()
+  ret 2
+end
