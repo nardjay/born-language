@@ -23,11 +23,13 @@ A reader who follows this specification can write correct Born programs.
   interpreter in the way.
 - **Small core, tools by import.** The core language is deliberately
   small. Heavier tools live in importable standard library modules
-  (`fs`, `net`, `json`, `math`, `time`) and are only present when
-  imported.
+  (`fs`, `net`, `json`, `math`, `time`, `str`) and are only present
+  when imported. A program can also be split across files with
+  `import "helper.born"` (section 3.1).
 - **Clear errors.** Compile errors point at the exact position and
-  suggest corrections for mistyped names. Runtime errors say what went
-  wrong and exit with code 1.
+  suggest corrections for mistyped names. Failures at run time are
+  explicit: `try ... else err ... end` handles them, `fail` raises
+  them, and library failures are never silent (section 11).
 
 Non-goals: Born has no package manager, no GUI toolkit, no classes or
 OOP, no garbage collector, and no English-sentence syntax.
@@ -36,12 +38,12 @@ OOP, no garbage collector, and no English-sentence syntax.
 
 ### 2.1 Keywords
 
-Born has exactly 19 keywords:
+Born has exactly 23 keywords:
 
 ```text
 start end fun ret var fix if else for while
 break continue import type out ask and or not
-true false
+true false try fail
 ```
 
 Keywords cannot be used as variable, function, or type names.
@@ -113,7 +115,7 @@ end
 
 ## 3. Program structure
 
-A Born file contains, at the top level:
+The main file of a Born program contains, at the top level:
 
 - `import` declarations,
 - global `fix` and `var` declarations,
@@ -151,7 +153,49 @@ Rules:
 - Global variables are allowed. Global initializers run in the order
   they are written, before `start` begins.
 - A standard library module must be imported before use
-  (section 10).
+  (section 10). Module imports are per file: a file may use `fs`
+  only if that file itself says `import fs`.
+
+### 3.1 Multi-file programs
+
+`import "helper.born"` brings another Born file into the program.
+The path is relative to the importing file (subfolders work:
+`import "lib/helper.born"`). The imported file's functions, types,
+and globals become part of the program and can be used directly, by
+name, from every file:
+
+```text
+// helper.born
+fix GREETING = "hello"
+
+fun shout(name str) str
+  ret GREETING + " " + name
+end
+```
+
+```text
+// main.born
+import "helper.born"
+
+start
+  out shout("xay")     // hello xay
+end
+```
+
+Rules:
+
+- Only the main file may contain `start`. An imported file with a
+  `start` block is a compile error.
+- Imported files may import further files. A file imported more than
+  once (directly or through different paths) is included once.
+- Circular imports are a compile error that names the cycle.
+- Names live in one program-wide namespace: defining the same
+  function, type, or global in two files is a compile error naming
+  both files. There is no name hiding between files.
+- Global initializers run before `start`, imported files first (in
+  import order), then the main file's globals.
+- Compile errors in an imported file report that file and line.
+- A missing imported file is a compile error at the import line.
 
 ## 4. Types
 
@@ -439,6 +483,68 @@ start
 end
 ```
 
+### 7.8 Errors: `try` / `else` / `fail`
+
+A `try` block runs its statements; if any of them fails, execution
+jumps to the `else` block with the failure message in the named
+variable (a `str`, read-only, scoped to the `else` block). The
+`else` block is required — an error is never silently swallowed.
+
+```text
+import fs
+
+start
+  var text = "fallback"
+  try
+    text = fs.read("notes.txt")
+  else err
+    out "could not read notes: {err}"
+  end
+  out text
+end
+```
+
+What counts as a failure inside `try`:
+
+- a library call that fails: `fs.read` on a missing file,
+  `fs.write`/`fs.append`/`fs.remove`/`fs.list` that cannot do their
+  work, a `net` request that cannot connect, fails TLS or
+  certificate verification, or gets a bad response, and
+  `json.get`/`getInt`/`getFloat`/`getBool` when the key is missing
+  or the JSON is invalid;
+- a checked runtime error: division by zero, or a list/string index
+  out of bounds;
+- a `fail` statement (below), in this function or any function it
+  calls.
+
+`fail "message"` raises a failure with the given message. Inside a
+`try` it is caught by the nearest enclosing `else`; with no
+enclosing `try` it prints `runtime error: message` and exits with
+code 1. Functions use `fail` to report problems to their caller:
+
+```text
+fun loadName(path str) str
+  try
+    ret fs.read(path)
+  else err
+    fail "cannot load name: {err}"
+  end
+end
+```
+
+`break`, `continue`, and `ret` work normally inside `try` (the
+handler is removed on the way out). `try` blocks nest. Variables
+declared inside the `try` block are scoped to it; assign to an outer
+variable to keep a result, as in the first example. Assignments to
+globals and to outer variables made before the failure stand.
+
+Outside `try`, library calls keep their historical sentinel returns
+(`""`, `false`, `0`, empty list) so existing programs keep working,
+and the failure message is available from `lastError()` (section 9).
+A successful library call clears `lastError()` to `""`.
+`fs.exists` returning `false` and `json.valid` returning `false` are
+answers, not failures, and never raise.
+
 ## 8. Functions and records
 
 ### 8.1 Functions
@@ -509,8 +615,9 @@ These functions are always available; no import is needed.
 | `int(x)`          | Convert `x` to `int`: parses a `str`, truncates a `float`.    |
 | `float(x)`        | Convert `x` to `float`: parses a `str`, widens an `int`.      |
 | `str(x)`          | Convert a value to its text form.                              |
-| `len(x)`          | Length of a `str` (characters) or a list (elements), as `int`. |
+| `len(x)`          | Length of a `str` (bytes) or a list (elements), as `int`.      |
 | `push(xs, value)` | Append `value` to the end of list `xs`.                        |
+| `lastError()`     | Message of the most recent library failure, or `""` if the last library call succeeded. |
 
 ```text
 var age = int("20")
@@ -543,18 +650,19 @@ import net
 import json
 import math
 import time
+import str
 ```
 
 ### 10.1 `fs` — files
 
 | Function                  | Returns     | Meaning                                          |
 |---------------------------|-------------|--------------------------------------------------|
-| `fs.read(path)`           | `str`       | Contents of the file; `""` if it cannot be opened. |
+| `fs.read(path)`           | `str`       | Contents of the file. Failure (missing/unreadable) raises in `try`, else returns `""`. |
 | `fs.write(path, text)`    | `bool`      | Write `text` to the file, replacing its contents. `true` on success. |
 | `fs.append(path, text)`   | `bool`      | Append `text` to the end of the file. `true` on success. |
 | `fs.exists(path)`         | `bool`      | Whether the path exists.                          |
 | `fs.remove(path)`         | `bool`      | Delete the file. `true` on success.               |
-| `fs.list(dir)`            | `list str`  | Names of the entries in a directory.              |
+| `fs.list(dir)`            | `list str`  | Names of the entries in a directory. Failure raises in `try`, else returns an empty list. |
 
 ```text
 import fs
@@ -637,28 +745,83 @@ end
 out json.quote("he said \"hi\"")
 ```
 
-`json.get` searches the top-level object. A missing key returns `""`
-from `json.get`, `0` from `json.getInt`, `0.0` from `json.getFloat`,
-and `false` from `json.getBool`. For non-string values, `json.get`
+`json.get` searches the top-level object. A missing key (or invalid
+JSON) is a failure: inside `try` it raises; outside `try` it returns
+`""` from `json.get`, `0` from `json.getInt`, `0.0` from
+`json.getFloat`, and `false` from `json.getBool`, with the message in
+`lastError()`. For non-string values, `json.get`
 returns the value's JSON text. Literal braces inside a Born string
 must be escaped as `\{` and `\}` so they are not read as
 interpolation.
 
-### 10.5 `net` — HTTP
+### 10.5 `net` — HTTP and HTTPS
 
 | Function              | Returns | Meaning                                       |
 |-----------------------|---------|-----------------------------------------------|
-| `net.get(url)`        | `str`   | Body of an HTTP GET request; `""` on failure. |
-| `net.post(url, body)` | `str`   | Body of the response to an HTTP POST with the given request body; `""` on failure. |
+| `net.get(url)`        | `str`   | Body of an HTTP or HTTPS GET request.         |
+| `net.post(url, body)` | `str`   | Body of the response to an HTTP or HTTPS POST with the given request body. |
 
 ```text
 import net
 
-var page = net.get("http://example.com/")
-out len(page)
+start
+  try
+    var page = net.get("https://example.com/")
+    out len(page)
+  else err
+    out "request failed: {err}"
+  end
+end
 ```
 
-Note: `net` speaks plain HTTP. HTTPS URLs are not supported.
+- Both `http://` and `https://` URLs work. The default port is 80
+  for HTTP and 443 for HTTPS; an explicit port (`https://host:8443/`)
+  is honored. The response body is returned whatever the HTTP status
+  code; chunked transfer encoding is decoded.
+- HTTPS is real TLS with certificate verification, always on:
+  WinHTTP (the Windows operating system TLS stack) on Windows, and
+  the system OpenSSL (`libssl.so.3`, dynamically linked) on Linux.
+  A certificate that does not verify — wrong host, expired, or
+  untrusted issuer — is a failure, never silently accepted.
+- A failure (invalid URL, cannot connect, TLS or certificate
+  failure, bad response) raises inside `try`; outside `try` it
+  returns `""` and `lastError()` holds the message.
+- On Linux, a program that uses `net` dynamically links
+  `libssl.so.3` (present on most Linux systems). Programs that do
+  not use `net` have no library dependencies at all. On Windows,
+  `net` uses the operating system's `ws2_32.dll` and `winhttp.dll`.
+- POST sends the body as `Content-Type: text/plain`.
+
+### 10.6 `str` — string tools
+
+Strings are byte strings. These tools work on bytes: `upper`/`lower`
+change ASCII letters only, `trim` removes ASCII whitespace (space,
+tab, newline, carriage return), and the others match byte sequences
+exactly, so UTF-8 text passes through unchanged and can be matched
+as bytes.
+
+| Function                    | Returns     | Meaning                                          |
+|-----------------------------|-------------|--------------------------------------------------|
+| `str.split(s, sep)`         | `list str`  | Parts of `s` separated by `sep`. Empty `sep` splits into single bytes. `split("", ",")` is `[""]`; `split("", "")` is `[]`. |
+| `str.join(parts, sep)`      | `str`       | `parts` joined with `sep` between them.          |
+| `str.trim(s)`               | `str`       | `s` without leading/trailing ASCII whitespace.   |
+| `str.contains(s, sub)`      | `bool`      | Whether `sub` occurs in `s`. Empty `sub` is `true`. |
+| `str.replace(s, from, to)`  | `str`       | `s` with every `from` replaced by `to`. Empty `from` returns `s` unchanged. |
+| `str.upper(s)` / `str.lower(s)` | `str`   | ASCII upper/lower case.                          |
+| `str.startsWith(s, pre)`    | `bool`      | Whether `s` starts with `pre`. Empty `pre` is `true`. |
+| `str.endsWith(s, suf)`      | `bool`      | Whether `s` ends with `suf`. Empty `suf` is `true`. |
+
+```text
+import str
+
+start
+  var parts = str.split("sword,shield,potion", ",")
+  out str.join(parts, " + ")        // sword + shield + potion
+  out str.trim("  hi  ")            // hi
+  out str.replace("hello world", "world", "Born")
+  out str.upper("born")             // BORN
+end
+```
 
 ## 11. Errors
 
@@ -674,18 +837,26 @@ main.born:5:7: error: unknown name 'nme' (did you mean 'name'?)
         ^
 ```
 
-A program with compile errors produces no executable.
+A program with compile errors produces no executable. With `--json`
+(section 13) the same diagnostic is printed as one JSON object for
+tools and AI.
 
-### 11.2 Runtime errors
+### 11.2 Runtime errors and failures
 
-Two runtime conditions are checked:
+Checked runtime conditions:
 
-- division by zero,
-- a list or string index outside the valid range.
+- division by zero (int and float),
+- a list or string index outside the valid range,
+- a `fail` statement,
+- a library failure (`fs`/`net`/`json`, section 7.8).
 
-Either one prints a clear runtime error message and exits the process
-with code 1. A program that finishes normally exits with code 0,
-unless `ret` in `start` sets a different code (section 7.7).
+Inside `try`, any of these jumps to the `else` block with the
+message. Outside `try`, division by zero, index errors, and `fail`
+print `runtime error: <message>` and exit with code 1; library
+failures return their sentinel value and set `lastError()`. A
+program that finishes normally exits with code 0, unless `ret` in
+`start` sets a different code (section 7.7). Integer overflow wraps
+modulo 2^64 and is not an error.
 
 ## 12. Memory model
 
@@ -698,24 +869,43 @@ collector pauses and no reference-counting overhead.
 
 ## 13. Compiler CLI
 
+The compiler is one binary with four commands:
+
 ```text
 born build main.born                 compile main.born
 born build main.born -o app          name the output executable "app"
 born build main.born --target windows
 born build main.born --target linux
 born check main.born                 check the program, produce no executable
+born fmt main.born                   rewrite main.born in the canonical style
+born fmt --check main.born           report whether main.born is formatted
+born check --json main.born          machine-readable diagnostics
 born --version                       print the compiler version
 ```
 
-- `born build <file.born>` compiles the source file to a native
-  executable. The default target is the operating system the compiler
-  itself is running on. On Windows the output is a `.exe`; on Linux it
-  is an ELF executable.
+- `born build <file.born>` compiles the program (the main file plus
+  everything it imports) to a native executable. The default target
+  is the operating system the compiler itself is running on. On
+  Windows the output is a `.exe`; on Linux it is an ELF executable.
 - `--target windows|linux` selects the target operating system
   explicitly. Both targets have the same language semantics.
 - `-o <output>` sets the output file name.
 - `born check <file.born>` parses and type-checks the program and
   reports any errors, without producing an executable.
+- `born fmt <file.born>` rewrites one file in the canonical style:
+  two-space indent per block, spaces around operators, at most one
+  blank line, final newline. Comments and string contents are
+  preserved. Formatting is idempotent (`fmt(fmt(x))` equals
+  `fmt(x)`), and a file with a syntax error is reported, not
+  reformatted. `born fmt --check` exits nonzero without writing if
+  the file is not already formatted.
+- `--json` (with `build`, `check`, or `fmt`) prints exactly one
+  JSON object on stdout and nothing else:
+  `{"ok":true,"diagnostics":[]}` on success, or
+  `{"ok":false,"diagnostics":[{"file":...,"line":...,"column":...,"message":...,"suggestion":...,"source":...}]}`
+  on failure, where `suggestion` is the did-you-mean name or `null`.
+  Exit codes are unchanged. This is the interface for editors, CI,
+  and AI fix loops.
 - `born --version` prints the compiler version.
 
 ## 14. Complete example
@@ -759,7 +949,7 @@ hello Xay
 
 ```text
 program     = { import | global | typeDecl | funDecl } startBlock
-import      = "import" ident
+import      = "import" ( ident | stringLit )   // module, or "file.born"
 global      = ("var" | "fix") ident [ type ] "=" expr
 typeDecl    = "type" ident { ident type } "end"
 funDecl     = "fun" ident "(" [ param { "," param } ] ")" [ type ]
@@ -770,8 +960,10 @@ type        = "int" | "float" | "bool" | "str"
             | "list" type | ident
 
 statement   = varDecl | assign | compoundAssign | outStmt
-            | ifStmt | forStmt | whileStmt
+            | ifStmt | forStmt | whileStmt | tryStmt | failStmt
             | "break" | "continue" | retStmt | exprStmt
+tryStmt     = "try" { statement } "else" ident { statement } "end"
+failStmt    = "fail" expr
 varDecl     = ("var" | "fix") ident [ type ] "=" expr
 assign      = lvalue "=" expr
 compoundAssign = lvalue ("+=" | "-=" | "*=" | "/=") expr

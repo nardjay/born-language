@@ -1,0 +1,5 @@
+import "helper.txt"
+
+start
+  out 1
+end

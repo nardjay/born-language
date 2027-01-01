@@ -1,0 +1,5 @@
+import "inner.born"
+
+fun left() int
+  ret base() + 1
+end

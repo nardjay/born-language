@@ -1,0 +1,10 @@
+import net
+
+start
+  try
+    var page = net.get("https://localhost:18793/")
+    out "unexpected success: {page}"
+  else err
+    out "rejected"
+  end
+end

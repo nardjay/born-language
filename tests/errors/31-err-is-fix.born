@@ -1,0 +1,7 @@
+start
+  try
+    fail "x"
+  else err
+    err = "changed"
+  end
+end

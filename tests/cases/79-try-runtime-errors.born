@@ -1,0 +1,15 @@
+start
+  var xs = [10, 20]
+  var n = 0
+  try
+    out 10 / n
+  else err
+    out "caught: {err}"
+  end
+  try
+    out xs[5]
+  else err
+    out "caught: {err}"
+  end
+  out "still running"
+end

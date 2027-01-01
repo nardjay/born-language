@@ -1,0 +1,5 @@
+import "modules/has-start.born"
+
+start
+  out 1
+end

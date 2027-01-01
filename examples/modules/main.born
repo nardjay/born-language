@@ -1,0 +1,14 @@
+// Multi-file programs: import "helper.born" brings in the functions,
+// types, and constants from helper.born (same folder). Paths are
+// relative to the importing file.
+// Build and run:
+//   born build main.born
+//   ./main
+import "helper.born"
+
+start
+  out shout("xay")
+  var p = Point { x: 3, y: 4 }
+  out "point sum: {p.x + p.y}"
+  out GREETING
+end

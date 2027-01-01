@@ -3,9 +3,14 @@
 Direction from Xay (2027-01-01): Born must really be fast, not slow.
 Speed first. Self-hosting after everything else is done.
 
+Status labels are used literally below: **Done** means shipped in a
+release, **Committed** means Xay has approved it as direction, and
+**Idea** means a candidate that has not been approved or scheduled.
+
 ## Done
 
 ### Born 1.0.0 — full language
+
 - Own syntax: `start/end`, `fun/var/fix`, `if/for/while`, `out/ask`,
   list, `type`, `import fs/net/json/math/time`
 - Compiler direct to native x86-64 machine code, Windows `.exe`
@@ -14,6 +19,7 @@ Speed first. Self-hosting after everything else is done.
 - Open source: github.com/nardjay/born-language
 
 ### Born 1.1.0 — first speed pass
+
 - Constant folding, inlining, lean call frames, register-direct
   arguments, immediate operands, loop rotation, dead-function
   elimination
@@ -23,13 +29,13 @@ Speed first. Self-hosting after everything else is done.
 
 ### Born 1.2.0 — second speed pass
 
-Detail in `SPEED-PLAN.md`.
+Detail in `SPEED-PLAN.md` (historical design note).
 
 - Fair benchmarks (size from stdin): fair loop 1.00x C, list 1.00x,
   call-heavy 1.30x, string 0.70x, record 0.50x, startup 0.97x
 - Tail-call optimization, multi-statement inlining, bounded
   recursive expansion, CSE, copy propagation, dead stores,
-  div/mod by constant without `idiv`, register allocation by use,
+  div/mod by constant, register allocation by use,
   for-list length hoisting, split runtime
 - Same-session A/B vs 1.1.0: fib(32) 19.31 -> 11.05 ms,
   call-heavy 340 -> 198 ms, nested 34.96 -> 18.81 ms
@@ -39,19 +45,58 @@ Detail in `SPEED-PLAN.md`.
 - Honest gap: recursive fib still about 2x slower than C; the
   1.0-1.3x fib target was not reached. Fair loop target reached.
 
-## Then: Born 1.3 — completeness gaps
+### Born 1.3.0 — completeness pack
 
-Only after speed is proven. Candidates, Xay picks order:
+- Multi-file programs: `import "helper.born"` shares functions,
+  types, and constants across files, with clear missing, circular,
+  and duplicate-definition errors
+- Explicit error handling: `try ... else err ... end`, `fail`, and
+  `lastError()`, backward compatible outside `try`
+- HTTPS in `net`: WinHTTP on Windows, system OpenSSL
+  (`libssl.so.3`) on Linux, certificate verification always on
+- String tools: new `str` module (split, join, trim, contains,
+  replace, upper, lower, startsWith, endsWith)
+- Tooling in one binary: `born fmt` and `--json` diagnostics
+- `TUTORIAL.md`, reorganized README, `CHANGELOG.md`,
+  `CONTRIBUTING.md`, GitHub Actions CI, runtime-blob consistency
+  check, and historical labels on the design-plan documents
+- 125/125 tests: 89 program cases, 32 compile-error cases, and
+  4 formatter/JSON tooling tests
+- Benchmarks re-run with no speed regression: fair loop and list
+  remain 1.00x C, string 0.70x, record 0.50x, call-heavy 1.30x,
+  recursive fib about 2.04x C, compile 3.89 ms
+- Windows compiler and programs verified under Wine, including
+  multi-file, formatter, JSON diagnostics, HTTP, and local HTTPS;
+  physical Windows PC verification is still outstanding
 
-- Multi-file programs (user modules, not only built-in imports)
-- HTTPS in `net`
-- Better string tools (split, trim, contains, replace)
-- Map/dictionary type if it stays clean
-- Error handling design that fits Born (no bloat)
-- More examples and a simple tutorial for new users and AI
+## Committed direction
 
-Non-goals stay non-goals unless Xay changes them: no package
-manager bloat, no classes/OOP, no English-sentence syntax.
+- **Speed stays a priority.** Future work must not regress runtime
+  speed, compile time, or executable size without an explicit,
+  measured reason. Recursive fib remains the clearest known gap
+  against C.
+- **Windows and Linux, x86-64 only for now.** No Mac and no Android
+  until Xay changes that decision.
+- **Clean and small.** New features must fit Born's own syntax and
+  avoid bloat, duplicate ways to do the same thing, and Rust-copy
+  design.
+- **Self-hosting comes later.** It is the Born 2.0 direction, after
+  the language and tooling are complete enough; it is not the next
+  release by default.
+
+## Ideas, not committed
+
+These are candidates only. They need Xay's approval and a design
+that keeps Born clean before they become roadmap commitments:
+
+- Map/dictionary type, if it can stay clean
+- More real sample applications beyond examples and microbenchmarks
+- Benchmark memory measurements and results from independent
+  machines
+- Splitting the single-file compiler into modules behind tests,
+  as its own careful change rather than a cosmetic reorganization
+- Additional platform support only if there is real user need and
+  testing capacity
 
 ## Later: Born 2.0 — self-hosting
 

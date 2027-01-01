@@ -1,0 +1,5 @@
+start
+  try
+    out 1
+  end
+end

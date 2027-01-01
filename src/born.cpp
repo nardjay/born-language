@@ -28,7 +28,7 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 1.2.0";
+static const char* kVersion = "Born 1.3.0";
 
 // ------------------------------------------------------------------ errors
 
@@ -37,11 +37,23 @@ struct CompileError {
   int line = 0, col = 0;
   std::string message;
   std::string sourceLine;
+  std::string suggestion;  // e.g. the did-you-mean name, or empty
 };
 
 [[noreturn]] static void fail(const std::string& file, int line, int col,
-                              const std::string& msg, const std::string& srcLine) {
-  throw CompileError{file, line, col, msg, srcLine};
+                              const std::string& msg, const std::string& srcLine,
+                              const std::string& suggestion = "") {
+  throw CompileError{file, line, col, msg, srcLine, suggestion};
+}
+
+// Source lines of every file loaded in this compilation (main file plus
+// imported .born files), so errors point at the right file and line.
+static std::map<std::string, std::vector<std::string>> g_sourceLines;
+static std::string sourceLineOf(const std::string& file, int line) {
+  auto it = g_sourceLines.find(file);
+  if (it == g_sourceLines.end()) return "";
+  if (line >= 1 && line <= (int)it->second.size()) return it->second[line - 1];
+  return "";
 }
 
 static int editDistance(const std::string& a, const std::string& b) {
@@ -125,7 +137,7 @@ struct Token {
 static const std::set<std::string> kKeywords = {
     "start", "end", "fun", "ret", "var", "fix", "if", "else", "for",
     "while", "break", "continue", "import", "type", "out", "ask",
-    "and", "or", "not", "true", "false"};
+    "and", "or", "not", "true", "false", "try", "fail"};
 
 struct Lexer {
   std::string file;
@@ -139,6 +151,7 @@ struct Lexer {
     std::string l;
     while (std::getline(in, l)) lines.push_back(l);
     if (lines.empty()) lines.push_back("");
+    g_sourceLines[file] = lines;
   }
   std::string srcLine(int ln) const {
     if (ln >= 1 && ln <= (int)lines.size()) return lines[ln - 1];
@@ -314,6 +327,7 @@ struct Expr {
     Call, ModuleCall, ModuleConst, Field, Index, Unary, Binary, Ask, Cond
   } kind;
   int line = 1, col = 1;
+  std::string file;
   Type type;                       // filled by checker
   int64_t intVal = 0;
   double floatVal = 0;
@@ -331,9 +345,10 @@ using StmtPtr = std::shared_ptr<Stmt>;
 struct Stmt {
   enum Kind {
     VarDecl, Assign, CompoundAssign, Out, ExprStmt, If, While, ForRange,
-    ForList, Break, Continue, Ret
+    ForList, Break, Continue, Ret, Try, Fail
   } kind;
   int line = 1, col = 1;
+  std::string file;
   std::string name;                // variable / loop variable name
   std::string op;                  // compound assignment operator
   Type declaredType;               // VarDecl annotation (Unknown = infer)
@@ -352,7 +367,7 @@ struct Stmt {
   std::shared_ptr<Symbol> hidden3;       // hidden list length (for-list)
 };
 
-struct Param { std::string name; Type type; int line, col; };
+struct Param { std::string name; Type type; int line, col; std::string file; };
 
 struct FuncDecl {
   std::string name;
@@ -360,6 +375,7 @@ struct FuncDecl {
   Type returnType = Type::simple(TypeKind::Void);
   std::vector<StmtPtr> body;
   int line = 1, col = 1;
+  std::string file;
   std::vector<std::shared_ptr<Symbol>> localsInOrder;  // filled by checker
 };
 
@@ -367,6 +383,7 @@ struct RecordDecl {
   std::string name;
   std::vector<std::pair<std::string, Type>> fields;
   int line = 1, col = 1;
+  std::string file;
   int fieldIndex(const std::string& f) const {
     for (int i = 0; i < (int)fields.size(); i++)
       if (fields[i].first == f) return i;
@@ -380,11 +397,22 @@ struct GlobalDecl {
   bool isFix = false;
   ExprPtr init;
   int line = 1, col = 1;
+  std::string file;
   std::shared_ptr<Symbol> symbol;
+};
+
+struct FileImport {
+  std::string path;  // as written in the import string
+  int line = 1, col = 1;
+  std::string file;  // importing file
 };
 
 struct Program {
   std::set<std::string> imports;
+  // Built-in module imports are per file: a file may use fs only if
+  // that file itself says import fs.
+  std::map<std::string, std::set<std::string>> importsByFile;
+  std::vector<FileImport> fileImports;
   std::vector<GlobalDecl> globals;
   std::map<std::string, RecordDecl> records;
   std::vector<std::string> recordOrder;
@@ -463,18 +491,40 @@ struct Parser {
            s == "list" || (!s.empty() && std::isupper((unsigned char)s[0]));
   }
 
-  Program parseProgram() {
+  // isMain: this is the program's main file (the only file that may
+  // contain start). requireStart: false only for `born fmt`, which
+  // formats one file without judging whether it is a whole program.
+  Program parseProgram(bool isMain = true, bool requireStart = true) {
     Program prog;
     skipNewlines();
     while (cur().kind != Tok::End) {
       if (isKw("import")) {
         take();
         Token t = cur();
+        if (t.kind == Tok::StrLit) {
+          // User module: import "helper.born" (relative to this file).
+          take();
+          std::string path;
+          for (auto& part : t.parts) {
+            if (part.isExpr)
+              error(t, "import path must be a plain string, like: import \"helper.born\"");
+            path += part.text;
+          }
+          if (path.size() < 6 || path.substr(path.size() - 5) != ".born")
+            error(t, "imported file must be a .born file: import \"" + path + "\"");
+          prog.fileImports.push_back({path, t.line, t.col, file});
+          endOfLine();
+          skipNewlines();
+          continue;
+        }
         std::string mod = expectName("module");
-        static const std::set<std::string> known = {"fs", "net", "json", "math", "time"};
+        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str"};
         if (!known.count(mod))
-          error(t, "unknown module '" + mod + "' (modules are: fs, net, json, math, time)");
+          error(t, "unknown module '" + mod +
+                       "' (modules are: fs, net, json, math, time, str; "
+                       "for your own file write: import \"helper.born\")");
         prog.imports.insert(mod);
+        prog.importsByFile[file].insert(mod);
         endOfLine();
       } else if (isKw("type")) {
         parseRecord(prog);
@@ -482,6 +532,9 @@ struct Parser {
         parseFunction(prog);
       } else if (isKw("start")) {
         Token t = take();
+        if (!isMain)
+          error(t, "an imported file cannot have a start block; start "
+                   "belongs in the main file");
         if (prog.hasStart) error(t, "program already has a start block");
         prog.hasStart = true;
         prog.startLine = t.line;
@@ -496,7 +549,7 @@ struct Parser {
       }
       skipNewlines();
     }
-    if (!prog.hasStart)
+    if (!prog.hasStart && requireStart)
       error(cur(), "program has no start block (every Born program runs inside start ... end)");
     return prog;
   }
@@ -504,7 +557,7 @@ struct Parser {
   void parseRecord(Program& prog) {
     Token t = take();  // type
     RecordDecl rec;
-    rec.line = t.line; rec.col = t.col;
+    rec.line = t.line; rec.col = t.col; rec.file = file;
     rec.name = expectName("type");
     if (prog.records.count(rec.name)) error(t, "type '" + rec.name + "' is already defined");
     endOfLine();
@@ -529,7 +582,7 @@ struct Parser {
   void parseGlobal(Program& prog) {
     Token t = cur();
     GlobalDecl g;
-    g.line = t.line; g.col = t.col;
+    g.line = t.line; g.col = t.col; g.file = file;
     g.isFix = isKw("fix");
     take();
     g.name = expectName("variable");
@@ -546,7 +599,7 @@ struct Parser {
   void parseFunction(Program& prog) {
     Token t = take();  // fun
     FuncDecl fn;
-    fn.line = t.line; fn.col = t.col;
+    fn.line = t.line; fn.col = t.col; fn.file = file;
     fn.name = expectName("function");
     if (prog.functions.count(fn.name)) error(t, "function '" + fn.name + "' is already defined");
     expect(Tok::LParen, "'(' after function name");
@@ -555,7 +608,7 @@ struct Parser {
       for (;;) {
         Token pt = cur();
         Param p;
-        p.line = pt.line; p.col = pt.col;
+        p.line = pt.line; p.col = pt.col; p.file = file;
         p.name = expectName("parameter");
         p.type = parseType();
         fn.params.push_back(p);
@@ -588,7 +641,7 @@ struct Parser {
 
   StmtPtr makeStmt(Stmt::Kind k, const Token& t) {
     auto s = std::make_shared<Stmt>();
-    s->kind = k; s->line = t.line; s->col = t.col;
+    s->kind = k; s->line = t.line; s->col = t.col; s->file = file;
     return s;
   }
 
@@ -685,6 +738,30 @@ struct Parser {
       endOfLine();
       return s;
     }
+    if (isKw("try")) {
+      auto s = makeStmt(Stmt::Try, t);
+      take();
+      endOfLine();
+      s->body = parseBlock();
+      if (!isKw("else"))
+        error(cur(), "try needs an else block for the error: "
+                     "try ... else err ... end");
+      take();  // else
+      s->name = expectName("error variable");
+      endOfLine();
+      s->hasElse = true;
+      s->elseBody = parseBlock();
+      expectKw("end");
+      endOfLine();
+      return s;
+    }
+    if (isKw("fail")) {
+      auto s = makeStmt(Stmt::Fail, t);
+      take();
+      s->expr = parseExpr();
+      endOfLine();
+      return s;
+    }
     if (isKw("break")) { take(); endOfLine(); return makeStmt(Stmt::Break, t); }
     if (isKw("continue")) { take(); endOfLine(); return makeStmt(Stmt::Continue, t); }
     // Assignment or expression statement.
@@ -709,7 +786,7 @@ struct Parser {
 
   ExprPtr makeExpr(Expr::Kind k, const Token& t) {
     auto e = std::make_shared<Expr>();
-    e->kind = k; e->line = t.line; e->col = t.col;
+    e->kind = k; e->line = t.line; e->col = t.col; e->file = file;
     return e;
   }
 
@@ -929,7 +1006,7 @@ struct Parser {
       take();
       std::string name = t.text;
       // Module call or constant: fs.read(...), math.PI
-      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time"};
+      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str"};
       if (modules.count(name) && cur().kind == Tok::Dot &&
           peekAt(1).kind == Tok::Ident) {
         take();  // dot
@@ -1006,8 +1083,7 @@ struct ModuleSig {
 };
 
 struct Checker {
-  std::string file;
-  Lexer& lexer;
+  std::string file;  // main file (fallback for nodes without a file)
   Program& prog;
   std::vector<std::map<std::string, std::shared_ptr<Symbol>>> scopes;
   std::map<std::string, std::shared_ptr<Symbol>> globals;
@@ -1016,23 +1092,30 @@ struct Checker {
   int loopDepth = 0;
   std::vector<std::shared_ptr<Symbol>>* localsSink = nullptr;
 
-  Checker(std::string f, Lexer& lx, Program& p)
-      : file(std::move(f)), lexer(lx), prog(p) {}
+  Checker(std::string f, Program& p) : file(std::move(f)), prog(p) {}
 
-  [[noreturn]] void error(int line, int col, const std::string& msg) const {
-    fail(file, line, col, msg, lexer.srcLine(line));
+  [[noreturn]] void errorIn(const std::string& f, int line, int col,
+                            const std::string& msg,
+                            const std::string& suggestion = "") const {
+    std::string useFile = f.empty() ? file : f;
+    fail(useFile, line, col, msg, sourceLineOf(useFile, line), suggestion);
   }
-  [[noreturn]] void errorAt(const Expr& e, const std::string& msg) const {
-    error(e.line, e.col, msg);
+  [[noreturn]] void error(int line, int col, const std::string& msg) const {
+    errorIn(file, line, col, msg);
+  }
+  [[noreturn]] void errorAt(const Expr& e, const std::string& msg,
+                            const std::string& suggestion = "") const {
+    errorIn(e.file, e.line, e.col, msg, suggestion);
   }
   [[noreturn]] void errorAt(const Stmt& s, const std::string& msg) const {
-    error(s.line, s.col, msg);
+    errorIn(s.file, s.line, s.col, msg);
   }
 
-  void validateType(const Type& t, int line, int col) {
+  void validateType(const Type& t, int line, int col,
+                    const std::string& f = "") {
     if (t.kind == TypeKind::Record && !prog.records.count(t.record))
-      error(line, col, "unknown type '" + t.record + "'");
-    if (t.kind == TypeKind::List && t.elem) validateType(*t.elem, line, col);
+      errorIn(f, line, col, "unknown type '" + t.record + "'");
+    if (t.kind == TypeKind::List && t.elem) validateType(*t.elem, line, col, f);
   }
 
   std::shared_ptr<Symbol> lookup(const std::string& name) {
@@ -1071,15 +1154,17 @@ struct Checker {
     // Validate record field types.
     for (auto& name : prog.recordOrder) {
       auto& rec = prog.records[name];
-      for (auto& f : rec.fields) validateType(f.second, rec.line, rec.col);
+      for (auto& f : rec.fields)
+        validateType(f.second, rec.line, rec.col, rec.file);
     }
     // Globals: declare all first (forward references allowed), then check inits.
     int gidx = 0;
     for (auto& g : prog.globals) {
       if (globals.count(g.name))
-        error(g.line, g.col, "'" + g.name + "' is already declared");
+        errorIn(g.file, g.line, g.col, "'" + g.name + "' is already declared");
       if (prog.functions.count(g.name) || prog.records.count(g.name))
-        error(g.line, g.col, "'" + g.name + "' is already used by a function or type");
+        errorIn(g.file, g.line, g.col,
+                "'" + g.name + "' is already used by a function or type");
       auto sym = std::make_shared<Symbol>();
       sym->name = g.name; sym->fix = g.isFix;
       sym->kind = Symbol::Global; sym->index = gidx++;
@@ -1088,14 +1173,14 @@ struct Checker {
       globals[g.name] = sym;
     }
     for (auto& g : prog.globals) {
-      validateType(g.declaredType, g.line, g.col);
+      validateType(g.declaredType, g.line, g.col, g.file);
       Type initType = checkExpr(g.init, g.declaredType);
       if (g.declaredType.kind == TypeKind::Unknown) {
         if (initType.kind == TypeKind::Unknown)
-          error(g.line, g.col, "cannot tell the type of '" + g.name + "'; write it like: var " + g.name + " list int = []");
+          errorIn(g.file, g.line, g.col, "cannot tell the type of '" + g.name + "'; write it like: var " + g.name + " list int = []");
         g.symbol->type = initType;
       } else if (!assignable(g.declaredType, initType)) {
-        error(g.line, g.col, "'" + g.name + "' is " + g.declaredType.str() +
+        errorIn(g.file, g.line, g.col, "'" + g.name + "' is " + g.declaredType.str() +
               " but the value is " + initType.str());
       }
     }
@@ -1103,9 +1188,10 @@ struct Checker {
     for (auto& name : prog.functionOrder) {
       FuncDecl& fn = prog.functions[name];
       if (fn.params.size() > 8)
-        error(fn.line, fn.col, "function '" + fn.name + "' has more than 8 parameters");
-      for (auto& p : fn.params) validateType(p.type, p.line, p.col);
-      validateType(fn.returnType, fn.line, fn.col);
+        errorIn(fn.file, fn.line, fn.col,
+                "function '" + fn.name + "' has more than 8 parameters");
+      for (auto& p : fn.params) validateType(p.type, p.line, p.col, p.file);
+      validateType(fn.returnType, fn.line, fn.col, fn.file);
       currentFunc = &fn;
       inStart = false;
       localsSink = &fn.localsInOrder;
@@ -1114,7 +1200,7 @@ struct Checker {
       std::set<std::string> seen;
       for (auto& p : fn.params) {
         if (!seen.insert(p.name).second)
-          error(p.line, p.col, "parameter '" + p.name + "' is used twice");
+          errorIn(p.file, p.line, p.col, "parameter '" + p.name + "' is used twice");
         auto sym = std::make_shared<Symbol>();
         sym->name = p.name; sym->type = p.type; sym->kind = Symbol::Local;
         sym->index = (int)fn.localsInOrder.size();
@@ -1123,7 +1209,7 @@ struct Checker {
       }
       checkBlock(fn.body);
       if (fn.returnType.kind != TypeKind::Void && !blockReturns(fn.body))
-        error(fn.line, fn.col, "function '" + fn.name + "' must ret a " +
+        errorIn(fn.file, fn.line, fn.col, "function '" + fn.name + "' must ret a " +
               fn.returnType.str() + " on every path");
       scopes.clear();
     }
@@ -1143,7 +1229,9 @@ struct Checker {
   bool blockReturns(const std::vector<StmtPtr>& body) {
     if (body.empty()) return false;
     const Stmt& last = *body.back();
-    if (last.kind == Stmt::Ret) return true;
+    if (last.kind == Stmt::Ret || last.kind == Stmt::Fail) return true;
+    if (last.kind == Stmt::Try)
+      return blockReturns(last.body) && blockReturns(last.elseBody);
     if (last.kind == Stmt::If && last.hasElse) {
       if (!blockReturns(last.body) || !blockReturns(last.elseBody)) return false;
       for (auto& ei : last.elseIfs) if (!blockReturns(ei.second)) return false;
@@ -1164,7 +1252,7 @@ struct Checker {
   void checkStmt(StmtPtr s) {
     switch (s->kind) {
       case Stmt::VarDecl: {
-        validateType(s->declaredType, s->line, s->col);
+        validateType(s->declaredType, s->line, s->col, s->file);
         Type varType = s->declaredType;
         if (s->expr) {
           Type initType = checkExpr(s->expr, varType);
@@ -1286,6 +1374,27 @@ struct Checker {
         scopes.pop_back();
         break;
       }
+      case Stmt::Try: {
+        checkScopedBlock(s->body);
+        auto sym = std::make_shared<Symbol>();
+        sym->name = s->name;
+        sym->type = Type::simple(TypeKind::Str);
+        sym->fix = true;
+        sym->kind = Symbol::Local;
+        s->symbol = sym;
+        scopes.push_back({});
+        declareLocal(*s, sym);
+        checkBlock(s->elseBody);
+        scopes.pop_back();
+        break;
+      }
+      case Stmt::Fail: {
+        Type t = checkExpr(s->expr, Type());
+        if (t.kind != TypeKind::Str)
+          errorAt(*s, "fail needs a str message, got " + t.str() +
+                          "; write: fail \"what went wrong\"");
+        break;
+      }
       case Stmt::Break:
         if (loopDepth == 0) errorAt(*s, "break is only allowed inside a loop");
         break;
@@ -1354,23 +1463,24 @@ struct Checker {
     std::string msg = "unknown name '" + e.text + "'";
     std::string sug = suggestion(e.text);
     if (!sug.empty()) msg += " (did you mean '" + sug + "'?)";
-    errorAt(e, msg);
+    errorAt(e, msg, sug);
   }
 
   Type checkBinaryOp(const Stmt& s, const std::string& op, Type a, Type b) {
-    return checkBinaryOpImpl(s.line, s.col, op, a, b);
+    return checkBinaryOpImpl(s.file, s.line, s.col, op, a, b);
   }
-  Type checkBinaryOpImpl(int line, int col, const std::string& op, Type a, Type b) {
+  Type checkBinaryOpImpl(const std::string& f, int line, int col,
+                         const std::string& op, Type a, Type b) {
     if (op == "+" && a.kind == TypeKind::Str && b.kind == TypeKind::Str)
       return Type::simple(TypeKind::Str);
     if (a.isNumeric() && b.isNumeric()) {
       if (op == "%" && (a.kind == TypeKind::Float || b.kind == TypeKind::Float))
-        error(line, col, "% works on int values; use math functions for float");
+        errorIn(f, line, col, "% works on int values; use math functions for float");
       if (a.kind == TypeKind::Float || b.kind == TypeKind::Float)
         return Type::simple(TypeKind::Float);
       return Type::simple(TypeKind::Int);
     }
-    error(line, col, "cannot use '" + op + "' on " + a.str() + " and " + b.str());
+    errorIn(f, line, col, "cannot use '" + op + "' on " + a.str() + " and " + b.str());
   }
 
   static const std::map<std::string, ModuleSig>& moduleSigs() {
@@ -1404,8 +1514,24 @@ struct Checker {
       sigs["json.quote"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
       sigs["net.get"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
       sigs["net.post"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["str.split"] = {{T(TypeKind::Str), T(TypeKind::Str)}, listStr};
+      sigs["str.trim"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["str.contains"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["str.replace"] = {{T(TypeKind::Str), T(TypeKind::Str), T(TypeKind::Str)},
+                             T(TypeKind::Str)};
+      sigs["str.upper"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["str.lower"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["str.startsWith"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["str.endsWith"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["str.join"] = {{listStr, T(TypeKind::Str)}, T(TypeKind::Str)};
     }
     return sigs;
+  }
+
+  bool moduleImported(const ExprPtr& e) {
+    auto it = prog.importsByFile.find(e->file);
+    if (it != prog.importsByFile.end()) return it->second.count(e->text) > 0;
+    return prog.imports.count(e->text) > 0;
   }
 
   Type checkExpr(ExprPtr e, Type expected) {
@@ -1534,7 +1660,7 @@ struct Checker {
           result = Type::simple(TypeKind::Bool);
           break;
         }
-        result = checkBinaryOpImpl(e->line, e->col, op, a, b);
+        result = checkBinaryOpImpl(e->file, e->line, e->col, op, a, b);
         break;
       }
       case Expr::Call: {
@@ -1542,7 +1668,7 @@ struct Checker {
         break;
       }
       case Expr::ModuleCall: {
-        if (!prog.imports.count(e->text))
+        if (!moduleImported(e))
           errorAt(*e, "module '" + e->text + "' is not imported; add: import " + e->text);
         std::string key = e->text + "." + e->text2;
         // Numeric-generic math functions.
@@ -1578,7 +1704,7 @@ struct Checker {
         break;
       }
       case Expr::ModuleConst: {
-        if (!prog.imports.count(e->text))
+        if (!moduleImported(e))
           errorAt(*e, "module '" + e->text + "' is not imported; add: import " + e->text);
         if (e->text == "math" && (e->text2 == "PI" || e->text2 == "E"))
           result = Type::simple(TypeKind::Float);
@@ -1604,6 +1730,10 @@ struct Checker {
       if (t.kind != TypeKind::Str && t.kind != TypeKind::List)
         errorAt(*e, "len works on str and list, got " + t.str());
       return Type::simple(TypeKind::Int);
+    }
+    if (name == "lastError") {
+      if (e->args.size() != 0) errorAt(*e, "lastError takes no arguments");
+      return Type::simple(TypeKind::Str);
     }
     if (name == "push") {
       if (e->args.size() != 2) errorAt(*e, "push takes 2 arguments: push(list, value)");
@@ -1902,6 +2032,118 @@ struct Asm {
   }
 };
 
+
+
+// ------------------------------------------------------------------ loader
+//
+// Multi-file programs: import "helper.born" brings that file's
+// functions, types, and globals into the program. Names live in one
+// program-wide namespace (a duplicate name in two files is a compile
+// error naming both files). Only the main file may contain start.
+// Imported files may import further files; a file imported more than
+// once is included once; circular imports are an error. Paths are
+// relative to the importing file. Built-in module imports (fs, net,
+// ...) stay per file: each file imports what it uses.
+
+static bool readFileText(const std::string& path, std::string& out) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  out = ss.str();
+  return true;
+}
+
+static void mergeProgram(Program& dst, Program& src) {
+  for (auto& m : src.imports) dst.imports.insert(m);
+  for (auto& kv : src.importsByFile)
+    for (auto& m : kv.second) dst.importsByFile[kv.first].insert(m);
+  for (auto& g : src.globals) dst.globals.push_back(g);
+  for (auto& name : src.recordOrder) {
+    RecordDecl& rec = src.records[name];
+    if (dst.records.count(name)) {
+      const RecordDecl& other = dst.records[name];
+      fail(rec.file, rec.line, rec.col,
+           "type '" + name + "' is already defined in " + other.file +
+               ":" + std::to_string(other.line),
+           sourceLineOf(rec.file, rec.line));
+    }
+    dst.recordOrder.push_back(name);
+    dst.records[name] = rec;
+  }
+  for (auto& name : src.functionOrder) {
+    FuncDecl& fn = src.functions[name];
+    if (dst.functions.count(name)) {
+      const FuncDecl& other = dst.functions[name];
+      fail(fn.file, fn.line, fn.col,
+           "function '" + name + "' is already defined in " + other.file +
+               ":" + std::to_string(other.line),
+           sourceLineOf(fn.file, fn.line));
+    }
+    dst.functionOrder.push_back(name);
+    dst.functions[name] = fn;
+  }
+  if (src.hasStart) {
+    dst.hasStart = true;
+    dst.startLine = src.startLine;
+    dst.startBody = src.startBody;
+  }
+}
+
+struct Loader {
+  std::set<std::string> done;          // canonical paths already merged
+  std::vector<std::string> stackCanon; // import chain (cycle detection)
+  std::vector<std::string> stackDisplay;
+
+  Program load(const std::string& displayPath, bool isMain,
+               const FileImport* site) {
+    std::error_code ec;
+    std::string canon =
+        std::filesystem::weakly_canonical(
+            std::filesystem::absolute(displayPath, ec), ec)
+            .string();
+    for (size_t i = 0; i < stackCanon.size(); i++) {
+      if (stackCanon[i] == canon && site) {
+        std::string chain;
+        for (size_t j = i; j < stackDisplay.size(); j++)
+          chain += stackDisplay[j] + " -> ";
+        chain += displayPath;
+        fail(site->file, site->line, site->col,
+             "circular import: " + chain,
+             sourceLineOf(site->file, site->line));
+      }
+    }
+    if (done.count(canon)) return Program();
+    std::string source;
+    if (!readFileText(displayPath, source)) {
+      if (site)
+        fail(site->file, site->line, site->col,
+             "cannot open imported file '" + site->path + "' (looked for " +
+                 displayPath + ")",
+             sourceLineOf(site->file, site->line));
+      fail(displayPath, 0, 0, "cannot open " + displayPath, "");
+    }
+    Lexer lexer(displayPath, source);
+    Parser parser(displayPath, lexer, lexer.run());
+    Program own = parser.parseProgram(isMain, isMain);
+    done.insert(canon);
+    stackCanon.push_back(canon);
+    stackDisplay.push_back(displayPath);
+    Program result;
+    std::filesystem::path dir = std::filesystem::path(displayPath).parent_path();
+    for (auto& imp : own.fileImports) {
+      std::filesystem::path child = std::filesystem::path(imp.path);
+      if (child.is_relative()) child = dir / child;
+      std::string childDisplay = child.lexically_normal().string();
+      Program childProg = load(childDisplay, false, &imp);
+      mergeProgram(result, childProg);
+    }
+    stackCanon.pop_back();
+    stackDisplay.pop_back();
+    mergeProgram(result, own);
+    return result;
+  }
+};
 
 // ------------------------------------------------------------------ optimizer
 //
@@ -2512,6 +2754,7 @@ struct Optimizer {
         if (s->symbol) writes.insert(s->symbol.get());
         reads[s->symbol.get()]++;
       }
+      if (s->kind == Stmt::Try && s->symbol) writes.insert(s->symbol.get());
       for (auto& b : s->body) walk(b);
       for (auto& ei : s->elseIfs) {
         readExpr(ei.first);
@@ -2643,7 +2886,9 @@ struct CodeGen {
   std::map<std::string, std::string> stringLiterals;
   int labelCounter = 0;
   int depth = 0;  // pushes beyond frame base; frame base rsp is 16-aligned
-  std::vector<std::pair<std::string, std::string>> loopLabels;  // break, continue
+  struct LoopLabels { std::string breakLabel, continueLabel; int tryDepth; };
+  std::vector<LoopLabels> loopLabels;
+  int tryDepth = 0;  // try blocks enclosing the current statement
   std::string returnLabel;
   Type currentReturn = Type::simple(TypeKind::Void);
   bool inStart = false;
@@ -2848,9 +3093,21 @@ struct CodeGen {
     return need;
   }
 
+  static bool containsTry(const std::vector<StmtPtr>& body) {
+    for (auto& s : body) {
+      if (s->kind == Stmt::Try) return true;
+      if (containsTry(s->body) || containsTry(s->elseBody)) return true;
+      for (auto& ei : s->elseIfs) if (containsTry(ei.second)) return true;
+    }
+    return false;
+  }
   FrameInfo assignLocals(std::vector<std::shared_ptr<Symbol>>& locals,
                          const std::vector<StmtPtr>& body,
                          size_t paramCount = 0) {
+    // A function containing try keeps locals in stack slots: unwinding
+    // restores callee-saved registers to their try-entry values, so a
+    // register local assigned inside try would silently revert.
+    bool forceStack = containsTry(body);
     static const int pool[5] = {RBX, 12, 13, 14, 15};
     FrameInfo fi;
     std::map<const Symbol*, int> counts;
@@ -2870,7 +3127,7 @@ struct CodeGen {
     });
     int usedLocals = 0;
     for (auto& sym : locals) if (counts[sym.get()] > 0) usedLocals++;
-    int regBudget = std::min(5, usedLocals);
+    int regBudget = forceStack ? 0 : std::min(5, usedLocals);
     if (tempNeed > 0 && regBudget >= 5) regBudget = 4;
     int tempBudget = std::min(tempNeed, 5 - regBudget);
     std::set<int> usedPool;
@@ -2975,6 +3232,7 @@ struct CodeGen {
     // Start block.
     {
       FrameInfo fi = assignLocals(checker.startLocals, prog.startBody);
+      tryDepth = 0;
       genPrologue(fi);
       inStart = true;
       currentReturn = Type::simple(TypeKind::Int);
@@ -3018,6 +3276,7 @@ struct CodeGen {
       FuncDecl& fn = prog.functions[name];
       a.label("fun:" + name);
       FrameInfo fi = assignLocals(fn.localsInOrder, fn.body, fn.params.size());
+      tryDepth = 0;
       genPrologue(fi);
       static const int paramRegs[8] = {RDI, RSI, RDX, RCX, 8, 9, 10, 11};
       for (size_t i = 0; i < fn.params.size(); i++) {
@@ -3630,6 +3889,10 @@ struct CodeGen {
       a.load(RAX, RAX, 0);  // len is the first field of both str and list
       return;
     }
+    if (name == "lastError") {
+      callRuntime("rt_last_error", {}, false);
+      return;
+    }
     if (name == "push") {
       genExpr(e->args[0]); push(RAX);
       genExpr(e->args[1]);
@@ -3786,6 +4049,15 @@ struct CodeGen {
         {"json.quote", "rt_json_quote", {S}, S},
         {"net.get", "rt_net_get", {S}, S},
         {"net.post", "rt_net_post", {S, S}, S},
+        {"str.split", "rt_str_split", {S, S}, Type::listOf(S)},
+        {"str.trim", "rt_str_trim", {S}, S},
+        {"str.contains", "rt_str_contains", {S, S}, B},
+        {"str.replace", "rt_str_replace", {S, S, S}, S},
+        {"str.upper", "rt_str_upper", {S}, S},
+        {"str.lower", "rt_str_lower", {S}, S},
+        {"str.startsWith", "rt_str_starts_with", {S, S}, B},
+        {"str.endsWith", "rt_str_ends_with", {S, S}, B},
+        {"str.join", "rt_str_join", {Type::listOf(S), S}, S},
     };
     for (auto& row : table) {
       if (key == row.key) {
@@ -3867,8 +4139,10 @@ struct CodeGen {
     if (body.empty()) return false;
     const StmtPtr& last = body.back();
     if (last->kind == Stmt::Ret || last->kind == Stmt::Break ||
-        last->kind == Stmt::Continue)
+        last->kind == Stmt::Continue || last->kind == Stmt::Fail)
       return true;
+    if (last->kind == Stmt::Try)
+      return blockTerminates(last->body) && blockTerminates(last->elseBody);
     if (last->kind == Stmt::If && last->hasElse) {
       if (!blockTerminates(last->body) || !blockTerminates(last->elseBody))
         return false;
@@ -4082,7 +4356,7 @@ struct CodeGen {
         if (!(s->expr->kind == Expr::BoolLit))
           genJumpIfFalse(s->expr, done);
         a.label(top);
-        loopLabels.push_back({done, cond});
+        loopLabels.push_back({done, cond, tryDepth});
         for (auto& st : s->body) genStmt(st);
         loopLabels.pop_back();
         a.label(cond);
@@ -4121,7 +4395,7 @@ struct CodeGen {
         emitCmp();
         a.jcc(s->inclusive ? 0xF : 0xD, done);  // jg / jge
         a.label(top);
-        loopLabels.push_back({done, inc});
+        loopLabels.push_back({done, inc, tryDepth});
         for (auto& st : s->body) genStmt(st);
         loopLabels.pop_back();
         a.label(inc);
@@ -4186,7 +4460,7 @@ struct CodeGen {
           a.loadSIB(RAX, RCX, RAX);
         }
         storeSymbol(s->symbol);
-        loopLabels.push_back({done, inc});
+        loopLabels.push_back({done, inc, tryDepth});
         for (auto& st : s->body) genStmt(st);
         loopLabels.pop_back();
         a.label(inc);
@@ -4201,16 +4475,51 @@ struct CodeGen {
         a.label(done);
         break;
       }
+      case Stmt::Try: {
+        std::string elseLabel = newLabel("try_else");
+        std::string doneLabel = newLabel("try_done");
+        int depthAtEntry = depth;
+        a.movRegImm64(RAX, 72);  // TryFrame size in the runtime
+        push(RAX);
+        callRuntime("rt_alloc", {false}, false);
+        push(RAX);
+        callRuntime("rt_try_enter", {false}, false);
+        a.testRegReg(RAX, RAX);
+        a.jcc(0x5, elseLabel);  // jne: an error unwound to here
+        tryDepth++;
+        for (auto& st : s->body) genStmt(st);
+        tryDepth--;
+        callRuntime("rt_try_pop", {}, false);
+        a.jmpLabel(doneLabel);
+        a.label(elseLabel);
+        depth = depthAtEntry;
+        callRuntime("rt_last_error", {}, false);
+        storeSymbol(s->symbol);
+        callRuntime("rt_clear_error", {}, false);
+        for (auto& st : s->elseBody) genStmt(st);
+        a.label(doneLabel);
+        break;
+      }
+      case Stmt::Fail: {
+        genExpr(s->expr);
+        push(RAX);
+        callRuntime("rt_fail", {false}, false);
+        break;
+      }
       case Stmt::Break:
-        a.jmpLabel(loopLabels.back().first);
+        for (int i = loopLabels.back().tryDepth; i < tryDepth; i++)
+          callRuntime("rt_try_pop", {}, false);
+        a.jmpLabel(loopLabels.back().breakLabel);
         break;
       case Stmt::Continue:
-        a.jmpLabel(loopLabels.back().second);
+        for (int i = loopLabels.back().tryDepth; i < tryDepth; i++)
+          callRuntime("rt_try_pop", {}, false);
+        a.jmpLabel(loopLabels.back().continueLabel);
         break;
       case Stmt::Ret: {
         // Tail call: ret f(simple args) becomes epilogue + jump, so
         // deep tail recursion uses constant stack.
-        if (!inStart && depth == 0 && s->expr &&
+        if (!inStart && depth == 0 && tryDepth == 0 && s->expr &&
             s->expr->kind == Expr::Call &&
             prog.functions.count(s->expr->text)) {
           FuncDecl& callee = prog.functions[s->expr->text];
@@ -4235,6 +4544,12 @@ struct CodeGen {
           genConvert(s->expr->type, currentReturn);
         } else {
           a.movRegImm64(RAX, 0);
+        }
+        if (tryDepth > 0) {
+          push(RAX);
+          for (int i = 0; i < tryDepth; i++)
+            callRuntime("rt_try_pop", {}, false);
+          pop(RAX);
         }
         if (!inStart && depth == 0) {
           genEpilogue(currentFrame);
@@ -4420,6 +4735,60 @@ struct CodeGen {
     imgData.resize(rtDataOff, 0);
     imgData.insert(imgData.end(), rtData.begin(), rtData.end());
 
+    // Linux dynamic imports (OpenSSL, for HTTPS): the runtime calls
+    // them through PLT stubs appended to the code; the dynamic linker
+    // fills GOT slots in the data area. Programs that do not use net
+    // have no imports and stay fully static, as before.
+    std::vector<std::string> linuxImports;
+    size_t pltOff = 0;
+    size_t dynOff = 0, dynSize = 0;  // dynamic-linking area in imgData
+    struct DynLayout {
+      size_t got, dynsym, dynstr, hash, versym, verneed, rela, dynamic;
+      size_t dynstrSize;
+      std::map<std::string, size_t> nameOff;
+    } dyn;
+    if (target == Target::Linux) {
+      std::set<std::string> names;
+      for (size_t i = 0; i < rt.relocCount; i++)
+        if (rt.relocs[i].targetSection == 2 && chunkUsed[rt.relocs[i].patchChunk])
+          names.insert(rt.relocs[i].importName);
+      linuxImports.assign(names.begin(), names.end());
+    }
+    if (!linuxImports.empty()) {
+      pltOff = alignUp(code.size(), 16);
+      code.resize(pltOff, 0x90);
+      for (size_t i = 0; i < linuxImports.size(); i++) {
+        // jmp *disp32(%rip) to this import's GOT slot (disp patched later)
+        code.insert(code.end(), {0xFF, 0x25, 0, 0, 0, 0});
+      }
+      size_t n = linuxImports.size();
+      dynOff = alignUp(imgData.size(), 16);
+      size_t cur = 0;
+      dyn.got = cur; cur += n * 8;
+      cur = alignUp(cur, 8);
+      dyn.dynsym = cur; cur += (n + 1) * 24;
+      dyn.dynstr = cur;
+      std::string strs("\0libssl.so.3\0OPENSSL_3.0.0\0", 27);
+      for (auto& name : linuxImports) {
+        dyn.nameOff[name] = strs.size();
+        strs += name;
+        strs.push_back('\0');
+      }
+      dyn.dynstrSize = strs.size();
+      cur += strs.size();
+      cur = alignUp(cur, 4);
+      dyn.hash = cur; cur += (2 + n + (n + 1)) * 4;
+      dyn.versym = cur; cur += (n + 1) * 2;
+      cur = alignUp(cur, 8);
+      dyn.verneed = cur; cur += 32;
+      dyn.rela = cur; cur += n * 24;
+      dyn.dynamic = cur; cur += 16 * 16;
+      dynSize = cur;
+      imgData.resize(dynOff, 0);
+      imgData.resize(dynOff + dynSize, 0);
+      memcpy(imgData.data() + dynOff + dyn.dynstr, strs.data(), strs.size());
+    }
+
     // Windows imports are appended to the data area.
     std::map<std::string, uint64_t> importSlotVA;  // filled below for PE
     std::vector<uint8_t> importBlob;
@@ -4440,6 +4809,95 @@ struct CodeGen {
     }
     const uint64_t dataVA = codeVA + dataOffInImage;
 
+    if (!linuxImports.empty()) {
+      size_t n = linuxImports.size();
+      uint64_t dynVA = dataVA + dynOff;
+      auto elfHash = [](const std::string& name) -> uint32_t {
+        uint32_t h = 0;
+        for (unsigned char c : name) {
+          h = (h << 4) + c;
+          uint32_t g = h & 0xF0000000U;
+          if (g) h ^= g >> 24;
+          h &= ~g;
+        }
+        return h;
+      };
+      // PLT stub displacements + import targets for runtime relocations.
+      for (size_t i = 0; i < n; i++) {
+        uint64_t stubVA = codeVA + pltOff + i * 6;
+        uint64_t gotVA = dynVA + dyn.got + i * 8;
+        int32_t disp = (int32_t)(gotVA - (stubVA + 6));
+        memcpy(code.data() + pltOff + i * 6 + 2, &disp, 4);
+        importSlotVA[linuxImports[i]] = stubVA;
+      }
+      uint8_t* base = imgData.data() + dynOff;
+      // .dynsym: entry 0 is the null symbol.
+      for (size_t i = 0; i < n; i++) {
+        size_t off = dyn.dynsym + (i + 1) * 24;
+        put32(imgData, dynOff + off + 0, (uint32_t)dyn.nameOff[linuxImports[i]]);
+        imgData[dynOff + off + 4] = 0x12;  // GLOBAL FUNC
+      }
+      // SysV hash table: nbucket, nchain, buckets, chains.
+      size_t hashOff = dynOff + dyn.hash;
+      put32(imgData, hashOff + 0, (uint32_t)n);
+      put32(imgData, hashOff + 4, (uint32_t)(n + 1));
+      for (size_t i = 0; i < n; i++) {
+        uint32_t bucket = elfHash(linuxImports[i]) % (uint32_t)n;
+        uint32_t head;
+        memcpy(&head, imgData.data() + hashOff + 8 + bucket * 4, 4);
+        put32(imgData, hashOff + 8 + bucket * 4, (uint32_t)(i + 1));
+        put32(imgData, hashOff + 8 + n * 4 + (i + 1) * 4, head);
+      }
+      // .gnu.version: every import wants version index 2.
+      for (size_t i = 0; i < n; i++)
+        put16(imgData, dynOff + dyn.versym + (i + 1) * 2, 2);
+      // .gnu.version_r: libssl.so.3 / OPENSSL_3.0.0.
+      size_t vn = dynOff + dyn.verneed;
+      put16(imgData, vn + 0, 1);                    // vn_version
+      put16(imgData, vn + 2, 1);                    // vn_cnt
+      put32(imgData, vn + 4, 1);                    // vn_file: "libssl.so.3"
+      put32(imgData, vn + 8, 16);                   // vn_aux
+      put32(imgData, vn + 12, 0);                   // vn_next
+      put32(imgData, vn + 16, elfHash("OPENSSL_3.0.0"));
+      put16(imgData, vn + 20, 0);                   // vna_flags
+      put16(imgData, vn + 22, 2);                   // vna_other
+      put32(imgData, vn + 24, 13);                  // vna_name offset
+      put32(imgData, vn + 28, 0);                   // vna_next
+      // .rela.plt: JUMP_SLOT for each GOT slot.
+      for (size_t i = 0; i < n; i++) {
+        size_t off = dynOff + dyn.rela + i * 24;
+        put64(imgData, off + 0, dynVA + dyn.got + i * 8);
+        put64(imgData, off + 8, ((uint64_t)(i + 1) << 32) | 7);
+        put64(imgData, off + 16, 0);
+      }
+      // .dynamic
+      struct DynEnt { int64_t tag; uint64_t val; };
+      std::vector<DynEnt> ents = {
+          {1, 1},                                     // NEEDED libssl.so.3
+          {4, dynVA + dyn.hash},                      // HASH
+          {5, dynVA + dyn.dynstr},                    // STRTAB
+          {6, dynVA + dyn.dynsym},                    // SYMTAB
+          {10, dyn.dynstrSize},                       // STRSZ
+          {11, 24},                                   // SYMENT
+          {0x6ffffff0LL, dynVA + dyn.versym},         // VERSYM
+          {0x6ffffffeLL, dynVA + dyn.verneed},        // VERNEED
+          {0x6fffffffLL, 1},                          // VERNEEDNUM
+          {3, dynVA + dyn.got},                       // PLTGOT
+          {2, n * 24},                                // PLTRELSZ
+          {20, 7},                                    // PLTREL = RELA
+          {23, dynVA + dyn.rela},                     // JMPREL
+          {24, 0},                                    // BIND_NOW
+          {0x6ffffffbLL, 1},                          // FLAGS_1 = DF_1_NOW
+          {0, 0},                                     // NULL
+      };
+      for (size_t i = 0; i < ents.size(); i++) {
+        put64(imgData, dynOff + dyn.dynamic + i * 16,
+              (uint64_t)ents[i].tag);
+        put64(imgData, dynOff + dyn.dynamic + i * 16 + 8, ents[i].val);
+      }
+      (void)base;
+    }
+
     if (target == Target::Windows) {
       std::set<std::string> importNames;
       importNames.insert("ExitProcess");
@@ -4449,9 +4907,17 @@ struct CodeGen {
       static const std::set<std::string> ws2 = {
           "WSAStartup", "socket", "connect", "send", "recv",
           "closesocket", "getaddrinfo", "freeaddrinfo"};
+      static const std::set<std::string> winhttp = {
+          "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest",
+          "WinHttpSendRequest", "WinHttpReceiveResponse",
+          "WinHttpQueryDataAvailable", "WinHttpReadData",
+          "WinHttpCloseHandle"};
       std::map<std::string, std::vector<std::string>> byDll;
       for (auto& n : importNames)
-        byDll[ws2.count(n) ? "ws2_32.dll" : "kernel32.dll"].push_back(n);
+        byDll[ws2.count(n) ? "ws2_32.dll"
+                           : winhttp.count(n) ? "winhttp.dll"
+                                              : "kernel32.dll"]
+            .push_back(n);
       importOff = alignUp(imgData.size(), 16);
       // Layout: descriptors, then per-dll ILT, IAT, hint/name entries, dll names.
       size_t descSize = (byDll.size() + 1) * 20;
@@ -4547,17 +5013,26 @@ struct CodeGen {
       }
     }
 
-    if (target == Target::Linux) return buildElf(code, imgData, dataOffInImage);
+    if (target == Target::Linux)
+      return buildElf(code, imgData, dataOffInImage,
+                      linuxImports.empty() ? 0 : dynOff + dyn.dynamic,
+                      linuxImports.empty() ? 0 : 16 * 16);
     return buildPe(code, imgData, dataOffInImage, importDirRVA, importDirSize);
   }
 
+  // dynOffInData/dynSize locate the .dynamic table inside imgData
+  // (0 = fully static program, the common case). Dynamic programs
+  // (net on Linux, for OpenSSL) get PT_INTERP + PT_DYNAMIC so the
+  // system dynamic linker resolves libssl.so.3 before entry.
   std::vector<uint8_t> buildElf(const std::vector<uint8_t>& code,
                                 const std::vector<uint8_t>& imgData,
-                                size_t dataOffInImage) {
+                                size_t dataOffInImage,
+                                size_t dynOffInData, size_t dynSize) {
     size_t codeOff = 0x1000;
     size_t dataOff = codeOff + dataOffInImage;
     size_t total = dataOff + imgData.size();
     std::vector<uint8_t> img(total, 0);
+    bool dynamic = dynSize > 0;
     // ELF header.
     memcpy(img.data(), "\x7f" "ELF", 4);
     img[4] = 2;  // 64-bit
@@ -4570,17 +5045,37 @@ struct CodeGen {
     put64(img, 32, 64);       // program header offset
     put16(img, 52, 64);       // ehsize
     put16(img, 54, 56);       // phentsize
-    put16(img, 56, 1);        // phnum
-    // Program header: one PT_LOAD covering the whole file, RWX.
-    size_t ph = 64;
-    put32(img, ph + 0, 1);    // PT_LOAD
-    put32(img, ph + 4, 7);    // R|W|X
-    put64(img, ph + 8, 0);    // offset
-    put64(img, ph + 16, 0x400000);
-    put64(img, ph + 24, 0x400000);
-    put64(img, ph + 32, total);
-    put64(img, ph + 40, total);
-    put64(img, ph + 48, 0x1000);
+    put16(img, 56, dynamic ? 4 : 1);  // phnum
+    auto phdr = [&](int idx, uint32_t type, uint32_t flags, uint64_t off,
+                    uint64_t vaddr, uint64_t filesz, uint64_t memsz,
+                    uint64_t align) {
+      size_t ph = 64 + (size_t)idx * 56;
+      put32(img, ph + 0, type);
+      put32(img, ph + 4, flags);
+      put64(img, ph + 8, off);
+      put64(img, ph + 16, vaddr);
+      put64(img, ph + 24, vaddr);
+      put64(img, ph + 32, filesz);
+      put64(img, ph + 40, memsz);
+      put64(img, ph + 48, align);
+    };
+    int idx = 0;
+    if (dynamic) {
+      static const char* interp = "/lib64/ld-linux-x86-64.so.2";
+      size_t interpOff = 0x200;
+      size_t interpLen = strlen(interp) + 1;
+      memcpy(img.data() + interpOff, interp, interpLen);
+      phdr(idx++, 6, 5, 64, 0x400000 + 64, 4 * 56, 4 * 56, 8);  // PT_PHDR
+      phdr(idx++, 3, 4, interpOff, 0x400000 + interpOff, interpLen,
+           interpLen, 1);                                        // PT_INTERP
+    }
+    // One PT_LOAD covering the whole file, RWX.
+    phdr(idx++, 1, 7, 0, 0x400000, total, total, 0x1000);
+    if (dynamic) {
+      uint64_t dynVA = 0x400000 + dataOff + dynOffInData;
+      phdr(idx++, 2, 6, dataOff + dynOffInData, dynVA, dynSize, dynSize,
+           8);                                                   // PT_DYNAMIC
+    }
     memcpy(img.data() + codeOff, code.data(), code.size());
     memcpy(img.data() + dataOff, imgData.data(), imgData.size());
     return img;
@@ -4640,6 +5135,227 @@ struct CodeGen {
   }
 };
 
+// ------------------------------------------------------------------ fmt
+//
+// born fmt: the canonical formatter. It rewrites a .born file in the
+// one true style: two-space indent per block, spaces around operators,
+// no trailing whitespace, at most one blank line, final newline.
+// Comments and string contents are preserved exactly. Formatting is
+// idempotent: fmt(fmt(x)) == fmt(x). The file must parse first; a file
+// with a syntax error is reported, never mangled.
+
+struct FmtTok {
+  std::string text;
+  bool isString = false;
+  bool isComment = false;
+};
+
+static std::vector<FmtTok> fmtTokenizeLine(const std::string& line) {
+  std::vector<FmtTok> toks;
+  size_t i = 0, n = line.size();
+  while (i < n) {
+    char c = line[i];
+    if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
+    if (c == '/' && i + 1 < n && line[i + 1] == '/') {
+      std::string text = line.substr(i);
+      while (!text.empty() && (text.back() == ' ' || text.back() == '\t' ||
+                               text.back() == '\r'))
+        text.pop_back();
+      // Canonical comment: "// text". Existing spacing after // is
+      // kept (indented comment blocks stay indented); a missing space
+      // is added.
+      std::string body = text.substr(2);
+      if (!body.empty() && body[0] != ' ' && body[0] != '\t')
+        body = " " + body;
+      toks.push_back({"//" + body, false, true});
+      break;
+    }
+    if (c == '"') {
+      // Scan a string literal, honoring {interpolation} nesting: a
+      // quote inside { ... } starts a nested string, it does not end
+      // this one. The literal is preserved byte for byte.
+      std::function<size_t(size_t)> scanString = [&](size_t start) -> size_t {
+        size_t j = start + 1;
+        int depth = 0;
+        while (j < n) {
+          char ch = line[j];
+          if (ch == '\\') { j += 2; continue; }
+          if (ch == '{') { depth++; j++; continue; }
+          if (ch == '}') { if (depth > 0) depth--; j++; continue; }
+          if (ch == '"') {
+            if (depth == 0) return j + 1;
+            j = scanString(j);
+            continue;
+          }
+          j++;
+        }
+        return j;
+      };
+      size_t j = scanString(i);
+      toks.push_back({line.substr(i, j - i), true, false});
+      i = j;
+      continue;
+    }
+    if (std::isalpha((unsigned char)c) || c == '_') {
+      size_t j = i;
+      while (j < n && (std::isalnum((unsigned char)line[j]) || line[j] == '_'))
+        j++;
+      toks.push_back({line.substr(i, j - i), false, false});
+      i = j;
+      continue;
+    }
+    if (std::isdigit((unsigned char)c)) {
+      size_t j = i;
+      while (j < n && std::isdigit((unsigned char)line[j])) j++;
+      if (j + 1 < n && line[j] == '.' &&
+          std::isdigit((unsigned char)line[j + 1])) {
+        j++;
+        while (j < n && std::isdigit((unsigned char)line[j])) j++;
+      }
+      if (j < n && (line[j] == 'e' || line[j] == 'E')) {
+        size_t k = j + 1;
+        if (k < n && (line[k] == '+' || line[k] == '-')) k++;
+        if (k < n && std::isdigit((unsigned char)line[k])) {
+          while (k < n && std::isdigit((unsigned char)line[k])) k++;
+          j = k;
+        }
+      }
+      toks.push_back({line.substr(i, j - i), false, false});
+      i = j;
+      continue;
+    }
+    static const char* multi[] = {"..=", "..", "==", "!=", "<=", ">=",
+                                  "+=", "-=", "*=", "/="};
+    bool matched = false;
+    for (const char* m : multi) {
+      size_t len = strlen(m);
+      if (line.compare(i, len, m) == 0) {
+        toks.push_back({m, false, false});
+        i += len;
+        matched = true;
+        break;
+      }
+    }
+    if (matched) continue;
+    toks.push_back({std::string(1, c), false, false});
+    i++;
+  }
+  return toks;
+}
+
+static bool fmtIsWord(const FmtTok& t) {
+  return !t.text.empty() &&
+         (std::isalnum((unsigned char)t.text[0]) || t.text[0] == '_');
+}
+
+// Is the '-' at position i unary (negation) rather than subtraction?
+static bool fmtUnaryMinus(const std::vector<FmtTok>& toks, size_t i) {
+  if (toks[i].text != "-") return false;
+  if (i == 0) return true;
+  const std::string& prev = toks[i - 1].text;
+  static const std::set<std::string> ops = {
+      "=", "+", "-", "*", "/", "%", "==", "!=", "<", ">", "<=", ">=",
+      "+=", "-=", "*=", "/=", "(", "[", "{", ",", ":", "..", "..="};
+  if (ops.count(prev)) return true;
+  static const std::set<std::string> kws = {
+      "ret", "out", "if", "else", "while", "for", "in", "and", "or",
+      "not", "var", "fix", "ask", "fail"};
+  return kws.count(prev) > 0;
+}
+
+static std::string fmtJoinLine(const std::vector<FmtTok>& toks) {
+  std::string out;
+  for (size_t i = 0; i < toks.size(); i++) {
+    const FmtTok& t = toks[i];
+    if (i > 0) {
+      const FmtTok& prev = toks[i - 1];
+      bool space = true;
+      if (t.isComment) {
+        out += "  ";
+        out += t.text;
+        continue;
+      }
+      if (t.text == "," || t.text == ")" || t.text == "]" ||
+          t.text == "." || t.text == ".." || t.text == "..=" ||
+          t.text == ":")
+        space = false;
+      if (prev.text == "(" || prev.text == "[" || prev.text == "." ||
+          prev.text == ".." || prev.text == "..=")
+        space = false;
+      if (t.text == "(" && (fmtIsWord(prev) || prev.text == ")" ||
+                            prev.text == "]") &&
+          prev.text != "if" && prev.text != "while" && prev.text != "for" &&
+          prev.text != "else" && prev.text != "and" && prev.text != "or" &&
+          prev.text != "not" && prev.text != "ret" && prev.text != "out")
+        space = false;  // call: name(...)
+      if (t.text == "[" && (fmtIsWord(prev) || prev.text == "]" ||
+                            prev.text == ")" || prev.isString))
+        space = false;  // index: xs[0]
+      if (prev.text == "{" && t.text != "}") space = true;
+      if (t.text == "}" && prev.text != "{") space = true;
+      if (prev.text == "{" && t.text == "}") space = false;
+      if (fmtUnaryMinus(toks, i - 1)) space = false;
+      if (space) out += " ";
+    }
+    out += t.text;
+  }
+  return out;
+}
+
+static std::string formatSource(const std::string& source) {
+  std::istringstream in(source);
+  std::vector<std::string> lines;
+  std::string l;
+  while (std::getline(in, l)) lines.push_back(l);
+  std::vector<std::string> out;
+  int indent = 0;
+  int bracketDepth = 0;
+  bool pendingBlank = false;
+  static const std::set<std::string> openers = {
+      "start", "fun", "type", "if", "while", "for", "try"};
+  for (auto& raw : lines) {
+    std::vector<FmtTok> toks = fmtTokenizeLine(raw);
+    if (toks.empty()) {
+      if (!out.empty()) pendingBlank = true;
+      continue;
+    }
+    if (pendingBlank) {
+      out.push_back("");
+      pendingBlank = false;
+    }
+    const std::string& first = toks[0].text;
+    bool firstIsComment = toks[0].isComment;
+    int level = indent;
+    if (!firstIsComment && (first == "end" || first == "else"))
+      level = std::max(0, indent - 1);
+    if (bracketDepth > 0) {
+      level = indent + 1;
+      if (first == ")" || first == "]" || first == "}")
+        level = indent;
+    }
+    std::string joined = fmtJoinLine(toks);
+    out.push_back(std::string((size_t)level * 2, ' ') + joined);
+    // Update bracket depth (strings/comments do not count).
+    int net = 0;
+    for (auto& t : toks) {
+      if (t.isString || t.isComment) continue;
+      if (t.text == "(" || t.text == "[" || t.text == "{") net++;
+      if (t.text == ")" || t.text == "]" || t.text == "}") net--;
+    }
+    bool wasInBrackets = bracketDepth > 0;
+    bracketDepth = std::max(0, bracketDepth + net);
+    if (!wasInBrackets && bracketDepth == 0 && !firstIsComment) {
+      if (openers.count(first)) indent++;
+      else if (first == "end") indent = std::max(0, indent - 1);
+      // "else" / "else if": dedented for its own line, body re-indents.
+    }
+  }
+  std::string result;
+  for (auto& line : out) result += line + "\n";
+  if (result.empty()) result = "\n";
+  return result;
+}
+
 // ------------------------------------------------------------------ CLI
 
 static void printError(const CompileError& e) {
@@ -4655,15 +5371,52 @@ static void printError(const CompileError& e) {
   }
 }
 
+static std::string jsonEscape(const std::string& s) {
+  std::string out;
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20) {
+          char buf[8];
+          snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else out += (char)c;
+    }
+  }
+  return out;
+}
+
+// Machine-readable diagnostics for AI and tooling: exactly one JSON
+// object on stdout, nothing else.
+static void printJsonOk() { printf("{\"ok\":true,\"diagnostics\":[]}\n"); }
+static void printJsonError(const CompileError& e) {
+  printf("{\"ok\":false,\"diagnostics\":[{\"file\":\"%s\",\"line\":%d,"
+         "\"column\":%d,\"message\":\"%s\",\"suggestion\":",
+         jsonEscape(e.file).c_str(), e.line, e.col,
+         jsonEscape(e.message).c_str());
+  if (e.suggestion.empty()) printf("null");
+  else printf("\"%s\"", jsonEscape(e.suggestion).c_str());
+  printf(",\"source\":\"%s\"}]}\n", jsonEscape(e.sourceLine).c_str());
+}
+
 static void printUsage() {
   printf("%s\n\n", kVersion);
   printf("Usage:\n");
-  printf("  born build <file.born> [-o <output>] [--target windows|linux]\n");
-  printf("  born check <file.born>\n");
+  printf("  born build <file.born> [-o <output>] [--target windows|linux] [--json]\n");
+  printf("  born check <file.born> [--json]\n");
+  printf("  born fmt <file.born> [--check] [--json]\n");
   printf("  born --version\n\n");
   printf("build compiles a Born program directly to a native executable:\n");
   printf("a Windows .exe with --target windows, a Linux ELF with --target linux.\n");
   printf("The default target is the operating system the compiler runs on.\n");
+  printf("check reports compile errors without building. fmt rewrites a\n");
+  printf("file in the canonical style (--check only reports). --json prints\n");
+  printf("machine-readable diagnostics for tools and AI.\n");
 }
 
 int main(int argc, char** argv) {
@@ -4671,24 +5424,21 @@ int main(int argc, char** argv) {
   std::string cmd = argv[1];
   if (cmd == "--version" || cmd == "version") { printf("%s\n", kVersion); return 0; }
   if (cmd == "--help" || cmd == "help" || cmd == "-h") { printUsage(); return 0; }
-  if (cmd != "build" && cmd != "check") {
+  if (cmd != "build" && cmd != "check" && cmd != "fmt") {
     fprintf(stderr, "unknown command '%s'\n\n", cmd.c_str());
     printUsage();
     return 2;
   }
-  if (argc < 3) {
-    fprintf(stderr, "missing source file\n\n");
-    printUsage();
-    return 2;
-  }
-  std::string sourcePath = argv[2];
+  std::string sourcePath;
   std::string outputPath;
+  bool json = false;
+  bool fmtCheck = false;
 #ifdef _WIN32
   Target target = Target::Windows;
 #else
   Target target = Target::Linux;
 #endif
-  for (int i = 3; i < argc; i++) {
+  for (int i = 2; i < argc; i++) {
     std::string arg = argv[i];
     if (arg == "-o" && i + 1 < argc) outputPath = argv[++i];
     else if (arg == "--target" && i + 1 < argc) {
@@ -4699,32 +5449,69 @@ int main(int argc, char** argv) {
         fprintf(stderr, "unknown target '%s' (use windows or linux)\n", t.c_str());
         return 2;
       }
-    } else {
+    } else if (arg == "--json") json = true;
+    else if (arg == "--check" && cmd == "fmt") fmtCheck = true;
+    else if (!arg.empty() && arg[0] != '-' && sourcePath.empty())
+      sourcePath = arg;
+    else {
       fprintf(stderr, "unknown option '%s'\n", arg.c_str());
       return 2;
     }
   }
-
-  std::ifstream in(sourcePath, std::ios::binary);
-  if (!in) {
-    fprintf(stderr, "cannot open %s\n", sourcePath.c_str());
-    return 1;
+  if (sourcePath.empty()) {
+    fprintf(stderr, "missing source file\n\n");
+    printUsage();
+    return 2;
   }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  std::string source = ss.str();
 
   try {
-    Lexer lexer(sourcePath, source);
-    Parser parser(sourcePath, lexer, lexer.run());
-    Program prog = parser.parseProgram();
-    Checker checker(sourcePath, lexer, prog);
-    checker.run();
-    if (cmd == "build") { Optimizer optimizer(prog, checker); optimizer.run(); }
-    if (cmd == "check") {
-      printf("%s: ok\n", sourcePath.c_str());
+    if (cmd == "fmt") {
+      std::string source;
+      if (!readFileText(sourcePath, source))
+        fail(sourcePath, 0, 0, "cannot open " + sourcePath, "");
+      // The file must parse; never reformat a broken file.
+      Lexer lexer(sourcePath, source);
+      Parser parser(sourcePath, lexer, lexer.run());
+      parser.parseProgram(true, false);
+      std::string formatted = formatSource(source);
+      if (fmtCheck) {
+        if (formatted != source) {
+          CompileError e{sourcePath, 0, 0,
+                         sourcePath + " is not formatted; run: born fmt " +
+                             sourcePath,
+                         "", ""};
+          if (json) printJsonError(e);
+          else fprintf(stderr, "%s\n", e.message.c_str());
+          return 1;
+        }
+        if (json) printJsonOk();
+        else printf("%s: formatted\n", sourcePath.c_str());
+        return 0;
+      }
+      if (formatted != source) {
+        std::ofstream out(sourcePath, std::ios::binary);
+        if (!out) fail(sourcePath, 0, 0, "cannot write " + sourcePath, "");
+        out << formatted;
+        out.close();
+        if (!json) printf("formatted %s\n", sourcePath.c_str());
+      } else if (!json) {
+        printf("%s: already formatted\n", sourcePath.c_str());
+      }
+      if (json) printJsonOk();
       return 0;
     }
+
+    Loader loader;
+    Program prog = loader.load(sourcePath, true, nullptr);
+    Checker checker(sourcePath, prog);
+    checker.run();
+    if (cmd == "check") {
+      if (json) printJsonOk();
+      else printf("%s: ok\n", sourcePath.c_str());
+      return 0;
+    }
+    Optimizer optimizer(prog, checker);
+    optimizer.run();
     CodeGen gen(prog, checker, target);
     std::vector<uint8_t> image = gen.buildImage();
     if (outputPath.empty()) {
@@ -4749,9 +5536,11 @@ int main(int argc, char** argv) {
             std::filesystem::perms::others_exec,
         std::filesystem::perm_options::add, ec);
 #endif
+    if (json) printJsonOk();
     return 0;
   } catch (const CompileError& e) {
-    printError(e);
+    if (json) printJsonError(e);
+    else printError(e);
     return 1;
   }
 }

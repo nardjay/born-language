@@ -5,7 +5,10 @@
 // Born compiler. When the compiler builds a Born program it places this
 // machine code into the output executable and patches its relocations.
 // Generated Born programs are native executables: no interpreter, no
-// transpiled code, no C library dependency.
+// transpiled code, no C library dependency. The one exception is HTTPS
+// on Linux, which uses the system OpenSSL (libssl.so.3) for TLS; on
+// Windows HTTPS uses the operating system's WinHTTP. Programs that do
+// not use net carry no such dependency.
 //
 // Value model shared with the compiler:
 //   int / bool   64-bit integer in a register or slot
@@ -126,7 +129,152 @@ static void* plat_arena(u64 size) {
 static u8* g_heap;
 static u8* g_heap_end;
 
+// ---------------------------------------------------------------- errors
+//
+// Born error handling: a try block registers a handler frame. Library
+// failures (fs/net/json) and checked runtime errors (division by zero,
+// index out of bounds) and the fail statement signal an error: inside a
+// try block control jumps to its else block with the message; outside a
+// try block library calls keep their historical sentinel return ("",
+// false, 0) and record the message for lastError(), while fail and
+// checked runtime errors print "runtime error: ..." and exit 1, as
+// before. The handler frame saves the callee-saved registers and stack
+// pointer at try entry; the compiler keeps locals of a function that
+// contains try in stack slots, so unwinding is exact.
+
+Str* rt_str_new(const char* bytes, i64 len);
+void* rt_alloc(u64 size);
+static Str* str_from_cstr(const char* c);
+
+typedef struct TryFrame {
+  struct TryFrame* prev;
+  u64 rsp, rip, rbx, rbp, r12, r13, r14, r15;
+} TryFrame;
+
+__attribute__((visibility("hidden"))) void* g_born_try_top;
+static Str* g_last_error;
+static Str* g_oom_error;
+static int g_suppress_error;
+
+#ifdef _WIN32
+#define TRY_ARG_REG "rcx"
+#else
+#define TRY_ARG_REG "rdi"
+#endif
+
+// Returns 0 on entry, 1 when an error unwinds to this frame.
+__attribute__((naked)) i64 rt_try_enter(TryFrame* f) {
+  __asm__ volatile(
+      "mov g_born_try_top(%rip), %rax\n\t"
+      "mov %rax, 0(%" TRY_ARG_REG ")\n\t"
+      "mov %" TRY_ARG_REG ", g_born_try_top(%rip)\n\t"
+      "lea 8(%rsp), %rax\n\t"
+      "mov %rax, 8(%" TRY_ARG_REG ")\n\t"
+      "mov (%rsp), %rax\n\t"
+      "mov %rax, 16(%" TRY_ARG_REG ")\n\t"
+      "mov %rbx, 24(%" TRY_ARG_REG ")\n\t"
+      "mov %rbp, 32(%" TRY_ARG_REG ")\n\t"
+      "mov %r12, 40(%" TRY_ARG_REG ")\n\t"
+      "mov %r13, 48(%" TRY_ARG_REG ")\n\t"
+      "mov %r14, 56(%" TRY_ARG_REG ")\n\t"
+      "mov %r15, 64(%" TRY_ARG_REG ")\n\t"
+      "xor %eax, %eax\n\t"
+      "ret\n\t");
+}
+
+void rt_try_pop(void) {
+  TryFrame* f = (TryFrame*)g_born_try_top;
+  if (f) g_born_try_top = f->prev;
+}
+
+__attribute__((noreturn)) static void throw_to(TryFrame* f) {
+  g_born_try_top = f->prev;
+#ifdef _WIN32
+  register TryFrame* fr __asm__("rcx") = f;
+#else
+  register TryFrame* fr __asm__("rdi") = f;
+#endif
+  __asm__ volatile(
+      "mov 24(%%" TRY_ARG_REG "), %%rbx\n\t"
+      "mov 32(%%" TRY_ARG_REG "), %%rbp\n\t"
+      "mov 40(%%" TRY_ARG_REG "), %%r12\n\t"
+      "mov 48(%%" TRY_ARG_REG "), %%r13\n\t"
+      "mov 56(%%" TRY_ARG_REG "), %%r14\n\t"
+      "mov 64(%%" TRY_ARG_REG "), %%r15\n\t"
+      "mov 8(%%" TRY_ARG_REG "), %%rsp\n\t"
+      "sub $8, %%rsp\n\t"
+      "mov 16(%%" TRY_ARG_REG "), %%rax\n\t"
+      "mov %%rax, (%%rsp)\n\t"
+      "mov $1, %%eax\n\t"
+      "ret\n\t"
+      :
+      : "r"(fr)
+      : "memory");
+  __builtin_unreachable();
+}
+
+static void print_runtime_error(Str* msg) {
+  plat_write(2, "runtime error: ", 15);
+  plat_write(2, msg->bytes, (u64)msg->len);
+  plat_write(2, "\n", 1);
+  plat_exit(1);
+}
+
+// Library failure: record it; unwind if a try handler is active.
+static void signal_error(Str* msg) {
+  if (g_suppress_error) return;
+  g_last_error = msg;
+  if (g_born_try_top) throw_to((TryFrame*)g_born_try_top);
+}
+static Str* err_detail(const char* prefix, Str* detail) {
+  u64 pl = cstr_len(prefix);
+  Str* s = (Str*)rt_alloc(8 + pl + (u64)detail->len + 2);
+  s->len = (i64)(pl + (u64)detail->len);
+  memcpy(s->bytes, prefix, pl);
+  memcpy(s->bytes + pl, detail->bytes, (u64)detail->len);
+  s->bytes[s->len] = 0;
+  return s;
+}
+static Str* err_detail_c(const char* prefix, const char* detail) {
+  Str tmp; tmp.len = (i64)cstr_len(detail);
+  // err_detail only reads len/bytes; build a view without a header copy.
+  u64 pl = cstr_len(prefix);
+  Str* s = (Str*)rt_alloc(8 + pl + (u64)tmp.len + 2);
+  s->len = (i64)(pl + (u64)tmp.len);
+  memcpy(s->bytes, prefix, pl);
+  memcpy(s->bytes + pl, detail, (u64)tmp.len);
+  s->bytes[s->len] = 0;
+  return s;
+}
+static Str* err_quoted(const char* prefix, Str* detail) {
+  Str* base = err_detail(prefix, detail);
+  Str* s = (Str*)rt_alloc(8 + (u64)base->len + 2);
+  s->len = base->len + 1;
+  memcpy(s->bytes, base->bytes, (u64)base->len);
+  s->bytes[base->len] = '\'';
+  s->bytes[s->len] = 0;
+  return s;
+}
+static void clear_error(void) { g_last_error = 0; }
+
+Str* rt_last_error(void) {
+  return g_last_error ? g_last_error : rt_str_new("", 0);
+}
+void rt_clear_error(void) { g_last_error = 0; }
+
+// fail "message" statement.
+void rt_fail(Str* msg) {
+  g_last_error = msg;
+  if (g_born_try_top && !g_suppress_error)
+    throw_to((TryFrame*)g_born_try_top);
+  print_runtime_error(msg);
+}
+
 void rt_error(const char* msg) {
+  if (g_born_try_top && !g_suppress_error) {
+    g_last_error = str_from_cstr(msg);
+    throw_to((TryFrame*)g_born_try_top);
+  }
   plat_write(2, "runtime error: ", 15);
   plat_write(2, msg, cstr_len(msg));
   plat_write(2, "\n", 1);
@@ -142,13 +290,20 @@ void rt_init(void) {
   g_heap = (u8*)plat_arena(size);
   if (!g_heap) { plat_write(2, "runtime error: cannot allocate memory\n", 38); plat_exit(1); }
   g_heap_end = g_heap + size;
+  g_oom_error = str_from_cstr("out of memory");
 }
 
 void* rt_alloc(u64 size) {
   size = (size + 15) & ~15ULL;
   if (size == 0) size = 16;
   u8* p = g_heap;
-  if (p + size > g_heap_end) rt_error("out of memory");
+  if (p + size > g_heap_end) {
+    if (g_born_try_top && !g_suppress_error) {
+      g_last_error = g_oom_error;
+      throw_to((TryFrame*)g_born_try_top);
+    }
+    rt_error("out of memory");
+  }
   g_heap = p + size;
   return p;
 }
@@ -362,6 +517,111 @@ void rt_list_push(List* l, u64 v) {
   l->elems[l->len++] = v;
 }
 
+// ---------------------------------------------------------------- str tools
+// Byte-string semantics: every operation works on bytes. upper/lower and
+// trim treat only ASCII letters / ASCII whitespace specially; bytes of
+// UTF-8 text pass through unchanged (split/replace/contains can match
+// UTF-8 byte sequences exactly).
+
+static int is_space_byte(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+Str* rt_str_trim(Str* s) {
+  i64 a = 0, b = s->len;
+  while (a < b && is_space_byte(s->bytes[a])) a++;
+  while (b > a && is_space_byte(s->bytes[b - 1])) b--;
+  return rt_str_new(s->bytes + a, b - a);
+}
+static Str* str_case(Str* s, int upper) {
+  Str* out = (Str*)rt_alloc(8 + (u64)s->len + 1);
+  out->len = s->len;
+  for (i64 i = 0; i < s->len; i++) {
+    char c = s->bytes[i];
+    if (upper && c >= 'a' && c <= 'z') c = (char)(c - 32);
+    if (!upper && c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    out->bytes[i] = c;
+  }
+  out->bytes[s->len] = 0;
+  return out;
+}
+Str* rt_str_upper(Str* s) { return str_case(s, 1); }
+Str* rt_str_lower(Str* s) { return str_case(s, 0); }
+i64 rt_str_contains(Str* s, Str* sub) {
+  if (sub->len == 0) return 1;
+  if (sub->len > s->len) return 0;
+  for (i64 i = 0; i + sub->len <= s->len; i++)
+    if (bytes_eq(s->bytes + i, sub->bytes, (u64)sub->len)) return 1;
+  return 0;
+}
+i64 rt_str_starts_with(Str* s, Str* pre) {
+  if (pre->len > s->len) return 0;
+  return bytes_eq(s->bytes, pre->bytes, (u64)pre->len);
+}
+i64 rt_str_ends_with(Str* s, Str* suf) {
+  if (suf->len > s->len) return 0;
+  return bytes_eq(s->bytes + s->len - suf->len, suf->bytes, (u64)suf->len);
+}
+List* rt_str_split(Str* s, Str* sep) {
+  List* out = rt_list_new(8);
+  if (sep->len == 0) {
+    for (i64 i = 0; i < s->len; i++)
+      rt_list_push(out, (u64)rt_str_new(s->bytes + i, 1));
+    return out;
+  }
+  i64 start = 0;
+  for (i64 i = 0; i + sep->len <= s->len;) {
+    if (bytes_eq(s->bytes + i, sep->bytes, (u64)sep->len)) {
+      rt_list_push(out, (u64)rt_str_new(s->bytes + start, i - start));
+      i += sep->len;
+      start = i;
+    } else i++;
+  }
+  rt_list_push(out, (u64)rt_str_new(s->bytes + start, s->len - start));
+  return out;
+}
+Str* rt_str_replace(Str* s, Str* from, Str* to) {
+  if (from->len == 0) return rt_str_new(s->bytes, s->len);
+  // Count matches, then build the result in one allocation.
+  i64 matches = 0;
+  for (i64 i = 0; i + from->len <= s->len;) {
+    if (bytes_eq(s->bytes + i, from->bytes, (u64)from->len)) {
+      matches++; i += from->len;
+    } else i++;
+  }
+  if (matches == 0) return rt_str_new(s->bytes, s->len);
+  i64 nlen = s->len + matches * (to->len - from->len);
+  Str* out = (Str*)rt_alloc(8 + (u64)nlen + 1);
+  out->len = nlen;
+  i64 o = 0;
+  for (i64 i = 0; i < s->len;) {
+    if (i + from->len <= s->len &&
+        bytes_eq(s->bytes + i, from->bytes, (u64)from->len)) {
+      memcpy(out->bytes + o, to->bytes, (u64)to->len);
+      o += to->len; i += from->len;
+    } else out->bytes[o++] = s->bytes[i++];
+  }
+  out->bytes[nlen] = 0;
+  return out;
+}
+Str* rt_str_join(List* parts, Str* sep) {
+  i64 total = 0;
+  for (i64 i = 0; i < parts->len; i++) {
+    if (i > 0) total += sep->len;
+    total += ((Str*)parts->elems[i])->len;
+  }
+  Str* out = (Str*)rt_alloc(8 + (u64)total + 1);
+  out->len = total;
+  i64 o = 0;
+  for (i64 i = 0; i < parts->len; i++) {
+    if (i > 0) { memcpy(out->bytes + o, sep->bytes, (u64)sep->len); o += sep->len; }
+    Str* part = (Str*)parts->elems[i];
+    memcpy(out->bytes + o, part->bytes, (u64)part->len);
+    o += part->len;
+  }
+  out->bytes[total] = 0;
+  return out;
+}
+
 // ---------------------------------------------------------------- math
 
 double rt_pow(double x, double y) {
@@ -472,7 +732,10 @@ typedef struct {
 Str* rt_fs_read(Str* path) {
   // GENERIC_READ=0x80000000, FILE_SHARE_READ=1, OPEN_EXISTING=3
   HANDLE h = CreateFileA(path->bytes, 0x80000000U, 1, 0, 3, 0x80, 0);
-  if (h == (HANDLE)-1) return rt_str_new("", 0);
+  if (h == (HANDLE)-1) {
+    signal_error(err_quoted("fs.read: cannot open '", path));
+    return rt_str_new("", 0);
+  }
   u64 cap = 65536, len = 0;
   char* buf = (char*)rt_alloc(cap);
   for (;;) {
@@ -485,6 +748,7 @@ Str* rt_fs_read(Str* path) {
     len += got;
   }
   CloseHandle(h);
+  clear_error();
   return rt_str_new(buf, (i64)len);
 }
 static i64 fs_write_mode(Str* path, Str* text, int append) {
@@ -503,10 +767,25 @@ static i64 fs_write_mode(Str* path, Str* text, int append) {
   CloseHandle(h);
   return ok;
 }
-i64 rt_fs_write(Str* path, Str* text) { return fs_write_mode(path, text, 0); }
-i64 rt_fs_append(Str* path, Str* text) { return fs_write_mode(path, text, 1); }
+i64 rt_fs_write(Str* path, Str* text) {
+  i64 ok = fs_write_mode(path, text, 0);
+  if (ok) clear_error();
+  else signal_error(err_quoted("fs.write: cannot write '", path));
+  return ok;
+}
+i64 rt_fs_append(Str* path, Str* text) {
+  i64 ok = fs_write_mode(path, text, 1);
+  if (ok) clear_error();
+  else signal_error(err_quoted("fs.append: cannot write '", path));
+  return ok;
+}
 i64 rt_fs_exists(Str* path) { return GetFileAttributesA(path->bytes) != 0xFFFFFFFFU; }
-i64 rt_fs_remove(Str* path) { return DeleteFileA(path->bytes) != 0; }
+i64 rt_fs_remove(Str* path) {
+  i64 ok = DeleteFileA(path->bytes) != 0;
+  if (ok) clear_error();
+  else signal_error(err_quoted("fs.remove: cannot remove '", path));
+  return ok;
+}
 List* rt_fs_list(Str* dir) {
   List* out = rt_list_new(16);
   // Build "dir\\*" pattern.
@@ -518,7 +797,14 @@ List* rt_fs_list(Str* dir) {
   pat[n++] = '*'; pat[n] = 0;
   FindData fd;
   HANDLE h = FindFirstFileA(pat, &fd);
-  if (h == (HANDLE)-1) return out;
+  if (h == (HANDLE)-1) {
+    // An empty directory also lands here on some Windows versions;
+    // only signal when the directory itself does not exist.
+    if (GetFileAttributesA(dir->bytes) == 0xFFFFFFFFU)
+      signal_error(err_quoted("fs.list: cannot open directory '", dir));
+    else clear_error();
+    return out;
+  }
   do {
     if (!(fd.name[0] == '.' && (fd.name[1] == 0 || (fd.name[1] == '.' && fd.name[2] == 0))))
       rt_list_push(out, (u64)str_from_cstr(fd.name));
@@ -529,7 +815,10 @@ List* rt_fs_list(Str* dir) {
 #else
 Str* rt_fs_read(Str* path) {
   i64 fd = sys6(2, (i64)path->bytes, 0, 0, 0, 0, 0); // open O_RDONLY
-  if (fd < 0) return rt_str_new("", 0);
+  if (fd < 0) {
+    signal_error(err_quoted("fs.read: cannot open '", path));
+    return rt_str_new("", 0);
+  }
   u64 cap = 65536, len = 0;
   char* buf = (char*)rt_alloc(cap);
   for (;;) {
@@ -542,6 +831,7 @@ Str* rt_fs_read(Str* path) {
     len += (u64)got;
   }
   sys6(3, fd, 0, 0, 0, 0, 0);
+  clear_error();
   return rt_str_new(buf, (i64)len);
 }
 static i64 fs_write_mode(Str* path, Str* text, int append) {
@@ -559,15 +849,33 @@ static i64 fs_write_mode(Str* path, Str* text, int append) {
   sys6(3, fd, 0, 0, 0, 0, 0);
   return ok;
 }
-i64 rt_fs_write(Str* path, Str* text) { return fs_write_mode(path, text, 0); }
-i64 rt_fs_append(Str* path, Str* text) { return fs_write_mode(path, text, 1); }
+i64 rt_fs_write(Str* path, Str* text) {
+  i64 ok = fs_write_mode(path, text, 0);
+  if (ok) clear_error();
+  else signal_error(err_quoted("fs.write: cannot write '", path));
+  return ok;
+}
+i64 rt_fs_append(Str* path, Str* text) {
+  i64 ok = fs_write_mode(path, text, 1);
+  if (ok) clear_error();
+  else signal_error(err_quoted("fs.append: cannot write '", path));
+  return ok;
+}
 i64 rt_fs_exists(Str* path) { return sys6(21, (i64)path->bytes, 0, 0, 0, 0, 0) == 0; } // access F_OK
-i64 rt_fs_remove(Str* path) { return sys6(87, (i64)path->bytes, 0, 0, 0, 0, 0) == 0; } // unlink
+i64 rt_fs_remove(Str* path) {
+  i64 ok = sys6(87, (i64)path->bytes, 0, 0, 0, 0, 0) == 0; // unlink
+  if (ok) clear_error();
+  else signal_error(err_quoted("fs.remove: cannot remove '", path));
+  return ok;
+}
 List* rt_fs_list(Str* dir) {
   List* out = rt_list_new(16);
   // open with O_RDONLY|O_DIRECTORY
   i64 fd = sys6(2, (i64)dir->bytes, 0200000, 0, 0, 0, 0);
-  if (fd < 0) return out;
+  if (fd < 0) {
+    signal_error(err_quoted("fs.list: cannot open directory '", dir));
+    return out;
+  }
   static char buf[32768];
   for (;;) {
     i64 n = sys6(217, fd, (i64)buf, sizeof(buf), 0, 0, 0); // getdents64
@@ -778,9 +1086,16 @@ static int json_find(Str* text, Str* key, const char** vstart, const char** vend
   }
 }
 
+static void json_signal(Str* key) {
+  signal_error(err_quoted("json: key not found or invalid JSON, key '", key));
+}
 Str* rt_json_get(Str* text, Str* key) {
   const char *vs, *ve; char kind;
-  if (!json_find(text, key, &vs, &ve, &kind)) return rt_str_new("", 0);
+  if (!json_find(text, key, &vs, &ve, &kind)) {
+    json_signal(key);
+    return rt_str_new("", 0);
+  }
+  clear_error();
   if (kind == 's') {
     Json j = {vs, ve};
     u64 cap = (u64)(ve - vs) + 1;
@@ -793,7 +1108,8 @@ Str* rt_json_get(Str* text, Str* key) {
 }
 i64 rt_json_get_int(Str* text, Str* key) {
   const char *vs, *ve; char kind;
-  if (!json_find(text, key, &vs, &ve, &kind)) return 0;
+  if (!json_find(text, key, &vs, &ve, &kind)) { json_signal(key); return 0; }
+  clear_error();
   if (kind == 'b') return *vs == 't' ? 1 : 0;
   Str tmp; tmp.len = ve - vs;
   // Parse in place without allocating a Str header copy of bytes.
@@ -805,13 +1121,15 @@ i64 rt_json_get_int(Str* text, Str* key) {
 }
 double rt_json_get_float(Str* text, Str* key) {
   const char *vs, *ve; char kind;
-  if (!json_find(text, key, &vs, &ve, &kind)) return 0.0;
+  if (!json_find(text, key, &vs, &ve, &kind)) { json_signal(key); return 0.0; }
+  clear_error();
   Str* tmp = rt_str_new(vs, (i64)(ve - vs));
   return rt_parse_float(tmp);
 }
 i64 rt_json_get_bool(Str* text, Str* key) {
   const char *vs, *ve; char kind;
-  if (!json_find(text, key, &vs, &ve, &kind)) return 0;
+  if (!json_find(text, key, &vs, &ve, &kind)) { json_signal(key); return 0; }
+  clear_error();
   if (kind == 'b') return *vs == 't';
   if (kind == 'n') return rt_json_get_int(text, key) != 0;
   return 0;
@@ -853,27 +1171,39 @@ Str* rt_json_quote(Str* s) {
 
 // ---------------------------------------------------------------- net
 //
-// HTTP/1.0 client. net.get / net.post return the response body, or "" on
-// any failure. https is not supported (no TLS stack is linked in).
+// HTTP/1.0 and HTTPS client. net.get / net.post return the response
+// body. On failure they signal an error (see the errors section):
+// inside try the else block runs with the message; outside try they
+// return "" and lastError() holds the message, as in earlier versions.
+// HTTPS uses real TLS with certificate verification: WinHTTP (the
+// Windows operating system TLS stack) on Windows, and the system
+// OpenSSL (libssl.so.3, dynamically linked) on Linux. Verification is
+// never disabled.
 
 typedef struct {
   char host[256];
   char path[2048];
   int port;
+  int tls;
 } Url;
 
 static int parse_url(Str* url, Url* out) {
   const char* p = url->bytes;
   const char* end = p + url->len;
-  if (end - p < 7 || !bytes_eq(p, "http://", 7)) return 0;
-  p += 7;
+  out->tls = 0;
+  if (end - p >= 8 && bytes_eq(p, "https://", 8)) {
+    out->tls = 1;
+    p += 8;
+  } else if (end - p >= 7 && bytes_eq(p, "http://", 7)) {
+    p += 7;
+  } else return 0;
   const char* hstart = p;
   while (p < end && *p != '/' && *p != ':') p++;
   u64 hlen = (u64)(p - hstart);
   if (hlen == 0 || hlen >= sizeof(out->host)) return 0;
   memcpy(out->host, hstart, hlen);
   out->host[hlen] = 0;
-  out->port = 80;
+  out->port = out->tls ? 443 : 80;
   if (p < end && *p == ':') {
     p++; int port = 0; int any = 0;
     while (p < end && *p >= '0' && *p <= '9') { port = port * 10 + (*p - '0'); p++; any = 1; }
@@ -965,7 +1295,9 @@ static int dns_resolve(const char* host, u8 ip[4]) {
   u8 ns[4] = {8, 8, 8, 8};
   {
     Str* path = str_from_cstr("/etc/resolv.conf");
+    g_suppress_error++;
     Str* conf = rt_fs_read(path);
+    g_suppress_error--;
     const char* p = conf->bytes;
     const char* end = p + conf->len;
     while (p < end) {
@@ -1073,11 +1405,163 @@ static i64 net_recv(SOCKET s, char* buf, u64 cap) {
 static void net_close(SOCKET s) { sys6(3, s, 0, 0, 0, 0, 0); }
 #endif
 
+
+#ifdef _WIN32
+// ---- HTTPS on Windows: WinHTTP, the OS TLS stack. Certificate
+// verification is WinHTTP's default and stays on.
+typedef unsigned short u16w;
+__declspec(dllimport) void* WINAPI WinHttpOpen(const u16w*, DWORD, const u16w*, const u16w*, DWORD);
+__declspec(dllimport) void* WINAPI WinHttpConnect(void*, const u16w*, u16w, DWORD);
+__declspec(dllimport) void* WINAPI WinHttpOpenRequest(void*, const u16w*, const u16w*, const u16w*, const u16w*, const u16w**, DWORD);
+__declspec(dllimport) BOOL WINAPI WinHttpSendRequest(void*, const u16w*, DWORD, void*, DWORD, DWORD, u64);
+__declspec(dllimport) BOOL WINAPI WinHttpReceiveResponse(void*, void*);
+__declspec(dllimport) BOOL WINAPI WinHttpQueryDataAvailable(void*, DWORD*);
+__declspec(dllimport) BOOL WINAPI WinHttpReadData(void*, void*, DWORD, DWORD*);
+__declspec(dllimport) BOOL WINAPI WinHttpCloseHandle(void*);
+__declspec(dllimport) int WINAPI MultiByteToWideChar(unsigned int, DWORD, const char*, int, u16w*, int);
+
+static u16w* to_wide(const char* s) {
+  u64 n = cstr_len(s);
+  u16w* buf = (u16w*)rt_alloc((n + 1) * 2 + 2);
+  // CP_UTF8 = 65001. Host/path text is UTF-8 bytes in Born strings.
+  if (MultiByteToWideChar(65001, 0, s, -1, buf, (int)(n + 1)) == 0) {
+    for (u64 i = 0; i < n; i++) buf[i] = (u8)s[i];
+    buf[n] = 0;
+  }
+  return buf;
+}
+
+// Returns 1 and sets *out on success (body may be empty), 0 on failure.
+static int winhttp_request(const Url* u, Str* body, int is_post, Str** out) {
+  static const u16w agent[] = {'B', 'o', 'r', 'n', 0};
+  static const u16w get_m[] = {'G', 'E', 'T', 0};
+  static const u16w post_m[] = {'P', 'O', 'S', 'T', 0};
+  static const u16w ctype[] = {
+      'C','o','n','t','e','n','t','-','T','y','p','e',':',' ',
+      't','e','x','t','/','p','l','a','i','n','\r','\n',0};
+  // WINHTTP_ACCESS_TYPE_NO_PROXY = 1: direct connection, same as the
+  // Linux path (no proxy configuration is read).
+  void* session = WinHttpOpen(agent, 1, 0, 0, 0);
+  if (!session) return 0;
+  void* conn = WinHttpConnect(session, to_wide(u->host), (u16w)u->port, 0);
+  if (!conn) { WinHttpCloseHandle(session); return 0; }
+  // WINHTTP_FLAG_SECURE = 0x00800000: TLS with certificate verification.
+  void* req = WinHttpOpenRequest(conn, is_post ? post_m : get_m,
+                                 to_wide(u->path), 0, 0, 0, 0x00800000U);
+  if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return 0; }
+  DWORD body_len = is_post && body ? (DWORD)body->len : 0;
+  int ok = WinHttpSendRequest(req, is_post ? ctype : 0,
+                              is_post ? (DWORD)-1 : 0,
+                              body_len ? (void*)body->bytes : 0,
+                              body_len, body_len, 0) &&
+           WinHttpReceiveResponse(req, 0);
+  u64 cap = 65536, len = 0;
+  char* buf = (char*)rt_alloc(cap);
+  while (ok) {
+    DWORD avail = 0;
+    if (!WinHttpQueryDataAvailable(req, &avail)) { ok = 0; break; }
+    if (avail == 0) break;
+    if (len + avail + 1 > cap) {
+      char* nb = (char*)rt_alloc(cap * 2 + avail);
+      memcpy(nb, buf, len); buf = nb; cap = cap * 2 + avail;
+    }
+    DWORD got = 0;
+    if (!WinHttpReadData(req, buf + len, avail, &got)) { ok = 0; break; }
+    if (got == 0) break;
+    len += got;
+  }
+  WinHttpCloseHandle(req);
+  WinHttpCloseHandle(conn);
+  WinHttpCloseHandle(session);
+  if (!ok) return 0;
+  *out = rt_str_new(buf, (i64)len);
+  return 1;
+}
+#else
+// ---- HTTPS on Linux: system OpenSSL, dynamically linked by the
+// compiler when a program uses net (DT_NEEDED libssl.so.3). These are
+// the real OpenSSL entry points; certificate chain and hostname
+// verification are switched on below and never disabled.
+void* TLS_client_method(void);
+void* SSL_CTX_new(const void* method);
+int SSL_CTX_set_default_verify_paths(void* ctx);
+void SSL_CTX_set_verify(void* ctx, int mode, void* callback);
+void* SSL_new(void* ctx);
+int SSL_set_fd(void* ssl, int fd);
+int SSL_set1_host(void* ssl, const char* name);
+long SSL_ctrl(void* ssl, int cmd, long larg, void* parg);
+int SSL_connect(void* ssl);
+int SSL_write(void* ssl, const void* buf, int num);
+int SSL_read(void* ssl, void* buf, int num);
+int SSL_shutdown(void* ssl);
+void SSL_free(void* ssl);
+void SSL_CTX_free(void* ctx);
+long SSL_get_verify_result(const void* ssl);
+
+// Wrap a connected socket in TLS. Returns the SSL object or NULL.
+static void* tls_wrap(SOCKET s, const char* host, void** ctx_out) {
+  *ctx_out = 0;
+  void* ctx = SSL_CTX_new(TLS_client_method());
+  if (!ctx) return 0;
+  SSL_CTX_set_verify(ctx, 1, 0);  // SSL_VERIFY_PEER
+  if (!SSL_CTX_set_default_verify_paths(ctx)) {
+    SSL_CTX_free(ctx);
+    return 0;
+  }
+  void* ssl = SSL_new(ctx);
+  if (!ssl) { SSL_CTX_free(ctx); return 0; }
+  SSL_set_fd(ssl, (int)s);
+  SSL_ctrl(ssl, 55, 0, (void*)host);  // SNI: SSL_CTRL_SET_TLSEXT_HOSTNAME
+  SSL_set1_host(ssl, host);           // hostname verification
+  if (SSL_connect(ssl) != 1 || SSL_get_verify_result(ssl) != 0) {
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return 0;
+  }
+  *ctx_out = ctx;
+  return ssl;
+}
+#endif
+
 static Str* http_request(Str* url, Str* body, int is_post) {
   Url u;
-  if (!parse_url(url, &u)) return rt_str_new("", 0);
+  if (!parse_url(url, &u)) {
+    signal_error(err_quoted("net: invalid URL '", url));
+    return rt_str_new("", 0);
+  }
+#ifdef _WIN32
+  if (u.tls) {
+    Str* result = 0;
+    if (winhttp_request(&u, body, is_post, &result)) {
+      clear_error();
+      return result;
+    }
+    signal_error(err_quoted(
+        "net: HTTPS request failed (connection or certificate "
+        "verification) for '",
+        str_from_cstr(u.host)));
+    return rt_str_new("", 0);
+  }
+#endif
   SOCKET s = net_connect(&u);
-  if ((i64)s < 0) return rt_str_new("", 0);
+  if ((i64)s < 0) {
+    signal_error(err_quoted("net: cannot connect to '", str_from_cstr(u.host)));
+    return rt_str_new("", 0);
+  }
+  void* ssl = 0;
+  void* ssl_ctx = 0;
+#ifndef _WIN32
+  if (u.tls) {
+    ssl = tls_wrap(s, u.host, &ssl_ctx);
+    if (!ssl) {
+      net_close(s);
+      signal_error(err_quoted(
+          "net: TLS handshake or certificate verification failed for '",
+          str_from_cstr(u.host)));
+      return rt_str_new("", 0);
+    }
+  }
+#endif
   // Build request head.
   u64 hcap = 4096;
   char* head = (char*)rt_alloc(hcap);
@@ -1088,7 +1572,7 @@ static Str* http_request(Str* url, Str* body, int is_post) {
   const char* tail1 = " HTTP/1.0\r\nHost: ";
   u64 t1 = cstr_len(tail1); memcpy(head + hn, tail1, t1); hn += t1;
   u64 hl = cstr_len(u.host); memcpy(head + hn, u.host, hl); hn += hl;
-  if (u.port != 80) {
+  if (u.port != (u.tls ? 443 : 80)) {
     head[hn++] = ':';
     hn += (u64)fmt_int(head + hn, u.port);
   }
@@ -1101,23 +1585,60 @@ static Str* http_request(Str* url, Str* body, int is_post) {
     head[hn++] = '\r'; head[hn++] = '\n';
   }
   head[hn++] = '\r'; head[hn++] = '\n';
-  if (!net_send_all(s, head, hn)) { net_close(s); return rt_str_new("", 0); }
-  if (is_post && body && body->len > 0) {
-    if (!net_send_all(s, body->bytes, (u64)body->len)) { net_close(s); return rt_str_new("", 0); }
+
+  int send_ok;
+  if (ssl) {
+#ifndef _WIN32
+    send_ok = SSL_write(ssl, head, (int)hn) == (int)hn;
+    if (send_ok && is_post && body && body->len > 0)
+      send_ok = SSL_write(ssl, body->bytes, (int)body->len) == (int)body->len;
+#else
+    send_ok = 0;
+#endif
+  } else {
+    send_ok = net_send_all(s, head, hn);
+    if (send_ok && is_post && body && body->len > 0)
+      send_ok = net_send_all(s, body->bytes, (u64)body->len);
+  }
+  if (!send_ok) {
+#ifndef _WIN32
+    if (ssl) { SSL_free(ssl); SSL_CTX_free(ssl_ctx); }
+#endif
+    net_close(s);
+    signal_error(err_quoted("net: request failed for '", str_from_cstr(u.host)));
+    return rt_str_new("", 0);
   }
   u64 cap = 65536, len = 0;
   char* buf = (char*)rt_alloc(cap);
+  int recv_failed = 0;
   for (;;) {
     if (len + 32768 > cap) {
       char* nb = (char*)rt_alloc(cap * 2);
       memcpy(nb, buf, len); buf = nb; cap *= 2;
     }
-    i64 got = net_recv(s, buf + len, 32768);
-    if (got < 0) { net_close(s); return rt_str_new("", 0); }
-    if (got == 0) break;
+    i64 got;
+    if (ssl) {
+#ifndef _WIN32
+      got = SSL_read(ssl, buf + len, 32768);
+      if (got <= 0) break;  // close_notify or connection close ends body
+#else
+      got = 0;
+#endif
+    } else {
+      got = net_recv(s, buf + len, 32768);
+      if (got < 0) { recv_failed = 1; break; }
+      if (got == 0) break;
+    }
     len += (u64)got;
   }
+#ifndef _WIN32
+  if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); SSL_CTX_free(ssl_ctx); }
+#endif
   net_close(s);
+  if (recv_failed) {
+    signal_error(err_quoted("net: request failed for '", str_from_cstr(u.host)));
+    return rt_str_new("", 0);
+  }
   // Split headers and body.
   u64 split = 0; int found = 0;
   for (u64 i = 0; i + 3 < len; i++) {
@@ -1125,7 +1646,11 @@ static Str* http_request(Str* url, Str* body, int is_post) {
       split = i + 4; found = 1; break;
     }
   }
-  if (!found) return rt_str_new("", 0);
+  if (!found) {
+    signal_error(err_quoted("net: bad response from '", str_from_cstr(u.host)));
+    return rt_str_new("", 0);
+  }
+  clear_error();
   // Detect chunked transfer encoding in headers (case-insensitive scan).
   int chunked = 0;
   const char* needle = "chunked";

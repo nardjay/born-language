@@ -1,0 +1,20 @@
+// String tools with the str module. Strings are bytes: upper/lower
+// and trim handle ASCII; UTF-8 text passes through unchanged.
+// Build and run:
+//   born build strings.born
+//   ./strings
+import str
+
+start
+  var parts = str.split("sword,shield,potion", ",")
+  for part in parts
+    out str.upper(part)
+  end
+  out str.join(parts, " + ")
+  out str.trim("  spaced  ")
+  out str.replace("hello world", "world", "Born")
+  out str.contains("hello", "ell")
+  out str.startsWith("hello", "he")
+  out str.endsWith("hello", "lo")
+  out str.lower("BORN")
+end

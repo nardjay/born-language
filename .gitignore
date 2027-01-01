@@ -11,6 +11,11 @@
 /main
 /app
 
+# Python and release artifacts
+__pycache__/
+*.pyc
+/born-*.zip
+
 # Editor and OS files
 .vscode/
 .idea/

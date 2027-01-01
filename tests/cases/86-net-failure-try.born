@@ -1,0 +1,12 @@
+import net
+
+start
+  try
+    var page = net.get("http://127.0.0.1:18799/")
+    out "unexpected: {page}"
+  else err
+    out "caught net failure"
+  end
+  out net.get("not a url") == ""
+  out lastError()
+end

@@ -1,0 +1,19 @@
+import str
+
+start
+  out len(str.split("", ","))
+  out str.split("", ",")[0] == ""
+  out len(str.split("abc", ""))
+  out str.split("abc", "")[1]
+  out len(str.split("", ""))
+  out str.trim("")
+  out str.trim("   ") == ""
+  out str.contains("abc", "")
+  out str.replace("abc", "", "x")
+  out str.replace("", "a", "b") == ""
+  out str.upper("")
+  out str.startsWith("abc", "")
+  out str.endsWith("", "a")
+  out str.join([], ",") == ""
+  out str.join(["only"], ",")
+end

@@ -1,0 +1,5 @@
+import "../26-import-circular.born"
+
+fun f() int
+  ret 1
+end

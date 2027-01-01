@@ -15,14 +15,17 @@ exactly what Born does and does not do.
   systems are not supported.
 - **Windows execution testing:** Windows `.exe` programs produced by
   Born, and the Windows `born.exe` compiler itself, were executed and
-  verified under Wine 12.0-rc2 on Linux (2027-01-01): the full feature
-  smoke program, `net` against a local HTTP server, `ask` input, and
-  compiling `examples/main.born` with `born.exe` and running the
-  resulting `main.exe` (`hello Xay` / `45` / `55`). They have not yet
-  been run on a physical Windows PC; that final check is still to do.
+  verified under Wine 12.0-rc2 on Linux (2027-01-01): compiling
+  `examples/main.born` with `born.exe` and running the resulting
+  `main.exe` (`hello Xay` / `45` / `55`), a multi-file program,
+  `born fmt`, `born check --json`, HTTP, and HTTPS against a local
+  TLS server (trusted certificate accepted, untrusted rejected).
+  They have not yet been run on a physical Windows PC; that final
+  check is still to do.
 - **Linux execution testing:** the full test suite runs on Linux:
-  94 tests passed, 0 failed (74 program cases with exact expected
-  stdout/exit code, 20 compile-error cases), 2027-01-01.
+  125 tests passed, 0 failed (89 program cases with exact expected
+  stdout/exit code, 32 compile-error cases, 4 formatter/JSON tooling
+  tests), 2027-01-01.
 - **Fixed load address for Windows programs.** Born's PE output has no
   relocation section, so Windows loads it at its preferred image base
   (`0x140000000`). This is normal for a standalone executable; it only
@@ -31,14 +34,26 @@ exactly what Born does and does not do.
 
 ## Networking
 
-- **`net` speaks plain HTTP only.** `net.get` and `net.post` do not
-  support HTTPS URLs; an HTTPS URL returns `""`. A failed request
-  returns `""`.
-- `net` was verified against a local HTTP server on both targets
-  (Linux directly, Windows under Wine), including POST echo and
-  connection-failure cases. External internet fetches were not tested
-  from the build VM because that VM blocks direct outbound TCP/UDP;
-  the DNS and HTTP code paths are the same ones the local tests use.
+- **`net` speaks HTTP and HTTPS.** `net.get` and `net.post` accept
+  `http://` and `https://` URLs. HTTPS is real TLS with certificate
+  verification always on: WinHTTP (the Windows OS TLS stack) on
+  Windows, and the system OpenSSL on Linux. A certificate that does
+  not verify is a failure, never silently accepted.
+- **Linux dependency:** a Linux program that uses `net` dynamically
+  links `libssl.so.3` (present on most Linux systems). If it is
+  missing, the program does not start (loader error). Programs that
+  do not use `net` have no library dependencies. Windows programs
+  use only operating-system DLLs (`kernel32.dll`, `ws2_32.dll`,
+  `winhttp.dll`).
+- `net` was verified against local HTTP and HTTPS servers on both
+  targets (Linux directly, Windows under Wine), including POST echo,
+  connection failure, and untrusted-certificate rejection. External
+  internet fetches were not tested from the build VM because that VM
+  blocks direct outbound TCP/UDP, so a real public HTTPS endpoint
+  has not been proven from this environment; the TLS code path is
+  the same one the local tests use. IPv4 only; no proxy support
+  (direct connections); no custom headers, cookies, or redirects
+  following.
 
 ## Memory
 
@@ -61,10 +76,13 @@ exactly what Born does and does not do.
   on numbers, strings, and bools, not on lists or records.
 - **Statements are line-oriented.** An expression does not continue
   onto the next line, except inside parentheses, brackets, or braces.
-- **Single file programs.** One `.born` file is one program; there is
-  no module system for user code yet. The standard library modules
-  (`fs`, `net`, `json`, `math`, `time`) are built in and brought in
-  with `import`.
+- **Multi-file programs, one namespace.** `import "helper.born"`
+  shares functions, types, and constants across files, but all names
+  live in one program-wide namespace: two files cannot each define
+  the same name. There is no package manager and no versioned
+  dependency system. The standard library modules (`fs`, `net`,
+  `json`, `math`, `time`, `str`) are built in and brought in with
+  `import`; a file must import a module itself to use it.
 - **No package manager, no GUI toolkit, no classes or OOP, no
   English-sentence syntax.** These are stated non-goals. Born
   programs are console programs: `out` for output, `ask` for input,
@@ -73,12 +91,18 @@ exactly what Born does and does not do.
 
 ## Error handling
 
-- Runtime errors that Born checks — division by zero (int and float)
-  and list/string index out of bounds — print a clear message and
-  exit with code 1. There is no exception or try/catch mechanism;
-  library functions that can fail report it through their return
-  value (for example, `fs.read` returns `""` when a file cannot be
-  opened, and `fs.write` returns `false`).
+- Failures are explicit: `try ... else err ... end` handles library
+  failures (`fs`/`net`/`json`), division by zero, index out of
+  bounds, and `fail "message"`; the program keeps running. The
+  `else` block is required, so an error cannot be silently
+  swallowed.
+- Outside `try`, division by zero, index errors, and `fail` print
+  `runtime error: <message>` and exit with code 1; library calls
+  return their sentinel value (`""`, `false`, `0`, empty list) and
+  `lastError()` holds the message. This keeps 1.2 programs working
+  unchanged.
+- There are no exception objects, error codes, or stack traces: an
+  error is a message string. That is a deliberate small design.
 - Integer overflow wraps modulo 2^64, as in C. It is not checked.
 
 ## Performance, stated plainly
@@ -88,25 +112,25 @@ Measured on the build VM (AMD EPYC, Linux, median of 11 runs,
 Fair workloads read their size from stdin, so no compiler can
 pre-compute the answer:
 
-| Workload | Born 1.2.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+| Workload | Born 1.3.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
 |---|---:|---:|---:|---:|
-| fib(32), n from stdin | 15.99 ms | 7.98 ms | 7.90 ms | 2.01x |
-| loop sum 50M, n from stdin | 32.04 ms | 32.07 ms | 32.02 ms | 1.00x |
-| nested loops 3000x3000 | 31.93 ms | 16.07 ms | 31.89 ms | 1.99x |
-| call-heavy 20M small calls | 214.81 ms | 164.92 ms | 164.68 ms | 1.30x |
-| list push/sum 2M | 32.41 ms | 32.38 ms | 32.46 ms | 1.00x |
-| string building 8000 concats | 114.67 ms | 164.90 ms | 164.97 ms | 0.70x |
-| record access 1M | 32.44 ms | 64.49 ms | 64.65 ms | 0.50x |
-| empty program startup | 1.37 ms | 1.41 ms | 1.46 ms | 0.97x |
-| compile the fib program | 4.33 ms | 114.50 ms | 165.05 ms | 0.04x |
+| fib(32), n from stdin | 15.64 ms | 7.67 ms | 7.66 ms | 2.04x |
+| loop sum 50M, n from stdin | 31.96 ms | 32.00 ms | 31.98 ms | 1.00x |
+| nested loops 3000x3000 | 31.90 ms | 15.86 ms | 15.95 ms | 2.01x |
+| call-heavy 20M small calls | 214.79 ms | 164.72 ms | 164.73 ms | 1.30x |
+| list push/sum 2M | 32.20 ms | 32.30 ms | 32.25 ms | 1.00x |
+| string building 8000 concats | 114.64 ms | 164.84 ms | 165.08 ms | 0.70x |
+| record access 1M | 32.22 ms | 64.34 ms | 64.44 ms | 0.50x |
+| empty program startup | 1.41 ms | 1.36 ms | 1.42 ms | 1.04x |
+| compile the fib program | 3.89 ms | 114.33 ms | 114.72 ms | 0.03x |
 
 - The build VM throttles CPU in roughly 16 ms slices, so medians
   cluster at multiples of about 16 ms; read small differences with
-  care. Same-session interleaved A/B against Born 1.1.0 measured:
-  fib(32) 19.31 -> 11.05 ms, call-heavy 340.24 -> 197.86 ms, nested
-  loops 34.96 -> 18.81 ms, list 32.90 -> 30.55 ms, record
-  31.48 -> 30.30 ms, fair loop about unchanged (28.12 -> 28.62 ms,
-  already at C speed).
+  care. Same-session interleaved A/B of 1.3.0 against 1.2.0
+  measured no speed change: fib(32) 11.02 -> 11.45 ms, fair loop
+  27.78 -> 27.79 ms, call-heavy 190.20 -> 190.19 ms, nested loops
+  18.26 -> 18.49 ms, compile fib 2.88 -> 2.99 ms (all within
+  noise). 1.3 added features without regressing speed.
 - Born 1.2.0 added tail-call optimization, multi-statement inlining,
   bounded recursive expansion (depth 2; depth 3 measured slower and
   was rejected), common subexpression elimination, copy propagation,
@@ -120,10 +144,10 @@ pre-compute the answer:
   the recursion as written; Born has no recursion-to-iteration
   transform. The 1.2 target of fib at 1.0-1.3x C was not reached.
   The fair-loop target (1.0-1.2x C) was reached, compile time stayed
-  under 10 ms, and small programs are now about 8.4 KB.
-- Compiling is about 26x faster than gcc and 38x faster than g++ on
-  this program.
+  under 10 ms, and small programs are about 8.7 KB.
+- Compiling is about 29x faster than gcc and g++ on this program.
 - Born executables include only the runtime parts they use: about
-  8.4 KB for small programs, 16.8 KB for programs that read stdin,
-  against about 16 KB for the C/C++ benchmark programs. Programs
-  using `fs`/`net` include those parts and are larger.
+  8.7 KB for small programs, 17.1 KB for programs that read stdin,
+  about 21.2 KB for list/string/record benchmark programs, against
+  about 16 KB for the C/C++ benchmark programs. The 1.3
+  error-handling runtime added about 0.3 KB to small programs.

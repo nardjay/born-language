@@ -1,5 +1,7 @@
 # Born speed plan
 
+> **Historical design note.** This was the speed plan written before Born 1.2.0. It is kept for history and does not describe current status. For current numbers see `benchmarks/RESULTS.md`; for current direction see `ROADMAP.md`.
+
 Goal ni Xay: **Born must really be fast, not slow.** Speed muna.
 Self-hosting (compiler written in Born itself) comes after everything
 else is done.

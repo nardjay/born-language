@@ -1,0 +1,9 @@
+import "modules/dup.born"
+
+fun f() int
+  ret 1
+end
+
+start
+  out f()
+end

@@ -1,0 +1,23 @@
+start
+  var x = 1
+  if true
+    var x = 2
+    out x
+    if true
+      var x = 3
+      out x
+    end
+    out x
+  end
+  out x
+  for x in 10..12
+    out x
+  end
+  out x
+  try
+    fail "scoped"
+  else x
+    out x
+  end
+  out x
+end

@@ -1,0 +1,6 @@
+import "modules/left.born"
+import "modules/right.born"
+
+start
+  out left() + right()
+end

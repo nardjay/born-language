@@ -1,0 +1,5 @@
+import str
+
+start
+  out str.shout("hi")
+end

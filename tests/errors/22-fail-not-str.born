@@ -1,0 +1,3 @@
+start
+  fail 42
+end

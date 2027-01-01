@@ -115,6 +115,16 @@ def parse_elf(path):
             r_sym = r_info >> 32
             r_type = r_info & 0xFFFFFFFF
             name, shndx, value = symbols[r_sym]
+            if shndx == 0 and name:
+                # Undefined symbol: a dynamic import (Linux OpenSSL).
+                # Only direct calls (PLT32/PC32) are supported; the
+                # compiler emits a PLT stub and a GOT slot for it.
+                if r_type not in (2, 4):
+                    raise SystemExit(
+                        f"unsupported import relocation type {r_type} for {name!r}")
+                blob.relocs.append((patch_sec, patch_base + r_offset, REL32,
+                                    2, 0, name, r_addend, patch_chunk, -1))
+                continue
             if shndx not in placed:
                 raise SystemExit(f"relocation to unplaced symbol {name!r}")
             tsec, tbase, tchunk = placed[shndx]

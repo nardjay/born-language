@@ -7,16 +7,17 @@
 //   python3 -m http.server 8791
 // Then run ./net in another terminal. It fetches
 // http://127.0.0.1:8791/ and prints the response body.
-// net speaks plain HTTP; HTTPS URLs are not supported.
+// net speaks HTTP and HTTPS (see https.born). Failures are handled
+// with try/else; the message says what went wrong.
 import net
 
 start
-  var page = net.get("http://127.0.0.1:8791/")
-  if page == ""
-    out "no answer from http://127.0.0.1:8791/"
-    out "start a local server first: python3 -m http.server 8791"
-  else
+  try
+    var page = net.get("http://127.0.0.1:8791/")
     out "received {len(page)} characters:"
     out page
+  else err
+    out "no answer from http://127.0.0.1:8791/ ({err})"
+    out "start a local server first: python3 -m http.server 8791"
   end
 end

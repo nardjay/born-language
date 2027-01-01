@@ -1,0 +1,7 @@
+true
+fs.read: cannot open 'missing.txt'
+hi
+true
+true
+json: key not found or invalid JSON, key 'b'
+caught: json: key not found or invalid JSON, key 'b'

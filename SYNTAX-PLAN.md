@@ -1,5 +1,7 @@
 # Born — Syntax Plan
 
+> **Historical design note.** This was the original syntax plan written before Born 1.0.0 was built. It is kept for history and does not describe current status. For the current language see `SPEC.md` and `TUTORIAL.md`; for current direction see `ROADMAP.md`.
+
 Status: plan muna, hindi pa built. Decisions ni Xay, 2027-01-01.
 
 ## Goal

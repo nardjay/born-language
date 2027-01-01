@@ -1,0 +1,15 @@
+// Helper file for the modules example. An imported file has no start
+// block; it shares its functions, types, and constants with the
+// program that imports it.
+import str
+
+fix GREETING = "hello"
+
+type Point
+  x int
+  y int
+end
+
+fun shout(name str) str
+  ret str.upper(GREETING + " " + name)
+end

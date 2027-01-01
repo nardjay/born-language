@@ -1,0 +1,3 @@
+caught: fs.read: cannot open 'missing.txt'
+fallback
+real contents

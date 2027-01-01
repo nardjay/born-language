@@ -1,0 +1,40 @@
+var calls = 0
+
+fun bump() bool
+  calls += 1
+  ret true
+end
+
+fun guard(n int) int
+  if n < 0
+    ret -1
+  end
+  ret n * 3
+end
+
+start
+  out false and bump()
+  out calls
+  out true or bump()
+  out calls
+  out true and bump()
+  out calls
+  out guard(-5) + guard(4)
+  var x = 17
+  out x % 5
+  out x / 5
+  out -17 % 5
+  out -17 / 5
+  var a = 6
+  var b = a
+  a = 100
+  out b
+  var dead = bump()
+  out calls
+  out "ab" + "cd" == "abcd"
+  var total = 0
+  for i in 1..5
+    total += i * i
+  end
+  out total
+end

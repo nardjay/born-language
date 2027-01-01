@@ -1,0 +1,16 @@
+import str
+
+start
+  var parts = str.split("a,b,,c", ",")
+  out len(parts)
+  out str.join(parts, "-")
+  out str.trim("  hi there  ")
+  out str.contains("hello", "ell")
+  out str.contains("hello", "z")
+  out str.replace("aaa", "a", "bb")
+  out str.upper("Born 1.3")
+  out str.lower("Born 1.3")
+  out str.startsWith("hello", "he")
+  out str.endsWith("hello", "lo")
+  out str.startsWith("hello", "lo")
+end

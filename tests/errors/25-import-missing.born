@@ -1,0 +1,5 @@
+import "modules/nope.born"
+
+start
+  out 1
+end

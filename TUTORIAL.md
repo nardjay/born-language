@@ -1,0 +1,438 @@
+# Born Tutorial
+
+Born is a programming language that is easy for humans and AI to
+write, and stupidly fast to run. It compiles directly to native
+x86-64 machine code: a Windows `.exe` or a Linux ELF executable.
+There is no interpreter and no transpiler.
+
+This tutorial teaches the whole language. [SPEC.md](SPEC.md) is the
+complete reference; [LIMITATIONS.md](LIMITATIONS.md) states the
+known limits plainly.
+
+## 1. Install and first program
+
+Born ships as one compiler binary, `born.exe` on Windows or `born`
+on Linux. Put it somewhere on your `PATH`, or just use it from its
+folder.
+
+Check it works:
+
+```bat
+born --version
+```
+
+```text
+Born 1.3.0
+```
+
+Create a file `hello.born`:
+
+```text
+start
+  out "hello, Born"
+end
+```
+
+Compile and run it. On Windows:
+
+```bat
+born build hello.born
+hello.exe
+```
+
+On Linux:
+
+```sh
+born build hello.born
+./hello
+```
+
+Output:
+
+```text
+hello, Born
+```
+
+Every Born program runs inside `start ... end`, like `int main()` in
+C++. Blocks close with `end`. There are no semicolons. Comments start
+with `//`.
+
+Useful commands:
+
+```text
+born build main.born                  compile to a native executable
+born build main.born -o app           name the output
+born build main.born --target linux   build for the other OS
+born check main.born                  check only, no executable
+born fmt main.born                    format the file (canonical style)
+born check --json main.born           machine-readable errors (for AI/tools)
+born --version
+```
+
+## 2. Variables, types, output, input
+
+```text
+start
+  var name = "Xay"        // type inferred: str
+  var age int = 20        // type written out
+  fix PI = 3.14           // constant, cannot change
+  age += 1                // age = age + 1 (also -=, *=, /=)
+  out "hello {name}, age {age}"
+  out "next year: {age + 1}"
+end
+```
+
+Types: `int` (64-bit whole number), `float` (64-bit decimal),
+`bool`, `str`, `list T`, and your own record types (section 6).
+Types are inferred where possible and written where they clarify.
+
+`out` prints a value and a newline. `out` alone prints an empty
+line. Inside a string, `{expr}` inserts a value. Literal braces are
+written `\{` and `\}`.
+
+`ask` reads a line of input:
+
+```text
+start
+  var name = ask "what is your name? "
+  var age = int(ask "how old are you? ")
+  out "hello {name}, age {age}"
+end
+```
+
+Conversions: `int(x)`, `float(x)`, `str(x)`. `len(x)` is the length
+of a string (in bytes) or a list.
+
+## 3. Decisions and loops
+
+```text
+start
+  var age = 20
+  if age >= 18 and age < 65
+    out "adult"
+  else if age >= 65
+    out "senior"
+  else
+    out "minor"
+  end
+
+  for i in 1..10        // 1 through 9
+    out i
+  end
+  for i in 1..=10       // 1 through 10
+    out i
+  end
+
+  var count = 0
+  while count < 3
+    out count
+    count += 1
+  end
+end
+```
+
+Logic uses the words `and`, `or`, `not` — and they short-circuit.
+Comparisons: `==`, `!=`, `<`, `>`, `<=`, `>=`. Math: `+ - * / %`.
+Integer division truncates: `7 / 2` is `3`, `7.0 / 2` is `3.5`.
+
+`break` exits a loop; `continue` skips to the next iteration.
+
+## 4. Functions
+
+```text
+fun add(a int, b int) int
+  ret a + b
+end
+
+fun greet(name str)
+  out "hello {name}"
+end
+
+fun fib(n int) int
+  if n < 2
+    ret n
+  end
+  ret fib(n - 1) + fib(n - 2)
+end
+
+start
+  greet("Xay")
+  out add(2, 3)
+  out fib(10)
+end
+```
+
+Parameters are typed; the return type comes after the parameter
+list. No return type means the function returns nothing. `ret`
+returns a value, or exits early with no value. Functions can call
+themselves and each other, and can be used before they are defined.
+At most 8 parameters.
+
+`ret` inside `start` sets the exit code: `ret 1` exits with code 1.
+
+## 5. Lists
+
+```text
+start
+  var items = ["sword", "shield", "potion"]
+  push(items, "elixir")
+  out len(items)          // 4
+  out items[0]            // sword
+  items[1] = "armor"
+  for item in items
+    out item
+  end
+  var scores list int = []   // empty list needs its type written
+  push(scores, 10)
+end
+```
+
+Lists can nest: `[[1, 2], [3, 4]]` is a `list list int`. Indexing a
+string gives the byte at that position as a 1-character string:
+strings are byte strings, so UTF-8 text passes through unchanged
+but `len` counts bytes.
+
+## 6. Records
+
+```text
+type Player
+  name str
+  hp int
+end
+
+start
+  var p = Player { name: "Xay", hp: 100 }
+  p.hp -= 10
+  out "{p.name} has {p.hp} hp"
+  var party = [Player { name: "Xay", hp: 90 },
+               Player { name: "Kathlea", hp: 80 }]
+  for member in party
+    out member.name
+  end
+end
+```
+
+A record literal must give every field exactly once. Records are
+how Born expresses structured data — there are no classes.
+
+Globals: `var`/`fix` at the top level, outside `start`, are visible
+everywhere. Their initializers run before `start`.
+
+## 7. Error handling: try, else, fail
+
+Failures are explicit in Born. A `try` block runs; if anything in it
+fails, the `else` block runs with the message in `err`:
+
+```text
+import fs
+
+start
+  var text = "fallback"
+  try
+    text = fs.read("notes.txt")
+  else err
+    out "could not read notes: {err}"
+  end
+  out text
+end
+```
+
+The `else` block is required — errors are never silently swallowed.
+What can fail inside `try`:
+
+- library calls: `fs.read` on a missing file, a `net` request that
+  cannot connect or fails certificate verification, `json.get` with
+  a missing key;
+- checked runtime errors: division by zero, index out of bounds;
+- `fail "message"` — in your code or any function you call.
+
+Use `fail` to report problems from your own functions:
+
+```text
+fun loadName(path str) str
+  try
+    ret fs.read(path)
+  else err
+    fail "cannot load name: {err}"
+  end
+end
+```
+
+Outside `try`, library calls keep their simple sentinel returns
+(`""`, `false`, `0`) and `lastError()` gives the message:
+
+```text
+import fs
+
+start
+  if fs.read("missing.txt") == ""
+    out lastError()     // fs.read: cannot open 'missing.txt'
+  end
+end
+```
+
+`break`, `continue`, and `ret` work inside `try`. Variables declared
+inside `try` stay inside it; assign to an outer variable to keep a
+result (as in the first example).
+
+## 8. Splitting a program across files
+
+`import "helper.born"` brings another file's functions, types, and
+constants into the program. Paths are relative to the importing
+file.
+
+```text
+// helper.born
+fix GREETING = "hello"
+
+fun shout(name str) str
+  ret GREETING + " " + name
+end
+```
+
+```text
+// main.born
+import "helper.born"
+
+start
+  out shout("xay")
+end
+```
+
+Only the main file has `start`. Imported files can import more
+files; importing the same file twice includes it once. Circular
+imports and duplicate names across files are compile errors that
+name the files involved. See `examples/modules/` for a runnable
+example.
+
+Standard library imports are per file: a file that uses `fs` must
+itself say `import fs`.
+
+## 9. Files, JSON, math, time, strings, network
+
+Modules are imported before use and accessed through the module
+name. A program only carries the parts it uses.
+
+### fs — files
+
+```text
+import fs
+
+start
+  fs.write("notes.txt", "hello\n")
+  fs.append("notes.txt", "world\n")
+  out fs.exists("notes.txt")
+  out fs.read("notes.txt")
+  for name in fs.list(".")
+    out name
+  end
+  fs.remove("notes.txt")
+end
+```
+
+### json — JSON text
+
+```text
+import json
+
+start
+  var doc = "\{\"name\": \"Xay\", \"age\": 20\}"
+  out json.valid(doc)
+  out json.get(doc, "name")
+  out json.getInt(doc, "age")
+  out json.quote("he said \"hi\"")
+end
+```
+
+Literal braces in a string are `\{` and `\}` so they are not read as
+interpolation. `json.getFloat`, `json.getBool`, and `json.escape`
+work the same way. A missing key fails inside `try` (section 7).
+
+### math and time
+
+```text
+import math
+import time
+
+start
+  out math.sqrt(16.0)
+  out math.pow(2.0, 10.0)
+  out math.abs(-7)
+  out math.floor(3.9)
+  out math.PI
+  out time.date()
+  var t0 = time.millis()
+  time.sleep(100)
+  out time.millis() - t0
+end
+```
+
+### str — string tools
+
+```text
+import str
+
+start
+  var parts = str.split("sword,shield,potion", ",")
+  out str.join(parts, " + ")
+  out str.trim("  hi  ")
+  out str.contains("hello", "ell")
+  out str.replace("hello world", "world", "Born")
+  out str.upper("born")
+  out str.lower("BORN")
+  out str.startsWith("hello", "he")
+  out str.endsWith("hello", "lo")
+end
+```
+
+String tools work on bytes; `upper`/`lower`/`trim` handle ASCII.
+UTF-8 text passes through unchanged.
+
+### net — HTTP and HTTPS
+
+```text
+import net
+import str
+
+start
+  try
+    var page = net.get("https://example.com/")
+    out "received {len(page)} bytes"
+    out str.contains(page, "Example Domain")
+    out net.post("https://example.com/echo", "ping")
+  else err
+    out "request failed: {err}"
+  end
+end
+```
+
+HTTPS uses real TLS with certificate verification always on
+(WinHTTP on Windows, OpenSSL on Linux). A bad certificate is an
+error in `try`, never silently accepted. On Linux, programs that
+use `net` link the system `libssl.so.3`; programs that do not use
+`net` have no library dependencies.
+
+## 10. Formatting and machine-readable errors
+
+`born fmt main.born` rewrites a file in the one canonical style
+(two-space indent, spaces around operators). It is idempotent and
+preserves comments and string contents. `born fmt --check` only
+reports. Run it before committing; CI can check it.
+
+For editors, CI, and AI fix loops, `--json` prints exactly one JSON
+object:
+
+```text
+$ born check --json main.born
+{"ok":false,"diagnostics":[{"file":"main.born","line":3,"column":7,"message":"unknown name 'coutn' (did you mean 'count'?)","suggestion":"count","source":"  out coutn"}]}
+```
+
+## 11. Where to go next
+
+- `examples/` — runnable programs for every feature, including
+  `examples/modules/` for multi-file programs.
+- [SPEC.md](SPEC.md) — the complete language reference.
+- [LIMITATIONS.md](LIMITATIONS.md) — known limits, stated plainly.
+- [benchmarks/RESULTS.md](benchmarks/RESULTS.md) — measured speed
+  against C and C++, wins and losses.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — building the compiler itself.

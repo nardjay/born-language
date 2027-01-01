@@ -1,0 +1,26 @@
+fun risky(n int) int
+  if n < 0
+    fail "negative: {n}"
+  end
+  ret n * 2
+end
+
+start
+  try
+    out risky(21)
+    out risky(-1)
+    out "not reached"
+  else err
+    out "caught: {err}"
+  end
+  try
+    try
+      fail "inner"
+    else err
+      out "inner caught: {err}"
+      fail "outer"
+    end
+  else err
+    out "outer caught: {err}"
+  end
+end

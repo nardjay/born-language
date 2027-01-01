@@ -1,0 +1,18 @@
+// HTTPS with the net module. Certificates are verified (WinHTTP on
+// Windows, OpenSSL on Linux); a bad certificate is an error, never
+// silently accepted. try/else handles the failure cleanly.
+// Build and run:
+//   born build https.born
+//   ./https
+import net
+import str
+
+start
+  try
+    var page = net.get("https://example.com/")
+    out "received {len(page)} bytes"
+    out "is example domain: {str.contains(page, "Example Domain")}"
+  else err
+    out "request failed: {err}"
+  end
+end

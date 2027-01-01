@@ -1,0 +1,5 @@
+import "modules/cycle-b.born"
+
+start
+  out f()
+end

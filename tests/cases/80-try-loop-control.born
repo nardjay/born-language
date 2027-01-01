@@ -1,0 +1,32 @@
+fun findFirst() int
+  for i in 1..10
+    try
+      if i == 3
+        ret i * 100
+      end
+      if i == 2
+        continue
+      end
+      out i
+    else err
+      out "not reached"
+    end
+  end
+  ret -1
+end
+
+start
+  out findFirst()
+  var total = 0
+  for i in 1..10
+    try
+      if i == 4
+        break
+      end
+      total += i
+    else err
+      out "not reached"
+    end
+  end
+  out total
+end

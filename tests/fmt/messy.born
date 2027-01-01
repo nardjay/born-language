@@ -1,0 +1,25 @@
+// messy on purpose
+import   fs
+fix   PI=3.14
+fun add(a int,b int) int
+ret a+b
+end
+
+
+start
+var xs=[1,2,3]
+for i in 1..=10
+out add(i,2)   // sum
+end
+if len(xs)>2
+out "big {fs.exists("x.txt")}"
+else
+out "small"
+end
+try
+var t=fs.read("x.txt")
+out t
+else err
+out err
+end
+end

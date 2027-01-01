@@ -1,25 +1,77 @@
 # Born
 
+![Born](assets/born-logo.svg)
+
 Born is a programming language built to be easy for humans and AI to
-write, and stupidly fast to run.
+write, and stupidly fast to run. It compiles directly to native
+x86-64 machine code — a Windows `.exe` or a Linux ELF executable.
+There is no interpreter and no transpiler; a Born program becomes a
+native executable.
 
-It has a C++-like structure with cleaner syntax: 19 keywords, no
-semicolons, no braces for blocks — every block closes with `end`. Born
-compiles directly to native x86-64 machine code. There is no
-interpreter and no transpiler; a Born program becomes a native
-executable. The primary target is the Windows PC (`.exe`), and Linux
-(ELF) is supported with the same semantics.
+**Status:** Born 1.3.0 · MIT license · Windows and Linux · x86-64
+only · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
 
-The core language is small on purpose. Heavier tools live in importable
-standard library modules — `fs`, `net`, `json`, `math`, `time` — so a
-program only carries what it imports.
+## Contents
 
-Born is open source under the MIT license.
+- [Quick start](#quick-start)
+- [A first look](#a-first-look)
+- [Features](#features)
+- [Platform and limitations](#platform-and-limitations)
+- [Tests and benchmarks](#tests-and-benchmarks)
+- [Documentation](#documentation)
+- [Contributing and bug reports](#contributing-and-bug-reports)
+- [Versioning](#versioning)
+- [License](#license)
 
-## A first program
+## Quick start
+
+Prerequisites: the Born compiler binary (`born.exe` on Windows,
+`born` on Linux) from the release zip, or build it yourself in one
+command (below). No other installs are needed to write Born
+programs. On Linux, programs that use the `net` module also use the
+system OpenSSL (`libssl.so.3`, present on most systems).
+
+Create `hello.born`:
+
+```text
+start
+  out "hello, Born"
+end
+```
+
+Compile and run. On Windows:
+
+```bat
+born build hello.born
+hello.exe
+```
+
+On Linux:
+
+```sh
+born build hello.born
+./hello
+```
+
+Build the compiler from source instead (needs a C++17 compiler):
+
+```sh
+g++ -O2 -std=c++17 src/born.cpp -o born        # Linux
+```
+
+```bat
+g++ -O2 -std=c++17 src\born.cpp -o born.exe    # Windows, MinGW
+cl /O2 /std:c++17 src\born.cpp /Fe:born.exe    # Windows, MSVC
+```
+
+`build.sh` / `build.bat` do the same. The full walkthrough is
+[TUTORIAL.md](TUTORIAL.md).
+
+## A first look
 
 ```text
 import fs
+import str
 
 fix PI = 3.14
 
@@ -33,238 +85,150 @@ end
 start
   var name = "Xay"
   var total = 0
-
   out "hello {name}"
-
   for i in 1..10
     total += i
   end
-
   out total
   out fib(10)
-end
-```
-
-Output:
-
-```text
-hello Xay
-45
-55
-```
-
-## Syntax tour
-
-Variables are declared with `var` (mutable) and `fix` (constant). Types
-are inferred when they can be, and written when they clarify:
-
-```text
-var name = "Xay"
-var age int = 20
-fix PI = 3.14
-age += 1
-```
-
-Output uses `out`, input uses `ask`, and strings interpolate
-expressions in braces:
-
-```text
-var name = ask "what is your name? "
-out "hello {name}"
-out "hello " + name
-```
-
-Functions declare typed parameters and an optional return type. No
-return type means the function returns nothing. `ret` returns a value,
-or exits the function when given none:
-
-```text
-fun add(a int, b int) int
-  ret a + b
-end
-
-fun greet(name str)
-  out "hello {name}"
-end
-```
-
-Conditionals and loops close with `end`. Logic uses the words `and`,
-`or`, and `not`:
-
-```text
-if age >= 18 and alive
-  out "adult"
-else if age >= 13
-  out "teen"
-else
-  out "minor"
-end
-
-for i in 1..10        // 1 through 9
-  out i
-end
-
-for i in 1..=10       // 1 through 10
-  out i
-end
-
-var count = 0
-while count < 3
-  out count
-  count += 1
-end
-```
-
-Lists and records cover structured data. `type` declares a record with
-typed fields; lists are written with square brackets and iterated
-directly:
-
-```text
-type Player
-  name str
-  hp int
-end
-
-start
-  var p = Player { name: "Xay", hp: 100 }
-  var items = ["sword", "shield", "potion"]
-  push(items, "elixir")
-
-  for item in items
-    out item
+  try
+    out fs.read("notes.txt")
+  else err
+    out "no notes yet: {err}"
   end
-
-  p.hp -= 10
-  out "{p.name} has {p.hp} hp"
+  out str.upper("born")
 end
 ```
 
-Standard library modules are imported before use:
+23 keywords, no semicolons, no braces for blocks — every block
+closes with `end`. Types are inferred where possible. Errors are
+explicit: `try ... else err ... end` handles failures, `fail`
+raises them, and library failures are never silent.
+
+## Features
+
+Implemented in 1.3.0 (nothing here is planned-only):
+
+- Direct native x86-64 code generation: Windows PE and Linux ELF
+  from the same source, same semantics.
+- `start/end`, `fun/ret`, `var/fix`, `if/else if/else`,
+  `for` ranges and lists, `while`, `break/continue`.
+- `int`, `float`, `bool`, `str`, `list T`, user `type` records,
+  nested lists, string interpolation, `out`, `ask`.
+- Multi-file programs: `import "helper.born"` shares functions,
+  types, and constants across files, with clear errors for missing,
+  circular, or duplicate definitions.
+- Explicit error handling: `try/else`, `fail`, `lastError()`.
+- Standard library by import: `fs` (files), `net` (HTTP and HTTPS
+  with certificate verification), `json`, `math`, `time`, `str`
+  (split/join/trim/contains/replace/upper/lower/startsWith/
+  endsWith).
+- One-binary tooling: `born build`, `born check`, `born fmt`
+  (canonical formatter, idempotent), and `--json` machine-readable
+  diagnostics for editors, CI, and AI.
+- Optimizer: constant folding, inlining, tail calls, bounded
+  recursive expansion, CSE, copy propagation, dead stores,
+  div/mod-by-constant, register allocation, split runtime (programs
+  only carry the runtime parts they use).
+- Clear compile errors: file/line/column, source line with caret,
+  did-you-mean suggestions.
+
+Compiler CLI:
 
 ```text
-import fs
-import math
-import time
-
-start
-  fs.write("notes.txt", "hello\n")
-  out fs.read("notes.txt")
-  out math.sqrt(16.0)
-  out time.date()
-end
+born build main.born                 compile main.born
+born build main.born -o app          name the output executable "app"
+born build main.born --target windows
+born build main.born --target linux
+born check main.born                 check only, no executable
+born fmt main.born                   format in the canonical style
+born fmt --check main.born           report only
+born check --json main.born          machine-readable diagnostics
+born --version
 ```
 
-The full language — every construct, the complete standard library
-reference, error behavior, and the grammar — is documented in
-[SPEC.md](SPEC.md).
+## Platform and limitations
 
-## Building the compiler
+| | |
+|---|---|
+| Targets | Windows x86-64 (`.exe`), Linux x86-64 (ELF) |
+| Not supported | macOS, Android, ARM64, 32-bit (for now, by decision) |
+| Memory | Arena allocation, no garbage collector (stated non-goal) |
+| Strings | Byte strings; `len` counts bytes, UTF-8 passes through |
+| HTTPS | WinHTTP on Windows; system OpenSSL (`libssl.so.3`) on Linux; verification always on |
+| Non-goals | Package manager, GUI toolkit, classes/OOP, English-sentence syntax |
 
-The Born compiler is a single C++17 source file, `src/born.cpp`.
-
-On Linux:
-
-```sh
-g++ -O2 -std=c++17 src/born.cpp -o born
-```
-
-On Windows, build with MinGW g++:
-
-```bat
-g++ -O2 -std=c++17 src\born.cpp -o born.exe
-```
-
-or with MSVC:
-
-```bat
-cl /O2 /std:c++17 src\born.cpp /Fe:born.exe
-```
-
-A `build.bat` is provided for the Windows build.
-
-## Compiling and running a Born program
-
-Write a program in a `.born` file, then compile it:
-
-```sh
-born build main.born
-```
-
-The default target is the operating system the compiler is running on.
-On Windows this produces `main.exe`; run it directly:
-
-```bat
-main.exe
-```
-
-On Linux it produces a native ELF executable:
-
-```sh
-./main
-```
-
-Useful options:
-
-```sh
-born build main.born -o app            # name the output executable
-born build main.born --target windows  # build a Windows .exe
-born build main.born --target linux    # build a Linux ELF
-born check main.born                   # check only, no executable
-born --version                         # print the compiler version
-```
-
-Compile errors report the file, line, and column, show the source line
-with a caret at the problem, and suggest corrections for mistyped
-names. Runtime errors — division by zero, or a list/string index out
-of bounds — print a clear message and exit with code 1.
+Full list, stated plainly: [LIMITATIONS.md](LIMITATIONS.md).
+Windows output is verified under Wine; a run on a physical Windows
+PC is still to do.
 
 ## Tests and benchmarks
 
 ```sh
-python3 tests/run_tests.py        # 94 tests: programs + compile errors
+python3 tests/run_tests.py          # full suite (programs, errors, tooling)
 python3 benchmarks/run_benchmarks.py
 ```
 
-Born 1.2.0 is the second speed release: tail-call optimization,
-multi-statement inlining, bounded recursive expansion, common
-subexpression elimination, copy propagation, dead-store elimination,
-division/remainder by constant without `idiv`, register allocation by
-use count with callee-saved temporaries, for-list length hoisting, and
-a split runtime so programs only include the runtime parts they use.
-Language semantics are unchanged.
+125 tests pass (89 program cases with exact expected output, 32
+compile-error cases, 4 formatter/JSON tooling tests), including
+multi-file, error-handling, string-tool, and local HTTPS cases
+(trusted and untrusted certificates). CI runs the suite on Linux
+and a build/smoke test on Windows
+([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
-Measured on an AMD EPYC Linux VM (median of 11 runs, 2027-01-01;
-method and full tables in [benchmarks/RESULTS.md](benchmarks/RESULTS.md)).
-Fair workloads read their size from stdin so no compiler can
-pre-compute the answer: recursive fib(32) takes Born 15.99 ms against
-7.98 ms for C (`gcc -O2`) and 7.90 ms for C++; the fair 50M loop is
-32.04 ms against 32.07/32.02 ms (about 1.0x C); call-heavy is 1.30x C;
-string building and record access are faster than C (0.70x and 0.50x).
-Compiling the fib program takes Born 4.33 ms against 114 ms for gcc
-and 165 ms for g++. Same-session A/B against Born 1.1.0 (interleaved
-runs): fib(32) 19.31 -> 11.05 ms, call-heavy 340 -> 198 ms, nested
-loops 34.96 -> 18.81 ms. Executables shrank from about 77 KB to about
-8.4 KB for small programs (16.8 KB for the stdin-reading benchmark
-programs, against about 16 KB for C/C++). The remaining gap is
-stated plainly: Born is still about 2x slower than C on recursive
-fib, because gcc largely transforms that recursion into iteration
-while Born runs it as written.
+Measured on an AMD EPYC Linux VM, median of 11 runs, fair workloads
+(size from stdin so nothing is pre-computed); method and full tables
+in [benchmarks/RESULTS.md](benchmarks/RESULTS.md):
 
-Windows `.exe` output and the Windows `born.exe` compiler were executed
-and verified under Wine; a run on a physical Windows PC is still to do.
+| Workload | Born 1.3.0 | C (`gcc -O2`) | Born/C |
+|---|---:|---:|---:|
+| fib(32), n from stdin | 15.64 ms | 7.67 ms | 2.04x |
+| loop sum 50M, n from stdin | 31.96 ms | 32.00 ms | 1.00x |
+| call-heavy 20M calls | 214.79 ms | 164.72 ms | 1.30x |
+| list push/sum 2M | 32.20 ms | 32.30 ms | 1.00x |
+| string building | 114.64 ms | 164.84 ms | 0.70x |
+| record access 1M | 32.22 ms | 64.34 ms | 0.50x |
+| compile the fib program | 3.89 ms | 114.33 ms | 0.03x |
 
-## Limitations
+Stated plainly: recursive fib is still about 2x slower than
+`gcc -O2` (gcc largely turns that recursion into iteration; Born
+runs it as written). Small programs are about 8.7 KB; programs
+using `net` on Linux also link `libssl.so.3`.
 
-Born is deliberately focused, and its limits are stated plainly in
-[LIMITATIONS.md](LIMITATIONS.md). In brief: `net` speaks plain HTTP
-(HTTPS is not supported), memory is arena-allocated with no garbage
-collector, there is no package manager, GUI toolkit, or classes/OOP,
-and the compiler targets x86-64.
+## Documentation
 
-## Repository status
+| Document | What it is |
+|---|---|
+| [TUTORIAL.md](TUTORIAL.md) | Learn Born end to end (humans and AI) |
+| [SPEC.md](SPEC.md) | Complete language reference (authoritative) |
+| [LIMITATIONS.md](LIMITATIONS.md) | Known limits and boundaries |
+| [ROADMAP.md](ROADMAP.md) | What is done, what is next, with status |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Build/test/benchmark the compiler |
+| [benchmarks/RESULTS.md](benchmarks/RESULTS.md) | Benchmark method and numbers |
+| [examples/](examples/) | Runnable programs for every feature |
+| [RESEARCH-NOTES.md](RESEARCH-NOTES.md) | Design research behind 1.3 |
+| [SPEED-PLAN.md](SPEED-PLAN.md), [SYNTAX-PLAN.md](SYNTAX-PLAN.md) | Historical design notes (see headers) |
 
-Born is open source, published at
-[github.com/nardjay/born-language](https://github.com/nardjay/born-language).
+## Contributing and bug reports
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, building,
+testing, benchmarking, and regenerating the runtime blobs.
+
+Bug reports are most useful with: Born version (`born --version`),
+operating system, the smallest `.born` program that shows the
+problem (plus any imported files), the exact command, and the full
+output. `born check --json yourfile.born` output helps too.
+
+## Versioning
+
+Born uses semantic versioning. Within a major version, programs
+that compile keep compiling with the same meaning; new features
+arrive in minor releases, fixes in patch releases. A breaking
+change requires a major version bump and a migration note in
+[CHANGELOG.md](CHANGELOG.md). 1.3.0 is backward compatible with
+1.2.0 programs: library calls outside `try` keep their sentinel
+returns, and single-file programs work unchanged.
 
 ## License
 

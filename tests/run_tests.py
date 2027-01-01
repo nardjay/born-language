@@ -27,12 +27,28 @@ use, the runner checks whether the service already there answers the
 same way; if it does not, the net tests are skipped with a warning
 instead of failing.
 
+HTTPS tests use a local TLS server on 127.0.0.1:18793 with the
+test-only certificate in tests/tls/ (self-signed CA for localhost;
+the private key in that folder is for this local test server only).
+The trusted case runs with SSL_CERT_FILE pointing at the test CA so
+OpenSSL verification passes; the untrusted case runs without it and
+must be rejected. On Windows, WinHTTP uses the Windows certificate
+store instead of SSL_CERT_FILE, so the trusted HTTPS case is skipped
+there unless BORN_TEST_HTTPS_TRUSTED=1 is set.
+
+Formatter and JSON-diagnostics tests run after the program cases:
+born fmt must turn tests/fmt/messy.born into messy.formatted,
+formatting must be idempotent on every example, and
+born check --json must emit parseable JSON with a suggestion.
+
 Prints PASS/FAIL (or SKIP) per test and a summary. Exits nonzero if
 any test fails.
 """
 
 import argparse
 import os
+import json
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -42,6 +58,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 NET_PORT = 18791
+TLS_PORT = 18793
 NET_BODY = b"hello from server"
 BUILD_TIMEOUT = 30
 RUN_TIMEOUT = 10
@@ -108,13 +125,25 @@ def describe_exit(returncode):
     return f"exit code {returncode}"
 
 
-def run_case(born, source_path, net_usable):
+def run_case(born, source_path, net_usable, tls_usable=False):
     """Run one positive case. Return (status, detail) where status is
     'PASS', 'FAIL', or 'SKIP'."""
     stem = source_path.with_suffix("")
     source_text = source_path.read_text(encoding="utf-8")
     if not net_usable and str(NET_PORT) in source_text:
         return "SKIP", f"net test server unavailable on port {NET_PORT}"
+    env = None
+    if str(TLS_PORT) in source_text:
+        if not tls_usable:
+            return "SKIP", f"TLS test server unavailable on port {TLS_PORT}"
+        if "untrusted" not in source_path.name:
+            if os.name == "nt" and not os.environ.get("BORN_TEST_HTTPS_TRUSTED"):
+                return ("SKIP", "trusted HTTPS case needs the test CA in "
+                                "the Windows store (set "
+                                "BORN_TEST_HTTPS_TRUSTED=1 when installed)")
+            env = dict(os.environ)
+            ca = Path(__file__).resolve().parent / "tls" / "ca.pem"
+            env["SSL_CERT_FILE"] = str(ca)
 
     expected_out = read_optional(stem.with_suffix(".out")) or ""
     stdin_text = read_optional(stem.with_suffix(".stdin")) or ""
@@ -144,7 +173,7 @@ def run_case(born, source_path, net_usable):
             run = subprocess.run(
                 [str(program)],
                 input=stdin_text, capture_output=True, text=True,
-                timeout=RUN_TIMEOUT, cwd=workdir,
+                timeout=RUN_TIMEOUT, cwd=workdir, env=env,
             )
         except subprocess.TimeoutExpired:
             return "FAIL", f"program timed out after {RUN_TIMEOUT}s"
@@ -195,6 +224,94 @@ def run_error_case(born, source_path):
     return "PASS", ""
 
 
+def start_tls_server():
+    """Local HTTPS server with the test certificate. (server, usable)."""
+    tls_dir = Path(__file__).resolve().parent / "tls"
+    cert = tls_dir / "server.pem"
+    key = tls_dir / "server.key"
+    if not cert.exists() or not key.exists():
+        print("warning: tests/tls certificate missing; HTTPS tests skipped")
+        return None, False
+    try:
+        server = HTTPServer(("127.0.0.1", TLS_PORT), NetHandler)
+    except OSError:
+        print(f"warning: port {TLS_PORT} busy; HTTPS tests will be skipped")
+        return None, False
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(cert), str(key))
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, True
+
+
+def run_tooling_tests(born):
+    """born fmt + --json diagnostics. Returns list of (status, name, detail)."""
+    results = []
+    tests_dir = Path(__file__).resolve().parent
+    root = tests_dir.parent
+    with tempfile.TemporaryDirectory(prefix="born-fmt-") as tmp:
+        tmp_path = Path(tmp)
+        # messy fixture formats to the expected canonical text, twice.
+        messy = tmp_path / "messy.born"
+        messy.write_text((tests_dir / "fmt" / "messy.born").read_text())
+        expected = (tests_dir / "fmt" / "messy.formatted").read_text()
+        ok = True
+        detail = ""
+        for _ in range(2):
+            r = subprocess.run([str(born), "fmt", str(messy)],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                ok, detail = False, r.stdout + r.stderr
+                break
+            if messy.read_text() != expected:
+                ok = False
+                detail = f"formatted text mismatch:\n{messy.read_text()}"
+                break
+        r = subprocess.run([str(born), "fmt", "--check", str(messy)],
+                           capture_output=True, text=True, timeout=30)
+        if ok and r.returncode != 0:
+            ok, detail = False, "fmt --check rejected formatted file"
+        results.append(("PASS" if ok else "FAIL", "tooling/fmt-messy", detail))
+        # Every example is already canonical and stays identical.
+        bad = []
+        for example in sorted((root / "examples").rglob("*.born")):
+            copy = tmp_path / example.name
+            copy.write_text(example.read_text())
+            r = subprocess.run([str(born), "fmt", "--check", str(copy)],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                bad.append(example.name)
+        results.append(("PASS" if not bad else "FAIL",
+                        "tooling/fmt-examples-canonical",
+                        "not canonical: " + ", ".join(bad) if bad else ""))
+        # JSON diagnostics: parseable, with file/line/column/suggestion.
+        bad_src = tmp_path / "bad.born"
+        bad_src.write_text("start\n  var count = 1\n  out coutn\nend\n")
+        r = subprocess.run([str(born), "check", "--json", str(bad_src)],
+                           capture_output=True, text=True, timeout=30)
+        ok = r.returncode != 0
+        detail = ""
+        try:
+            doc = json.loads(r.stdout)
+            diag = doc["diagnostics"][0]
+            ok = ok and doc["ok"] is False and diag["line"] == 3 \
+                and diag["column"] == 7 and diag["suggestion"] == "count" \
+                and "coutn" in diag["message"]
+        except Exception as e:
+            ok, detail = False, f"bad JSON: {e}: {r.stdout!r} {r.stderr!r}"
+        results.append(("PASS" if ok else "FAIL",
+                        "tooling/json-diagnostics", detail))
+        good_src = tmp_path / "good.born"
+        good_src.write_text("start\n  out 1\nend\n")
+        r = subprocess.run([str(born), "check", "--json", str(good_src)],
+                           capture_output=True, text=True, timeout=30)
+        ok = r.returncode == 0 and json.loads(r.stdout)["ok"] is True
+        results.append(("PASS" if ok else "FAIL",
+                        "tooling/json-ok", "" if ok else r.stdout + r.stderr))
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run the Born test suite.")
     parser.add_argument("--born", default=None,
@@ -227,10 +344,12 @@ def main():
         return 2
 
     server, net_usable = start_net_server()
+    tls_server, tls_usable = start_tls_server()
     passed = failed = skipped = 0
     try:
         for source_path in cases:
-            status, detail = run_case(born, source_path, net_usable)
+            status, detail = run_case(born, source_path, net_usable,
+                                      tls_usable)
             print(f"{status} cases/{source_path.name}")
             if detail:
                 for line in detail.splitlines():
@@ -247,10 +366,23 @@ def main():
             passed += status == "PASS"
             failed += status == "FAIL"
             skipped += status == "SKIP"
+        if not args.filter or "tooling" in args.filter or "fmt" in args.filter \
+                or "json" in args.filter:
+            for status, name, detail in run_tooling_tests(born):
+                print(f"{status} {name}")
+                if detail:
+                    for line in detail.splitlines():
+                        print(f"     {line}")
+                passed += status == "PASS"
+                failed += status == "FAIL"
+                skipped += status == "SKIP"
     finally:
         if server is not None:
             server.shutdown()
             server.server_close()
+        if tls_server is not None:
+            tls_server.shutdown()
+            tls_server.server_close()
 
     total = passed + failed + skipped
     print(f"\n{passed} passed, {failed} failed, {skipped} skipped "

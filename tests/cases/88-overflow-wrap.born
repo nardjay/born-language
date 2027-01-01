@@ -1,0 +1,8 @@
+start
+  var max = 9223372036854775807
+  out max + 1
+  out max * 2
+  var min = max + 1
+  out min - 1
+  out 0 - min
+end

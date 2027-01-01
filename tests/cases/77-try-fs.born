@@ -1,0 +1,19 @@
+import fs
+
+start
+  var text = "fallback"
+  try
+    text = fs.read("missing.txt")
+    out "not reached"
+  else err
+    out "caught: {err}"
+  end
+  out text
+  fs.write("note.txt", "real contents")
+  try
+    text = fs.read("note.txt")
+  else err
+    out "not reached either"
+  end
+  out text
+end

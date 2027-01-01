@@ -1,0 +1,10 @@
+import net
+
+start
+  try
+    out net.get("https://localhost:18793/")
+    out net.post("https://127.0.0.1:18793/echo", "ping")
+  else err
+    out "https failed: {err}"
+  end
+end

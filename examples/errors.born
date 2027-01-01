@@ -1,0 +1,35 @@
+// Error handling with try / else / fail. A failure inside try jumps
+// to the else block with the message in err; the program keeps
+// running. Outside try, library calls keep their old sentinel return
+// ("", false, 0) and lastError() holds the message.
+// Build and run:
+//   born build errors.born
+//   ./errors
+import fs
+
+fun loadName(path str) str
+  try
+    ret fs.read(path)
+  else err
+    fail "cannot load name: {err}"
+  end
+end
+
+start
+  var text = "fallback"
+  try
+    text = fs.read("missing.txt")
+  else err
+    out "caught: {err}"
+  end
+  out text
+
+  try
+    out loadName("missing.txt")
+  else err
+    out "caught: {err}"
+  end
+
+  out fs.read("missing.txt") == ""
+  out lastError()
+end
