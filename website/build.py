@@ -21,92 +21,117 @@ VERSION = "2.2.0"
 
 # ---------------------------------------------------------------- css/js
 
+
 CSS = """
-:root{color-scheme:dark;--bg:#0b0d16;--bg2:#10131f;--card:#141828;--line:#232842;
---text:#e8ebf5;--muted:#9aa3c0;--accent:#8ab4ff;--accent2:#b79cff;--green:#7ee2a8;
---code:#0e1120;--radius:14px}
+:root{color-scheme:dark;--bg:#121110;--surface:#1a1917;--code:#0d0c0b;
+--line:#2b2926;--text:#ece9e2;--muted:#a39d94;--faint:#7d776e;
+--accent:#e08a2e;--accent-dim:#b96f1e}
 *{box-sizing:border-box}html{scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--text);
-font:16px/1.65 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+font:16.5px/1.65 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+-webkit-font-smoothing:antialiased}
 a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-.wrap{max-width:1060px;margin:0 auto;padding:0 20px}
-header{position:sticky;top:0;z-index:20;background:rgba(11,13,22,.92);
-backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
-.nav{display:flex;align-items:center;gap:18px;height:58px}
-.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:19px;color:var(--text)}
-.brand:hover{text-decoration:none}.brand img{height:32px;width:auto}
-.ver{font-size:12px;color:var(--muted);border:1px solid var(--line);
-border-radius:99px;padding:1px 9px;font-weight:600}
-.links{display:flex;gap:16px;margin-left:auto;align-items:center}
-.links a{color:var(--muted);font-weight:600;font-size:15px}
-.links a.on,.links a:hover{color:var(--text);text-decoration:none}
+.wrap{max-width:1080px;margin:0 auto;padding:0 24px}
+header{border-bottom:1px solid var(--line)}
+.nav{display:flex;align-items:center;gap:20px;height:60px}
+.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:19px;color:var(--text)}
+.brand:hover{text-decoration:none}.brand img{height:30px;width:auto}
+.ver{font-size:12.5px;color:var(--muted);border:1px solid var(--line);
+border-radius:4px;padding:1px 8px;font-weight:600}
+.links{display:flex;gap:20px;margin-left:auto;align-items:center}
+.links a{color:var(--muted);font-size:15px}
+.links a.on{color:var(--text);font-weight:600}
+.links a:hover{color:var(--text);text-decoration:none}
 .burger{display:none;margin-left:auto;background:none;border:1px solid var(--line);
-border-radius:9px;color:var(--text);width:40px;height:36px;cursor:pointer}
-@media(max-width:760px){.burger{display:block}
-.links{display:none;position:absolute;top:58px;left:0;right:0;flex-direction:column;
-align-items:flex-start;gap:0;background:var(--bg2);border-bottom:1px solid var(--line);padding:8px 20px}
-.links.open{display:flex}.links a{padding:10px 0;width:100%}}
-.hero{padding:64px 0 40px;text-align:center;
-background:radial-gradient(700px 320px at 50% -60px,#26306b55,transparent)}
-.hero h1{font-size:clamp(38px,7vw,62px);line-height:1.08;margin:0 0 14px;letter-spacing:-.5px}
-.hero h1 .grad{background:linear-gradient(90deg,var(--accent),var(--accent2));
--webkit-background-clip:text;background-clip:text;color:transparent}
-.hero p.lead{font-size:clamp(17px,2.6vw,20px);color:var(--muted);max-width:680px;margin:0 auto 26px}
-.btns{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-bottom:38px}
-.btn{display:inline-flex;align-items:center;gap:8px;padding:11px 22px;border-radius:11px;
-font-weight:700;border:1px solid var(--line);color:var(--text);background:var(--card)}
-.btn:hover{text-decoration:none;border-color:var(--accent)}
-.btn.primary{background:linear-gradient(90deg,#3b6fe0,#7a5ce0);border:none;color:#fff}
-.btn svg{width:17px;height:17px}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px;text-align:left}
-@media(max-width:820px){.grid2{grid-template-columns:1fr}}
-section{padding:38px 0}section h2{font-size:29px;margin:0 0 8px;letter-spacing:-.3px}
-section .sub{color:var(--muted);margin:0 0 22px;max-width:720px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:20px}
-.card h3{margin:0 0 8px;font-size:17px}.card p{margin:0;color:var(--muted);font-size:15px}
-.card svg{width:26px;height:26px;color:var(--accent);margin-bottom:10px}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin:26px 0}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
-padding:18px;text-align:center}.stat b{display:block;font-size:27px;color:var(--accent)}
-.stat span{color:var(--muted);font-size:13.5px}
-.codebox{position:relative;background:var(--code);border:1px solid var(--line);
-border-radius:var(--radius);overflow:hidden;margin:16px 0}
+border-radius:6px;color:var(--text);width:40px;height:36px;cursor:pointer;padding:7px}
+.burger svg{width:100%;height:100%}
+@media(max-width:780px){.burger{display:block}
+.links{display:none;position:absolute;top:60px;left:0;right:0;z-index:20;
+flex-direction:column;align-items:flex-start;gap:0;background:var(--bg);
+border-bottom:1px solid var(--line);padding:6px 24px 14px}
+.links.open{display:flex}.links a{padding:9px 0;width:100%;font-size:16px}}
+.hero{padding:72px 0 56px;border-bottom:1px solid var(--line)}
+.hero-grid{display:grid;grid-template-columns:1.05fr .95fr;gap:48px;align-items:center}
+@media(max-width:880px){.hero-grid{grid-template-columns:1fr;gap:32px}.hero{padding:48px 0 40px}}
+.eyebrow{font-size:13px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;
+color:var(--accent);margin:0 0 16px}
+.hero h1{font-size:clamp(38px,5.6vw,56px);line-height:1.08;margin:0 0 18px;
+letter-spacing:-1px;font-weight:750}
+.hero p.lead{font-size:19px;color:var(--muted);margin:0 0 28px;max-width:520px}
+.btns{display:flex;gap:12px;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:6px;
+font-weight:650;font-size:15.5px;border:1px solid var(--line);color:var(--text)}
+.btn:hover{text-decoration:none;border-color:var(--faint)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#171310}
+.btn.primary:hover{background:#eb9a45}
+.btn svg{width:16px;height:16px}
+.facts{display:flex;flex-wrap:wrap;margin-top:52px;border-top:1px solid var(--line)}
+.fact{flex:1 1 150px;padding:16px 18px 4px 0}
+.fact b{display:block;font-size:21px;font-weight:700}
+.fact span{color:var(--muted);font-size:13.5px;line-height:1.45;display:block;margin-top:2px}
+section{padding:56px 0;border-bottom:1px solid var(--line)}
+section:last-of-type{border-bottom:none}
+section h2{font-size:30px;margin:0 0 10px;letter-spacing:-.5px;font-weight:720}
+section .sub{color:var(--muted);margin:0 0 24px;max-width:700px}
+section h3{font-size:19px;margin:28px 0 8px}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:48px;align-items:start}
+@media(max-width:880px){.split{grid-template-columns:1fr;gap:24px}}
+.split p{color:var(--muted);margin:0 0 14px}
+.split p strong{color:var(--text)}
+.why{padding:40px 0;border-bottom:1px solid var(--line)}
+.why:last-child{border-bottom:none;padding-bottom:8px}
+.why h3{font-size:23px;margin:0 0 10px;letter-spacing:-.3px}
+.codebox{background:var(--code);border:1px solid var(--line);
+border-radius:8px;overflow:hidden;margin:0 0 16px}
 .codebox .bar{display:flex;align-items:center;gap:8px;padding:8px 14px;
-border-bottom:1px solid var(--line);color:var(--muted);font-size:13px;font-weight:600}
+border-bottom:1px solid var(--line);color:var(--faint);font-size:13px;
+font-family:ui-monospace,Consolas,Menlo,monospace}
 .copy{margin-left:auto;background:none;border:1px solid var(--line);color:var(--muted);
-border-radius:7px;padding:3px 10px;font-size:12.5px;cursor:pointer;font-weight:600}
-.copy:hover{color:var(--text);border-color:var(--accent)}
-pre{margin:0;padding:16px;overflow-x:auto;font:14px/1.6 ui-monospace,Consolas,Menlo,monospace}
+border-radius:5px;padding:3px 10px;font-size:12.5px;cursor:pointer;font-family:inherit}
+.copy:hover{color:var(--text);border-color:var(--faint)}
+pre{margin:0;padding:16px;overflow-x:auto;font:14px/1.62 ui-monospace,Consolas,Menlo,monospace}
 code{font-family:ui-monospace,Consolas,Menlo,monospace;font-size:.92em}
-p code,li code,td code{background:#1a1f38;border-radius:5px;padding:1px 6px}
-.tok-k{color:#b79cff;font-weight:600}.tok-s{color:#7ee2a8}.tok-n{color:#ffb86b}
-.tok-c{color:#5f6b8f;font-style:italic}.tok-t{color:#8ab4ff}.tok-f{color:#ffd479}
-table{border-collapse:collapse;width:100%;margin:16px 0;font-size:15px;display:block;overflow-x:auto}
-th,td{border:1px solid var(--line);padding:9px 13px;text-align:left;white-space:nowrap}
-th{background:var(--card)}td.win{color:var(--green);font-weight:700}
-.doc{display:grid;grid-template-columns:230px 1fr;gap:36px;padding:34px 0 60px;align-items:start}
-@media(max-width:860px){.doc{grid-template-columns:1fr}.toc{position:static!important}}
-.toc{position:sticky;top:78px;font-size:14.5px;max-height:calc(100vh - 100px);overflow:auto}
-.toc b{display:block;margin-bottom:8px;color:var(--muted);text-transform:uppercase;
+p code,li code,td code{background:var(--surface);border:1px solid var(--line);
+border-radius:4px;padding:0 5px;font-size:.88em}
+.tok-k{color:#e0a458;font-weight:600}.tok-s{color:#a8b87e}.tok-n{color:#d08a6a}
+.tok-c{color:#6e675e;font-style:italic}.tok-t{color:#c9c2b4}.tok-f{color:#ece9e2}
+table{border-collapse:collapse;width:100%;margin:8px 0 16px;font-size:15px;
+display:block;overflow-x:auto}
+th,td{border-bottom:1px solid var(--line);padding:10px 14px 10px 0;text-align:left;white-space:nowrap}
+th{color:var(--muted);font-size:13px;text-transform:uppercase;letter-spacing:.06em;font-weight:650}
+td.win{color:#a8b87e;font-weight:650}
+.stdlib{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));
+column-gap:48px;margin-top:8px}
+.stdlib div{padding:13px 0;border-bottom:1px solid var(--line);color:var(--muted);font-size:15px}
+.stdlib code{color:var(--text);font-weight:650;background:none;border:none;padding:0}
+.doc{display:grid;grid-template-columns:232px 1fr;gap:44px;padding:40px 0 64px;align-items:start}
+@media(max-width:860px){.doc{grid-template-columns:1fr;gap:20px}.toc{position:static!important;max-height:none}}
+.toc{position:sticky;top:28px;font-size:14.5px;max-height:calc(100vh - 56px);overflow:auto}
+.toc b{display:block;margin-bottom:10px;color:var(--faint);text-transform:uppercase;
 font-size:12px;letter-spacing:.08em}
-.toc a{display:block;color:var(--muted);padding:4px 0}.toc a:hover{color:var(--text);text-decoration:none}
+.toc a{display:block;color:var(--muted);padding:4px 0}
+.toc a:hover{color:var(--text);text-decoration:none}
 .toc a.l3{padding-left:14px;font-size:13.5px}
-article{min-width:0}article h1{font-size:34px;margin:0 0 14px}
-article h2{font-size:24px;margin:36px 0 10px;padding-top:8px}
-article h3{font-size:18.5px;margin:26px 0 8px}
-article h2,article h3{scroll-margin-top:76px}
-article p,article li{color:#d5daec}article ul,article ol{padding-left:24px}
-blockquote{border-left:3px solid var(--accent);margin:16px 0;padding:4px 16px;color:var(--muted)}
-.search{width:100%;padding:12px 16px;border-radius:11px;border:1px solid var(--line);
-background:var(--card);color:var(--text);font-size:16px;margin:6px 0 10px}
-.search:focus{outline:2px solid var(--accent)}
-.note{background:#182038;border:1px solid #2b3a6b;border-radius:var(--radius);padding:16px 20px;margin:18px 0}
-footer{border-top:1px solid var(--line);padding:30px 0 44px;color:var(--muted);font-size:14.5px}
+article{min-width:0;max-width:760px}article h1{font-size:34px;margin:0 0 16px;letter-spacing:-.5px}
+article h2{font-size:24px;margin:40px 0 10px}
+article h3{font-size:18.5px;margin:28px 0 8px}
+article h2,article h3{scroll-margin-top:24px}
+article p,article li{color:#d8d3c9}article ul,article ol{padding-left:24px}
+article .codebox{margin:16px 0}
+blockquote{border-left:3px solid var(--accent-dim);margin:16px 0;padding:2px 16px;color:var(--muted)}
+hr{border:none;border-top:1px solid var(--line);margin:32px 0}
+.search{width:100%;padding:11px 14px;border-radius:6px;border:1px solid var(--line);
+background:var(--surface);color:var(--text);font-size:16px;margin:0 0 18px;font-family:inherit}
+.search:focus{outline:2px solid var(--accent-dim);outline-offset:-1px}
+.note{border:1px solid var(--line);border-left:3px solid var(--accent);
+border-radius:6px;padding:16px 20px;margin:24px 0;color:var(--muted)}
+.note strong{color:var(--text)}
+footer{padding:32px 0 48px;color:var(--faint);font-size:14.5px}
 footer .wrap{display:flex;gap:18px;flex-wrap:wrap;align-items:center}
-footer nav{display:flex;gap:16px;margin-left:auto;flex-wrap:wrap}
+footer nav{display:flex;gap:18px;margin-left:auto;flex-wrap:wrap}
 footer a{color:var(--muted)}
 """
+
 
 JS = """
 document.querySelector('.burger')?.addEventListener('click',()=>{
@@ -322,13 +347,28 @@ FIB = '''fun fib(n int) int
 end
 
 start
-  out fib(10)
-  try
-    out fs.read("notes.txt")
-  else err
-    out "no notes yet: {err}"
-  end
+  var scores = [10, 20, 30]
+  out "fib(10) = {fib(10)}"
+  out "first score: {scores[0]}"
 end'''
+
+ERRS = """import fs
+
+fun loadName(path str) str
+  try
+    ret fs.read(path)
+  else err
+    fail "cannot load name: {err}"
+  end
+end
+
+start
+  try
+    out loadName("missing.txt")
+  else err
+    out "caught: {err}"
+  end
+end"""
 
 BENCH = [  # verified 2.2.0, median of 11, AMD EPYC VM, size from stdin
  ("Loop sum 50M", "11.58 ms", "29.04 ms", "0.40x"),
@@ -339,77 +379,120 @@ BENCH = [  # verified 2.2.0, median of 11, AMD EPYC VM, size from stdin
  ("Recursive fib(32)", "8.40 ms", "6.20 ms", "1.35x"),
 ]
 
+
 def home():
     rows = "".join(
         f'<tr><td>{n}</td><td>{b}</td><td>{c}</td>'
         f'<td class="{"win" if float(r[:-1]) < 1 else ""}">{r}</td></tr>'
         for n, b, c, r in BENCH)
-    cards = [
-        ("bolt", "Direct native code",
-         "No interpreter, no transpiler, no VM. Born compiles straight to "
-         "x86-64 machine code: a Windows .exe or a Linux executable."),
-        ("book", "Easy to read and write",
-         "23 keywords, no semicolons, no braces. Every block closes with "
-         "end. Types are inferred where possible, for humans and AI."),
-        ("shield", "Errors are explicit",
-         "try / else / fail handles failures where they happen. Library "
-         "failures are never silent, and compile errors point at the exact spot."),
-        ("layers", "Full standard library",
-         "Files with byte-exact IO, HTTP and HTTPS with certificate "
-         "verification, JSON, strings, maps, math, time, OS and bit tools."),
-        ("chip", "Self-hosted, zero C",
-         "The compiler and the runtime are both written in Born. Stage 2 "
-         "and stage 3 builds are byte-identical. No C in shipped programs."),
-        ("code", "One-binary tooling",
-         "born build, born check, born fmt, and --json diagnostics for "
-         "editors, CI and AI. Small programs are about 9 KB."),
-    ]
-    card_html = "".join(
-        f'<div class="card">{icon(i)}<h3>{t}</h3><p>{d}</p></div>' for i, t, d in cards)
     body = f"""
 <div class="hero"><div class="wrap">
-<h1>Readable code.<br><span class="grad">Stupidly fast native.</span></h1>
-<p class="lead">Born is a programming language that is easy for humans and AI
-to write, and compiles directly to native x86-64 machine code for
-Windows and Linux.</p>
+<div class="hero-grid"><div>
+<p class="eyebrow">Born {VERSION} · Windows + Linux · x86-64</p>
+<h1>Readable code.<br>Native speed.</h1>
+<p class="lead">Born compiles straight to x86-64 machine code — a Windows
+<code>.exe</code> or a Linux executable. No interpreter, no VM, no
+runtime to install. The compiler and the runtime are written in Born
+itself.</p>
 <div class="btns">
-<a class="btn primary" href="tutorial.html">{icon('book')}Start the tutorial</a>
-<a class="btn" href="download.html">{icon('dl')}Get Born</a>
+<a class="btn primary" href="download.html">Get started</a>
+<a class="btn" href="tutorial.html">Read the tutorial</a>
 <a class="btn" href="{GITHUB}">{icon('gh')}GitHub</a></div>
-<div class="grid2"><div>{codebox(HELLO, "hello.born")}</div>
-<div>{codebox("import fs\n\n" + FIB, "fib.born")}</div></div>
-<div class="stats">
-<div class="stat"><b>0.40x</b><span>loop time vs C (gcc -O2)</span></div>
-<div class="stat"><b>168/168</b><span>tests, both compilers</span></div>
-<div class="stat"><b>4.71 ms</b><span>compile a small program</span></div>
-<div class="stat"><b>~9 KB</b><span>small native program</span></div>
-<div class="stat"><b>Zero C</b><span>compiler + runtime in Born</span></div>
+</div><div>{codebox(HELLO, "hello.born")}</div></div>
+<div class="facts">
+<div class="fact"><b>0.40x</b><span>loop time vs C (gcc -O2)</span></div>
+<div class="fact"><b>168 / 168</b><span>tests pass, both compilers</span></div>
+<div class="fact"><b>4.71 ms</b><span>to compile a small program</span></div>
+<div class="fact"><b>~9 KB</b><span>size of a small program</span></div>
+<div class="fact"><b>Zero C</b><span>in shipped compiler and programs</span></div>
 </div></div></div>
-<section><div class="wrap"><h2>Why Born</h2>
-<p class="sub">One clean way to do each thing, direct machine code,
-and honest limits stated plainly.</p>
-<div class="cards">{card_html}</div></div></section>
-<section><div class="wrap"><h2>Benchmarks vs C</h2>
-<p class="sub">Median of 11 runs on an AMD EPYC Linux VM, workload size from
-stdin so nothing is pre-computed. Lower is faster. Born beats C on every
-fair workload here except recursive fib, where gcc largely turns the
-recursion into iteration; that gap is stated, not hidden.</p>
+
+<section><div class="wrap">
+<h2>Get started</h2>
+<p class="sub">There is no published release yet, so you build the
+compiler from source. One command, one binary, nothing else to install
+to write Born programs.</p>
+<div class="split"><div>
+{codebox(f"git clone {GITHUB}.git\ncd born-language\n./build.sh            # Linux\nbuild.bat             # Windows", "Build the compiler", "text")}
+</div><div>
+{codebox("born build hello.born\n./hello               # Linux\nhello.exe             # Windows", "Compile and run", "text")}
+</div></div>
+<p class="sub" style="margin:4px 0 0">Details, requirements and the
+full command list are on the <a href="download.html">download page</a>.</p>
+</div></section>
+
+<section><div class="wrap">
+<h2>Why Born</h2>
+
+<div class="why"><div class="split"><div>
+<h3>It reads the way it runs</h3>
+<p><strong>23 keywords. No semicolons, no braces.</strong> Every block
+closes with <code>end</code>, a program is one <code>start</code> block,
+and types are inferred where the compiler can tell. There is one way
+to write each thing, so code written by a person and code written by
+an AI look the same.</p>
+<p>Lists, maps and records are built in. Strings interpolate with
+<code>{{name}}</code>. Input is <code>ask</code>.</p>
+</div><div>{codebox(FIB, "fib.born")}</div></div></div>
+
+<div class="why"><div class="split"><div>
+<h3>Errors are handled where they happen</h3>
+<p>A failing library call inside <code>try</code> jumps to the
+<code>else</code> block with the message in <code>err</code>.
+<code>fail</code> raises your own. Nothing fails silently, and a
+compile error names the file, line and exact problem.</p>
+<p>Bounds are checked, division by zero is caught, and unbounded
+recursion ends in a clean stack-overflow error instead of a crash.</p>
+</div><div>{codebox(ERRS, "errors.born")}</div></div></div>
+
+<div class="why">
+<h3>Native speed, measured honestly</h3>
+<p class="sub">Median of 11 runs, AMD EPYC Linux VM, workload size from
+stdin so nothing is pre-computed. Lower is faster. Born beats C on
+every workload here except recursive fib, where gcc largely turns the
+recursion into iteration. That one loss is in the table, not hidden
+under it.</p>
 <table><tr><th>Workload</th><th>Born {VERSION}</th><th>C (gcc -O2)</th><th>Born / C</th></tr>
 {rows}</table>
-<p class="sub">Compiling the whole Born compiler with itself takes 932 ms.
-Method and full tables are in the repository.</p></div></section>
-<section><div class="wrap"><h2>Self-hosted proof</h2>
-<p class="sub">The Born compiler compiles itself, and the result compiles
-itself again to a byte-identical binary. The runtime inside every Born
-program is also written in Born. A C++ bootstrap remains only to build
-the Born compiler the very first time.</p>
-{codebox("./build.sh                                        # stage 0: C++ bootstrap\n./born build src-born/main.born -o born-born      # stage 1\n./born-born build src-born/main.born -o born-born2   # stage 2\n./born-born2 build src-born/main.born -o born-born3  # stage 3\ncmp born-born2 born-born3                         # identical", "Bootstrap", "text")}
-<div class="note"><strong>Honest status:</strong> Windows output is verified
-under Wine; a run on a physical Windows PC is still to do. There is no
-published GitHub Release or CI yet. See
-<a href="limitations.html">Limitations</a> for the full list.</div>
+<p class="sub" style="margin:0">Compiling the entire Born compiler
+with itself takes 932 ms.</p>
+</div>
+
+<div class="why"><div class="split"><div>
+<h3>Written in itself</h3>
+<p>The compiler is Born. The runtime inside every Born program is
+Born. <strong>Stage 2 and stage 3 builds are byte-identical</strong> —
+the compiler reproduces itself exactly.</p>
+<p>A C++ bootstrap remains for one job: building the Born compiler
+the very first time, on a machine with no Born binary yet. Shipped
+programs contain no C-compiled code.</p>
+</div><div>{codebox("./build.sh                  # stage 0: bootstrap\n./born build src-born/main.born -o born-born\n./born-born build src-born/main.born -o born-born2\n./born-born2 build src-born/main.born -o born-born3\ncmp born-born2 born-born3   # identical", "Bootstrap proof", "text")}</div></div></div>
+</div></section>
+
+<section><div class="wrap">
+<h2>Standard library</h2>
+<p class="sub">Imported per file, nothing loaded that you did not ask
+for.</p>
+<div class="stdlib">
+<div><code>fs</code> — read, write and append files, byte-exact IO</div>
+<div><code>net</code> — HTTP and HTTPS, certificates verified, redirects</div>
+<div><code>json</code> — parse and build JSON</div>
+<div><code>str</code> — split, join, trim, replace, search</div>
+<div><code>math</code> / <code>time</code> — numbers, clocks, sleep</div>
+<div><code>os</code> — arguments, environment, exit codes</div>
+<div><code>bit</code> — bitwise operations</div>
+<div><code>born fmt</code> / <code>born check</code> — formatter and JSON diagnostics</div>
+</div>
+<p class="sub" style="margin:28px 0 0">See it in use:
+<a href="examples.html">13 examples and a sample API client</a>, or
+start with the <a href="tutorial.html">tutorial</a>.</p>
+<div class="note"><strong>Where Born stands:</strong> Windows output
+is verified under Wine; a run on a physical Windows PC is still to
+do. There is no GitHub Release or CI yet, memory is arena-based with
+no garbage collector, and strings are bytes. The full list is in
+<a href="limitations.html">Limitations</a>.</div>
 </div></section>"""
-    return page("Born — readable code, stupidly fast native",
+    return page("Born — readable code, native speed",
                 "Born is a self-hosted programming language that compiles "
                 "directly to native x86-64 code for Windows and Linux.",
                 body, "index.html")
@@ -555,7 +638,10 @@ def main():
     for asset in ("born-logo.svg", "born-icon.svg"):
         src = os.path.join(ROOT, "assets", asset)
         if os.path.exists(src):
-            shutil.copy(src, os.path.join(DIST, asset))
+            svg = open(src, encoding="utf-8").read()
+            svg = svg.replace("#8ab4ff", "#e08a2e").replace("#1b1e2e", "#1a1917")
+            with open(os.path.join(DIST, asset), "w", encoding="utf-8") as f:
+                f.write(svg)
     total = sum(os.path.getsize(os.path.join(DIST, f)) for f in os.listdir(DIST))
     print(f"built {len(pages)} pages, {total} bytes -> {DIST}")
     for f in sorted(os.listdir(DIST)):
