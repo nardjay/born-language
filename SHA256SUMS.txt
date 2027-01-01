@@ -1,4 +1,4 @@
-# Checksums for the binaries inside the Born 2.4.0 release zip
+# Checksums for the binaries inside the Born 2.5.0 release zip
 # (born.exe and main.exe ship in the zip, not in this source tree).
-8707fa167de83b6493a17e509df9df1ab21e72cfa7142d098aea614d55d57871  born.exe
-7e257cfd8881fef15a18b2a9ace202e515048fee5115170bd6244aa1b6308d1c  main.exe
+6c9922ce6483852e7109f29e1502370c4151b2d657f578e6504f55db3a3206c0  born.exe
+70644549330d912bf8bf386dbbf0b31daefacc86381e1e1c9c7433b86d14e5ad  main.exe

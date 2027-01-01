@@ -1,5 +1,33 @@
 # Born benchmark results
 
+## Born 2.5.0 results (2027-01-02)
+
+Same method as below. Absolute times in this run are about twice
+the 2.4.0 run for every language (VM load/slice quantization);
+ratios are interleaved and comparable. GUI code is not linked into
+any of these console programs (split runtime): sizes match the
+2.4.0 console sizes within a few hundred bytes.
+
+| Workload | Born 2.5.0 (ms) | C (ms) | C++ (ms) | Born / C |
+|---|---:|---:|---:|---:|
+| fib-input (fib(32), n from stdin) | 1.84 | 16.12 | 16.33 | 0.11x |
+| loop-input (sum 0..n-1, n=50M from stdin) | 16.29 | 32.52 | 32.61 | 0.50x |
+| nested loops (3000x3000, n from stdin) | 32.33 | 32.43 | 32.44 | 1.00x |
+| call-heavy (20M small calls, n from stdin) | 165.01 | 165.06 | 165.09 | 1.00x |
+| list push/sum (2M, n from stdin) | 32.55 | 64.72 | 64.69 | 0.50x |
+| string building (8000 concats, n from stdin) | 64.65 | 265.45 | 265.52 | 0.24x |
+| record access (1M records, n from stdin) | 114.89 | 115.04 | 115.16 | 1.00x |
+| empty program (startup) | 1.68 | 1.71 | 1.77 | 0.98x |
+| loop10m (sum 0..9,999,999, constant) | 3.78 | 1.74 | 1.72 | 2.18x |
+| fib30 (recursive fib(30), constant) | 1.66 | 7.91 | 7.93 | 0.21x |
+| compile fib program | 8.34 | 164.98 | 165.23 | 0.05x |
+
+Binary sizes from the same builds: Born 21,160 bytes (empty/loop/
+fib), 25,256 bytes (fib-input/loop-input/nested/calls/list),
+25,288 bytes (string), 29,352 bytes (record), against about
+16 KB for C/C++. The sample GUI counter is 40,920 bytes on Linux
+(links `libX11.so.6`) and 37,376 bytes as a Windows GUI `.exe`.
+
 ## Born 2.4.0 results (2027-01-01)
 
 Median wall time over 11 timed whole-process runs per program

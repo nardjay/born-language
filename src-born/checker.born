@@ -382,6 +382,25 @@ fun chkInitModuleSigs()
   chkModuleSigs["gc.heapUsed"] = ">int"
   chkModuleSigs["gc.collections"] = ">int"
   chkModuleSigs["gc.allocations"] = ">int"
+  chkModuleSigs["gui.window"] = "str,int,int>void"
+  chkModuleSigs["gui.label"] = "str,int,int,int,int>int"
+  chkModuleSigs["gui.button"] = "str,int,int,int,int>int"
+  chkModuleSigs["gui.input"] = "str,int,int,int,int>int"
+  chkModuleSigs["gui.checkbox"] = "str,int,int,int,int>int"
+  chkModuleSigs["gui.list"] = "int,int,int,int>int"
+  chkModuleSigs["gui.listAdd"] = "int,str>void"
+  chkModuleSigs["gui.listClear"] = "int>void"
+  chkModuleSigs["gui.selected"] = "int>int"
+  chkModuleSigs["gui.setText"] = "int,str>void"
+  chkModuleSigs["gui.text"] = "int>str"
+  chkModuleSigs["gui.setChecked"] = "int,bool>void"
+  chkModuleSigs["gui.checked"] = "int>bool"
+  chkModuleSigs["gui.poll"] = ">bool"
+  chkModuleSigs["gui.clicked"] = "int>bool"
+  chkModuleSigs["gui.changed"] = "int>bool"
+  chkModuleSigs["gui.close"] = ">void"
+  chkModuleSigs["gui.width"] = ">int"
+  chkModuleSigs["gui.height"] = ">int"
   // Runtime-only raw intrinsics (see gAllowRaw). raw.call and
   // raw.addr are variadic / generic and checked specially below.
   chkModuleSigs["raw.load8"] = "int>int"
@@ -1088,8 +1107,8 @@ fun chkCheckExprInner(node Node, expected str) str
         ret "int"
       end
       // raw.call("dll", "Name", intArgs...) -- OS function call.
-      if len(node.kids) < 2 or len(node.kids) > 10 or node.kids[0].kind != "StrLit" or node.kids[1].kind != "StrLit"
-        chkErrorAt(node, "raw.call needs a dll and function name as plain string literals plus up to 8 int arguments")
+      if len(node.kids) < 2 or len(node.kids) > 18 or node.kids[0].kind != "StrLit" or node.kids[1].kind != "StrLit"
+        chkErrorAt(node, "raw.call needs a dll and function name as plain string literals plus up to 16 int arguments")
       end
       for i in 2..len(node.kids)
         var got = chkCheckExpr(node.kids[i], "int")

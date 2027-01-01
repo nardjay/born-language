@@ -441,7 +441,7 @@ end
 // (float results converted from xmm0 to bits in rax).
 fun cgCallRuntime(name str, argFloats list bool, retFloat bool)
   var argc = len(argFloats)
-  var linuxRegs = [7, 6, 2, 1]
+  var linuxRegs = [7, 6, 2, 1, 8, 9]
   var winRegs = [1, 2, 8, 9]
   var intIdx = 0
   var xmmIdx = 0
@@ -449,10 +449,12 @@ fun cgCallRuntime(name str, argFloats list bool, retFloat bool)
   while i < argc
     var off = (argc - 1 - i) * 8
     if cgTarget == "windows"
-      if argFloats[i]
-        asmMovqXmmRsp(i, off)
-      else
-        asmLoadRsp(winRegs[i], off)
+      if i < 4
+        if argFloats[i]
+          asmMovqXmmRsp(i, off)
+        else
+          asmLoadRsp(winRegs[i], off)
+        end
       end
     else
       if argFloats[i]
@@ -470,21 +472,39 @@ fun cgCallRuntime(name str, argFloats list bool, retFloat bool)
   if depthBeforeArgs % 2 != 0
     pad = 8
   end
-  if argc > 0
-    asmAddRegImm(ASM_RSP, argc * 8)
-  end
-  if pad != 0
-    asmSubRegImm(ASM_RSP, pad)
-  end
-  if cgTarget == "windows"
-    asmSubRegImm(ASM_RSP, 32)
-  end
-  asmCallRuntime(name)
-  if cgTarget == "windows"
-    asmAddRegImm(ASM_RSP, 32)
-  end
-  if pad != 0
-    asmAddRegImm(ASM_RSP, pad)
+  if cgTarget == "windows" and argc > 4
+    // Shadow space plus stack arguments (5th+) above it.
+    var stackArgs = argc - 4
+    var total = 32 + stackArgs * 8 + pad
+    asmSubRegImm(ASM_RSP, total)
+    var k = 4
+    while k < argc
+      asmLoadRsp(ASM_RAX, total + (argc - 1 - k) * 8)
+      asmStore(ASM_RSP, 32 + (k - 4) * 8, ASM_RAX)
+      k += 1
+    end
+    asmCallRuntime(name)
+    asmAddRegImm(ASM_RSP, total)
+    if argc > 0
+      asmAddRegImm(ASM_RSP, argc * 8)
+    end
+  else
+    if argc > 0
+      asmAddRegImm(ASM_RSP, argc * 8)
+    end
+    if pad != 0
+      asmSubRegImm(ASM_RSP, pad)
+    end
+    if cgTarget == "windows"
+      asmSubRegImm(ASM_RSP, 32)
+    end
+    asmCallRuntime(name)
+    if cgTarget == "windows"
+      asmAddRegImm(ASM_RSP, 32)
+    end
+    if pad != 0
+      asmAddRegImm(ASM_RSP, pad)
+    end
   end
   cgDepth = depthBeforeArgs
   if retFloat
@@ -3102,23 +3122,40 @@ fun cgGenRawCall(e Node)
       pad = 8
     end
     if cgTarget != "windows"
-      if argc > 6
-        cgInternal("raw.call with >6 args on linux is not supported")
-      end
       var j2 = 0
-      while j2 < argc
+      while j2 < argc and j2 < 6
         asmLoadRsp(linuxRegs[j2], (argc - 1 - j2) * 8)
         j2 += 1
       end
-      if argc > 0
+      if argc > 6
+        // SysV stack arguments (7th+) at [rsp], [rsp+8], ...
+        var stackArgs2 = argc - 6
+        var pad2 = 0
+        if (depthBeforeArgs + stackArgs2) % 2 != 0
+          pad2 = 8
+        end
+        var total2 = stackArgs2 * 8 + pad2
+        asmSubRegImm(ASM_RSP, total2)
+        var k2 = 6
+        while k2 < argc
+          asmLoadRsp(ASM_RAX, total2 + (argc - 1 - k2) * 8)
+          asmStore(ASM_RSP, (k2 - 6) * 8, ASM_RAX)
+          k2 += 1
+        end
+        asmCallImportDirect(dll + "!" + name)
+        asmAddRegImm(ASM_RSP, total2)
         asmAddRegImm(ASM_RSP, argc * 8)
-      end
-      if pad != 0
-        asmSubRegImm(ASM_RSP, pad)
-      end
-      asmCallImportDirect(name)
-      if pad != 0
-        asmAddRegImm(ASM_RSP, pad)
+      else
+        if argc > 0
+          asmAddRegImm(ASM_RSP, argc * 8)
+        end
+        if pad != 0
+          asmSubRegImm(ASM_RSP, pad)
+        end
+        asmCallImportDirect(dll + "!" + name)
+        if pad != 0
+          asmAddRegImm(ASM_RSP, pad)
+        end
       end
     else
       var j3 = 0
@@ -3365,6 +3402,26 @@ fun cgModRt(e Node, rtName str, p0 str, p1 str, p2 str, retType str)
   cgGenRuntimeCall(rtName, e.kids, params, retType)
 end
 
+fun cgModRt5(e Node, rtName str, p0 str, p1 str, p2 str, p3 str, p4 str, retType str)
+  var params list str = []
+  if p0 != ""
+    push(params, p0)
+  end
+  if p1 != ""
+    push(params, p1)
+  end
+  if p2 != ""
+    push(params, p2)
+  end
+  if p3 != ""
+    push(params, p3)
+  end
+  if p4 != ""
+    push(params, p4)
+  end
+  cgGenRuntimeCall(rtName, e.kids, params, retType)
+end
+
 fun cgGenModuleCall(e Node)
   if e.name == "raw" or cgStartsWith(e.name, "raw.")
     cgGenRawCall(e)
@@ -3570,6 +3627,44 @@ fun cgGenModuleCall(e Node)
     cgModRt(e, "rt_gc_collections", "", "", "", "int")
   else if key == "gc.allocations"
     cgModRt(e, "rt_gc_allocations", "", "", "", "int")
+  else if key == "gui.window"
+    cgModRt(e, "rt_gui_window", "str", "int", "int", "void")
+  else if key == "gui.label"
+    cgModRt5(e, "rt_gui_label", "str", "int", "int", "int", "int", "int")
+  else if key == "gui.button"
+    cgModRt5(e, "rt_gui_button", "str", "int", "int", "int", "int", "int")
+  else if key == "gui.input"
+    cgModRt5(e, "rt_gui_input", "str", "int", "int", "int", "int", "int")
+  else if key == "gui.checkbox"
+    cgModRt5(e, "rt_gui_checkbox", "str", "int", "int", "int", "int", "int")
+  else if key == "gui.list"
+    cgModRt5(e, "rt_gui_list", "int", "int", "int", "int", "", "int")
+  else if key == "gui.listAdd"
+    cgModRt(e, "rt_gui_list_add", "int", "str", "", "void")
+  else if key == "gui.listClear"
+    cgModRt(e, "rt_gui_list_clear", "int", "", "", "void")
+  else if key == "gui.selected"
+    cgModRt(e, "rt_gui_selected", "int", "", "", "int")
+  else if key == "gui.setText"
+    cgModRt(e, "rt_gui_set_text", "int", "str", "", "void")
+  else if key == "gui.text"
+    cgModRt(e, "rt_gui_text", "int", "", "", "str")
+  else if key == "gui.setChecked"
+    cgModRt(e, "rt_gui_set_checked", "int", "bool", "", "void")
+  else if key == "gui.checked"
+    cgModRt(e, "rt_gui_checked", "int", "", "", "bool")
+  else if key == "gui.poll"
+    cgModRt(e, "rt_gui_poll", "", "", "", "bool")
+  else if key == "gui.clicked"
+    cgModRt(e, "rt_gui_clicked", "int", "", "", "bool")
+  else if key == "gui.changed"
+    cgModRt(e, "rt_gui_changed", "int", "", "", "bool")
+  else if key == "gui.close"
+    cgModRt(e, "rt_gui_close", "", "", "", "void")
+  else if key == "gui.width"
+    cgModRt(e, "rt_gui_width", "", "", "", "int")
+  else if key == "gui.height"
+    cgModRt(e, "rt_gui_height", "", "", "", "int")
   else
     cgInternal("unmapped module call " + key)
   end
@@ -3650,7 +3745,7 @@ fun cgGenRecordAlloc(sizeBytes int, noscanFlag int)
   asmCmpRegImm(ASM_RAX, 8388608)
   asmJcc(14, bumpOk)
   asmLoadRipRuntime(ASM_RCX, "gGcLiveBytes")
-  asmShlRegImm(ASM_RCX, 2)
+  asmShlRegImm(ASM_RCX, 1)
   asmCmpRegReg(ASM_RAX, ASM_RCX)
   asmJcc(15, slow)
   asmLabel(bumpOk)
@@ -5387,7 +5482,40 @@ fun cgGenFunction(fn Node, platformAbi bool)
         end
       else
         var src = ASM_RAX
-        if paramTypes[i] == "float"
+        var stackParam = false
+        if cgTarget == "windows" and i >= 4
+          stackParam = true
+        end
+        if cgTarget != "windows" and intIdx >= 6
+          stackParam = true
+        end
+        if stackParam
+          // Stack parameter: Windows 5th+ above the shadow space,
+          // Linux 7th int+ above the return address.
+          if cgSlotCount == 0
+            var lean = len(cgSavedRegs) * 8
+            if len(cgSavedRegs) % 2 == 0
+              lean += 8
+            end
+            var disp = lean + 8 + (intIdx - 6) * 8
+            if cgTarget == "windows"
+              disp = lean + 40 + (i - 4) * 8
+            end
+            asmLoad(ASM_RAX, ASM_RSP, disp)
+          else
+            var disp2 = 16 + (intIdx - 6) * 8
+            if cgTarget == "windows"
+              disp2 = 48 + (i - 4) * 8
+            end
+            asmLoad(ASM_RAX, ASM_RBP, disp2)
+          end
+          src = ASM_RAX
+          if cgTarget == "windows"
+            intIdx += 1
+          else if paramTypes[i] != "float"
+            intIdx += 1
+          end
+        else if paramTypes[i] == "float"
           var x = i
           if cgTarget != "windows"
             x = xmmIdx
@@ -5875,25 +6003,47 @@ fun cgBuildImage() list int
     cur += (n + 1) * 24
     dynStr = cur
     var strs list int = [0]
-    var libName = "libssl.so.3"
-    i = 0
-    while i < len(libName)
-      push(strs, str.byte(libName, i))
-      i += 1
+    // Libraries carried by import names ("libX11.so.6!XOpenDisplay");
+    // a bare name is an old OpenSSL import.
+    cgDynLibs = []
+    cgDynLibOff = map()
+    cgDynHasSsl = false
+    for name0 in linuxImports
+      var lib0 = cgImportLibOf(name0)
+      if not has(cgDynLibOff, lib0)
+        cgDynLibOff[lib0] = -1
+        push(cgDynLibs, lib0)
+      end
+      if lib0 == "libssl.so.3"
+        cgDynHasSsl = true
+      end
     end
-    push(strs, 0)
-    var verName = "OPENSSL_3.0.0"
-    i = 0
-    while i < len(verName)
-      push(strs, str.byte(verName, i))
-      i += 1
+    sort(cgDynLibs)
+    for lib1 in cgDynLibs
+      cgDynLibOff[lib1] = len(strs)
+      i = 0
+      while i < len(lib1)
+        push(strs, str.byte(lib1, i))
+        i += 1
+      end
+      push(strs, 0)
     end
-    push(strs, 0)
+    if cgDynHasSsl
+      cgDynVerNameOff = len(strs)
+      var verName = "OPENSSL_3.0.0"
+      i = 0
+      while i < len(verName)
+        push(strs, str.byte(verName, i))
+        i += 1
+      end
+      push(strs, 0)
+    end
     for name in linuxImports
       dynNameOff[name] = len(strs)
+      var fnName = cgImportFnOf(name)
       i = 0
-      while i < len(name)
-        push(strs, str.byte(name, i))
+      while i < len(fnName)
+        push(strs, str.byte(fnName, i))
         i += 1
       end
       push(strs, 0)
@@ -5907,11 +6057,17 @@ fun cgBuildImage() list int
     cur += (n + 1) * 2
     cur = asmAlignUp(cur, 8)
     dynVerneed = cur
-    cur += 32
+    if cgDynHasSsl
+      cur += 32
+    end
     dynRela = cur
     cur += n * 24
     dynDynamic = cur
-    cur += 256
+    if cgDynHasSsl
+      cur += (15 + len(cgDynLibs)) * 16
+    else
+      cur += (12 + len(cgDynLibs)) * 16
+    end
     dynSize = cur
     i = 0
     while i < dynSize
@@ -6050,13 +6206,23 @@ fun cgBuildImage() list int
     i += 1
   end
   if cgTarget == "windows"
+    asmPeSubsystem = 3
+    for imp in cgProg.imports
+      if imp == "gui"
+        asmPeSubsystem = 2
+      end
+    end
     ret asmBuildPe(code, imgData, dataOffInImage, importDirRVA, importDirSize)
   end
   var dynOffInData = 0
   var dynTableSize = 0
   if len(linuxImports) > 0
     dynOffInData = dynOff + dynDynamic
-    dynTableSize = 256
+    if cgDynHasSsl
+      dynTableSize = (15 + len(cgDynLibs)) * 16
+    else
+      dynTableSize = (12 + len(cgDynLibs)) * 16
+    end
   end
   ret asmBuildElf(code, imgData, dataOffInImage, dynOffInData, dynTableSize)
 end
@@ -6072,6 +6238,18 @@ var cgDynRela int = 0
 var cgDynDynamic int = 0
 var cgDynStrSize int = 0
 var cgDynNameOff map str int = map()
+var cgDynLibs list str = []
+var cgDynLibOff map str int = map()
+var cgDynVerNameOff int = 0
+var cgDynHasSsl bool = false
+
+fun cgImportLibOf(name str) str
+  var bang = str.indexOf(name, "!")
+  if bang >= 0
+    ret str.slice(name, 0, bang)
+  end
+  ret "libssl.so.3"
+end
 var cgWinImportNames list str = []
 
 fun cgFillLinuxDyn(code list int, imgData list int, imports list str, pltOff int, codeVA int, dataVA int)
@@ -6096,7 +6274,7 @@ fun cgFillLinuxDyn(code list int, imgData list int, imports list str, pltOff int
   asmPut32(imgData, hashOff + 4, n + 1)
   i = 0
   while i < n
-    var bucket = cgElfHash(imports[i]) % n
+    var bucket = cgElfHash(cgImportFnOf(imports[i])) % n
     var head = cgRead32(imgData, hashOff + 8 + bucket * 4)
     asmPut32(imgData, hashOff + 8 + bucket * 4, i + 1)
     asmPut32(imgData, hashOff + 8 + n * 4 + (i + 1) * 4, head)
@@ -6104,20 +6282,26 @@ fun cgFillLinuxDyn(code list int, imgData list int, imports list str, pltOff int
   end
   i = 0
   while i < n
-    asmPut16(imgData, cgDynOff + cgDynVersym + (i + 1) * 2, 2)
+    var verIdx = 0
+    if cgImportLibOf(imports[i]) == "libssl.so.3"
+      verIdx = 2
+    end
+    asmPut16(imgData, cgDynOff + cgDynVersym + (i + 1) * 2, verIdx)
     i += 1
   end
-  var vn = cgDynOff + cgDynVerneed
-  asmPut16(imgData, vn, 1)
-  asmPut16(imgData, vn + 2, 1)
-  asmPut32(imgData, vn + 4, 1)
-  asmPut32(imgData, vn + 8, 16)
-  asmPut32(imgData, vn + 12, 0)
-  asmPut32(imgData, vn + 16, cgElfHash("OPENSSL_3.0.0"))
-  asmPut16(imgData, vn + 20, 0)
-  asmPut16(imgData, vn + 22, 2)
-  asmPut32(imgData, vn + 24, 13)
-  asmPut32(imgData, vn + 28, 0)
+  if cgDynHasSsl
+    var vn = cgDynOff + cgDynVerneed
+    asmPut16(imgData, vn, 1)
+    asmPut16(imgData, vn + 2, 1)
+    asmPut32(imgData, vn + 4, cgDynLibOff["libssl.so.3"])
+    asmPut32(imgData, vn + 8, 16)
+    asmPut32(imgData, vn + 12, 0)
+    asmPut32(imgData, vn + 16, cgElfHash("OPENSSL_3.0.0"))
+    asmPut16(imgData, vn + 20, 0)
+    asmPut16(imgData, vn + 22, 2)
+    asmPut32(imgData, vn + 24, cgDynVerNameOff)
+    asmPut32(imgData, vn + 28, 0)
+  end
   i = 0
   while i < n
     var roff = cgDynOff + cgDynRela + i * 24
@@ -6126,10 +6310,42 @@ fun cgFillLinuxDyn(code list int, imgData list int, imports list str, pltOff int
     asmPut64(imgData, roff + 16, 0)
     i += 1
   end
-  var tags = [1, 4, 5, 6, 10, 11, 1879048176, 1879048190, 1879048191, 3, 2, 20, 23, 24, 1879048187, 0]
-  var vals = [1, dynVA + cgDynHash, dynVA + cgDynStr, dynVA + cgDynSym, cgDynStrSize, 24, dynVA + cgDynVersym, dynVA + cgDynVerneed, 1, dynVA + cgDynGot, n * 24, 7, dynVA + cgDynRela, 0, 1, 0]
+  var tags list int = []
+  var vals list int = []
+  for lib2 in cgDynLibs
+    push(tags, 1)
+    push(vals, cgDynLibOff[lib2])
+  end
+  var verneedNum = 0
+  if cgDynHasSsl
+    verneedNum = 1
+  end
+  var restTags = [4, 5, 6, 10, 11]
+  var restVals = [dynVA + cgDynHash, dynVA + cgDynStr, dynVA + cgDynSym, cgDynStrSize, 24]
+  if cgDynHasSsl
+    push(restTags, 1879048176)
+    push(restVals, dynVA + cgDynVersym)
+    push(restTags, 1879048190)
+    push(restVals, dynVA + cgDynVerneed)
+    push(restTags, 1879048191)
+    push(restVals, verneedNum)
+  end
+  var tailTags = [3, 2, 20, 23, 24, 1879048187, 0]
+  var tailVals = [dynVA + cgDynGot, n * 24, 7, dynVA + cgDynRela, 0, 1, 0]
   i = 0
-  while i < 16
+  while i < 7
+    push(restTags, tailTags[i])
+    push(restVals, tailVals[i])
+    i += 1
+  end
+  i = 0
+  while i < len(restTags)
+    push(tags, restTags[i])
+    push(vals, restVals[i])
+    i += 1
+  end
+  i = 0
+  while i < len(tags)
     asmPut64(imgData, cgDynOff + cgDynDynamic + i * 16, tags[i])
     asmPut64(imgData, cgDynOff + cgDynDynamic + i * 16 + 8, vals[i])
     i += 1

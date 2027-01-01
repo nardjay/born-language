@@ -233,7 +233,7 @@ fun parseProgramEx(file str, toks list Token, isMain bool, requireStart bool) Pr
         parseErrorAt(t, "module 'raw' is runtime-only (it exists so the Born runtime itself can be written in Born); normal programs cannot import it")
       end
       if not isModuleName(mod)
-        parseErrorAt(t, "unknown module '" + mod + "' (modules are: fs, net, json, math, time, str, os, bit, gc; for your own file write: import \"helper.born\")")
+        parseErrorAt(t, "unknown module '" + mod + "' (modules are: fs, net, json, math, time, str, os, bit, gc, gui; for your own file write: import \"helper.born\")")
       end
       pushUniqueStr(prog.imports, mod)
       pushUniqueStr(myModules, mod)

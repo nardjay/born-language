@@ -32,7 +32,7 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 2.4.0";
+static const char* kVersion = "Born 2.5.0";
 // The raw module (raw memory / syscall / OS-call intrinsics) exists
 // only so the Born-written runtime (runtime-born/) can be compiled.
 // It is enabled solely by `born emit-runtime`; normal programs that
@@ -645,14 +645,14 @@ struct Parser {
           continue;
         }
         std::string mod = expectName("module");
-        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "raw"};
+        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "raw"};
         if (mod == "raw" && !gAllowRaw)
           error(t, "module 'raw' is runtime-only (it exists so the Born "
                    "runtime itself can be written in Born); normal "
                    "programs cannot import it");
         if (!known.count(mod))
           error(t, "unknown module '" + mod +
-                       "' (modules are: fs, net, json, math, time, str, os, bit, gc; "
+                       "' (modules are: fs, net, json, math, time, str, os, bit, gc, gui; "
                        "for your own file write: import \"helper.born\")");
         prog.imports.insert(mod);
         prog.importsByFile[file].insert(mod);
@@ -1147,7 +1147,7 @@ struct Parser {
       take();
       std::string name = t.text;
       // Module call or constant: fs.read(...), math.PI
-      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "raw"};
+      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "raw"};
       if (modules.count(name) && cur().kind == Tok::Dot &&
           peekAt(1).kind == Tok::Ident) {
         take();  // dot
@@ -1735,6 +1735,24 @@ struct Checker {
       sigs["gc.heapUsed"] = {{}, T(TypeKind::Int)};
       sigs["gc.collections"] = {{}, T(TypeKind::Int)};
       sigs["gc.allocations"] = {{}, T(TypeKind::Int)};
+      sigs["gui.window"] = {{T(TypeKind::Str), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Void)};
+      for (const char* f : {"label", "button", "input", "checkbox"})
+        sigs[std::string("gui.") + f] = {{T(TypeKind::Str), T(TypeKind::Int),
+            T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.list"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.listAdd"] = {{T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Void)};
+      sigs["gui.listClear"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.selected"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.setText"] = {{T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Void)};
+      sigs["gui.text"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["gui.setChecked"] = {{T(TypeKind::Int), T(TypeKind::Bool)}, T(TypeKind::Void)};
+      sigs["gui.checked"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["gui.poll"] = {{}, T(TypeKind::Bool)};
+      sigs["gui.clicked"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["gui.changed"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["gui.close"] = {{}, T(TypeKind::Void)};
+      sigs["gui.width"] = {{}, T(TypeKind::Int)};
+      sigs["gui.height"] = {{}, T(TypeKind::Int)};
       // Runtime-only raw intrinsics (see gAllowRaw). raw.call and
       // raw.addr are variadic / generic and checked specially below.
       for (const char* f : {"load8", "load16", "load32", "load64"})
@@ -1981,11 +1999,11 @@ struct Checker {
             break;
           }
           // raw.call("dll", "Name", intArgs...) -- OS function call.
-          if (e->args.size() < 2 || e->args.size() > 10 ||
+          if (e->args.size() < 2 || e->args.size() > 18 ||
               e->args[0]->kind != Expr::StrLit ||
               e->args[1]->kind != Expr::StrLit)
             errorAt(*e, "raw.call needs a dll and function name as plain "
-                        "string literals plus up to 8 int arguments");
+                        "string literals plus up to 16 int arguments");
           for (size_t i = 2; i < e->args.size(); i++) {
             Type got = checkExpr(e->args[i], Type::simple(TypeKind::Int));
             if (got.kind != TypeKind::Int && got.kind != TypeKind::Bool)
@@ -4379,7 +4397,7 @@ struct CodeGen {
   void callRuntime(const std::string& name, const std::vector<bool>& argIsFloat,
                    bool retFloat) {
     int argc = (int)argIsFloat.size();
-    static const int linuxIntRegs[4] = {RDI, RSI, RDX, RCX};
+    static const int linuxIntRegs[6] = {RDI, RSI, RDX, RCX, 8, 9};
     static const int winIntRegs[4] = {RCX, RDX, 8, 9};
     if (target == Target::Linux) {
       int intIdx = 0, xmmIdx = 0;
@@ -4389,7 +4407,7 @@ struct CodeGen {
         else a.loadRsp(linuxIntRegs[intIdx++], off);
       }
     } else {
-      for (int i = 0; i < argc; i++) {
+      for (int i = 0; i < argc && i < 4; i++) {
         int32_t off = (argc - 1 - i) * 8;
         if (argIsFloat[i]) a.movqXmmRsp(i, off);
         else a.loadRsp(winIntRegs[i], off);
@@ -4397,12 +4415,27 @@ struct CodeGen {
     }
     int depthBeforeArgs = depth - argc;
     int pad = (depthBeforeArgs % 2 != 0) ? 8 : 0;
-    if (argc > 0) a.addRegImm(RSP, argc * 8);
-    if (pad) a.subRegImm(RSP, pad);  // alignment pad below saved values
-    if (target == Target::Windows) a.subRegImm(RSP, 32);  // shadow space
-    a.callRuntime(name);
-    if (target == Target::Windows) a.addRegImm(RSP, 32);
-    if (pad) a.addRegImm(RSP, pad);
+    if (target == Target::Windows && argc > 4) {
+      // Shadow space plus stack arguments (5th+) above it; the
+      // pushed arguments stay below until after the call.
+      int stackArgs = argc - 4;
+      int total = 32 + stackArgs * 8 + pad;
+      a.subRegImm(RSP, total);
+      for (int i = 4; i < argc; i++) {
+        a.loadRsp(RAX, total + (argc - 1 - i) * 8);
+        a.store(RSP, 32 + (i - 4) * 8, RAX);
+      }
+      a.callRuntime(name);
+      a.addRegImm(RSP, total);
+      if (argc > 0) a.addRegImm(RSP, argc * 8);
+    } else {
+      if (argc > 0) a.addRegImm(RSP, argc * 8);
+      if (pad) a.subRegImm(RSP, pad);  // alignment pad below saved values
+      if (target == Target::Windows) a.subRegImm(RSP, 32);  // shadow space
+      a.callRuntime(name);
+      if (target == Target::Windows) a.addRegImm(RSP, 32);
+      if (pad) a.addRegImm(RSP, pad);
+    }
     depth = depthBeforeArgs;
     if (retFloat) a.movqRegXmm(RAX, 0);
   }
@@ -4883,7 +4916,27 @@ struct CodeGen {
           continue;
         }
         int src;
-        if (fn.params[i].type.kind == TypeKind::Float) {
+        bool stackParam = target == Target::Windows ? i >= 4 : intIdx >= 6;
+        if (stackParam) {
+          // Stack parameter: Windows 5th+ above the 32-byte shadow
+          // space, Linux 7th int+ above the return address.
+          int disp;
+          if (fi.slotCount == 0) {
+            int lean = (int)fi.savedRegs.size() * 8 +
+                       (fi.savedRegs.size() % 2 == 0 ? 8 : 0);
+            disp = lean + (target == Target::Windows
+                               ? 40 + ((int)i - 4) * 8
+                               : 8 + (intIdx - 6) * 8);
+            a.load(RAX, RSP, disp);
+          } else {
+            disp = target == Target::Windows ? 48 + ((int)i - 4) * 8
+                                             : 16 + (intIdx - 6) * 8;
+            a.load(RAX, RBP, disp);
+          }
+          src = RAX;
+          if (target == Target::Windows) intIdx++;
+          else if (fn.params[i].type.kind != TypeKind::Float) intIdx++;
+        } else if (fn.params[i].type.kind == TypeKind::Float) {
           int x = target == Target::Linux ? xmmIdx++ : (int)i;
           a.movqRegXmm(RAX, x);
           src = RAX;
@@ -6100,20 +6153,22 @@ struct CodeGen {
         if (stackArgs == 0) {
           if (argc > 0) a.addRegImm(RSP, argc * 8);
           if (pad) a.subRegImm(RSP, pad);
-          a.callImportDirect(name);
+          a.callImportDirect(dll + "!" + name);
           if (pad) a.addRegImm(RSP, pad);
         } else {
-          // Keep stack args in place: they already sit at the right
-          // offsets once the register args are popped conceptually.
-          // Move rsp so [rsp] is argument 7, preserving alignment.
-          int drop = 6 * 8;
-          int alignPad = ((depthBeforeArgs + stackArgs) % 2 != 0) ? 8 : 0;
-          // Save stack args, realign, restore: simplest correct path.
-          for (int i = 6; i < argc; i++)
-            a.loadRsp(RAX, (argc - 1 - i) * 8), push(RAX);
-          // NOTE: pushes above disturbed offsets; see genRawCallStack.
-          (void)drop; (void)alignPad;
-          internalError("raw.call with >6 args on linux is not supported");
+          // SysV stack arguments (7th+) at [rsp], [rsp+8], ...;
+          // copy them below the pushed arguments, keeping the
+          // alignment pad at the bottom of the outgoing area.
+          int total = stackArgs * 8 +
+                      (((depthBeforeArgs + stackArgs) % 2 != 0) ? 8 : 0);
+          a.subRegImm(RSP, total);
+          for (int i = 6; i < argc; i++) {
+            a.loadRsp(RAX, total + (argc - 1 - i) * 8);
+            a.store(RSP, (i - 6) * 8, RAX);
+          }
+          a.callImportDirect(dll + "!" + name);
+          a.addRegImm(RSP, total);
+          if (argc > 0) a.addRegImm(RSP, argc * 8);
         }
       } else {
         for (int i = 0; i < argc && i < 4; i++)
@@ -6421,6 +6476,25 @@ struct CodeGen {
         {"gc.heapUsed", "rt_gc_heap_used", {}, I},
         {"gc.collections", "rt_gc_collections", {}, I},
         {"gc.allocations", "rt_gc_allocations", {}, I},
+        {"gui.window", "rt_gui_window", {S, I, I}, Type::simple(TypeKind::Void)},
+        {"gui.label", "rt_gui_label", {S, I, I, I, I}, I},
+        {"gui.button", "rt_gui_button", {S, I, I, I, I}, I},
+        {"gui.input", "rt_gui_input", {S, I, I, I, I}, I},
+        {"gui.checkbox", "rt_gui_checkbox", {S, I, I, I, I}, I},
+        {"gui.list", "rt_gui_list", {I, I, I, I}, I},
+        {"gui.listAdd", "rt_gui_list_add", {I, S}, Type::simple(TypeKind::Void)},
+        {"gui.listClear", "rt_gui_list_clear", {I}, Type::simple(TypeKind::Void)},
+        {"gui.selected", "rt_gui_selected", {I}, I},
+        {"gui.setText", "rt_gui_set_text", {I, S}, Type::simple(TypeKind::Void)},
+        {"gui.text", "rt_gui_text", {I}, S},
+        {"gui.setChecked", "rt_gui_set_checked", {I, B}, Type::simple(TypeKind::Void)},
+        {"gui.checked", "rt_gui_checked", {I}, B},
+        {"gui.poll", "rt_gui_poll", {}, B},
+        {"gui.clicked", "rt_gui_clicked", {I}, B},
+        {"gui.changed", "rt_gui_changed", {I}, B},
+        {"gui.close", "rt_gui_close", {}, Type::simple(TypeKind::Void)},
+        {"gui.width", "rt_gui_width", {}, I},
+        {"gui.height", "rt_gui_height", {}, I},
     };
     for (auto& row : table) {
       if (key == row.key) {
@@ -6494,9 +6568,9 @@ struct CodeGen {
     a.cmpRegImm(RAX, 8388608);
     a.jcc(0xE, bumpOk);  // heapUsed <= 8 MiB
     a.loadRipRuntime(RCX, "gGcLiveBytes");
-    a.shlRegImm(RCX, 2);
+    a.shlRegImm(RCX, 1);
     a.cmpRegReg(RAX, RCX);
-    a.jcc(0xF, slow);  // heapUsed > 4x live: reuse free space first
+    a.jcc(0xF, slow);  // heapUsed > 2x live: reuse free space first
     a.label(bumpOk);
     a.leaRegDisp(RAX, RDX, (int32_t)need);
     a.storeRipRuntime("gHeap", RAX);
@@ -7779,10 +7853,11 @@ struct CodeGen {
     imgData.resize(rtDataOff, 0);
     imgData.insert(imgData.end(), rtData.begin(), rtData.end());
 
-    // Linux dynamic imports (OpenSSL, for HTTPS): the runtime calls
-    // them through PLT stubs appended to the code; the dynamic linker
-    // fills GOT slots in the data area. Programs that do not use net
-    // have no imports and stay fully static, as before.
+    // Linux dynamic imports (OpenSSL for HTTPS, libX11 for gui): the
+    // runtime calls them through PLT stubs appended to the code; the
+    // dynamic linker fills GOT slots in the data area. Import names
+    // carry their library: "libssl.so.3!SSL_new". Programs that use
+    // neither net nor gui have no imports and stay fully static.
     std::vector<std::string> linuxImports;
     size_t pltOff = 0;
     size_t dynOff = 0, dynSize = 0;  // dynamic-linking area in imgData
@@ -7790,6 +7865,10 @@ struct CodeGen {
       size_t got, dynsym, dynstr, hash, versym, verneed, rela, dynamic;
       size_t dynstrSize;
       std::map<std::string, size_t> nameOff;
+      std::map<std::string, size_t> libOff;
+      std::vector<std::string> libs;
+      size_t verNameOff = 0;
+      bool hasSsl = false;
     } dyn;
     if (target == Target::Linux) {
       std::set<std::string> names;
@@ -7806,16 +7885,38 @@ struct CodeGen {
         code.insert(code.end(), {0xFF, 0x25, 0, 0, 0, 0});
       }
       size_t n = linuxImports.size();
+      {
+        std::set<std::string> libSet;
+        for (auto& name : linuxImports) {
+          size_t bang = name.find('!');
+          libSet.insert(bang == std::string::npos ? "libssl.so.3"
+                                                  : name.substr(0, bang));
+        }
+        dyn.libs.assign(libSet.begin(), libSet.end());
+        dyn.hasSsl = libSet.count("libssl.so.3") > 0;
+      }
       dynOff = alignUp(imgData.size(), 16);
       size_t cur = 0;
       dyn.got = cur; cur += n * 8;
       cur = alignUp(cur, 8);
       dyn.dynsym = cur; cur += (n + 1) * 24;
       dyn.dynstr = cur;
-      std::string strs("\0libssl.so.3\0OPENSSL_3.0.0\0", 27);
+      std::string strs(1, '\0');
+      for (auto& lib : dyn.libs) {
+        dyn.libOff[lib] = strs.size();
+        strs += lib;
+        strs.push_back('\0');
+      }
+      if (dyn.hasSsl) {
+        dyn.verNameOff = strs.size();
+        strs += "OPENSSL_3.0.0";
+        strs.push_back('\0');
+      }
       for (auto& name : linuxImports) {
+        size_t bang = name.find('!');
+        std::string fn = bang == std::string::npos ? name : name.substr(bang + 1);
         dyn.nameOff[name] = strs.size();
-        strs += name;
+        strs += fn;
         strs.push_back('\0');
       }
       dyn.dynstrSize = strs.size();
@@ -7824,9 +7925,9 @@ struct CodeGen {
       dyn.hash = cur; cur += (2 + n + (n + 1)) * 4;
       dyn.versym = cur; cur += (n + 1) * 2;
       cur = alignUp(cur, 8);
-      dyn.verneed = cur; cur += 32;
+      dyn.verneed = cur; cur += dyn.hasSsl ? 32 : 0;
       dyn.rela = cur; cur += n * 24;
-      dyn.dynamic = cur; cur += 16 * 16;
+      dyn.dynamic = cur; cur += ((dyn.hasSsl ? 15 : 12) + dyn.libs.size()) * 16;
       dynSize = cur;
       imgData.resize(dynOff, 0);
       imgData.resize(dynOff + dynSize, 0);
@@ -7886,27 +7987,40 @@ struct CodeGen {
       put32(imgData, hashOff + 0, (uint32_t)n);
       put32(imgData, hashOff + 4, (uint32_t)(n + 1));
       for (size_t i = 0; i < n; i++) {
-        uint32_t bucket = elfHash(linuxImports[i]) % (uint32_t)n;
+        size_t bang = linuxImports[i].find('!');
+        std::string fn = bang == std::string::npos
+                             ? linuxImports[i]
+                             : linuxImports[i].substr(bang + 1);
+        uint32_t bucket = elfHash(fn) % (uint32_t)n;
         uint32_t head;
         memcpy(&head, imgData.data() + hashOff + 8 + bucket * 4, 4);
         put32(imgData, hashOff + 8 + bucket * 4, (uint32_t)(i + 1));
         put32(imgData, hashOff + 8 + n * 4 + (i + 1) * 4, head);
       }
-      // .gnu.version: every import wants version index 2.
-      for (size_t i = 0; i < n; i++)
-        put16(imgData, dynOff + dyn.versym + (i + 1) * 2, 2);
-      // .gnu.version_r: libssl.so.3 / OPENSSL_3.0.0.
-      size_t vn = dynOff + dyn.verneed;
-      put16(imgData, vn + 0, 1);                    // vn_version
-      put16(imgData, vn + 2, 1);                    // vn_cnt
-      put32(imgData, vn + 4, 1);                    // vn_file: "libssl.so.3"
-      put32(imgData, vn + 8, 16);                   // vn_aux
-      put32(imgData, vn + 12, 0);                   // vn_next
-      put32(imgData, vn + 16, elfHash("OPENSSL_3.0.0"));
-      put16(imgData, vn + 20, 0);                   // vna_flags
-      put16(imgData, vn + 22, 2);                   // vna_other
-      put32(imgData, vn + 24, 13);                  // vna_name offset
-      put32(imgData, vn + 28, 0);                   // vna_next
+      // .gnu.version: OpenSSL imports want version index 2, the
+      // rest are unversioned (0).
+      for (size_t i = 0; i < n; i++) {
+        size_t bang = linuxImports[i].find('!');
+        std::string lib = bang == std::string::npos
+                              ? "libssl.so.3"
+                              : linuxImports[i].substr(0, bang);
+        put16(imgData, dynOff + dyn.versym + (i + 1) * 2,
+              lib == "libssl.so.3" ? 2 : 0);
+      }
+      if (dyn.hasSsl) {
+        // .gnu.version_r: libssl.so.3 / OPENSSL_3.0.0.
+        size_t vn = dynOff + dyn.verneed;
+        put16(imgData, vn + 0, 1);                    // vn_version
+        put16(imgData, vn + 2, 1);                    // vn_cnt
+        put32(imgData, vn + 4, (uint32_t)dyn.libOff["libssl.so.3"]);
+        put32(imgData, vn + 8, 16);                   // vn_aux
+        put32(imgData, vn + 12, 0);                   // vn_next
+        put32(imgData, vn + 16, elfHash("OPENSSL_3.0.0"));
+        put16(imgData, vn + 20, 0);                   // vna_flags
+        put16(imgData, vn + 22, 2);                   // vna_other
+        put32(imgData, vn + 24, (uint32_t)dyn.verNameOff);
+        put32(imgData, vn + 28, 0);                   // vna_next
+      }
       // .rela.plt: JUMP_SLOT for each GOT slot.
       for (size_t i = 0; i < n; i++) {
         size_t off = dynOff + dyn.rela + i * 24;
@@ -7916,16 +8030,21 @@ struct CodeGen {
       }
       // .dynamic
       struct DynEnt { int64_t tag; uint64_t val; };
-      std::vector<DynEnt> ents = {
-          {1, 1},                                     // NEEDED libssl.so.3
+      std::vector<DynEnt> ents;
+      for (auto& lib : dyn.libs) ents.push_back({1, dyn.libOff[lib]});
+      ents.insert(ents.end(), {
           {4, dynVA + dyn.hash},                      // HASH
           {5, dynVA + dyn.dynstr},                    // STRTAB
           {6, dynVA + dyn.dynsym},                    // SYMTAB
           {10, dyn.dynstrSize},                       // STRSZ
           {11, 24},                                   // SYMENT
-          {0x6ffffff0LL, dynVA + dyn.versym},         // VERSYM
-          {0x6ffffffeLL, dynVA + dyn.verneed},        // VERNEED
-          {0x6fffffffLL, 1},                          // VERNEEDNUM
+      });
+      if (dyn.hasSsl) {
+        ents.push_back({0x6ffffff0LL, dynVA + dyn.versym});   // VERSYM
+        ents.push_back({0x6ffffffeLL, dynVA + dyn.verneed});  // VERNEED
+        ents.push_back({0x6fffffffLL, 1});                    // VERNEEDNUM
+      }
+      ents.insert(ents.end(), {
           {3, dynVA + dyn.got},                       // PLTGOT
           {2, n * 24},                                // PLTRELSZ
           {20, 7},                                    // PLTREL = RELA
@@ -7933,7 +8052,7 @@ struct CodeGen {
           {24, 0},                                    // BIND_NOW
           {0x6ffffffbLL, 1},                          // FLAGS_1 = DF_1_NOW
           {0, 0},                                     // NULL
-      };
+      });
       for (size_t i = 0; i < ents.size(); i++) {
         put64(imgData, dynOff + dyn.dynamic + i * 16,
               (uint64_t)ents[i].tag);
@@ -8074,7 +8193,7 @@ struct CodeGen {
     if (target == Target::Linux)
       return buildElf(code, imgData, dataOffInImage,
                       linuxImports.empty() ? 0 : dynOff + dyn.dynamic,
-                      linuxImports.empty() ? 0 : 16 * 16);
+                      linuxImports.empty() ? 0 : ((dyn.hasSsl ? 15 : 12) + dyn.libs.size()) * 16);
     return buildPe(code, imgData, dataOffInImage, importDirRVA, importDirSize);
   }
 
@@ -8176,7 +8295,7 @@ struct CodeGen {
     put16(img, opt + 48, 6);                         // subsystem version
     put32(img, opt + 56, (uint32_t)(0x1000 + alignUp(sectionSize, 0x1000)));  // SizeOfImage
     put32(img, opt + 60, (uint32_t)headersSize);     // SizeOfHeaders
-    put16(img, opt + 68, 3);                         // console subsystem
+    put16(img, opt + 68, prog.imports.count("gui") ? 2 : 3);  // gui subsystem for gui programs, else console
     put16(img, opt + 70, 0x0100);                    // NX compatible
     put64(img, opt + 72, 0x800000);                  // stack reserve: 8 MiB, matching the Linux default stack so recursion depth is the same on Windows (the PE default is ~1 MiB)
     put64(img, opt + 80, 0x1000);                    // stack commit

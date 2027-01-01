@@ -1,0 +1,42 @@
+// Born GUI sample: counter, name input, checkbox, and list.
+// Build: born build main.born -o gui-counter
+// Windows: born build main.born --target windows -o gui-counter.exe
+import gui
+import gc
+
+start
+  gui.window("Born Counter", 420, 320)
+  var title = gui.label("Born GUI", 20, 16, 380, 24)
+  var countLabel = gui.label("Count: 0", 20, 56, 380, 24)
+  var btn = gui.button("Count", 20, 96, 120, 38)
+  var reset = gui.button("Reset", 152, 96, 100, 38)
+  var name = gui.input("Xay", 20, 150, 240, 38)
+  var check = gui.checkbox("Dark mode", 20, 204, 200, 28)
+  gui.setChecked(check, true)
+  var items = gui.list(280, 96, 120, 136)
+  gui.listAdd(items, "Apple")
+  gui.listAdd(items, "Banana")
+  gui.listAdd(items, "Cherry")
+  var status = gui.label("Click, type, Tab to move focus", 20, 248, 380, 24)
+  var count = 0
+  while gui.poll()
+    if gui.clicked(btn)
+      count += 1
+      gui.setText(countLabel, "Count: {count}")
+    end
+    if gui.clicked(reset)
+      count = 0
+      gui.setText(countLabel, "Count: 0")
+      gc.collect()
+    end
+    if gui.changed(name)
+      gui.setText(title, "Hello {gui.text(name)}")
+    end
+    if gui.changed(check)
+      gui.setText(status, "Dark mode: {gui.checked(check)}")
+    end
+    if gui.changed(items)
+      gui.setText(status, "Selected index: {gui.selected(items)}")
+    end
+  end
+end

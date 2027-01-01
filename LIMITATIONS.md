@@ -21,8 +21,12 @@ exactly what Born does and does not do.
   `born fmt`, `born check --json`, HTTP, and HTTPS against a local
   TLS server (trusted certificate accepted, untrusted rejected).
   They have not yet been run on a physical Windows PC; that final
-  check is still to do. For 2.4.0, Wine ran `born.exe --version`
-  (`Born 2.4.0`), `main.exe` (`hello Xay` / `45` / `55`), and the
+  check is still to do. For 2.5.0, Wine ran `born.exe --version`
+  (`Born 2.5.0`) and the sample GUI counter
+  (`examples/apps/gui-counter/gui-counter.exe`, a GUI-subsystem
+  executable): the window rendered, and synthetic clicks, typing,
+  and list selection all worked. For 2.4.0, Wine ran `main.exe`
+  (`hello Xay` / `45` / `55`) and the
   GC stress program (42M allocations, heap flat, checksum matching
   Linux). `born.exe` *building* under Wine crashed inside Wine's
   kernelbase in this environment — identically for the shipped
@@ -34,7 +38,8 @@ exactly what Born does and does not do.
   compiled the whole Born compiler to a byte-identical binary.
 - **Linux execution testing:** the full test suite runs on Linux
   under both compilers (C++ bootstrap and self-hosted Born):
-  176 tests passed, 0 failed with each, 2027-01-01 (2.4.0). The Born
+  179 tests passed, 0 failed with each, 2027-01-02 (2.5.0), including
+a GUI case run both headless and against an Xvfb display. The Born
   compiler is also fuzz-tested (`tools/fuzz.py`, 1,200 cases
   clean): malformed source must produce a clean error, never a
   crash or hang.
@@ -77,7 +82,7 @@ exactly what Born does and does not do.
   non-moving mark-sweep collector in the Born runtime. Unreachable
   objects, including cycles, are reclaimed automatically; there is
   no manual free and no finalizer. Collection triggers when bytes
-  allocated since the last collection exceed max(8 MiB, twice the
+  allocated since the last collection exceed max(8 MiB, the
   live bytes), on allocation failure (collect, retry, then the
   clean catchable `out of memory` error), or via `gc.collect()`
   (`import gc`, SPEC.md section 10.9).
@@ -120,13 +125,39 @@ exactly what Born does and does not do.
   live in one program-wide namespace: two files cannot each define
   the same name. There is no package manager and no versioned
   dependency system. The standard library modules (`fs`, `net`,
-  `json`, `math`, `time`, `str`, `os`, `bit`, `gc`) are built in and brought in with
+  `json`, `math`, `time`, `str`, `os`, `bit`, `gc`, `gui`) are built in and brought in with
   `import`; a file must import a module itself to use it.
-- **No package manager, no GUI toolkit, no classes or OOP, no
-  English-sentence syntax.** These are stated non-goals. Born
-  programs are console programs: `out` for output, `ask` for input,
-  files through `fs`, HTTP through `net`. Structured data is
+- **No package manager, no classes or OOP, no English-sentence
+  syntax.** These are stated non-goals. Structured data is
   expressed with `type` records and functions.
+
+## GUI (since 2.5.0), stated plainly
+
+- **One window, five widgets.** `import gui` opens one dark window
+  with label, button, text input, checkbox, and list widgets
+  (SPEC section 10.10), positioned in absolute pixels. There is
+  no layout engine, no images, no menus or dialogs, no multiple
+  windows, and one built-in font size in v1. At most 256 widgets.
+- **Poll events, no callbacks.** Born has no closures, so
+  `gui.poll()` blocks for the next event and the program checks
+  `gui.clicked(id)` / `gui.changed(id)`. There are no timers or
+  background redraws: nothing repaints while `poll()` waits, so
+  animation is not possible in v1.
+- **Platform rendering.** Windows draws with native Win32
+  (`user32`/`gdi32`, Segoe UI) and GUI programs are GUI-subsystem
+  executables with no console, so `out` has nowhere to go. Linux
+  draws with X11 core fonts via `libX11.so.6` (linked only by GUI
+  programs; console programs stay static) and assumes a TrueColor
+  visual, the norm on current X servers. No Wayland-native path;
+  XWayland works through X11.
+- **Text input is printable ASCII in v1.** UTF-8 text passed to
+  labels and buttons renders as the platform font allows, but
+  typing multi-byte characters does not work yet. Strings remain
+  byte strings everywhere.
+- **Verification:** Linux rendering and synthetic events under
+  Xvfb, Windows rendering and synthetic events under Wine. A
+  physical Windows PC run and a real Linux desktop run are still
+  to do.
 
 ## Error handling
 
@@ -156,12 +187,12 @@ exactly what Born does and does not do.
 ## Performance, stated plainly
 
 Measured on the build VM (AMD EPYC, Linux, median of 11
-interleaved whole-process runs, 2027-01-01; full method and tables
+interleaved whole-process runs, 2027-01-02; full method and tables
 in `benchmarks/RESULTS.md`). Fair workloads read their size from
 stdin, so no compiler can pre-compute the answer, and outputs are
 verified before timing:
 
-| Workload | Born 2.4.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+| Workload | Born 2.5.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
 |---|---:|---:|---:|---:|
 | fib(32), n from stdin | 1.46 ms | 7.66 ms | 7.64 ms | 0.19x |
 | loop sum 50M, n from stdin | 15.84 ms | 31.98 ms | 31.98 ms | 0.50x |
@@ -236,7 +267,7 @@ verified before timing:
 
 - The Born compiler (`src-born/`), the Born runtime
   (`runtime-born/`, since 2.2.0), and the C++ bootstrap compiler
-  accept the same language and pass the same 176 tests, and the
+  accept the same language and pass the same 179 tests, and the
   Born compiler compiles itself to a byte-identical fixed point
   (stage 2 == stage 3). Their generated code matches within
   measurement noise on the benchmarks, and for
@@ -263,11 +294,11 @@ verified before timing:
   `src-born/codegen.born` are not `fmt --check` clean. Both
   compilers format identically; this is a cosmetic quirk.
 
-## Production readiness (2.4.0), stated plainly
+## Production readiness (2.5.0), stated plainly
 
 Born is ready for its author's own tools and small production
 programs: self-hosted compiler and runtime (zero C in the shipped
-build path), 176 tests under both compilers,
+build path), 179 tests under both compilers,
 fuzz-clean, explicit error handling, HTTPS with verification,
 custom headers and bounded redirects, a garbage collector that
 bounds long-running allocating programs, and generated code that
@@ -276,6 +307,7 @@ including recursive fib. It is not yet a full production ecosystem:
 no physical Windows PC verification yet, no CI or published
 GitHub Release yet (maintainer steps), a 512 MiB heap cap with
 stop-the-world pauses proportional to live data, byte strings,
-IPv4-only networking with no proxy or cookie jar, no GUI or
-package manager, one maintainer, and no independent security
+IPv4-only networking with no proxy or cookie jar, a v1 GUI
+(one window, five widgets, no layout/images), no package
+manager, one maintainer, and no independent security
 audit.

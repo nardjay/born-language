@@ -4,6 +4,55 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 2.5.0 — GUI window and widgets
+
+- **`import gui`** (SPEC section 10.10): one dark-themed window with
+  custom-drawn label, button, text input, checkbox, and list
+  widgets, positioned in pixels. Born has no closures, so events
+  use a poll model: `gui.poll()` waits for the next event, then
+  `gui.clicked(id)` / `gui.changed(id)` say what happened. Tab
+  cycles focus; Space/Enter activate; the list scrolls with the
+  wheel and arrow keys; resize and close are reported through the
+  same loop. At most 256 widgets; bad ids and calls before
+  `gui.window` are catchable library failures.
+- **Platforms, no toolkit, no C:** Windows uses native Win32
+  (`user32`/`gdi32`) and GUI programs build as GUI-subsystem
+  executables (no console window); Linux uses X11 (`libX11.so.6`,
+  linked only by programs that import `gui` — console programs
+  stay fully static and carry no GUI runtime code, split runtime
+  preserved). Widget text and list items are GC-rooted.
+- **Compiler fixes the GUI needed, both compilers in lockstep:**
+  module calls with five arguments, `raw.call` with up to 16
+  arguments (Windows `CreateFontA` takes 14, X11 window creation
+  9), Linux dynamic linking generalized from libssl-only to any
+  set of system libraries, Windows platform-ABI entry now reads
+  stack parameters (5th and beyond; Linux 7th and beyond) — a
+  latent bug GUI widget creation exposed — and the PE subsystem
+  is GUI when a program imports `gui`, console otherwise.
+- **GC tuning:** collection now triggers at max(8 MiB, live bytes)
+  instead of twice live, and bump allocation stays within
+  max(8 MiB, 2x live). The larger 2.5.0 compiler otherwise ran
+  its own self-compile out of the 512 MiB heap; with the tighter
+  trigger it self-compiles in about 2.5 s at about 444 MiB RSS,
+  and the fair benchmarks stay at or ahead of C.
+- **Sample app:** `examples/apps/gui-counter/` (counter, name
+  input, checkbox, list) with Linux and Windows builds and
+  screenshots. Verified on Linux under Xvfb (rendering plus
+  synthetic click/type/select events) and on Windows under Wine
+  (rendering, button clicks, typing, list selection); a physical
+  Windows PC run is still to do.
+- **Proof:** 179/179 tests under both compilers (new GUI case
+  covering widget state, GC rooting, and catchable errors, safe
+  headless or with a display; two new compile-error cases), fuzz
+  1,200 clean against stage 2, stage 2 == stage 3 byte-identical
+  (`2a5b3ce6b751490c0499e645b8d300737a61c678847863768e8a7f3d820af5e5`),
+  fair benchmarks at or ahead of C/C++ (fib 0.11x, loop 0.50x,
+  list 0.50x, string 0.24x, nested/calls/record parity).
+- **GUI v1 limits, plainly:** one window, absolute pixel positions
+  (no layout engine), one font size, no images/menus/dialogs,
+  printable-ASCII text input (UTF-8 typing not yet), X11 core
+  fonts on Linux. See LIMITATIONS.md.
+
 ## 2.4.0 — garbage collection
 
 - **Conservative mark-sweep GC.** The 512 MiB bump arena that never

@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SITE = os.path.join(ROOT, "website")
 DIST = os.path.join(SITE, "dist")
 GITHUB = "https://github.com/nardjay/born-language"
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 # ---------------------------------------------------------------- css/js
 
@@ -382,13 +382,13 @@ start
   end
 end"""
 
-BENCH = [  # verified 2.4.0, median of 11, AMD EPYC VM, size from stdin
- ("Recursive fib(32)", "1.46 ms", "7.66 ms", "0.19x"),
- ("Loop sum 50M", "15.84 ms", "31.98 ms", "0.50x"),
- ("List push/sum 2M", "16.10 ms", "32.20 ms", "0.50x"),
- ("Record access 1M", "64.37 ms", "64.53 ms", "1.00x"),
- ("String building", "32.26 ms", "164.60 ms", "0.20x"),
- ("Startup", "1.30 ms", "1.32 ms", "0.98x"),
+BENCH = [  # verified 2.5.0, median of 11, AMD EPYC VM, size from stdin
+ ("Recursive fib(32)", "1.84 ms", "16.12 ms", "0.11x"),
+ ("Loop sum 50M", "16.29 ms", "32.52 ms", "0.50x"),
+ ("List push/sum 2M", "32.55 ms", "64.72 ms", "0.50x"),
+ ("Record access 1M", "114.89 ms", "115.04 ms", "1.00x"),
+ ("String building", "64.65 ms", "265.45 ms", "0.24x"),
+ ("Startup", "1.68 ms", "1.71 ms", "0.98x"),
 ]
 
 
@@ -412,8 +412,8 @@ itself.</p>
 <a class="btn" href="{GITHUB}">{icon('gh')}GitHub</a></div>
 </div><div>{codebox(HELLO, "hello.born")}</div></div>
 <div class="facts">
-<div class="fact"><b>0.19x</b><span>fib(32) time vs C (gcc -O2)</span></div>
-<div class="fact"><b>176 / 176</b><span>tests pass, both compilers</span></div>
+<div class="fact"><b>0.11x</b><span>fib(32) time vs C (gcc -O2)</span></div>
+<div class="fact"><b>179 / 179</b><span>tests pass, both compilers</span></div>
 <div class="fact"><b>8.03 ms</b><span>to compile a small program</span></div>
 <div class="fact"><b>~21 KB</b><span>size of a small program</span></div>
 <div class="fact"><b>Zero C</b><span>in shipped compiler and programs</span></div>
@@ -471,8 +471,8 @@ faster in 2.4.0 because the garbage collector reuses freed buffers.</p>
 <table><tr><th>Workload</th><th>Born {VERSION}</th><th>C (gcc -O2)</th><th>Born / C</th></tr>
 {rows}</table>
 <p class="sub" style="margin:0">Compiling the entire Born compiler
-with itself takes about 1.3 s (the collector marks the compiler's
-large live graph; the arena build took about 0.9 s). Dedicated fib
+with itself takes about 2.5 s (the collector marks the compiler's
+large live graph). Dedicated fib
 runs measured fib(34) at 0.70 ms vs 13.71 ms for C. A stress program
 making 42M allocations with about 82 KB live holds its heap flat at
 about 8.5 MiB; the old arena died out-of-memory on it.</p>
@@ -502,10 +502,11 @@ for.</p>
 <div><code>os</code> — arguments, environment, exit codes</div>
 <div><code>bit</code> — bitwise operations</div>
 <div><code>gc</code> — garbage collector control and heap statistics</div>
+<div><code>gui</code> — dark desktop window: label, button, input, checkbox, list</div>
 <div><code>born fmt</code> / <code>born check</code> — formatter and JSON diagnostics</div>
 </div>
 <p class="sub" style="margin:28px 0 0">See it in use:
-<a href="examples.html">13 examples and a sample API client</a>, or
+<a href="examples.html">examples, a sample API client and a GUI counter app</a>, or
 start with the <a href="tutorial.html">tutorial</a>.</p>
 <div class="note"><strong>Where Born stands:</strong> Windows output
 is verified under Wine; a run on a physical Windows PC is still to
@@ -570,6 +571,17 @@ def examples_page():
                      f'<a href="{GITHUB}/tree/main/examples/apps/api-client">'
                      "Source and README on GitHub</a>.</p>"
                      + codebox(code, "examples/apps/api-client/main.born"))
+    gui = os.path.join(ROOT, "examples", "apps", "gui-counter", "main.born")
+    if os.path.exists(gui):
+        with open(gui, encoding="utf-8") as f:
+            code = f.read()
+        parts.append("<h3>Sample app: GUI counter</h3><p class='sub'>A dark "
+                     "desktop window in Born: buttons, text input, checkbox "
+                     "and list, driven by the gui poll-event loop. Native "
+                     "Win32 on Windows, X11 on Linux. "
+                     f'<a href="{GITHUB}/tree/main/examples/apps/gui-counter">'
+                     "Source, README and screenshots on GitHub</a>.</p>"
+                     + codebox(code, "examples/apps/gui-counter/main.born"))
     parts.append("</div></section>")
     return page("Examples — Born", "Runnable Born example programs.",
                 "".join(parts), "examples.html")
@@ -610,7 +622,7 @@ reference. Source, issues and releases live on
 FAQ = """
 <h2 id="faq">FAQ</h2>
 <h3>Is Born production-ready?</h3>
-<p>For your own tools and small apps, yes: self-hosted, 176/176 tests,
+<p>For your own tools and small apps, yes: self-hosted, 179/179 tests,
 fuzz-tested, HTTPS with verification, explicit errors, and a garbage
 collector that bounds long-running allocating programs. For large
 systems, read the limits above first: a 512 MiB heap cap with
@@ -627,9 +639,11 @@ build the bootstrap compiler the first time.</p>
 <h3>macOS, Android, ARM?</h3>
 <p>Not supported, by decision for now. Born targets Windows and Linux
 on x86-64 only.</p>
-<h3>Is there a GUI toolkit or package manager?</h3>
-<p>No, both are stated non-goals for now. Born is a focused native
-console language with a full standard library.</p>
+<h3>Is there a GUI?</h3>
+<p>Yes, since 2.5.0: <code>import gui</code> opens one dark window
+with label, button, input, checkbox and list widgets and a poll-event
+loop — native Win32 on Windows, X11 on Linux. It is a v1: no layout
+engine, images or menus yet. There is no package manager.</p>
 """
 
 def main():

@@ -24,7 +24,7 @@ born --version
 ```
 
 ```text
-Born 2.4.0
+Born 2.5.0
 ```
 
 Create a file `hello.born`:
@@ -477,7 +477,51 @@ You never need to do anything; `import gc` only adds optional
 control and statistics (`gc.collect()`, `gc.liveBytes()`,
 `gc.heapUsed()`, `gc.collections()`, `gc.allocations()`).
 
-## 11. Formatting and machine-readable errors
+## 11. A desktop window: `gui`
+
+`import gui` opens one dark window with widgets you place by pixel
+position. Born has no callbacks, so the pattern is a poll loop:
+`gui.poll()` waits for the next event, then you ask what happened.
+
+```text
+import gui
+
+start
+  gui.window("Counter", 420, 320)
+  var label = gui.label("Count: 0", 20, 20, 380, 24)
+  var btn = gui.button("Count", 20, 60, 120, 38)
+  var name = gui.input("Xay", 20, 112, 240, 38)
+  var check = gui.checkbox("Dark mode", 20, 166, 200, 28)
+  gui.setChecked(check, true)
+  var items = gui.list(280, 60, 120, 136)
+  gui.listAdd(items, "Apple")
+  gui.listAdd(items, "Banana")
+  var count = 0
+  while gui.poll()
+    if gui.clicked(btn)
+      count += 1
+      gui.setText(label, "Count: {count}")
+    end
+    if gui.changed(name)
+      gui.setText(label, "Hello {gui.text(name)}")
+    end
+    if gui.changed(items)
+      gui.setText(label, "Selected: {gui.selected(items)}")
+    end
+  end
+end
+```
+
+The loop ends when the user closes the window (`gui.poll()` returns
+`false`). Tab moves focus between widgets, Space and Enter
+activate, arrow keys move in the list, and the mouse wheel scrolls
+it. `gui.text(id)` reads an input, `gui.checked(id)` a checkbox,
+`gui.selected(id)` a list index (-1 for none). On Windows the
+program builds as a GUI executable with no console window; on Linux
+it uses X11. The full sample is `examples/apps/gui-counter/`, and
+the reference is SPEC.md section 10.10.
+
+## 12. Formatting and machine-readable errors
 
 `born fmt main.born` rewrites a file in the one canonical style
 (two-space indent, spaces around operators). It is idempotent and
@@ -492,12 +536,13 @@ $ born check --json main.born
 {"ok":false,"diagnostics":[{"file":"main.born","line":3,"column":7,"message":"unknown name 'coutn' (did you mean 'count'?)","suggestion":"count","source":"  out coutn"}]}
 ```
 
-## 12. Where to go next
+## 13. Where to go next
 
 - `examples/` — runnable programs for every feature, including
   `examples/modules/` for multi-file programs and
   `examples/apps/api-client/` for a real-world sample app
-  (weather, exchange rates, JSON over HTTPS).
+  (weather, exchange rates, JSON over HTTPS), and
+  `examples/apps/gui-counter/` for a desktop GUI app.
 - [SPEC.md](SPEC.md) — the complete language reference.
 - [LIMITATIONS.md](LIMITATIONS.md) — known limits, stated plainly.
 - [benchmarks/RESULTS.md](benchmarks/RESULTS.md) — measured speed

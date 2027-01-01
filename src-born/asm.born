@@ -862,6 +862,8 @@ end
 // stack-overflow guard) behaves the same on Windows; the PE default
 // reserve is only about 1 MiB.
 
+var asmPeSubsystem int = 3
+
 fun asmBuildPe(code list int, imgData list int, dataOffInImage int, importDirRVA int, importDirSize int) list int
   var sectionSize = dataOffInImage + len(imgData)
   var rawSize = asmAlignUp(sectionSize, 512)
@@ -901,7 +903,7 @@ fun asmBuildPe(code list int, imgData list int, dataOffInImage int, importDirRVA
   asmPut16(img, opt + 48, 6)
   asmPut32(img, opt + 56, 4096 + asmAlignUp(sectionSize, 4096))
   asmPut32(img, opt + 60, headersSize)
-  asmPut16(img, opt + 68, 3)
+  asmPut16(img, opt + 68, asmPeSubsystem)
   asmPut16(img, opt + 70, 256)
   asmPut64(img, opt + 72, 8388608)
   asmPut64(img, opt + 80, 4096)

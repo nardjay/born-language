@@ -679,3 +679,275 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   raw.store64(hop + 32, rt_str_new(buf, len))
   ret hop
 end
+
+// ---------------------------------------------------------------- gui (Win32)
+// Native Win32 window (STATIC class, messages intercepted in the
+// poll loop; widgets are custom-drawn by gui.born so both platforms
+// look and behave the same). Only linked into gui programs.
+
+var gPlatGuiHwnd int = 0
+var gPlatGuiDc int = 0
+var gPlatGuiFont int = 0
+var gPlatGuiMsg int = 0
+var gPlatGuiRectBuf int = 0
+var gPlatGuiBrush int = 0
+var gPlatGuiBrushColor int = -1
+
+fun platGuiColorRef(color int) int
+  var r int = raw.band(raw.shr(color, 16), 255)
+  var g int = raw.band(color, 65280)
+  var b int = raw.band(color, 255)
+  ret raw.bor(raw.bor(raw.shl(b, 16), g), r)
+end
+
+fun platGuiOpen(title int, w int, h int) int
+  var style int = 13565952
+  // WS_OVERLAPPEDWINDOW | WS_VISIBLE | SS_NOTIFY
+  style = raw.bor(style, 268435456)
+  style = raw.bor(style, 256)
+  if gPlatGuiRectBuf == 0
+    gPlatGuiRectBuf = gcAllocCommon(64, 8, 1)
+    gPlatGuiMsg = gcAllocCommon(64, 8, 1)
+  end
+  // Ask for a client area of exactly w x h.
+  raw.store32(gPlatGuiRectBuf, 0)
+  raw.store32(gPlatGuiRectBuf + 4, 0)
+  raw.store32(gPlatGuiRectBuf + 8, w)
+  raw.store32(gPlatGuiRectBuf + 12, h)
+  raw.call("user32.dll", "AdjustWindowRectEx", gPlatGuiRectBuf, 13565952, 0, 0)
+  var winW int = raw.load32(gPlatGuiRectBuf + 8) - raw.load32(gPlatGuiRectBuf)
+  var winH int = raw.load32(gPlatGuiRectBuf + 12) - raw.load32(gPlatGuiRectBuf + 4)
+  var inst int = raw.call("kernel32.dll", "GetModuleHandleA", 0)
+  var hwnd int = raw.call("user32.dll", "CreateWindowExA", 0, litBytes("STATIC"), title, style, -2147483648, -2147483648, winW, winH, 0, 0, inst, 0)
+  if hwnd == 0
+    ret 0
+  end
+  gPlatGuiHwnd = hwnd
+  gPlatGuiFont = raw.call("gdi32.dll", "CreateFontA", -16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, litBytes("Segoe UI"))
+  raw.call("user32.dll", "ShowWindow", hwnd, 5)
+  raw.call("user32.dll", "UpdateWindow", hwnd)
+  raw.call("user32.dll", "SetFocus", hwnd)
+  ret 1
+end
+
+fun platGuiClose()
+  if gPlatGuiHwnd != 0
+    raw.call("user32.dll", "DestroyWindow", gPlatGuiHwnd)
+    gPlatGuiHwnd = 0
+  end
+  if gPlatGuiFont != 0
+    raw.call("gdi32.dll", "DeleteObject", gPlatGuiFont)
+    gPlatGuiFont = 0
+  end
+  if gPlatGuiBrush != 0
+    raw.call("gdi32.dll", "DeleteObject", gPlatGuiBrush)
+    gPlatGuiBrush = 0
+    gPlatGuiBrushColor = -1
+  end
+end
+
+fun platGuiBeginDraw()
+  gPlatGuiDc = raw.call("user32.dll", "GetDC", gPlatGuiHwnd)
+  if gPlatGuiFont != 0
+    raw.call("gdi32.dll", "SelectObject", gPlatGuiDc, gPlatGuiFont)
+  end
+  raw.call("gdi32.dll", "SetBkMode", gPlatGuiDc, 1)
+end
+
+fun platGuiEndDraw()
+  if gPlatGuiDc != 0
+    raw.call("user32.dll", "ReleaseDC", gPlatGuiHwnd, gPlatGuiDc)
+    gPlatGuiDc = 0
+  end
+end
+
+fun platGuiBrushFor(color int) int
+  if gPlatGuiBrush == 0 or gPlatGuiBrushColor != color
+    if gPlatGuiBrush != 0
+      raw.call("gdi32.dll", "DeleteObject", gPlatGuiBrush)
+    end
+    gPlatGuiBrush = raw.call("gdi32.dll", "CreateSolidBrush", platGuiColorRef(color))
+    gPlatGuiBrushColor = color
+  end
+  ret gPlatGuiBrush
+end
+
+
+fun platGuiSetRect(x int, y int, w int, h int)
+  raw.store32(gPlatGuiRectBuf, x)
+  raw.store32(gPlatGuiRectBuf + 4, y)
+  raw.store32(gPlatGuiRectBuf + 8, x + w)
+  raw.store32(gPlatGuiRectBuf + 12, y + h)
+end
+
+fun platGuiRect(x int, y int, w int, h int, color int)
+  if w <= 0 or h <= 0 or gPlatGuiDc == 0
+    ret
+  end
+  platGuiSetRect(x, y, w, h)
+  var brush int = platGuiBrushFor(color)
+  raw.call("user32.dll", "FillRect", gPlatGuiDc, gPlatGuiRectBuf, brush)
+end
+
+fun platGuiFrame(x int, y int, w int, h int, color int)
+  if w <= 1 or h <= 1 or gPlatGuiDc == 0
+    ret
+  end
+  platGuiSetRect(x, y, w, h)
+  var brush int = platGuiBrushFor(color)
+  raw.call("user32.dll", "FrameRect", gPlatGuiDc, gPlatGuiRectBuf, brush)
+end
+
+fun platGuiText(x int, y int, bytes int, len int, color int)
+  if len <= 0 or gPlatGuiDc == 0
+    ret
+  end
+  raw.call("gdi32.dll", "SetTextColor", gPlatGuiDc, platGuiColorRef(color))
+  raw.call("gdi32.dll", "TextOutA", gPlatGuiDc, x, y, bytes, len)
+end
+
+fun platGuiTextWidth(bytes int, len int) int
+  if len <= 0
+    ret 0
+  end
+  var dc int = gPlatGuiDc
+  var own int = 0
+  if dc == 0
+    dc = raw.call("user32.dll", "GetDC", gPlatGuiHwnd)
+    own = 1
+    if gPlatGuiFont != 0
+      raw.call("gdi32.dll", "SelectObject", dc, gPlatGuiFont)
+    end
+  end
+  var sizeBuf int = gPlatGuiRectBuf + 32
+  raw.store64(sizeBuf, 0)
+  raw.call("gdi32.dll", "GetTextExtentPoint32A", dc, bytes, len, sizeBuf)
+  var w int = raw.load32(sizeBuf)
+  if own != 0
+    raw.call("user32.dll", "ReleaseDC", gPlatGuiHwnd, dc)
+  end
+  ret w
+end
+
+fun platGuiSetEventW(evOut int, evType int, x int, y int, code int, w int, h int)
+  raw.store64(evOut, evType)
+  raw.store64(evOut + 8, x)
+  raw.store64(evOut + 16, y)
+  raw.store64(evOut + 24, code)
+  raw.store64(evOut + 32, w)
+  raw.store64(evOut + 40, h)
+end
+
+fun platGuiLowWord(v int) int
+  var n int = raw.band(v, 65535)
+  if n >= 32768
+    n -= 65536
+  end
+  ret n
+end
+
+fun platGuiHighWord(v int) int
+  ret platGuiLowWord(raw.shr(v, 16))
+end
+
+fun platGuiPollEvent(evOut int)
+  while true
+    var got int = raw.call("user32.dll", "GetMessageA", gPlatGuiMsg, 0, 0, 0)
+    if got == 0 or got == -1
+      platGuiSetEventW(evOut, 7, 0, 0, 0, 0, 0)
+      ret
+    end
+    var msg int = raw.load32(gPlatGuiMsg + 8)
+    var wParam int = raw.load64(gPlatGuiMsg + 16)
+    var lParam int = raw.load64(gPlatGuiMsg + 24)
+    var ex int = platGuiLowWord(lParam)
+    var ey int = platGuiHighWord(lParam)
+    if msg == 16 or msg == 2
+      platGuiSetEventW(evOut, 7, 0, 0, 0, 0, 0)
+      ret
+    end
+    if msg == 15 or msg == 20
+      // WM_PAINT / WM_ERASEBKGND: gui.born draws the whole window.
+      raw.call("user32.dll", "ValidateRect", gPlatGuiHwnd, 0)
+      platGuiSetEventW(evOut, 8, 0, 0, 0, 0, 0)
+      ret
+    end
+    if msg == 5
+      platGuiSetEventW(evOut, 6, 0, 0, 0, platGuiLowWord(lParam), platGuiHighWord(lParam))
+      ret
+    end
+    if msg == 512
+      platGuiSetEventW(evOut, 3, ex, ey, 0, 0, 0)
+      ret
+    end
+    if msg == 513
+      raw.call("user32.dll", "SetCapture", gPlatGuiHwnd)
+      raw.call("user32.dll", "SetFocus", gPlatGuiHwnd)
+      platGuiSetEventW(evOut, 1, ex, ey, 0, 0, 0)
+      ret
+    end
+    if msg == 514
+      raw.call("user32.dll", "ReleaseCapture")
+      platGuiSetEventW(evOut, 2, ex, ey, 0, 0, 0)
+      ret
+    end
+    if msg == 522
+      var delta int = platGuiHighWord(wParam)
+      var sign int = -1
+      if delta > 0
+        sign = 1
+      end
+      // Wheel lParam is in screen coordinates.
+      var pt int = gPlatGuiRectBuf + 32
+      raw.store32(pt, ex)
+      raw.store32(pt + 4, ey)
+      raw.call("user32.dll", "ScreenToClient", gPlatGuiHwnd, pt)
+      platGuiSetEventW(evOut, 9, raw.load32(pt), raw.load32(pt + 4), sign, 0, 0)
+      ret
+    end
+    if msg == 258
+      var ch int = raw.band(wParam, 255)
+      if ch == 8
+        platGuiSetEventW(evOut, 5, 0, 0, 1, 0, 0)
+        ret
+      end
+      if ch == 13
+        platGuiSetEventW(evOut, 5, 0, 0, 2, 0, 0)
+        ret
+      end
+      if ch >= 32 and ch != 127
+        platGuiSetEventW(evOut, 4, 0, 0, ch, 0, 0)
+        ret
+      end
+    end
+    if msg == 256
+      var vk int = raw.band(wParam, 255)
+      var special int = 0
+      if vk == 9
+        special = 3
+      else if vk == 27
+        special = 4
+      else if vk == 37
+        special = 5
+      else if vk == 39
+        special = 6
+      else if vk == 46
+        special = 7
+      else if vk == 38
+        special = 8
+      else if vk == 40
+        special = 9
+      else if vk == 36
+        special = 10
+      else if vk == 35
+        special = 11
+      end
+      if special != 0
+        platGuiSetEventW(evOut, 5, 0, 0, special, 0, 0)
+        ret
+      end
+    end
+    raw.call("user32.dll", "TranslateMessage", gPlatGuiMsg)
+    raw.call("user32.dll", "DispatchMessageA", gPlatGuiMsg)
+  end
+end

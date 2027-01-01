@@ -196,11 +196,33 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   (maintainer steps), 512 MiB heap cap with stop-the-world pauses,
   byte strings, IPv4-only
 
+### Born 2.5.0 — GUI window and widgets
+
+- `import gui`: one dark window, label/button/input/checkbox/list
+  widgets in absolute pixels, poll-event model (no closures in
+  Born): `gui.poll()` + `gui.clicked(id)` / `gui.changed(id)`.
+  Native Win32 on Windows (GUI-subsystem exe), X11 on Linux
+  (`libX11.so.6` linked only by GUI programs; console programs
+  stay static, split runtime preserved). Sample app in
+  `examples/apps/gui-counter/` with screenshots
+- Compiler groundwork in both compilers: 5-argument module calls,
+  `raw.call` up to 16 arguments, generalized Linux dynamic
+  linking, Windows stack parameters in platform-ABI entry (latent
+  bug GUI exposed), PE GUI subsystem when `gui` is imported.
+  GC trigger tightened to max(8 MiB, live bytes) so the larger
+  compiler self-compiles inside the 512 MiB heap
+- 179/179 tests with each compiler, 1,200 fuzz cases clean,
+  stage 2 == stage 3 byte-identical, fair benchmarks at or ahead
+  of C, Linux Xvfb + Windows Wine rendering/event verification
+- Remaining production gaps: physical PC verification, CI/Release
+  (maintainer steps), GUI v1 limits (one window, no layout/images,
+  ASCII text input), byte strings, IPv4-only
+
 ## Committed direction
 
 - **Speed stays a priority.** Future work must not regress runtime
   speed, compile time, or executable size without an explicit,
-  measured reason. As of 2.4.0 every fair benchmark workload is at
+  measured reason. As of 2.5.0 every fair benchmark workload is at
   or ahead of C/C++ on the build VM; keep it that way.
 - **Windows and Linux, x86-64 only for now.** No Mac and no Android
   until Xay changes that decision.
@@ -212,7 +234,8 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   additions. Self-hosting is done, in Xay's order: complete
   (1.4.0), recursion speed (1.5.0), then self-host (2.0.0),
   loop parity + production pack (2.1.0), runtime in Born (2.2.0),
-  fib benchmark win (2.3.0), garbage collection (2.4.0).
+  fib benchmark win (2.3.0), garbage collection (2.4.0),
+  GUI window/widgets (2.5.0).
 
 ## Ideas, not committed
 
@@ -242,7 +265,8 @@ that keeps Born clean before they become roadmap commitments:
 
 - No Mac, no Android for now ("wag muna ang mac at android").
   Born stays Windows + Linux, x86-64.
-- GUI toolkit and editor tools only if Xay asks later.
+- Editor tools only if Xay asks later. (GUI shipped in 2.5.0
+  after Xay approved it on 2027-01-02.)
 
 ## Rules all the way
 

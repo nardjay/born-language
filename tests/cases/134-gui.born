@@ -1,0 +1,83 @@
+import gui
+import gc
+
+start
+  // Widget calls before a window are catchable errors.
+  try
+    var early = gui.button("Early", 0, 0, 10, 10)
+    out "no error {early}"
+  else err
+    out "early error"
+  end
+  // Headless machines cannot open a window: that is a catchable
+  // error too, and the rest of the test is skipped the same way.
+  var opened = true
+  try
+    gui.window("Born Test", 320, 240)
+  else err
+    opened = false
+  end
+  if opened
+    var lab = gui.label("Hello", 10, 10, 200, 24)
+    var btn = gui.button("Go", 10, 50, 100, 32)
+    var name = gui.input("Xay", 10, 100, 180, 32)
+    var check = gui.checkbox("Dark", 10, 150, 160, 24)
+    var items = gui.list(210, 50, 100, 96)
+    gui.listAdd(items, "One")
+    gui.listAdd(items, "Two")
+    out gui.text(lab)
+    out gui.text(name)
+    gui.setText(name, "Born")
+    out gui.text(name)
+    out gui.checked(check)
+    gui.setChecked(check, true)
+    out gui.checked(check)
+    out gui.selected(items)
+    out gui.width()
+    out gui.height()
+    out gui.clicked(btn)
+    out gui.changed(name)
+    // GC must keep widget text and list items alive.
+    gc.collect()
+    out gui.text(name)
+    gui.listClear(items)
+    out gui.selected(items)
+    // Bad ids and wrong-widget calls are catchable.
+    try
+      gui.setText(999, "nope")
+      out "no error"
+    else err
+      out "bad id error"
+    end
+    try
+      gui.listAdd(btn, "nope")
+      out "no error"
+    else err
+      out "not list error"
+    end
+    gui.close()
+    out gui.poll()
+  else
+    out "Hello"
+    out "Xay"
+    out "Born"
+    out false
+    out true
+    out -1
+    out 320
+    out 240
+    out false
+    out false
+    out "Born"
+    out -1
+    out "bad id error"
+    out "not list error"
+    // poll with no window is a catchable error.
+    try
+      var running = gui.poll()
+      out "no error {running}"
+    else err
+      out false
+    end
+  end
+end

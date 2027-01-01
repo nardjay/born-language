@@ -298,7 +298,7 @@ end
 // maintain their bits immediately, as before.
 //
 // Collection triggers from allocation when bytes allocated since
-// the last collection exceed max(8 MiB, twice the live bytes after
+// the last collection exceed max(8 MiB, the live bytes after
 // the last collection), and on allocation failure (collect, retry,
 // then a clean out-of-memory error, catchable in try). Programs may
 // also call gc.collect() explicitly.
@@ -741,7 +741,7 @@ fun gcCollectFrom(sp int, rtGlobals int, rtGlobalsCount int)
   gGcLiveBytes = live
   gGcFreeBytes = freeBytes
   gGcBytesSince = 0
-  gGcThreshold = live * 2
+  gGcThreshold = live
   if gGcThreshold < 8388608
     gGcThreshold = 8388608
   end
@@ -758,7 +758,7 @@ end
 // zero-fill, and bump allocation are inlined here instead of helper
 // calls (the Born optimizer only inlines pure expressions).
 // Collection triggers when bytes allocated since the last
-// collection exceed max(8 MiB, twice the live bytes after the last
+// collection exceed max(8 MiB, the live bytes after the last
 // collection); on allocation failure it collects once and retries
 // before reporting out of memory.
 fun gcAllocCommon(size int, noscan int, zero int) int
@@ -816,7 +816,7 @@ fun gcAllocCommon(size int, noscan int, zero int) int
         ret fhead + 16
       end
       var heapUsed int = gHeap - base
-      if need <= gHeapEnd - gHeap and (heapUsed <= 8388608 or heapUsed <= gGcLiveBytes * 4)
+      if need <= gHeapEnd - gHeap and (heapUsed <= 8388608 or heapUsed <= gGcLiveBytes * 2)
         var fresh2 int = gHeap
         gHeap = fresh2 + need
         raw.store64(fresh2, raw.bor(need, raw.bor(noscan, gGcAllocFlags)))
@@ -1125,7 +1125,7 @@ fun rt_alloc2(size int, noscan int) int
       end
       var base int = gHeapEnd - 536870912
       var heapUsed int = gHeap - base
-      if need <= gHeapEnd - gHeap and (heapUsed <= 8388608 or heapUsed <= gGcLiveBytes * 4)
+      if need <= gHeapEnd - gHeap and (heapUsed <= 8388608 or heapUsed <= gGcLiveBytes * 2)
         gGcAllocations += 1
         gGcBytesSince += need
         var fresh int = gHeap

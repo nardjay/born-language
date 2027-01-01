@@ -11,7 +11,8 @@ itself. To learn the language, start with [TUTORIAL.md](TUTORIAL.md).
   MSVC (Visual Studio 2022) on Windows.
 - Python 3.9+ for the test runner and benchmarks.
 - On Linux, `libssl.so.3` (OpenSSL 3) at run time for Born programs
-  that use `net` (HTTPS). Building the compiler does not need it.
+  that use `net` (HTTPS), and `libX11.so.6` for programs that use
+  `gui`. Building the compiler does not need either.
 
 No other dependencies. Born targets Windows and Linux, x86-64 only,
 for now — please do not add macOS/Android/ARM64 work without a
@@ -31,7 +32,7 @@ build.bat                  :: Windows: MinGW g++ if present, else MSVC cl
 Check:
 
 ```sh
-./born --version           # Born 2.4.0
+./born --version           # Born 2.5.0
 ./born build examples/main.born -o main && ./main
 # hello Xay / 45 / 55
 ```

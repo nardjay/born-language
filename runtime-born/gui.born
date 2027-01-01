@@ -1,0 +1,766 @@
+// Born runtime gui module, written in Born (2.5.0).
+//
+// One window, custom-drawn dark widgets, poll-event model (Born has
+// no closures, so there are no callbacks to keep alive):
+//
+//   gui.window("Counter", 420, 300)
+//   var btn = gui.button("Count", 20, 70, 120, 36)
+//   while gui.poll()
+//     if gui.clicked(btn)
+//       ...
+//     end
+//   end
+//
+// Widgets are absolutely positioned (x, y, w, h in pixels). The
+// platform layer (platform-linux.born / platform-windows.born) only
+// opens the window, draws filled rects / frames / text, and reports
+// raw mouse/key/resize/close events; all widget state, hit testing,
+// text editing, and drawing live here so both platforms behave the
+// same. Widget text and list items are ordinary Born strings held
+// from runtime globals, so the GC roots them; handlers run in the
+// user's own poll loop, so try/fail work as anywhere else.
+//
+// Widget record (112 bytes, in one scanned block, max 256 widgets):
+//   +0 kind  +8 x  +16 y  +24 w  +32 h  +40 text  +48 checked
+//   +56 selected  +64 scroll  +72 items  +80 itemCount
+//   +88 itemCap  +96 cursor  +104 reserved
+// Kinds: 1 label, 2 button, 3 input, 4 checkbox, 5 list.
+// Ids handed to user code are index + 1; 0 is never a widget.
+
+import raw
+
+var gGuiOpen int = 0
+var gGuiW int = 0
+var gGuiH int = 0
+var gGuiWidgets int = 0
+var gGuiCount int = 0
+var gGuiFocus int = 0
+var gGuiHover int = 0
+var gGuiPressed int = 0
+var gGuiClickedId int = 0
+var gGuiChangedId int = 0
+var gGuiEvent int = 0
+
+fun guiColorBg() int
+  ret 1448739
+end
+
+fun guiWidget(id int) int
+  if id < 1 or id > gGuiCount
+    ret 0
+  end
+  ret gGuiWidgets + (id - 1) * 112
+end
+
+fun guiFail(msg str)
+  signalError(strFromCstr(litBytes(msg)))
+end
+
+fun guiNeedWindow(who str) bool
+  if gGuiOpen == 0
+    signalError(errDetailC(who, litBytes(": no window is open (call gui.window first)")))
+    ret false
+  end
+  ret true
+end
+
+fun guiCheckId(who str, id int) int
+  var w int = guiWidget(id)
+  if w == 0
+    signalError(errDetailC(who, litBytes(": invalid widget id")))
+  end
+  ret w
+end
+
+fun guiAddWidget(kind int, text int, x int, y int, w int, h int) int
+  if gGuiCount >= 256
+    guiFail("gui: too many widgets (max 256)")
+    ret 0
+  end
+  if w <= 0 or h <= 0
+    guiFail("gui: widget width and height must be positive")
+    ret 0
+  end
+  var rec int = gGuiWidgets + gGuiCount * 112
+  raw.store64(rec, kind)
+  raw.store64(rec + 8, x)
+  raw.store64(rec + 16, y)
+  raw.store64(rec + 24, w)
+  raw.store64(rec + 32, h)
+  raw.store64(rec + 40, text)
+  raw.store64(rec + 48, 0)
+  raw.store64(rec + 56, -1)
+  raw.store64(rec + 64, 0)
+  raw.store64(rec + 72, 0)
+  raw.store64(rec + 80, 0)
+  raw.store64(rec + 88, 0)
+  raw.store64(rec + 96, strLen(text))
+  gGuiCount += 1
+  guiDraw()
+  clearError()
+  ret gGuiCount
+end
+
+fun rt_gui_window(title int, w int, h int)
+  if gGuiOpen != 0
+    guiFail("gui.window: a window is already open")
+    ret
+  end
+  if w < 80 or h < 60 or w > 16384 or h > 16384
+    guiFail("gui.window: size must be between 80x60 and 16384x16384")
+    ret
+  end
+  if strHasNul(title)
+    guiFail("gui.window: title contains a NUL byte")
+    ret
+  end
+  if gGuiWidgets == 0
+    gGuiWidgets = gcAllocCommon(256 * 112, 0, 1)
+    gGuiEvent = gcAllocCommon(64, 8, 1)
+  end
+  gGuiCount = 0
+  gGuiFocus = 0
+  gGuiHover = 0
+  gGuiPressed = 0
+  gGuiClickedId = 0
+  gGuiChangedId = 0
+  if platGuiOpen(strBytes(title), w, h) == 0
+    guiFail("gui.window: cannot open a window (no display?)")
+    ret
+  end
+  gGuiOpen = 1
+  gGuiW = w
+  gGuiH = h
+  guiDraw()
+  clearError()
+end
+
+fun rt_gui_label(text int, x int, y int, w int, h int) int
+  if not guiNeedWindow("gui.label")
+    ret 0
+  end
+  ret guiAddWidget(1, text, x, y, w, h)
+end
+
+fun rt_gui_button(text int, x int, y int, w int, h int) int
+  if not guiNeedWindow("gui.button")
+    ret 0
+  end
+  ret guiAddWidget(2, text, x, y, w, h)
+end
+
+fun rt_gui_input(text int, x int, y int, w int, h int) int
+  if not guiNeedWindow("gui.input")
+    ret 0
+  end
+  ret guiAddWidget(3, text, x, y, w, h)
+end
+
+fun rt_gui_checkbox(text int, x int, y int, w int, h int) int
+  if not guiNeedWindow("gui.checkbox")
+    ret 0
+  end
+  ret guiAddWidget(4, text, x, y, w, h)
+end
+
+fun rt_gui_list(x int, y int, w int, h int) int
+  if not guiNeedWindow("gui.list")
+    ret 0
+  end
+  ret guiAddWidget(5, emptyStr(), x, y, w, h)
+end
+
+fun rt_gui_list_add(id int, text int)
+  var rec int = guiCheckId("gui.listAdd", id)
+  if rec == 0
+    ret
+  end
+  if raw.load64(rec) != 5
+    guiFail("gui.listAdd: widget is not a list")
+    ret
+  end
+  var count int = raw.load64(rec + 80)
+  var cap int = raw.load64(rec + 88)
+  if count >= cap
+    var newCap int = cap * 2
+    if newCap < 8
+      newCap = 8
+    end
+    var items int = gcAllocCommon(newCap * 8, 0, 1)
+    var old int = raw.load64(rec + 72)
+    var i int = 0
+    while i < count
+      raw.store64(items + i * 8, raw.load64(old + i * 8))
+      i += 1
+    end
+    raw.store64(rec + 72, items)
+    raw.store64(rec + 88, newCap)
+  end
+  raw.store64(raw.load64(rec + 72) + count * 8, text)
+  raw.store64(rec + 80, count + 1)
+  guiDraw()
+  clearError()
+end
+
+fun rt_gui_list_clear(id int)
+  var rec int = guiCheckId("gui.listClear", id)
+  if rec == 0
+    ret
+  end
+  if raw.load64(rec) != 5
+    guiFail("gui.listClear: widget is not a list")
+    ret
+  end
+  raw.store64(rec + 80, 0)
+  raw.store64(rec + 56, -1)
+  raw.store64(rec + 64, 0)
+  guiDraw()
+  clearError()
+end
+
+fun rt_gui_selected(id int) int
+  var rec int = guiCheckId("gui.selected", id)
+  if rec == 0
+    ret -1
+  end
+  clearError()
+  ret raw.load64(rec + 56)
+end
+
+fun rt_gui_set_text(id int, text int)
+  var rec int = guiCheckId("gui.setText", id)
+  if rec == 0
+    ret
+  end
+  raw.store64(rec + 40, text)
+  raw.store64(rec + 96, strLen(text))
+  guiDraw()
+  clearError()
+end
+
+fun rt_gui_text(id int) int
+  var rec int = guiCheckId("gui.text", id)
+  if rec == 0
+    ret emptyStr()
+  end
+  clearError()
+  ret raw.load64(rec + 40)
+end
+
+fun rt_gui_set_checked(id int, checked int)
+  var rec int = guiCheckId("gui.setChecked", id)
+  if rec == 0
+    ret
+  end
+  if checked != 0
+    raw.store64(rec + 48, 1)
+  else
+    raw.store64(rec + 48, 0)
+  end
+  guiDraw()
+  clearError()
+end
+
+fun rt_gui_checked(id int) int
+  var rec int = guiCheckId("gui.checked", id)
+  if rec == 0
+    ret 0
+  end
+  clearError()
+  ret raw.load64(rec + 48)
+end
+
+fun rt_gui_clicked(id int) int
+  if id == gGuiClickedId and id != 0
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_gui_changed(id int) int
+  if id == gGuiChangedId and id != 0
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_gui_close()
+  if gGuiOpen != 0
+    platGuiClose()
+    gGuiOpen = 0
+  end
+  clearError()
+end
+
+fun rt_gui_width() int
+  ret gGuiW
+end
+
+fun rt_gui_height() int
+  ret gGuiH
+end
+
+// ---------------------------------------------------------------- drawing
+
+fun guiDrawTextFit(x int, y int, bytes int, len int, maxW int, color int)
+  var n int = len
+  while n > 0 and platGuiTextWidth(bytes, n) > maxW
+    n -= 1
+    while n > 0 and raw.load8(bytes + n) >= 128 and raw.load8(bytes + n) < 192
+      n -= 1
+    end
+  end
+  if n > 0
+    platGuiText(x, y, bytes, n, color)
+  end
+end
+
+fun guiDrawLabel(rec int)
+  var x int = raw.load64(rec + 8)
+  var y int = raw.load64(rec + 16)
+  var w int = raw.load64(rec + 24)
+  var h int = raw.load64(rec + 32)
+  var text int = raw.load64(rec + 40)
+  var bytes int = strBytes(text)
+  var len int = strLen(text)
+  var startPos int = 0
+  var lineY int = y
+  while startPos <= len and lineY + 16 <= y + h + 4
+    var endPos int = startPos
+    while endPos < len and raw.load8(bytes + endPos) != 10
+      endPos += 1
+    end
+    guiDrawTextFit(x, lineY, bytes + startPos, endPos - startPos, w, 15461375)
+    if endPos >= len
+      break
+    end
+    startPos = endPos + 1
+    lineY += 20
+  end
+end
+
+fun guiDrawWidget(id int)
+  var rec int = guiWidget(id)
+  var kind int = raw.load64(rec)
+  var x int = raw.load64(rec + 8)
+  var y int = raw.load64(rec + 16)
+  var w int = raw.load64(rec + 24)
+  var h int = raw.load64(rec + 32)
+  var text int = raw.load64(rec + 40)
+  if kind == 1
+    guiDrawLabel(rec)
+    ret
+  end
+  if kind == 2
+    var bg int = 2762275
+    if gGuiPressed == id
+      bg = 4862272
+    else if gGuiHover == id
+      bg = 3487021
+    end
+    platGuiRect(x, y, w, h, bg)
+    var border int = 3815216
+    if gGuiFocus == id
+      border = 14255805
+    end
+    platGuiFrame(x, y, w, h, border)
+    var tw int = platGuiTextWidth(strBytes(text), strLen(text))
+    var tx int = x + (w - tw) / 2
+    if tx < x + 6
+      tx = x + 6
+    end
+    guiDrawTextFit(tx, y + (h - 16) / 2, strBytes(text), strLen(text), w - 12, 15461375)
+    ret
+  end
+  if kind == 3
+    platGuiRect(x, y, w, h, 1053726)
+    var border2 int = 3815216
+    if gGuiFocus == id
+      border2 = 14255805
+    end
+    platGuiFrame(x, y, w, h, border2)
+    // Show the tail when the text is wider than the box.
+    var bytes int = strBytes(text)
+    var len int = strLen(text)
+    var startPos int = 0
+    while startPos < len and platGuiTextWidth(bytes + startPos, len - startPos) > w - 16
+      startPos += 1
+    end
+    guiDrawTextFit(x + 8, y + (h - 16) / 2, bytes + startPos, len - startPos, w - 16, 15461375)
+    if gGuiFocus == id
+      var cursor int = raw.load64(rec + 96)
+      if cursor < startPos
+        cursor = startPos
+      end
+      if cursor > len
+        cursor = len
+      end
+      var cx int = x + 8 + platGuiTextWidth(bytes + startPos, cursor - startPos)
+      if cx > x + w - 4
+        cx = x + w - 4
+      end
+      platGuiRect(cx, y + 5, 2, h - 10, 14255805)
+    end
+    ret
+  end
+  if kind == 4
+    var boxY int = y + (h - 18) / 2
+    platGuiRect(x, boxY, 18, 18, 1053726)
+    var border3 int = 3815216
+    if gGuiFocus == id
+      border3 = 14255805
+    end
+    platGuiFrame(x, boxY, 18, 18, border3)
+    if raw.load64(rec + 48) != 0
+      platGuiRect(x + 4, boxY + 4, 10, 10, 14255805)
+    end
+    guiDrawTextFit(x + 26, y + (h - 16) / 2, strBytes(text), strLen(text), w - 26, 15461375)
+    ret
+  end
+  if kind == 5
+    platGuiRect(x, y, w, h, 1053726)
+    var border4 int = 3815216
+    if gGuiFocus == id
+      border4 = 14255805
+    end
+    platGuiFrame(x, y, w, h, border4)
+    var count int = raw.load64(rec + 80)
+    var scroll int = raw.load64(rec + 64)
+    var selected int = raw.load64(rec + 56)
+    var rows int = h / 24
+    var row int = 0
+    while row < rows and scroll + row < count
+      var idx int = scroll + row
+      var ry int = y + row * 24
+      if idx == selected
+        platGuiRect(x + 1, ry + 1, w - 2, 22, 4862272)
+      end
+      var item int = raw.load64(raw.load64(rec + 72) + idx * 8)
+      guiDrawTextFit(x + 8, ry + 4, strBytes(item), strLen(item), w - 16, 15461375)
+      row += 1
+    end
+    if count > rows and rows > 0
+      var thumbH int = h * rows / count
+      if thumbH < 24
+        thumbH = 24
+      end
+      var maxScroll int = count - rows
+      var thumbY int = y
+      if maxScroll > 0
+        thumbY = y + (h - thumbH) * scroll / maxScroll
+      end
+      platGuiRect(x + w - 6, thumbY, 4, thumbH, 3815216)
+    end
+    ret
+  end
+end
+
+fun guiDraw()
+  if gGuiOpen == 0
+    ret
+  end
+  platGuiBeginDraw()
+  platGuiRect(0, 0, gGuiW, gGuiH, guiColorBg())
+  var id int = 1
+  while id <= gGuiCount
+    guiDrawWidget(id)
+    id += 1
+  end
+  platGuiEndDraw()
+end
+
+// ---------------------------------------------------------------- events
+// Platform event record (gGuiEvent, 8-byte fields):
+//   +0 type  +8 x  +16 y  +24 code  +32 w  +40 h
+// Types: 1 mouse down, 2 mouse up, 3 mouse move, 4 key char
+// (code = byte), 5 key special (1 backspace, 2 enter, 3 tab,
+// 4 escape, 5 left, 6 right, 7 delete, 8 up, 9 down, 10 home,
+// 11 end), 6 resize, 7 close, 8 expose, 9 wheel (code = delta).
+
+fun guiHit(x int, y int) int
+  var id int = gGuiCount
+  while id >= 1
+    var rec int = guiWidget(id)
+    var wx int = raw.load64(rec + 8)
+    var wy int = raw.load64(rec + 16)
+    if x >= wx and x < wx + raw.load64(rec + 24) and y >= wy and y < wy + raw.load64(rec + 32)
+      ret id
+    end
+    id -= 1
+  end
+  ret 0
+end
+
+fun guiFocusable(id int) bool
+  var rec int = guiWidget(id)
+  if rec == 0
+    ret false
+  end
+  ret raw.load64(rec) >= 2
+end
+
+fun guiFocusNext()
+  var id int = gGuiFocus
+  var tries int = 0
+  while tries < gGuiCount
+    id += 1
+    if id > gGuiCount
+      id = 1
+    end
+    if guiFocusable(id)
+      gGuiFocus = id
+      ret
+    end
+    tries += 1
+  end
+end
+
+fun guiInputInsert(rec int, byte int)
+  var text int = raw.load64(rec + 40)
+  var len int = strLen(text)
+  var cursor int = raw.load64(rec + 96)
+  if cursor < 0
+    cursor = 0
+  end
+  if cursor > len
+    cursor = len
+  end
+  var s int = gcAllocCommon(8 + len + 2, 8, 0)
+  raw.store64(s, len + 1)
+  memCopy(s + 8, strBytes(text), cursor)
+  raw.store8(s + 8 + cursor, byte)
+  memCopy(s + 8 + cursor + 1, strBytes(text) + cursor, len - cursor)
+  raw.store8(s + 8 + len + 1, 0)
+  raw.store64(rec + 40, s)
+  raw.store64(rec + 96, cursor + 1)
+end
+
+fun guiInputDelete(rec int, before bool) bool
+  var text int = raw.load64(rec + 40)
+  var len int = strLen(text)
+  var cursor int = raw.load64(rec + 96)
+  var at int = cursor
+  if before
+    at = cursor - 1
+  end
+  if at < 0 or at >= len
+    ret false
+  end
+  var s int = gcAllocCommon(8 + len + 1, 8, 0)
+  raw.store64(s, len - 1)
+  memCopy(s + 8, strBytes(text), at)
+  memCopy(s + 8 + at, strBytes(text) + at + 1, len - at - 1)
+  raw.store8(s + 8 + len - 1, 0)
+  raw.store64(rec + 40, s)
+  if before
+    raw.store64(rec + 96, cursor - 1)
+  end
+  ret true
+end
+
+fun rt_gui_poll() int
+  if gGuiOpen == 0
+    guiFail("gui.poll: no window is open (call gui.window first)")
+    ret 0
+  end
+  gGuiClickedId = 0
+  gGuiChangedId = 0
+  clearError()
+  while true
+    platGuiPollEvent(gGuiEvent)
+    var evType int = raw.load64(gGuiEvent)
+    var ex int = raw.load64(gGuiEvent + 8)
+    var ey int = raw.load64(gGuiEvent + 16)
+    var code int = raw.load64(gGuiEvent + 24)
+    if evType == 7
+      platGuiClose()
+      gGuiOpen = 0
+      ret 0
+    end
+    if evType == 8
+      guiDraw()
+    else if evType == 6
+      gGuiW = raw.load64(gGuiEvent + 32)
+      gGuiH = raw.load64(gGuiEvent + 40)
+      guiDraw()
+      ret 1
+    else if evType == 3
+      var hover int = guiHit(ex, ey)
+      if hover != gGuiHover
+        gGuiHover = hover
+        guiDraw()
+      end
+    else if evType == 1
+      var hit int = guiHit(ex, ey)
+      if guiFocusable(hit)
+        gGuiFocus = hit
+      end
+      if hit != 0
+        var rec int = guiWidget(hit)
+        var kind int = raw.load64(rec)
+        if kind == 2 or kind == 4
+          gGuiPressed = hit
+          guiDraw()
+        else if kind == 3
+          raw.store64(rec + 96, strLen(raw.load64(rec + 40)))
+          guiDraw()
+        else if kind == 5
+          var row int = (ey - raw.load64(rec + 16)) / 24
+          var idx int = raw.load64(rec + 64) + row
+          if idx >= 0 and idx < raw.load64(rec + 80) and idx != raw.load64(rec + 56)
+            raw.store64(rec + 56, idx)
+            gGuiChangedId = hit
+            guiDraw()
+            ret 1
+          end
+          guiDraw()
+        else
+          guiDraw()
+        end
+      else
+        guiDraw()
+      end
+    else if evType == 2
+      var pressed int = gGuiPressed
+      gGuiPressed = 0
+      if pressed != 0 and guiHit(ex, ey) == pressed
+        var rec2 int = guiWidget(pressed)
+        if raw.load64(rec2) == 4
+          if raw.load64(rec2 + 48) != 0
+            raw.store64(rec2 + 48, 0)
+          else
+            raw.store64(rec2 + 48, 1)
+          end
+          gGuiChangedId = pressed
+          guiDraw()
+          ret 1
+        end
+        gGuiClickedId = pressed
+        guiDraw()
+        ret 1
+      end
+      guiDraw()
+    else if evType == 9
+      var hit2 int = guiHit(ex, ey)
+      if hit2 != 0 and raw.load64(guiWidget(hit2)) == 5
+        var rec3 int = guiWidget(hit2)
+        var rows int = raw.load64(rec3 + 32) / 24
+        var maxScroll int = raw.load64(rec3 + 80) - rows
+        if maxScroll < 0
+          maxScroll = 0
+        end
+        var scroll int = raw.load64(rec3 + 64)
+        if code > 0
+          scroll -= 3
+        else
+          scroll += 3
+        end
+        if scroll < 0
+          scroll = 0
+        end
+        if scroll > maxScroll
+          scroll = maxScroll
+        end
+        raw.store64(rec3 + 64, scroll)
+        guiDraw()
+      end
+    else if evType == 4
+      var frec int = guiWidget(gGuiFocus)
+      if frec != 0 and raw.load64(frec) == 3
+        guiInputInsert(frec, code)
+        gGuiChangedId = gGuiFocus
+        guiDraw()
+        ret 1
+      end
+      if code == 32 and frec != 0
+        if raw.load64(frec) == 2
+          gGuiClickedId = gGuiFocus
+          ret 1
+        end
+        if raw.load64(frec) == 4
+          if raw.load64(frec + 48) != 0
+            raw.store64(frec + 48, 0)
+          else
+            raw.store64(frec + 48, 1)
+          end
+          gGuiChangedId = gGuiFocus
+          guiDraw()
+          ret 1
+        end
+      end
+    else if evType == 5
+      if code == 3
+        guiFocusNext()
+        guiDraw()
+      else
+        var frec2 int = guiWidget(gGuiFocus)
+        if frec2 != 0 and raw.load64(frec2) == 3
+          if code == 1
+            if guiInputDelete(frec2, true)
+              gGuiChangedId = gGuiFocus
+              guiDraw()
+              ret 1
+            end
+          else if code == 7
+            if guiInputDelete(frec2, false)
+              gGuiChangedId = gGuiFocus
+              guiDraw()
+              ret 1
+            end
+          else if code == 5
+            var cur int = raw.load64(frec2 + 96)
+            if cur > 0
+              raw.store64(frec2 + 96, cur - 1)
+            end
+            guiDraw()
+          else if code == 6
+            var cur2 int = raw.load64(frec2 + 96)
+            if cur2 < strLen(raw.load64(frec2 + 40))
+              raw.store64(frec2 + 96, cur2 + 1)
+            end
+            guiDraw()
+          else if code == 10
+            raw.store64(frec2 + 96, 0)
+            guiDraw()
+          else if code == 11
+            raw.store64(frec2 + 96, strLen(raw.load64(frec2 + 40)))
+            guiDraw()
+          else if code == 2
+            gGuiChangedId = gGuiFocus
+            ret 1
+          end
+        else if frec2 != 0 and raw.load64(frec2) == 5 and (code == 8 or code == 9)
+          var sel int = raw.load64(frec2 + 56)
+          if code == 8
+            sel -= 1
+          else
+            sel += 1
+          end
+          if sel < 0
+            sel = 0
+          end
+          if sel >= raw.load64(frec2 + 80)
+            sel = raw.load64(frec2 + 80) - 1
+          end
+          if sel >= 0 and sel != raw.load64(frec2 + 56)
+            raw.store64(frec2 + 56, sel)
+            var rows2 int = raw.load64(frec2 + 32) / 24
+            if sel < raw.load64(frec2 + 64)
+              raw.store64(frec2 + 64, sel)
+            end
+            if rows2 > 0 and sel >= raw.load64(frec2 + 64) + rows2
+              raw.store64(frec2 + 64, sel - rows2 + 1)
+            end
+            gGuiChangedId = gGuiFocus
+            guiDraw()
+            ret 1
+          end
+        else if code == 2 and frec2 != 0 and raw.load64(frec2) == 2
+          gGuiClickedId = gGuiFocus
+          ret 1
+        end
+      end
+    end
+  end
+  ret 0
+end

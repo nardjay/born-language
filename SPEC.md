@@ -31,8 +31,9 @@ A reader who follows this specification can write correct Born programs.
   explicit: `try ... else err ... end` handles them, `fail` raises
   them, and library failures are never silent (section 11).
 
-Non-goals: Born has no package manager, no GUI toolkit, no classes or
-OOP, and no English-sentence syntax. Memory is garbage-collected
+Non-goals: Born has no package manager, no classes or OOP, and no
+English-sentence syntax. The GUI (section 10.10) is deliberately
+small: one window, five widgets, poll events. Memory is garbage-collected
 (section 12); there is no manual free.
 
 ## 2. Lexical structure
@@ -687,6 +688,7 @@ import str
 import os
 import bit
 import gc
+import gui
 ```
 
 ### 10.1 `fs` — files
@@ -1008,6 +1010,81 @@ collection at a quiet moment or observe the heap.
 | `gc.collections()`  | `int`   | Collections run so far.                       |
 | `gc.allocations()`  | `int`   | Heap allocations so far (including list/map growth extensions). |
 
+### 10.10 `gui` — desktop window and widgets (since 2.5.0)
+
+One dark-themed window with custom-drawn widgets, the same API and
+look on Windows (native Win32: `user32`/`gdi32`, no toolkit) and
+Linux (X11 via `libX11.so.6`). Born has no closures, so events use a
+poll model: `gui.poll()` waits for the next event, then your code
+checks which widget was clicked or changed. Widgets are positioned
+in pixels (`x`, `y`, `w`, `h` from the window's top-left); there is
+no layout engine in v1 — after a resize `gui.poll()` returns `true`
+and `gui.width()` / `gui.height()` give the new size, so your code
+can reposition by recreating or simply leave widgets where they are.
+
+```text
+import gui
+
+start
+  gui.window("Counter", 420, 320)
+  var label = gui.label("Count: 0", 20, 20, 380, 24)
+  var btn = gui.button("Count", 20, 60, 120, 38)
+  var name = gui.input("Xay", 20, 112, 240, 38)
+  var count = 0
+  while gui.poll()
+    if gui.clicked(btn)
+      count += 1
+      gui.setText(label, "Count: {count}")
+    end
+    if gui.changed(name)
+      gui.setText(label, "Hello {gui.text(name)}")
+    end
+  end
+end
+```
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `gui.window(title, w, h)` | — | Open the window (client area `w`×`h`, 80×60 to 16384×16384). One window per program; a second call, or no display, is a library failure. |
+| `gui.label(text, x, y, w, h)` | `int` | Multi-line text label (`\n` breaks lines). Returns the widget id. |
+| `gui.button(text, x, y, w, h)` | `int` | Push button. |
+| `gui.input(text, x, y, w, h)` | `int` | Single-line text input with cursor, Backspace/Delete, Left/Right/Home/End. |
+| `gui.checkbox(text, x, y, w, h)` | `int` | Checkbox with label. |
+| `gui.list(x, y, w, h)` | `int` | Scrollable list box (mouse wheel, Up/Down keys). |
+| `gui.listAdd(id, text)` | — | Append an item to a list widget. |
+| `gui.listClear(id)` | — | Remove all items; selection resets to -1. |
+| `gui.selected(id)` | `int` | Selected list index, or -1 when nothing is selected. |
+| `gui.setText(id, text)` | — | Replace a widget's text. |
+| `gui.text(id)` | `str` | A widget's current text (for input: what the user typed). |
+| `gui.setChecked(id, checked)` | — | Set a checkbox state. |
+| `gui.checked(id)` | `bool` | A checkbox state. |
+| `gui.poll()` | `bool` | Wait for the next event; `true` when something happened (click, change, resize), `false` when the window closed. |
+| `gui.clicked(id)` | `bool` | Whether the last `poll()` was a click on this button or checkbox. |
+| `gui.changed(id)` | `bool` | Whether the last `poll()` changed this input (typing/Enter), checkbox, or list selection. |
+| `gui.close()` | — | Close the window; the next `poll()` returns `false`. |
+| `gui.width()` / `gui.height()` | `int` | Current window client size. |
+
+Keyboard: Tab cycles focus between widgets; Space activates a
+focused button or checkbox; Enter activates a focused button and
+reports `changed` for a focused input; Escape does nothing (close
+with the window's close button). At most 256 widgets. Widget ids
+are small integers; using an id that does not exist, calling widget
+functions before `gui.window`, or `gui.listAdd` on a non-list is a
+library failure (catchable in `try`, sentinel outside). Widget text
+and list items are GC-rooted by the runtime, so collections between
+events cannot free them.
+
+Platform notes: a Windows program that imports `gui` is built as a
+GUI-subsystem executable (no console window; `out` output has
+nowhere to go — use `os.err` only while debugging under a console).
+A Linux program that imports `gui` links `libX11.so.6`; programs
+that do not import it stay fully static. Text is drawn with one
+built-in font size; strings are bytes (section 12), and text input
+accepts printable ASCII in v1 — multi-byte UTF-8 typing is not yet
+supported, though UTF-8 text passed to labels/buttons renders as
+the platform font allows. No images, menus, dialogs, or layout
+engine in v1.
+
 ## 11. Errors
 
 ### 11.1 Compile errors
@@ -1064,7 +1141,7 @@ no finalizer. Objects never move, so a value's identity is stable
 for its whole life.
 
 Collection runs when the bytes allocated since the last collection
-exceed max(8 MiB, twice the live bytes measured at that
+exceed max(8 MiB, the live bytes measured at that
 collection), when an allocation cannot otherwise be satisfied
 (collect, retry, then a clean catchable `out of memory` error), or
 when the program calls `gc.collect()` (section 10.9). The heap

@@ -8,8 +8,8 @@ x86-64 machine code — a Windows `.exe` or a Linux ELF executable.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable.
 
-**Status:** Born 2.4.0, fully self-hosted (the compiler and the
-runtime are both written in Born; see [Self-hosting](#self-hosting-born-230)) · MIT license ·
+**Status:** Born 2.5.0, fully self-hosted (the compiler and the
+runtime are both written in Born; see [Self-hosting](#self-hosting-born-250)) · MIT license ·
 Windows and Linux · x86-64 only · [born-language.vercel.app](https://born-language.vercel.app) · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
 
 ## Contents
@@ -18,7 +18,7 @@ Windows and Linux · x86-64 only · [born-language.vercel.app](https://born-lang
 - [A first look](#a-first-look)
 - [Features](#features)
 - [Platform and limitations](#platform-and-limitations)
-- [Self-hosting (Born 2.4.0)](#self-hosting-born-240)
+- [Self-hosting (Born 2.5.0)](#self-hosting-born-250)
 - [Tests and benchmarks](#tests-and-benchmarks)
 - [Documentation](#documentation)
 - [Contributing and bug reports](#contributing-and-bug-reports)
@@ -33,7 +33,8 @@ build the compiler from source in one command (below). No
 official binary download is published yet. No other installs are
 needed to write Born
 programs. On Linux, programs that use the `net` module also use the
-system OpenSSL (`libssl.so.3`, present on most systems).
+system OpenSSL (`libssl.so.3`, present on most systems);
+programs that use the `gui` module use `libX11.so.6`.
 
 Create `hello.born`:
 
@@ -132,7 +133,10 @@ Implemented (nothing here is planned-only):
   `math`, `time`, `str` (split/join/trim/contains/replace/case/
   byte/char/slice/indexOf/repeat), `os` (args, env, exit, stderr,
   cwd), `bit` (and/or/xor/not/shifts), `gc` (collector control and
-  heap statistics; never required). `sort(list)` is built in.
+  heap statistics; never required), `gui` (dark desktop window with
+  label/button/input/checkbox/list widgets and a poll-event loop;
+  native Win32 on Windows, X11 on Linux — see
+  `examples/apps/gui-counter/`). `sort(list)` is built in.
   Together these are the tools a compiler written in Born needs;
   see `examples/selfhost-ready.born`.
 - One-binary tooling: `born build`, `born check`, `born fmt`
@@ -172,21 +176,23 @@ born --version
 | Memory | Garbage-collected 512 MiB heap (conservative mark-sweep, `import gc` for stats) |
 | Strings | Byte strings; `len` counts bytes, UTF-8 passes through |
 | HTTPS | WinHTTP on Windows; system OpenSSL (`libssl.so.3`) on Linux; verification always on |
-| Non-goals | Package manager, GUI toolkit, classes/OOP, English-sentence syntax |
+| Non-goals | Package manager, classes/OOP, English-sentence syntax |
+| GUI | `import gui`: one dark window, label/button/input/checkbox/list, poll events; no images/menus/layout engine in v1 |
 
 Full list, stated plainly: [LIMITATIONS.md](LIMITATIONS.md).
 Windows output is verified under Wine; a run on a physical Windows
 PC is still to do.
 
-## Self-hosting (Born 2.4.0)
+## Self-hosting (Born 2.5.0)
 
 The Born compiler and the Born runtime are both written in Born.
 `src-born/` holds the whole compiler — lexer, parser, checker,
 loader, optimizer, assembler, code generator, formatter, and CLI
 (about 12,000 lines of Born, plus generated runtime data) — and
-`runtime-born/` holds the whole runtime (about 5,700 lines:
+`runtime-born/` holds the whole runtime (about 7,400 lines:
 garbage collector, strings/lists/maps, fs, net including HTTPS via
-the OS TLS stack, json, math/time, os, try unwinding,
+the OS TLS stack, json, math/time, os, gui widgets (Win32/X11),
+try unwinding,
 stack-overflow handling, float formatting/parsing). The runtime
 is compiled into the machine-code chunks embedded in every Born
 program by the Born compiler itself (`born emit-runtime`, driven
@@ -214,7 +220,7 @@ the operating system's own libraries (OpenSSL on Linux,
 WinHTTP/Winsock/kernel32 on Windows) for TLS and OS services.
 Python remains build/test tooling only.
 
-Bootstrap proof (Linux x86-64, 2027-01-01; stage 2 and stage 3
+Bootstrap proof (Linux x86-64, 2027-01-02; stage 2 and stage 3
 are byte-identical, which is the fixed-point proof that the Born
 compiler compiles itself correctly and deterministically):
 
@@ -228,10 +234,10 @@ cmp born-born2 born-born3                         # identical
 
 | Stage | Size (bytes) | SHA-256 |
 |---|---:|---|
-| stage 1 `born-born` (built by C++) | 11,654,288 | `42251ee673d4faec5bb1a7e1f33c1157b77402db5b0141b205cd790420568ba9` |
-| stage 2 `born-born2` (built by stage 1) | 2,985,168 | `0cd062c3485c3f04b209fa0bbbe9e45b6524569248540f998324aa2aa727fea1` |
-| stage 3 `born-born3` (built by stage 2) | 2,985,168 | `2ea087c12ba1489eca235e0d8d45d5c8e0d004c31ea05ed4928` |
-| Windows `born.exe` (built by stage 2) | 3,092,992 | `8707fa167de83b6493a17e509df9df1ab21e72cfa7142d098aea614d55d57871` |
+| stage 1 `born-born` (built by C++) | 13,818,128 | `86ef7a57536a03ec82df1bf73e6c9bfba66216e3c92ee83ca93fa04a56301c7b` |
+| stage 2 `born-born2` (built by stage 1) | 3,473,872 | `2a5b3ce6b751490c0499e645b8d300737a61c678847863768e8a7f3d820af5e5` |
+| stage 3 `born-born3` (built by stage 2) | 3,473,872 | `2a5b3ce6b751490c0499e645b8d300737a61c678847863768e8a7f3d820af5e5` |
+| Windows `born.exe` (built by stage 2) | 3,598,336 | `6c9922ce6483852e7109f29e1502370c4151b2d657f578e6504f55db3a3206c0` |
 
 The stage-1 binary is larger because the C++ code generator emits
 the compiler's large constant data tables less compactly than the
@@ -258,7 +264,7 @@ The self-compile is slower than the 2.3.0 arena build (about
 real work. Small programs still compile in a few milliseconds.
 
 Both compilers implement the same recursion optimizations and
-pass all 176 tests. For `benchmarks/fib-input.born` they emit a
+pass all 179 tests. For `benchmarks/fib-input.born` they emit a
 byte-identical executable.
 
 ## Tests and benchmarks
@@ -268,10 +274,10 @@ python3 tests/run_tests.py          # full suite (programs, errors, tooling)
 python3 benchmarks/run_benchmarks.py
 ```
 
-176 tests pass with both the C++ bootstrap compiler and the
-self-hosted Born compiler (133 program cases with exact expected
-output, including multi-file cases, 39 compile-error cases, and
-4 formatter/JSON tooling tests; 133 + 39 + 4 = 176), including
+179 tests pass with both the C++ bootstrap compiler and the
+self-hosted Born compiler (134 program cases with exact expected
+output, including multi-file cases, 41 compile-error cases, and
+4 formatter/JSON tooling tests; 134 + 41 + 4 = 179), including
 multi-file, error-handling, string-tool, and local HTTPS cases
 (trusted and untrusted certificates). The compiler is also
 fuzz-tested with `python3 tools/fuzz.py`. A GitHub Actions
@@ -285,7 +291,7 @@ pre-computed, outputs verified); method and full tables in
 [benchmarks/RESULTS.md](benchmarks/RESULTS.md). The VM quantizes
 short runs, so treat the last digits as noise:
 
-| Workload | Born 2.4.0 | C (`gcc -O2`) | Born/C |
+| Workload | Born 2.5.0 | C (`gcc -O2`) | Born/C |
 |---|---:|---:|---:|
 | fib(32), n from stdin | 1.46 ms | 7.66 ms | 0.19x |
 | loop sum 50M, n from stdin | 15.84 ms | 31.98 ms | 0.50x |
@@ -305,7 +311,7 @@ fib(34) at 0.70 ms vs 13.71/14.07 ms, record access 1M at about
 48 ms vs C about 49 ms, and list push/sum 2M at about 15 ms vs
 C about 26 ms.
 
-Stated plainly: Born 2.4.0 is at or ahead of C/C++ on every fair
+Stated plainly: Born 2.5.0 is at or ahead of C/C++ on every fair
 workload above, including recursive fib, the last remaining loss.
 The fib win comes from two general optimizations, not from
 recognizing the benchmark: small pure self-recursive functions are
@@ -326,7 +332,10 @@ about 0.9 s. In exchange, a 42M-allocation stress program with
 about 82 KB live holds its heap flat at about 8.5 MiB (8.1 MiB
 RSS) where the arena died out-of-memory at 512 MiB RSS. Small
 programs are about 21-25 KB; programs using `net` on Linux also
-link `libssl.so.3`.
+link `libssl.so.3`, and programs using `gui` link `libX11.so.6`
+(the sample GUI counter is about 41 KB on Linux, 37 KB as a
+Windows GUI-subsystem `.exe`). Console programs carry no GUI
+runtime code: the split runtime only links what a program uses.
 
 ## Documentation
 
