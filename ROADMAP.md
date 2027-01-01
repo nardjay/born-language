@@ -30,7 +30,7 @@ release, **Committed** means Xay has approved it as direction, and
 
 ### Born 1.2.0 — second speed pass
 
-Detail in `SPEED-PLAN.md` (historical design note).
+Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
 
 - Fair benchmarks (size from stdin): fair loop 1.00x C, list 1.00x,
   call-heavy 1.30x, string 0.70x, record 0.50x, startup 0.97x
@@ -128,6 +128,18 @@ Detail in `SPEED-PLAN.md` (historical design note).
   code generator); recursive fib is still about 1.5x C. See
   LIMITATIONS.md
 
+### Born 2.1.0 — loop parity + production pack
+
+- Born-generated code matches C++-generated within noise on
+  every benchmark (loop gap closed); stage 2 == stage 3
+  byte-identical
+- `net` custom headers, bounded redirects (downgrade refused),
+  `net.status()`/`net.header()`; Windows try-unwind and C++
+  float-accumulator bugs fixed
+- 166/166 tests with each compiler. Remaining production gaps:
+  physical PC verification, CI/Release (maintainer steps),
+  arena/no GC, byte strings, IPv4-only, fib about 1.3-1.5x C
+
 ## Committed direction
 
 - **Speed stays a priority.** Future work must not regress runtime
@@ -139,11 +151,11 @@ Detail in `SPEED-PLAN.md` (historical design note).
 - **Clean and small.** New features must fit Born's own syntax and
   avoid bloat, duplicate ways to do the same thing, and Rust-copy
   design.
-- **Close the generated-code gaps.** Accumulator reassociation
-  and unsigned magic division in the Born code generator, so
-  Born-generated code matches the C++ compiler's on loops too.
-  Self-hosting (2.0.0) is done, in Xay's order: complete (1.4.0),
-  recursion speed (1.5.0), then self-host.
+- **Production hardening.** Physical Windows PC verification,
+  CI and a published release, then only measured, clean
+  additions. Self-hosting is done, in Xay's order: complete
+  (1.4.0), recursion speed (1.5.0), then self-host (2.0.0),
+  loop parity + production pack (2.1.0).
 
 ## Ideas, not committed
 

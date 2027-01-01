@@ -1,0 +1,9 @@
+net: invalid header value for 'X-Test'
+0
+net: invalid header value for 'X-Test'
+net: invalid header name
+net: invalid header name
+net: header 'Host' is managed by Born and cannot be set
+net: header 'content-length' is managed by Born and cannot be set
+net: duplicate header 'x-a'
+hello from server

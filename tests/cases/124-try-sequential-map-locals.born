@@ -1,0 +1,38 @@
+import fs
+
+start
+  var a map str int = map()
+  var b map str int = map()
+  var c map str str = map()
+  var d map str int = map()
+  var n = 41
+  var word = "keep"
+  a["a"] = 1
+  b["b"] = 2
+  c["c"] = "see"
+  d["d"] = 4
+  try
+    var s1 = fs.read("missing-1.txt")
+    out s1
+  else err
+    out "caught1 {a["a"]} {b["b"]} {c["c"]} {d["d"]} {n} {word}"
+  end
+  try
+    var s2 = fs.read("missing-2.txt")
+    out s2
+  else err
+    out "caught2 {a["a"]} {b["b"]} {c["c"]} {d["d"]} {n} {word}"
+  end
+  try
+    out a["nope"]
+  else err
+    out "caught3 {a["a"]} {b["b"]} {c["c"]} {d["d"]} {n} {word}"
+  end
+  try
+    var s4 = fs.read("missing-4.txt")
+    out s4
+  else err
+    out "caught4 {a["a"]} {b["b"]} {c["c"]} {d["d"]} {n} {word}"
+  end
+  out "done {len(a)} {len(b)} {len(c)} {len(d)}"
+end

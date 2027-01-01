@@ -1,0 +1,12 @@
+x-test=keep
+authorization=Bearer secret
+cookie=session=abc
+content-type=
+x-empty=
+body=
+x-test=keep
+authorization=
+cookie=
+content-type=
+x-empty=
+body=

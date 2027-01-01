@@ -1,0 +1,24 @@
+import net
+
+start
+  out net.get("http://127.0.0.1:18791/redirect-rel")
+  out net.get("http://127.0.0.1:18791/redirect-abs")
+  out net.get("http://127.0.0.1:18791/redirect-scheme-rel")
+  out net.get("http://127.0.0.1:18791/a/b")
+  out net.get("http://127.0.0.1:18791/a/b/deep")
+  out net.get("http://127.0.0.1:18791/rq")
+  out net.get("http://127.0.0.1:18791/chain1")
+  out net.get("http://127.0.0.1:18791/no-location")
+  out net.status()
+  try
+    out net.get("http://127.0.0.1:18791/bad-scheme")
+  else err
+    out err
+  end
+  try
+    out net.get("http://127.0.0.1:18791/loop")
+  else err
+    out err
+  end
+  out net.status()
+end

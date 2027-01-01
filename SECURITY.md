@@ -48,6 +48,14 @@ not claim otherwise.
   huge numeric text (`float("1e2147483647")`) fail cleanly and
   quickly instead of crashing or hanging. Network responses have an
   overall deadline.
+- **Headers and redirects are bounded.** Custom request headers
+  (`net.getH`/`net.postH`) are validated before sending: CR/LF or
+  control characters in names/values are rejected, never
+  stripped-and-sent, and managed headers (Host, Content-Length,
+  ...) cannot be set. Redirects are followed at most 5 times,
+  https-to-http downgrades are refused, credentials
+  (Authorization/Cookie) are dropped when the origin changes,
+  and certificates are verified on every hop.
 - **Stack overflow is a clean error.** Unbounded recursion ends
   with `runtime error: stack overflow` and exit code 1 instead of
   a segfault.

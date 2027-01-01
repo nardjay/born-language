@@ -1,0 +1,47 @@
+import net
+import str
+
+fun attempt(h map str str) str
+  try
+    var r = net.getH("http://127.0.0.1:18791/headers", h)
+    ret "unexpected success"
+  else err
+    ret err
+  end
+end
+
+fun attemptPost(h map str str) str
+  try
+    var r = net.postH("http://127.0.0.1:18791/headers", "b", h)
+    ret "unexpected success"
+  else err
+    ret err
+  end
+end
+
+start
+  var h map str str = map()
+  h["X-Test"] = "a" + str.char(13) + str.char(10) + "Injected: 1"
+  out attempt(h)
+  out net.status()
+  var c map str str = map()
+  c["X-Test"] = "a" + str.char(1) + "b"
+  out attempt(c)
+  var n map str str = map()
+  n["Bad Name"] = "x"
+  out attempt(n)
+  var colon map str str = map()
+  colon["X:Bad"] = "x"
+  out attemptPost(colon)
+  var host map str str = map()
+  host["Host"] = "evil.example"
+  out attempt(host)
+  var cl map str str = map()
+  cl["content-length"] = "999"
+  out attemptPost(cl)
+  var dup map str str = map()
+  dup["X-A"] = "1"
+  dup["x-a"] = "2"
+  out attempt(dup)
+  out net.get("http://127.0.0.1:18791/")
+end

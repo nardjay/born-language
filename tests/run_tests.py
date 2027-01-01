@@ -26,7 +26,9 @@ Error cases live in tests/errors/:
 
 Net tests talk to a local HTTP server this runner starts itself on
 127.0.0.1:18791 (GET / answers "hello from server", POST /echo
-answers "echo:" plus the request body). If that port is already in
+answers "echo:" plus the request body; further routes echo request
+headers, redirect in every shape, and return chosen statuses). If
+that port is already in
 use, the runner checks whether the service already there answers the
 same way; if it does not, the net tests are skipped with a warning
 instead of failing.
@@ -72,22 +74,116 @@ RUN_TIMEOUT = 10
 
 class NetHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        self._reply(NET_BODY)
+        self._handle(b"")
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
-        data = self.rfile.read(length)
-        self._reply(b"echo:" + data)
+        self._handle(self.rfile.read(length))
 
-    def _reply(self, body):
-        self.send_response(200)
+    def _handle(self, data):
+        path, _, query = self.path.partition("?")
+        if path == "/echo":
+            self._reply(b"echo:" + data)
+        elif path == "/headers":
+            lines = [
+                "x-test=" + self.headers.get("X-Test", ""),
+                "authorization=" + self.headers.get("Authorization", ""),
+                "cookie=" + self.headers.get("Cookie", ""),
+                "content-type=" + self.headers.get("Content-Type", ""),
+                "x-empty=" + self.headers.get("X-Empty", ""),
+                "body=" + data.decode("utf-8", "replace"),
+            ]
+            self._reply("\n".join(lines).encode())
+        elif path == "/echo-method":
+            body = "%s:%s:%s" % (
+                self.command, data.decode("utf-8", "replace"),
+                self.headers.get("Content-Type", ""))
+            self._reply(body.encode())
+        elif path == "/final":
+            self._reply(b"final", headers=[("X-Final", "yes")])
+        elif path == "/status201":
+            self._reply(b"created", status=201,
+                        headers=[("X-Reply", "hello"),
+                                 ("X-Multi", "one"), ("X-Multi", "two")])
+        elif path == "/notfound":
+            self._reply(b"missing", status=404)
+        elif path in ("/a/c",):
+            self._reply(b"merged")
+        elif path == "/chunked":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"7\r\nchunked\r\n5\r\n-body\r\n0\r\n\r\n")
+        elif path == "/empty204":
+            # 204 with a stray Content-Length: no body follows.
+            self.send_response(204)
+            self.send_header("Content-Length", "5")
+            self.end_headers()
+        elif path == "/dup-cl":
+            # Differing duplicate Content-Length: a bad response.
+            self.send_response(200)
+            self.send_header("Content-Length", "5")
+            self.send_header("Content-Length", "9")
+            self.end_headers()
+            self.wfile.write(b"12345")
+        elif path == "/dup-te":
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "gzip")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"2\r\nok\r\n0\r\n\r\n")
+        elif path == "/early":
+            self.wfile.write(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </style>\r\n\r\n")
+            self._reply(b"after hints")
+        elif path == "/rq" and "done=1" in query:
+            self._reply(b"query done")
+        elif path in REDIRECTS:
+            status, location = REDIRECTS[path]
+            headers = [] if location is None else [("Location", location)]
+            self._reply(b"redirecting" if location else b"no location",
+                        status=status, headers=headers)
+        else:
+            self._reply(NET_BODY)
+
+    def _reply(self, body, status=200, headers=()):
+        self.send_response(status)
         self.send_header("Content-Type", "text/plain")
+        for name, value in headers:
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def log_message(self, *args):
         pass
+
+
+# Redirect routes: path -> (status, Location or None). The same
+# handler serves the TLS port, so /downgrade and /upgrade cross
+# between the two test servers.
+REDIRECTS = {
+    "/redirect-rel": (302, "/final"),
+    "/redirect-abs": (302, "http://127.0.0.1:18791/final"),
+    "/redirect-scheme-rel": (302, "//127.0.0.1:18791/final"),
+    "/redirect-to-headers": (302, "/headers"),
+    "/redirect-cross-host": (302, "http://localhost:18791/headers"),
+    "/a/b": (302, "c"),
+    "/a/b/deep": (302, "../c"),
+    "/rq": (302, "?done=1"),
+    "/chain1": (302, "/chain2"),
+    "/chain2": (302, "final"),
+    "/loop": (302, "/loop"),
+    "/r301": (301, "/echo-method"),
+    "/r302": (302, "/echo-method"),
+    "/r303": (303, "/echo-method"),
+    "/r307": (307, "/echo-method"),
+    "/r308": (308, "/echo-method"),
+    "/bad-scheme": (302, "ftp://127.0.0.1/final"),
+    "/no-location": (302, None),
+    "/downgrade": (302, "http://127.0.0.1:18791/final"),
+    "/upgrade": (302, "https://localhost:18793/final"),
+}
 
 
 def start_net_server():

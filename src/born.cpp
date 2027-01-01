@@ -32,7 +32,7 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 2.0.0";
+static const char* kVersion = "Born 2.1.0";
 
 // Safety limits. The compiler must report a clean error, never crash
 // with a stack overflow, on hostile or generated input -- including on
@@ -1678,6 +1678,13 @@ struct Checker {
       sigs["json.quote"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
       sigs["net.get"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
       sigs["net.post"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["net.getH"] = {{T(TypeKind::Str), Type::mapOf(T(TypeKind::Str))},
+                          T(TypeKind::Str)};
+      sigs["net.postH"] = {{T(TypeKind::Str), T(TypeKind::Str),
+                            Type::mapOf(T(TypeKind::Str))},
+                           T(TypeKind::Str)};
+      sigs["net.status"] = {{}, T(TypeKind::Int)};
+      sigs["net.header"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
       sigs["str.split"] = {{T(TypeKind::Str), T(TypeKind::Str)}, listStr};
       sigs["str.trim"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
       sigs["str.contains"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
@@ -5581,6 +5588,10 @@ struct CodeGen {
         {"json.quote", "rt_json_quote", {S}, S},
         {"net.get", "rt_net_get", {S}, S},
         {"net.post", "rt_net_post", {S, S}, S},
+        {"net.getH", "rt_net_get_headers", {S, Type::mapOf(S)}, S},
+        {"net.postH", "rt_net_post_headers", {S, S, Type::mapOf(S)}, S},
+        {"net.status", "rt_net_status", {}, I},
+        {"net.header", "rt_net_header", {S}, S},
         {"str.split", "rt_str_split", {S, S}, Type::listOf(S)},
         {"str.trim", "rt_str_trim", {S}, S},
         {"str.contains", "rt_str_contains", {S, S}, B},
@@ -6231,6 +6242,8 @@ struct CodeGen {
               s->body[0]->target->symbol &&
               s->body[0]->target->symbol->kind == Symbol::Local &&
               s->body[0]->target->symbol->reg >= 0 &&
+              s->body[0]->target->type.kind == TypeKind::Int &&
+              s->body[0]->expr->type.kind == TypeKind::Int &&
               s->body[0]->target->symbol.get() != s->symbol.get()) {
             std::set<const Symbol*> writes;
             writes.insert(s->body[0]->target->symbol.get());
@@ -6477,15 +6490,13 @@ struct CodeGen {
         depth = depthAtEntry;
         a.jmpLabel(doneLabel);
         a.label(elseLabel);
-        // Unwinding restored rsp to just before the rt_try_enter
-        // call: below the frame, callRuntime's alignment pad, and
-        // the Windows shadow space. Reclaim all of it.
-        {
-          int depthBeforeArgs = depthAtEntry + 10;
-          int pad = (depthBeforeArgs % 2 != 0) ? 8 : 0;
-          int shadow = target == Target::Windows ? 32 : 0;
-          a.addRegImm(RSP, 80 + pad + shadow);
-        }
+        // Unwinding returns to just after the rt_try_enter call, so
+        // callRuntime's post-call reclaim of its alignment pad and
+        // the Windows shadow space has already run; rsp is back at
+        // the TryFrame base. Reclaim only the frame itself --
+        // adding pad/shadow again would drift rsp up on every
+        // caught error until the next frame overlaps the locals.
+        a.addRegImm(RSP, 80);
         depth = depthAtEntry;
         callRuntime("rt_last_error", {}, false);
         storeSymbol(s->symbol);
@@ -7007,7 +7018,8 @@ struct CodeGen {
           "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest",
           "WinHttpSendRequest", "WinHttpReceiveResponse",
           "WinHttpQueryDataAvailable", "WinHttpReadData",
-          "WinHttpCloseHandle", "WinHttpSetTimeouts"};
+          "WinHttpCloseHandle", "WinHttpSetTimeouts", "WinHttpSetOption",
+          "WinHttpQueryHeaders"};
       std::map<std::string, std::vector<std::string>> byDll;
       for (auto& n : importNames)
         byDll[ws2.count(n) ? "ws2_32.dll"

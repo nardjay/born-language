@@ -55,7 +55,7 @@ import "codegen.born"
 import "runtime-data.born"
 import "fmt.born"
 
-fix BORN_VERSION = "2.0.0"
+fix BORN_VERSION = "2.1.0"
 
 type CliDiag
   file str

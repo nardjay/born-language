@@ -1948,14 +1948,20 @@ Str* rt_json_quote(Str* s) {
 
 // ---------------------------------------------------------------- net
 //
-// HTTP/1.0 and HTTPS client. net.get / net.post return the response
-// body. On failure they signal an error (see the errors section):
-// inside try the else block runs with the message; outside try they
-// return "" and lastError() holds the message, as in earlier versions.
-// HTTPS uses real TLS with certificate verification: WinHTTP (the
-// Windows operating system TLS stack) on Windows, and the system
-// OpenSSL (libssl.so.3, dynamically linked) on Linux. Verification is
-// never disabled.
+// HTTP and HTTPS client. net.get / net.post return the response body;
+// net.getH / net.postH additionally take custom request headers as a
+// map str str. net.status() and net.header(name) describe the most
+// recent response received. Redirects (301/302/303/307/308 with a
+// Location header) are followed, at most 5, on every entry point;
+// an https -> http downgrade redirect is refused. On failure these
+// signal an error (see the errors section): inside try the else block
+// runs with the message; outside try they return "" and lastError()
+// holds the message, as in earlier versions. HTTPS uses real TLS
+// with certificate verification on every hop: WinHTTP (the Windows
+// operating system TLS stack) on Windows, and the system OpenSSL
+// (libssl.so.3, dynamically linked) on Linux. Verification is never
+// disabled. There is no cookie jar: pass a Cookie header explicitly
+// with getH/postH and read Set-Cookie with net.header if needed.
 
 typedef struct {
   char host[256];
@@ -1964,9 +1970,35 @@ typedef struct {
   int tls;
 } Url;
 
-static int parse_url(Str* url, Url* out) {
-  const char* p = url->bytes;
-  const char* end = p + url->len;
+// Case-insensitive equality of buf[0..n) with a lowercase literal.
+static int ci_eq(const char* buf, u64 n, const char* lit) {
+  if (cstr_len(lit) != n) return 0;
+  for (u64 i = 0; i < n; i++) {
+    char c = buf[i];
+    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    if (c != lit[i]) return 0;
+  }
+  return 1;
+}
+// Case-insensitive prefix test: buf[0..n) starts with lowercase lit.
+static int ci_prefix(const char* buf, u64 n, const char* lit) {
+  u64 ln = cstr_len(lit);
+  if (n < ln) return 0;
+  return ci_eq(buf, ln, lit);
+}
+static int ci_str_eq(Str* a, Str* b) {
+  if (a->len != b->len) return 0;
+  for (i64 i = 0; i < a->len; i++) {
+    char ca = a->bytes[i], cb = b->bytes[i];
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+    if (ca != cb) return 0;
+  }
+  return 1;
+}
+
+static int parse_url(const char* p, i64 len, Url* out) {
+  const char* end = p + len;
   // Reject control bytes, DEL, space and NUL anywhere in the URL:
   // they enable CRLF request injection and NUL host truncation.
   for (const char* q = p; q < end; q++) {
@@ -1974,10 +2006,10 @@ static int parse_url(Str* url, Url* out) {
     if (c <= 0x20 || c == 0x7f) return 0;
   }
   out->tls = 0;
-  if (end - p >= 8 && bytes_eq(p, "https://", 8)) {
+  if (ci_prefix(p, (u64)(end - p), "https://")) {
     out->tls = 1;
     p += 8;
-  } else if (end - p >= 7 && bytes_eq(p, "http://", 7)) {
+  } else if (ci_prefix(p, (u64)(end - p), "http://")) {
     p += 7;
   } else return 0;
   // Host: [A-Za-z0-9.-] only (covers localhost and IPv4 literals).
@@ -2049,6 +2081,217 @@ static int parse_ipv4(const char* s, u8 ip[4]) {
   return part == 4;
 }
 
+// ---- custom request headers (validated before anything is sent) ----
+
+typedef struct { Str* name; Str* value; int alive; } ReqHeader;
+typedef struct { ReqHeader* items; i64 count; } ReqHeaders;
+
+static Str* err_quoted_suffix(const char* prefix, Str* detail,
+                              const char* suffix) {
+  u64 pl = cstr_len(prefix), sl = cstr_len(suffix);
+  Str* s = (Str*)rt_alloc(8 + pl + (u64)detail->len + 1 + sl + 1);
+  s->len = (i64)(pl + (u64)detail->len + 1 + sl);
+  memcpy(s->bytes, prefix, pl);
+  memcpy(s->bytes + pl, detail->bytes, (u64)detail->len);
+  s->bytes[pl + (u64)detail->len] = '\'';
+  memcpy(s->bytes + pl + (u64)detail->len + 1, suffix, sl);
+  s->bytes[s->len] = 0;
+  return s;
+}
+
+// RFC 7230 token characters, the only bytes allowed in a header name.
+static int header_name_ok(Str* n) {
+  if (n->len < 1 || n->len > 128) return 0;
+  for (i64 i = 0; i < n->len; i++) {
+    unsigned char c = (unsigned char)n->bytes[i];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9'))
+      continue;
+    switch (c) {
+      case '!': case '#': case '$': case '%': case '&': case '\'':
+      case '*': case '+': case '-': case '.': case '^': case '_':
+      case '`': case '|': case '~':
+        continue;
+      default:
+        return 0;
+    }
+  }
+  return 1;
+}
+
+// Headers Born manages itself; setting them would corrupt the request
+// framing or fight the transport, so they are rejected up front.
+// Content-Type is deliberately not in this list: overriding it (for
+// example to application/json on a POST) is a normal use.
+static int header_reserved(Str* n) {
+  static const char* names[] = {
+      "host", "content-length", "connection", "transfer-encoding",
+      "trailer", "upgrade", "expect", "keep-alive", "proxy-connection",
+      "te",
+  };
+  for (u64 i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    if (ci_eq(n->bytes, (u64)n->len, names[i])) return 1;
+  return 0;
+}
+
+// Validate a user header map into a request header list. Returns 1 on
+// success; on failure returns 0 with *err set and nothing sent. CRLF
+// or control bytes in a name or value are always rejected, never
+// stripped-and-sent, so a header can never inject extra headers or a
+// second request.
+// The hop/resolve helpers are noinline: a Url is 2.3 KB, and inlining
+// them into http_request would push its frame past the Windows
+// __chkstk threshold, which the freestanding runtime cannot satisfy.
+__attribute__((noinline)) static int validate_headers(Map* m, ReqHeaders* out, Str** err) {
+  out->items = 0;
+  out->count = 0;
+  if (!m) return 1;
+  i64 alive = 0;
+  for (i64 e = 0; e < m->entry_len; e++)
+    if (m->entries[e].alive) alive++;
+  if (alive > 64) {
+    *err = str_from_cstr("net: too many headers (max 64)");
+    return 0;
+  }
+  ReqHeader* items = (ReqHeader*)rt_alloc(
+      (u64)(alive > 0 ? alive : 1) * sizeof(ReqHeader));
+  i64 n = 0;
+  u64 total = 0;
+  for (i64 e = 0; e < m->entry_len; e++) {
+    if (!m->entries[e].alive) continue;
+    Str* name = m->entries[e].key;
+    Str* value = (Str*)m->entries[e].val;
+    if (!header_name_ok(name)) {
+      // Do not echo the name: it may contain control bytes.
+      *err = str_from_cstr("net: invalid header name");
+      return 0;
+    }
+    if (header_reserved(name)) {
+      *err = err_quoted_suffix("net: header '", name,
+                               " is managed by Born and cannot be set");
+      return 0;
+    }
+    for (i64 i = 0; i < n; i++) {
+      if (ci_str_eq(items[i].name, name)) {
+        *err = err_quoted("net: duplicate header '", name);
+        return 0;
+      }
+    }
+    if (value->len > 8192) {
+      *err = err_quoted_suffix("net: header value too large for '", name, "");
+      return 0;
+    }
+    for (i64 i = 0; i < value->len; i++) {
+      unsigned char c = (unsigned char)value->bytes[i];
+      if (c == 0x7f || (c < 0x20 && c != '\t')) {
+        *err = err_quoted_suffix("net: invalid header value for '", name, "");
+        return 0;
+      }
+    }
+    // Trim leading/trailing optional whitespace, as HTTP parsers do.
+    i64 vs = 0, ve = value->len;
+    while (vs < ve && (value->bytes[vs] == ' ' || value->bytes[vs] == '\t')) vs++;
+    while (ve > vs && (value->bytes[ve - 1] == ' ' || value->bytes[ve - 1] == '\t')) ve--;
+    total += (u64)name->len + (u64)(ve - vs) + 4;
+    if (total > 32768) {
+      *err = str_from_cstr("net: headers too large (max 32768 bytes)");
+      return 0;
+    }
+    items[n].name = rt_str_new(name->bytes, name->len);
+    items[n].value = rt_str_new(value->bytes + vs, ve - vs);
+    items[n].alive = 1;
+    n++;
+  }
+  out->items = items;
+  out->count = n;
+  return 1;
+}
+
+static int headers_have(ReqHeaders* h, const char* lit) {
+  for (i64 i = 0; i < h->count; i++)
+    if (h->items[i].alive &&
+        ci_eq(h->items[i].name->bytes, (u64)h->items[i].name->len, lit))
+      return 1;
+  return 0;
+}
+// On a cross-origin redirect, credentials must not leak to the new
+// origin: drop Authorization and Cookie style headers. Other custom
+// headers are kept, as browsers and curl do.
+static void headers_strip_sensitive(ReqHeaders* h) {
+  for (i64 i = 0; i < h->count; i++) {
+    Str* n = h->items[i].name;
+    if (ci_eq(n->bytes, (u64)n->len, "authorization") ||
+        ci_eq(n->bytes, (u64)n->len, "cookie") ||
+        ci_eq(n->bytes, (u64)n->len, "proxy-authorization"))
+      h->items[i].alive = 0;
+  }
+}
+// When a redirect turns a POST into a GET the body is dropped, and so
+// are the headers describing it.
+static void headers_drop_content(ReqHeaders* h) {
+  for (i64 i = 0; i < h->count; i++) {
+    Str* n = h->items[i].name;
+    if (ci_prefix(n->bytes, (u64)n->len, "content-"))
+      h->items[i].alive = 0;
+  }
+}
+
+// ---- most recent response, for net.status() / net.header() ----
+
+static i64 g_resp_status;
+static Str** g_resp_names;
+static Str** g_resp_values;
+static i64 g_resp_count;
+
+typedef struct { Str** names; Str** values; i64 count; } RespHeaders;
+
+// Parse a header block (lines of "Name: value", CRLF or LF endings,
+// no status line) into name/value lists. Folded continuation lines
+// and lines without a colon are skipped, never unfolded. Returns 0
+// only when the block has an unreasonable number of headers.
+__attribute__((noinline)) static int parse_resp_headers(const char* buf, u64 len, RespHeaders* out) {
+  u64 lines = 1;
+  for (u64 i = 0; i < len; i++) if (buf[i] == '\n') lines++;
+  if (lines > 512) return 0;
+  out->names = (Str**)rt_alloc(lines * sizeof(Str*));
+  out->values = (Str**)rt_alloc(lines * sizeof(Str*));
+  out->count = 0;
+  u64 pos = 0;
+  while (pos < len) {
+    u64 line_start = pos;
+    while (pos < len && buf[pos] != '\n') pos++;
+    u64 line_end = pos;
+    if (line_end > line_start && buf[line_end - 1] == '\r') line_end--;
+    if (pos < len) pos++; // skip the LF
+    if (line_end == line_start) continue;
+    if (buf[line_start] == ' ' || buf[line_start] == '\t') continue;
+    u64 colon = line_start;
+    while (colon < line_end && buf[colon] != ':') colon++;
+    if (colon >= line_end) continue;
+    u64 name_end = colon;
+    while (name_end > line_start &&
+           (buf[name_end - 1] == ' ' || buf[name_end - 1] == '\t'))
+      name_end--;
+    if (name_end == line_start) continue;
+    u64 vstart = colon + 1;
+    while (vstart < line_end && (buf[vstart] == ' ' || buf[vstart] == '\t')) vstart++;
+    u64 vend = line_end;
+    while (vend > vstart && (buf[vend - 1] == ' ' || buf[vend - 1] == '\t')) vend--;
+    out->names[out->count] =
+        rt_str_new(buf + line_start, (i64)(name_end - line_start));
+    out->values[out->count] = rt_str_new(buf + vstart, (i64)(vend - vstart));
+    out->count++;
+  }
+  return 1;
+}
+
+static Str* resp_header_first(RespHeaders* h, const char* lit) {
+  for (i64 i = 0; i < h->count; i++)
+    if (ci_eq(h->names[i]->bytes, (u64)h->names[i]->len, lit))
+      return h->values[i];
+  return 0;
+}
+
 #ifdef _WIN32
 typedef u64 SOCKET;
 __declspec(dllimport) int WINAPI WSAStartup(u16, void*);
@@ -2115,8 +2358,8 @@ static void net_set_recv_timeout(SOCKET s, i64 ms) {
 typedef i64 SOCKET;
 static int dns_resolve(const char* host, u8 ip[4]) {
   if (parse_ipv4(host, ip)) return 1;
-  if ((bytes_eq(host, "localhost", 9) && host[9] == 0) ||
-      (bytes_eq(host, "localhost.", 10) && host[10] == 0)) {
+  u64 hlen = cstr_len(host);
+  if (ci_eq(host, hlen, "localhost") || ci_eq(host, hlen, "localhost.")) {
     ip[0] = 127; ip[1] = 0; ip[2] = 0; ip[3] = 1; return 1;
   }
   // Find a nameserver in /etc/resolv.conf.
@@ -2268,10 +2511,15 @@ static void net_set_recv_timeout(SOCKET s, i64 ms) {
 }
 #endif
 
+// One completed request/response exchange (one redirect hop).
+typedef struct { int status; RespHeaders headers; Str* body; } Hop;
 
 #ifdef _WIN32
 // ---- HTTPS on Windows: WinHTTP, the OS TLS stack. Certificate
-// verification is WinHTTP's default and stays on.
+// verification is WinHTTP's default and stays on. WinHTTP's own
+// redirect, cookie and authentication handling is disabled so the
+// shared redirect logic above the transport decides everything,
+// exactly as on Linux.
 typedef unsigned short u16w;
 __declspec(dllimport) void* WINAPI WinHttpOpen(const u16w*, DWORD, const u16w*, const u16w*, DWORD);
 __declspec(dllimport) void* WINAPI WinHttpConnect(void*, const u16w*, u16w, DWORD);
@@ -2282,7 +2530,10 @@ __declspec(dllimport) BOOL WINAPI WinHttpQueryDataAvailable(void*, DWORD*);
 __declspec(dllimport) BOOL WINAPI WinHttpReadData(void*, void*, DWORD, DWORD*);
 __declspec(dllimport) BOOL WINAPI WinHttpCloseHandle(void*);
 __declspec(dllimport) BOOL WINAPI WinHttpSetTimeouts(void*, int, int, int, int);
+__declspec(dllimport) BOOL WINAPI WinHttpSetOption(void*, DWORD, void*, DWORD);
+__declspec(dllimport) BOOL WINAPI WinHttpQueryHeaders(void*, DWORD, const u16w*, void*, DWORD*, DWORD*);
 __declspec(dllimport) int WINAPI MultiByteToWideChar(unsigned int, DWORD, const char*, int, u16w*, int);
+__declspec(dllimport) int WINAPI WideCharToMultiByte(unsigned int, DWORD, const u16w*, int, char*, int, const char*, BOOL*);
 
 static u16w* to_wide(const char* s) {
   u64 n = cstr_len(s);
@@ -2295,52 +2546,147 @@ static u16w* to_wide(const char* s) {
   return buf;
 }
 
-// Returns 1 and sets *out on success (body may be empty), 0 on failure.
-static int winhttp_request(const Url* u, Str* body, int is_post, Str** out) {
+// Returns 1 and fills *out on success, 0 on failure.
+__attribute__((noinline)) static int winhttp_hop(const Url* u, Str* body, int is_post,
+                       ReqHeaders* hdrs, i64 deadline, Hop* out) {
   static const u16w agent[] = {'B', 'o', 'r', 'n', 0};
   static const u16w get_m[] = {'G', 'E', 'T', 0};
   static const u16w post_m[] = {'P', 'O', 'S', 'T', 0};
-  static const u16w ctype[] = {
-      'C','o','n','t','e','n','t','-','T','y','p','e',':',' ',
-      't','e','x','t','/','p','l','a','i','n','\r','\n',0};
+  i64 remain = deadline - rt_time_millis();
+  if (remain <= 0) return 0;
   // WINHTTP_ACCESS_TYPE_NO_PROXY = 1: direct connection, same as the
   // Linux path (no proxy configuration is read).
   void* session = WinHttpOpen(agent, 1, 0, 0, 0);
   if (!session) return 0;
-  // resolve/connect/send/receive timeouts (ms): a stalled peer cannot
-  // hold the request forever. Overall deadline checked in read loop.
-  WinHttpSetTimeouts(session, 10000, 15000, 15000, 30000);
-  i64 deadline = rt_time_millis() + 30000;
+  // resolve/connect/send/receive timeouts (ms), each capped by the
+  // time left in the overall deadline: a stalled peer cannot hold
+  // the request (or a redirect chain) forever.
+  int cap = remain > 30000 ? 30000 : (int)remain;
+  WinHttpSetTimeouts(session, cap < 10000 ? cap : 10000,
+                     cap < 15000 ? cap : 15000, cap < 15000 ? cap : 15000, cap);
   void* conn = WinHttpConnect(session, to_wide(u->host), (u16w)u->port, 0);
   if (!conn) { WinHttpCloseHandle(session); return 0; }
   // WINHTTP_FLAG_SECURE = 0x00800000: TLS with certificate verification.
   void* req = WinHttpOpenRequest(conn, is_post ? post_m : get_m,
                                  to_wide(u->path), 0, 0, 0, 0x00800000U);
   if (!req) { WinHttpCloseHandle(conn); WinHttpCloseHandle(session); return 0; }
+  // WINHTTP_OPTION_DISABLE_FEATURE = 63 with WINHTTP_DISABLE_COOKIES
+  // (1) | WINHTTP_DISABLE_REDIRECTS (2) | WINHTTP_DISABLE_AUTHENTICATION
+  // (4): redirects are followed by Born's shared logic (with its
+  // downgrade refusal and credential stripping), no cookie jar is
+  // kept, and no credentials are answered automatically. If this
+  // cannot be set, fail rather than silently change semantics.
+  DWORD disable = 1 | 2 | 4;
+  if (!WinHttpSetOption(req, 63, &disable, 4)) {
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session); return 0;
+  }
+  // WINHTTP_OPTION_REDIRECT_POLICY = 88, NEVER = 0 (best effort; the
+  // disable above already covers it where supported).
+  DWORD never = 0;
+  WinHttpSetOption(req, 88, &never, 4);
+  // Build the custom header block ("Name: value\r\n" lines). A POST
+  // without a custom Content-Type gets the historical default.
+  u64 hcap = 64;
+  for (i64 i = 0; i < hdrs->count; i++)
+    if (hdrs->items[i].alive)
+      hcap += (u64)hdrs->items[i].name->len +
+              (u64)hdrs->items[i].value->len + 4;
+  char* hbuf = (char*)rt_alloc(hcap);
+  u64 hn = 0;
+  for (i64 i = 0; i < hdrs->count; i++) {
+    if (!hdrs->items[i].alive) continue;
+    Str* name = hdrs->items[i].name;
+    Str* value = hdrs->items[i].value;
+    memcpy(hbuf + hn, name->bytes, (u64)name->len); hn += (u64)name->len;
+    hbuf[hn++] = ':';
+    if (value->len > 0) {
+      hbuf[hn++] = ' ';
+      memcpy(hbuf + hn, value->bytes, (u64)value->len); hn += (u64)value->len;
+    }
+    hbuf[hn++] = '\r'; hbuf[hn++] = '\n';
+  }
+  if (is_post && !headers_have(hdrs, "content-type")) {
+    const char* ct = "Content-Type: text/plain\r\n";
+    u64 ctl = cstr_len(ct);
+    memcpy(hbuf + hn, ct, ctl); hn += ctl;
+  }
+  hbuf[hn] = 0;
   DWORD body_len = is_post && body ? (DWORD)body->len : 0;
-  int ok = WinHttpSendRequest(req, is_post ? ctype : 0,
-                              is_post ? (DWORD)-1 : 0,
+  int ok = WinHttpSendRequest(req, hn > 0 ? to_wide(hbuf) : 0,
+                              hn > 0 ? (DWORD)-1 : 0,
                               body_len ? (void*)body->bytes : 0,
                               body_len, body_len, 0) &&
            WinHttpReceiveResponse(req, 0);
-  u64 cap = 65536, len = 0;
-  if (alloc_would_oom(cap)) {
+  if (!ok) {
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session); return 0;
+  }
+  // Status code: WINHTTP_QUERY_STATUS_CODE (19) as a number
+  // (WINHTTP_QUERY_FLAG_NUMBER = 0x20000000).
+  DWORD status = 0, slen = 4;
+  if (!WinHttpQueryHeaders(req, 19 | 0x20000000U, 0, &status, &slen, 0) ||
+      status < 100 || status > 599) {
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session); return 0;
+  }
+  // Raw header block: WINHTTP_QUERY_RAW_HEADERS_CRLF = 22. Query the
+  // size first (buffer NULL), then read it.
+  DWORD hlen = 0;
+  WinHttpQueryHeaders(req, 22, 0, 0, &hlen, 0);
+  if (hlen == 0 || alloc_would_oom(hlen + 2)) {
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session);
+    if (hlen != 0) oom_throw();
+    return 0;
+  }
+  u16w* wbuf = (u16w*)rt_alloc(hlen + 2);
+  if (!WinHttpQueryHeaders(req, 22, 0, wbuf, &hlen, 0)) {
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session); return 0;
+  }
+  int need = WideCharToMultiByte(65001, 0, wbuf, -1, 0, 0, 0, 0);
+  if (need <= 0 || alloc_would_oom((u64)need)) {
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session);
+    if (need > 0) oom_throw();
+    return 0;
+  }
+  char* raw = (char*)rt_alloc((u64)need);
+  if (WideCharToMultiByte(65001, 0, wbuf, -1, raw, need, 0, 0) <= 0) {
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session); return 0;
+  }
+  u64 raw_len = (u64)need - 1;
+  // The raw block starts with the status line; skip it.
+  u64 hstart = 0;
+  if (raw_len >= 5 && bytes_eq(raw, "HTTP/", 5)) {
+    while (hstart < raw_len && raw[hstart] != '\n') hstart++;
+    if (hstart < raw_len) hstart++;
+  }
+  RespHeaders resp;
+  if (!parse_resp_headers(raw + hstart, raw_len - hstart, &resp)) {
+    WinHttpCloseHandle(req); WinHttpCloseHandle(conn);
+    WinHttpCloseHandle(session); return 0;
+  }
+  u64 capb = 65536, len = 0;
+  if (alloc_would_oom(capb)) {
     WinHttpCloseHandle(req); WinHttpCloseHandle(conn);
     WinHttpCloseHandle(session); oom_throw();
   }
-  char* buf = (char*)rt_alloc(cap);
+  char* buf = (char*)rt_alloc(capb);
   while (ok) {
     if (rt_time_millis() > deadline) { ok = 0; break; }
     DWORD avail = 0;
     if (!WinHttpQueryDataAvailable(req, &avail)) { ok = 0; break; }
     if (avail == 0) break;
-    if (len + avail + 1 > cap) {
-      if (alloc_would_oom(cap * 2 + avail)) {
+    if (len + avail + 1 > capb) {
+      if (alloc_would_oom(capb * 2 + avail)) {
         WinHttpCloseHandle(req); WinHttpCloseHandle(conn);
         WinHttpCloseHandle(session); oom_throw();
       }
-      char* nb = (char*)rt_alloc(cap * 2 + avail);
-      memcpy(nb, buf, len); buf = nb; cap = cap * 2 + avail;
+      char* nb = (char*)rt_alloc(capb * 2 + avail);
+      memcpy(nb, buf, len); buf = nb; capb = capb * 2 + avail;
     }
     DWORD got = 0;
     if (!WinHttpReadData(req, buf + len, avail, &got)) { ok = 0; break; }
@@ -2351,7 +2697,12 @@ static int winhttp_request(const Url* u, Str* body, int is_post, Str** out) {
   WinHttpCloseHandle(conn);
   WinHttpCloseHandle(session);
   if (!ok) return 0;
-  *out = rt_str_new(buf, (i64)len);
+  // WinHTTP already decoded chunked bodies and honored
+  // Content-Length; a 204/304 response has no body by definition.
+  if (status == 204 || status == 304) len = 0;
+  out->status = (int)status;
+  out->headers = resp;
+  out->body = rt_str_new(buf, (i64)len);
   return 1;
 }
 #else
@@ -2399,20 +2750,7 @@ static void* tls_wrap(SOCKET s, const char* host, void** ctx_out) {
   *ctx_out = ctx;
   return ssl;
 }
-#endif
 
-// Case-insensitive equality of buf[0..n) with a lowercase literal.
-static int ci_eq(const char* buf, u64 n, const char* lit) {
-  if (cstr_len(lit) != n) return 0;
-  for (u64 i = 0; i < n; i++) {
-    char c = buf[i];
-    if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-    if (c != lit[i]) return 0;
-  }
-  return 1;
-}
-
-#ifndef _WIN32
 // SSL_write may write only part of the buffer; loop until done.
 static int ssl_write_all(void* ssl, const char* buf, u64 len) {
   while (len > 0) {
@@ -2425,55 +2763,46 @@ static int ssl_write_all(void* ssl, const char* buf, u64 len) {
 }
 #endif
 
-static Str* http_request(Str* url, Str* body, int is_post) {
-  Url u;
-  if (str_has_nul(url) || !parse_url(url, &u)) {
-    // Do not echo a URL containing NUL/control bytes into the message.
-    if (str_has_nul(url))
-      signal_error(str_from_cstr("net: invalid URL (embedded NUL)"));
-    else
-      signal_error(err_quoted("net: invalid URL '", url));
-    return rt_str_new("", 0);
-  }
-  // Overall deadline for the whole response (30s), so a slow-drip
-  // server cannot hold the request forever by resetting a per-recv
-  // timeout with one byte at a time.
-  i64 deadline = rt_time_millis() + 30000;
-#ifdef _WIN32
-  if (u.tls) {
-    Str* result = 0;
-    if (winhttp_request(&u, body, is_post, &result)) {
-      clear_error();
-      return result;
-    }
-    signal_error(err_quoted(
-        "net: HTTPS request failed (connection or certificate "
-        "verification) for '",
-        str_from_cstr(u.host)));
-    return rt_str_new("", 0);
-  }
-#endif
-  SOCKET s = net_connect(&u);
+static u64 append_bytes(char* dst, u64 n, const char* s, u64 len) {
+  memcpy(dst + n, s, len);
+  return n + len;
+}
+static u64 append_cstr(char* dst, u64 n, const char* s) {
+  return append_bytes(dst, n, s, cstr_len(s));
+}
+
+// Raw-socket hop: HTTP on both systems, HTTPS via OpenSSL on Linux.
+// (Windows HTTPS goes through WinHTTP above.) Returns 1 and fills
+// *out, or 0 with *err set. The socket is always closed before an
+// error is reported or an OOM unwinds.
+__attribute__((noinline)) static int raw_hop(const Url* u, Str* body, int is_post,
+                   ReqHeaders* hdrs, i64 deadline, Hop* out, Str** err) {
+  SOCKET s = net_connect(u);
   if ((i64)s < 0) {
-    signal_error(err_quoted("net: cannot connect to '", str_from_cstr(u.host)));
-    return rt_str_new("", 0);
+    *err = err_quoted("net: cannot connect to '", str_from_cstr(u->host));
+    return 0;
   }
   void* ssl = 0;
   void* ssl_ctx = 0;
+  (void)ssl_ctx; // used by the Linux TLS path below
 #ifndef _WIN32
-  if (u.tls) {
-    ssl = tls_wrap(s, u.host, &ssl_ctx);
+  if (u->tls) {
+    ssl = tls_wrap(s, u->host, &ssl_ctx);
     if (!ssl) {
       net_close(s);
-      signal_error(err_quoted(
+      *err = err_quoted(
           "net: TLS handshake or certificate verification failed for '",
-          str_from_cstr(u.host)));
-      return rt_str_new("", 0);
+          str_from_cstr(u->host));
+      return 0;
     }
   }
 #endif
-  // Build request head.
-  u64 hcap = 4096;
+  // Build request head, sized for the path, host and custom headers.
+  u64 hcap = 512 + cstr_len(u->path) + cstr_len(u->host);
+  for (i64 i = 0; i < hdrs->count; i++)
+    if (hdrs->items[i].alive)
+      hcap += (u64)hdrs->items[i].name->len +
+              (u64)hdrs->items[i].value->len + 4;
   if (alloc_would_oom(hcap)) {
 #ifndef _WIN32
     if (ssl) { SSL_free(ssl); SSL_CTX_free(ssl_ctx); }
@@ -2483,21 +2812,31 @@ static Str* http_request(Str* url, Str* body, int is_post) {
   }
   char* head = (char*)rt_alloc(hcap);
   u64 hn = 0;
-  const char* method = is_post ? "POST " : "GET ";
-  u64 ml = cstr_len(method); memcpy(head + hn, method, ml); hn += ml;
-  u64 pl = cstr_len(u.path); memcpy(head + hn, u.path, pl); hn += pl;
-  const char* tail1 = " HTTP/1.0\r\nHost: ";
-  u64 t1 = cstr_len(tail1); memcpy(head + hn, tail1, t1); hn += t1;
-  u64 hl = cstr_len(u.host); memcpy(head + hn, u.host, hl); hn += hl;
-  if (u.port != (u.tls ? 443 : 80)) {
+  hn = append_cstr(head, hn, is_post ? "POST " : "GET ");
+  hn = append_cstr(head, hn, u->path);
+  hn = append_cstr(head, hn, " HTTP/1.0\r\nHost: ");
+  hn = append_cstr(head, hn, u->host);
+  if (u->port != (u->tls ? 443 : 80)) {
     head[hn++] = ':';
-    hn += (u64)fmt_int(head + hn, u.port);
+    hn += (u64)fmt_int(head + hn, u->port);
   }
-  const char* tail2 = "\r\nUser-Agent: Born\r\nConnection: close\r\n";
-  u64 t2 = cstr_len(tail2); memcpy(head + hn, tail2, t2); hn += t2;
+  hn = append_cstr(head, hn, "\r\nUser-Agent: Born\r\nConnection: close\r\n");
+  for (i64 i = 0; i < hdrs->count; i++) {
+    if (!hdrs->items[i].alive) continue;
+    Str* name = hdrs->items[i].name;
+    Str* value = hdrs->items[i].value;
+    hn = append_bytes(head, hn, name->bytes, (u64)name->len);
+    head[hn++] = ':';
+    if (value->len > 0) {
+      head[hn++] = ' ';
+      hn = append_bytes(head, hn, value->bytes, (u64)value->len);
+    }
+    head[hn++] = '\r'; head[hn++] = '\n';
+  }
   if (is_post) {
-    const char* ct = "Content-Type: text/plain\r\nContent-Length: ";
-    u64 ctl = cstr_len(ct); memcpy(head + hn, ct, ctl); hn += ctl;
+    if (!headers_have(hdrs, "content-type"))
+      hn = append_cstr(head, hn, "Content-Type: text/plain\r\n");
+    hn = append_cstr(head, hn, "Content-Length: ");
     hn += (u64)fmt_int(head + hn, body ? body->len : 0);
     head[hn++] = '\r'; head[hn++] = '\n';
   }
@@ -2522,8 +2861,8 @@ static Str* http_request(Str* url, Str* body, int is_post) {
     if (ssl) { SSL_free(ssl); SSL_CTX_free(ssl_ctx); }
 #endif
     net_close(s);
-    signal_error(err_quoted("net: request failed for '", str_from_cstr(u.host)));
-    return rt_str_new("", 0);
+    *err = err_quoted("net: request failed for '", str_from_cstr(u->host));
+    return 0;
   }
   u64 cap = 65536, len = 0;
   if (alloc_would_oom(cap)) {
@@ -2581,157 +2920,461 @@ static Str* http_request(Str* url, Str* body, int is_post) {
 #endif
   net_close(s);
   if (recv_failed) {
-    signal_error(err_quoted("net: request failed for '", str_from_cstr(u.host)));
-    return rt_str_new("", 0);
+    *err = err_quoted("net: request failed for '", str_from_cstr(u->host));
+    return 0;
   }
-  // Split headers and body.
-  u64 split = 0; int found = 0;
-  for (u64 i = 0; i + 3 < len; i++) {
-    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
-      split = i + 4; found = 1; break;
-    }
-  }
-  if (!found) {
-    signal_error(err_quoted("net: bad response from '", str_from_cstr(u.host)));
-    return rt_str_new("", 0);
-  }
-  // Status line must look like "HTTP/<digit>.<digit> ...".
-  if (len < 12 || !bytes_eq(buf, "HTTP/", 5) ||
-      buf[5] < '0' || buf[5] > '9' || buf[6] != '.' ||
-      buf[7] < '0' || buf[7] > '9' || buf[8] != ' ') {
-    signal_error(err_quoted("net: bad response from '", str_from_cstr(u.host)));
-    return rt_str_new("", 0);
-  }
-  // Parse headers line by line. Chunked decoding applies only when a
-  // Transfer-Encoding header actually says so (not when the word
-  // "chunked" appears anywhere in the headers). Content-Length is
-  // honored for non-chunked responses.
-  int chunked = 0;
-  int has_cl = 0;
-  u64 content_length = 0;
-  {
-    u64 pos = 0;
-    // Skip the status line.
-    while (pos + 1 < split && !(buf[pos] == '\r' && buf[pos + 1] == '\n')) pos++;
-    pos += 2;
-    while (pos < split) {
-      u64 line_start = pos;
-      while (pos + 1 < split && !(buf[pos] == '\r' && buf[pos + 1] == '\n')) pos++;
-      u64 line_end = pos; // exclusive, before CRLF
-      pos += 2;
-      if (line_end == line_start) break; // blank line: end of headers
-      // Find ':' separating name and value.
-      u64 colon = line_start;
-      while (colon < line_end && buf[colon] != ':') colon++;
-      if (colon >= line_end) continue;
-      u64 name_end = colon;
-      while (name_end > line_start &&
-             (buf[name_end - 1] == ' ' || buf[name_end - 1] == '\t'))
-        name_end--;
-      u64 vstart = colon + 1;
-      while (vstart < line_end && (buf[vstart] == ' ' || buf[vstart] == '\t')) vstart++;
-      u64 vend = line_end;
-      while (vend > vstart && (buf[vend - 1] == ' ' || buf[vend - 1] == '\t')) vend--;
-      if (ci_eq(buf + line_start, name_end - line_start, "transfer-encoding")) {
-        // Comma-separated token list; chunked must be a whole token.
-        u64 t = vstart;
-        while (t < vend) {
-          u64 te = t;
-          while (te < vend && buf[te] != ',') te++;
-          u64 ts = t, tee = te;
-          while (ts < tee && (buf[ts] == ' ' || buf[ts] == '\t')) ts++;
-          while (tee > ts && (buf[tee - 1] == ' ' || buf[tee - 1] == '\t')) tee--;
-          if (ci_eq(buf + ts, tee - ts, "chunked")) chunked = 1;
-          t = te + 1;
-        }
-      } else if (ci_eq(buf + line_start, name_end - line_start, "content-length")) {
-        if (!has_cl) {
-          u64 v = 0; int any = 0; int bad = 0;
-          for (u64 q = vstart; q < vend; q++) {
-            if (buf[q] < '0' || buf[q] > '9') { bad = 1; break; }
-            any = 1;
-            // Saturate instead of overflowing; a huge length simply
-            // means the body is shorter than promised (an error).
-            if (v < (1ULL << 60)) v = v * 10 + (u64)(buf[q] - '0');
-          }
-          if (any && !bad) { has_cl = 1; content_length = v; }
-        }
-      }
-    }
-  }
-  const char* body_p = buf + split;
-  u64 body_len = len - split;
-  if (!chunked) {
-    if (has_cl) {
-      if (body_len < content_length) {
-        signal_error(err_quoted("net: bad response from '", str_from_cstr(u.host)));
-        return rt_str_new("", 0);
-      }
-      body_len = content_length; // truncate any extra bytes
-    }
-    clear_error();
-    return rt_str_new(body_p, (i64)body_len);
-  }
-  // Decode chunks strictly: a malformed size line, a size larger than
-  // the bytes actually received, or a missing terminator is a bad
-  // response error, never a crash or a silent empty success.
-  if (alloc_would_oom(body_len + 1)) oom_throw();
-  char* out = (char*)rt_alloc(body_len + 1);
-  u64 on = 0; u64 pos = 0;
+  // Parse the response. Interim 1xx responses (100 Continue, 103
+  // Early Hints, ...) carry headers only; skip them and parse the
+  // final response that follows in the same stream. 101 Switching
+  // Protocols is final (and unsupported beyond returning its body).
+  u64 offset = 0;
+  int status = 0;
+  u64 split = 0;      // start of the final response body
+  u64 lines_start = 0; // start of the final header lines
   for (;;) {
-    if (pos >= body_len) goto bad_chunked; // no terminating 0 chunk
-    u64 size = 0; int digits = 0;
-    while (pos < body_len) {
-      char c = body_p[pos];
-      int digit = -1;
-      if (c >= '0' && c <= '9') digit = c - '0';
-      else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
-      else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
-      if (digit < 0) break;
-      digits++;
-      if (digits > 32) goto bad_chunked; // cap hex digits
-      // Overflow-checked accumulation (ffffffffffffffff must not wrap).
-      if (size > (~0ULL - (u64)digit) / 16) goto bad_chunked;
-      size = size * 16 + (u64)digit;
+    u64 found = 0;
+    for (u64 i = offset; i + 3 < len; i++) {
+      if (buf[i] == '\r' && buf[i + 1] == '\n' &&
+          buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+        split = i + 4; found = 1; break;
+      }
+    }
+    if (!found) goto bad_response;
+    // Status line must look like "HTTP/<digit>.<digit> <NNN>...".
+    if (len - offset < 12 || !bytes_eq(buf + offset, "HTTP/", 5) ||
+        buf[offset + 5] < '0' || buf[offset + 5] > '9' ||
+        buf[offset + 6] != '.' ||
+        buf[offset + 7] < '0' || buf[offset + 7] > '9' ||
+        buf[offset + 8] != ' ' ||
+        buf[offset + 9] < '0' || buf[offset + 9] > '9' ||
+        buf[offset + 10] < '0' || buf[offset + 10] > '9' ||
+        buf[offset + 11] < '0' || buf[offset + 11] > '9' ||
+        (buf[offset + 12] != ' ' && buf[offset + 12] != '\r'))
+      goto bad_response;
+    status = (buf[offset + 9] - '0') * 100 +
+             (buf[offset + 10] - '0') * 10 + (buf[offset + 11] - '0');
+    if (status < 100 || status > 599) goto bad_response;
+    if (status >= 100 && status < 200 && status != 101) {
+      offset = split;
+      continue;
+    }
+    // Header lines start after the status line.
+    lines_start = offset;
+    while (lines_start + 1 < split &&
+           !(buf[lines_start] == '\r' && buf[lines_start + 1] == '\n'))
+      lines_start++;
+    lines_start += 2;
+    break;
+  }
+  {
+    RespHeaders resp;
+    u64 head_end = split - 4; // index of the CRLFCRLF
+    if (lines_start > head_end ||
+        !parse_resp_headers(buf + lines_start, head_end - lines_start, &resp))
+      goto bad_response;
+    out->status = status;
+    out->headers = resp;
+  }
+  {
+    const char* body_p = buf + split;
+    u64 body_len = len - split;
+    // 204 No Content and 304 Not Modified have no body, whatever a
+    // stray Content-Length or Transfer-Encoding claims.
+    if (status == 204 || status == 304) {
+      out->body = rt_str_new("", 0);
+      return 1;
+    }
+    // Chunked decoding applies only when a Transfer-Encoding header
+    // actually says so. Content-Length is honored otherwise.
+    int chunked = 0;
+    for (i64 hi = 0; hi < out->headers.count; hi++) {
+      if (!ci_eq(out->headers.names[hi]->bytes,
+                 (u64)out->headers.names[hi]->len, "transfer-encoding"))
+        continue;
+      // Comma-separated token list; chunked must be a whole token.
+      // Every Transfer-Encoding header counts, not just the first.
+      Str* te = out->headers.values[hi];
+      u64 t = 0;
+      while (t < (u64)te->len) {
+        u64 te_end = t;
+        while (te_end < (u64)te->len && te->bytes[te_end] != ',') te_end++;
+        u64 ts = t, tee = te_end;
+        while (ts < tee && (te->bytes[ts] == ' ' || te->bytes[ts] == '\t')) ts++;
+        while (tee > ts && (te->bytes[tee - 1] == ' ' || te->bytes[tee - 1] == '\t')) tee--;
+        if (ci_eq(te->bytes + ts, tee - ts, "chunked")) chunked = 1;
+        t = te_end + 1;
+      }
+    }
+    if (!chunked) {
+      // Repeated Content-Length headers must agree; differing values
+      // are a bad response, never a guess.
+      int has_cl = 0;
+      u64 cl_value = 0;
+      for (i64 hi = 0; hi < out->headers.count; hi++) {
+        if (!ci_eq(out->headers.names[hi]->bytes,
+                   (u64)out->headers.names[hi]->len, "content-length"))
+          continue;
+        Str* cl = out->headers.values[hi];
+        if (cl->len == 0) continue;
+        u64 v = 0; int bad = 0;
+        for (i64 q = 0; q < cl->len; q++) {
+          char c = cl->bytes[q];
+          if (c < '0' || c > '9') { bad = 1; break; }
+          // Saturate instead of overflowing; a huge length simply
+          // means the body is shorter than promised (an error).
+          if (v < (1ULL << 60)) v = v * 10 + (u64)(c - '0');
+        }
+        if (bad) continue;
+        if (has_cl && v != cl_value) goto bad_response;
+        has_cl = 1;
+        cl_value = v;
+      }
+      if (has_cl) {
+        if (body_len < cl_value) goto bad_response;
+        body_len = cl_value; // truncate any extra bytes
+      }
+      out->body = rt_str_new(body_p, (i64)body_len);
+      return 1;
+    }
+    // Decode chunks strictly: a malformed size line, a size larger
+    // than the bytes actually received, or a missing terminator is a
+    // bad response error, never a crash or a silent empty success.
+    if (alloc_would_oom(body_len + 1)) oom_throw();
+    char* decoded = (char*)rt_alloc(body_len + 1);
+    u64 on = 0; u64 pos = 0;
+    for (;;) {
+      if (pos >= body_len) goto bad_response; // no terminating 0 chunk
+      u64 size = 0; int digits = 0;
+      while (pos < body_len) {
+        char c = body_p[pos];
+        int digit = -1;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+        if (digit < 0) break;
+        digits++;
+        if (digits > 32) goto bad_response; // cap hex digits
+        // Overflow-checked accumulation (ffffffffffffffff must not wrap).
+        if (size > (~0ULL - (u64)digit) / 16) goto bad_response;
+        size = size * 16 + (u64)digit;
+        pos++;
+      }
+      if (digits == 0) goto bad_response; // e.g. "ZZZ"
+      // Optional spaces, then optional ";extension", then CRLF or LF.
+      while (pos < body_len && (body_p[pos] == ' ' || body_p[pos] == '\t')) pos++;
+      if (pos < body_len && body_p[pos] == ';') {
+        while (pos < body_len && body_p[pos] != '\n') pos++;
+      }
+      if (pos < body_len && body_p[pos] == '\r') pos++;
+      if (pos >= body_len || body_p[pos] != '\n') goto bad_response;
+      pos++;
+      if (size == 0) {
+        // Trailer lines until a blank line or end of body.
+        while (pos < body_len) {
+          u64 ls = pos;
+          while (pos < body_len && body_p[pos] != '\n') pos++;
+          if (pos >= body_len) break; // partial trailer then close: accept
+          u64 le = pos;
+          if (le > ls && body_p[le - 1] == '\r') le--;
+          pos++;
+          if (le == ls) break; // blank line ends trailers
+        }
+        break;
+      }
+      // Subtraction form: size must fit in the bytes remaining.
+      if (size > body_len - pos) goto bad_response;
+      memcpy(decoded + on, body_p + pos, size);
+      on += size; pos += size;
+      // Chunk data must be followed by CRLF or LF.
+      if (pos < body_len && body_p[pos] == '\r') pos++;
+      if (pos >= body_len || body_p[pos] != '\n') goto bad_response;
       pos++;
     }
-    if (digits == 0) goto bad_chunked; // e.g. "ZZZ"
-    // Optional spaces, then optional ";extension", then CRLF or LF.
-    while (pos < body_len && (body_p[pos] == ' ' || body_p[pos] == '\t')) pos++;
-    if (pos < body_len && body_p[pos] == ';') {
-      while (pos < body_len && body_p[pos] != '\n') pos++;
-    }
-    if (pos < body_len && body_p[pos] == '\r') pos++;
-    if (pos >= body_len || body_p[pos] != '\n') goto bad_chunked;
-    pos++;
-    if (size == 0) {
-      // Trailer lines until a blank line or end of body.
-      while (pos < body_len) {
-        u64 ls = pos;
-        while (pos < body_len && body_p[pos] != '\n') pos++;
-        if (pos >= body_len) break; // partial trailer then close: accept
-        u64 le = pos;
-        if (le > ls && body_p[le - 1] == '\r') le--;
-        pos++;
-        if (le == ls) break; // blank line ends trailers
-      }
-      break;
-    }
-    // Subtraction form: size must fit in the bytes remaining.
-    if (size > body_len - pos) goto bad_chunked;
-    memcpy(out + on, body_p + pos, size);
-    on += size; pos += size;
-    // Chunk data must be followed by CRLF or LF.
-    if (pos < body_len && body_p[pos] == '\r') pos++;
-    if (pos >= body_len || body_p[pos] != '\n') goto bad_chunked;
-    pos++;
+    out->body = rt_str_new(decoded, (i64)on);
+    return 1;
   }
-  clear_error();
-  return rt_str_new(out, (i64)on);
-bad_chunked:
-  signal_error(err_quoted("net: bad response from '", str_from_cstr(u.host)));
-  return rt_str_new("", 0);
+bad_response:
+  *err = err_quoted("net: bad response from '", str_from_cstr(u->host));
+  return 0;
 }
 
-Str* rt_net_get(Str* url) { return http_request(url, 0, 0); }
-Str* rt_net_post(Str* url, Str* body) { return http_request(url, body, 1); }
+// ---- redirect Location resolution (RFC 3986 section 5) ----
+
+// Remove "." and ".." segments from an absolute path. in[0..len)
+// starts with '/'; out must hold len + 1 bytes. Returns the new
+// length (always >= 1: an empty result becomes "/").
+static u64 remove_dot_segments(const char* in, u64 len, char* out) {
+  u64 ip = 0, op = 0;
+  while (ip < len) {
+    u64 rem = len - ip;
+    if (rem >= 3 && bytes_eq(in + ip, "../", 3)) { ip += 3; continue; }
+    if (rem >= 2 && bytes_eq(in + ip, "./", 2)) { ip += 2; continue; }
+    if (rem >= 3 && bytes_eq(in + ip, "/./", 3)) { ip += 2; continue; }
+    if (rem == 2 && bytes_eq(in + ip, "/.", 2)) { out[op++] = '/'; break; }
+    if (rem >= 4 && bytes_eq(in + ip, "/../", 4)) {
+      ip += 3; // leave the trailing '/' for the next segment
+      while (op > 0 && out[op - 1] != '/') op--;
+      if (op > 0) op--;
+      continue;
+    }
+    if (rem == 3 && bytes_eq(in + ip, "/..", 3)) {
+      while (op > 0 && out[op - 1] != '/') op--;
+      if (op > 0) op--;
+      out[op++] = '/';
+      break;
+    }
+    if ((rem == 1 && in[ip] == '.') ||
+        (rem == 2 && bytes_eq(in + ip, "..", 2))) { ip = len; continue; }
+    // Move one whole segment, including its leading '/' if present.
+    u64 start = ip;
+    if (in[ip] == '/') ip++;
+    while (ip < len && in[ip] != '/') ip++;
+    memcpy(out + op, in + start, ip - start);
+    op += ip - start;
+  }
+  if (op == 0) out[op++] = '/';
+  out[op] = 0;
+  return op;
+}
+
+// Normalize the path part of a parsed redirect target in place.
+static int normalize_url_path(Url* u) {
+  u64 plen = cstr_len(u->path);
+  u64 q = 0;
+  while (q < plen && u->path[q] != '?') q++;
+  char tmp[2048];
+  u64 n = remove_dot_segments(u->path, q, tmp);
+  if (n + (plen - q) >= sizeof(u->path)) return 0;
+  memcpy(tmp + n, u->path + q, plen - q);
+  tmp[n + (plen - q)] = 0;
+  memcpy(u->path, tmp, n + (plen - q) + 1);
+  return 1;
+}
+
+// Resolve a Location header value against the current URL. Relative
+// references ("/path", "path", "../path", "?query", "//host/path")
+// follow RFC 3986; only http and https targets are accepted. The
+// server's value is never echoed into an error message.
+__attribute__((noinline)) static int resolve_redirect(const Url* cur, Str* loc, Url* out, Str** err) {
+  const char* p = loc->bytes;
+  i64 len = loc->len;
+  while (len > 0 && (p[0] == ' ' || p[0] == '\t')) { p++; len--; }
+  while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+  for (i64 i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)p[i];
+    if (c <= 0x20 || c == 0x7f) {
+      *err = str_from_cstr("net: invalid redirect location");
+      return 0;
+    }
+  }
+  // Fragment is stripped, never sent.
+  for (i64 i = 0; i < len; i++)
+    if (p[i] == '#') { len = i; break; }
+  if (len == 0) { *out = *cur; return 1; } // same URL; the hop cap bounds it
+  if (len > 4096) {
+    *err = str_from_cstr("net: invalid redirect location");
+    return 0;
+  }
+  // A scheme is present when a ':' follows a valid scheme name before
+  // any '/', '?' or '#'.
+  i64 colon = -1;
+  if ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) {
+    for (i64 i = 1; i < len; i++) {
+      char c = p[i];
+      if (c == ':') { colon = i; break; }
+      if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'))
+        break;
+    }
+  }
+  char* cand = (char*)rt_alloc((u64)len + 512);
+  u64 cn = 0;
+  if (colon > 0) {
+    if (!ci_eq(p, (u64)colon, "http") && !ci_eq(p, (u64)colon, "https")) {
+      *err = str_from_cstr("net: refusing redirect to unsupported URL scheme");
+      return 0;
+    }
+    cn = append_bytes(cand, cn, p, (u64)len);
+  } else {
+    cn = append_cstr(cand, cn, cur->tls ? "https:" : "http:");
+    if (len >= 2 && p[0] == '/' && p[1] == '/') {
+      // Scheme-relative: //host/path keeps the current scheme.
+      cn = append_bytes(cand, cn, p, (u64)len);
+    } else {
+      cn = append_cstr(cand, cn, "//");
+      cn = append_cstr(cand, cn, cur->host);
+      if (cur->port != (cur->tls ? 443 : 80)) {
+        cand[cn++] = ':';
+        cn += (u64)fmt_int(cand + cn, cur->port);
+      }
+      if (p[0] == '/') {
+        cn = append_bytes(cand, cn, p, (u64)len);
+      } else if (p[0] == '?') {
+        // Query-only: keep the current path, replace the query.
+        u64 cur_plen = cstr_len(cur->path);
+        u64 q = 0;
+        while (q < cur_plen && cur->path[q] != '?') q++;
+        cn = append_bytes(cand, cn, cur->path, q);
+        cn = append_bytes(cand, cn, p, (u64)len);
+      } else {
+        // Relative path: merge with the current path's directory.
+        u64 cur_plen = cstr_len(cur->path);
+        u64 q = 0;
+        while (q < cur_plen && cur->path[q] != '?') q++;
+        u64 dir = q;
+        while (dir > 0 && cur->path[dir - 1] != '/') dir--;
+        cn = append_bytes(cand, cn, cur->path, dir);
+        cn = append_bytes(cand, cn, p, (u64)len);
+      }
+    }
+  }
+  cand[cn] = 0;
+  if (!parse_url(cand, (i64)cn, out) || !normalize_url_path(out)) {
+    *err = str_from_cstr("net: invalid redirect location");
+    return 0;
+  }
+  return 1;
+}
+
+static int same_origin(const Url* a, const Url* b) {
+  if (a->tls != b->tls || a->port != b->port) return 0;
+  u64 n = cstr_len(a->host);
+  if (n != cstr_len(b->host)) return 0;
+  for (u64 i = 0; i < n; i++) {
+    char ca = a->host[i], cb = b->host[i];
+    if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+    if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+    if (ca != cb) return 0;
+  }
+  return 1;
+}
+
+static Str* http_request(Str* url, Str* body, int is_post, Map* header_map) {
+  g_resp_status = 0;
+  g_resp_names = 0;
+  g_resp_values = 0;
+  g_resp_count = 0;
+  Url u;
+  if (str_has_nul(url) || !parse_url(url->bytes, url->len, &u)) {
+    // Do not echo a URL containing NUL/control bytes into the message.
+    if (str_has_nul(url))
+      signal_error(str_from_cstr("net: invalid URL (embedded NUL)"));
+    else
+      signal_error(err_quoted("net: invalid URL '", url));
+    return rt_str_new("", 0);
+  }
+  ReqHeaders hdrs;
+  Str* err = 0;
+  if (!validate_headers(header_map, &hdrs, &err)) {
+    signal_error(err);
+    return rt_str_new("", 0);
+  }
+  // One overall deadline for the whole request, redirect chain
+  // included, so a slow-drip server cannot hold it forever by
+  // resetting a per-recv timeout with one byte at a time.
+  i64 deadline = rt_time_millis() + 30000;
+  int redirects = 0;
+  for (;;) {
+    if (rt_time_millis() > deadline) {
+      signal_error(err_quoted("net: request failed for '",
+                              str_from_cstr(u.host)));
+      return rt_str_new("", 0);
+    }
+    Hop hop;
+#ifdef _WIN32
+    if (u.tls) {
+      if (!winhttp_hop(&u, body, is_post, &hdrs, deadline, &hop)) {
+        signal_error(err_quoted(
+            "net: HTTPS request failed (connection or certificate "
+            "verification) for '",
+            str_from_cstr(u.host)));
+        return rt_str_new("", 0);
+      }
+    } else
+#endif
+    if (!raw_hop(&u, body, is_post, &hdrs, deadline, &hop, &err)) {
+      signal_error(err);
+      return rt_str_new("", 0);
+    }
+    g_resp_status = hop.status;
+    g_resp_names = hop.headers.names;
+    g_resp_values = hop.headers.values;
+    g_resp_count = hop.headers.count;
+    int is_redirect = hop.status == 301 || hop.status == 302 ||
+                      hop.status == 303 || hop.status == 307 ||
+                      hop.status == 308;
+    Str* location = is_redirect ? resp_header_first(&hop.headers, "location") : 0;
+    if (!location) {
+      clear_error();
+      return hop.body;
+    }
+    if (redirects >= 5) {
+      signal_error(str_from_cstr("net: too many redirects (max 5)"));
+      return rt_str_new("", 0);
+    }
+    // Heap, not stack: two Url values (2.3 KB each) in one frame
+    // would need __chkstk on Windows, which the runtime cannot use.
+    Url* next = (Url*)rt_alloc(sizeof(Url));
+    if (!resolve_redirect(&u, location, next, &err)) {
+      signal_error(err);
+      return rt_str_new("", 0);
+    }
+    // Never follow a redirect that drops TLS: the response (and any
+    // credentials still attached) would travel in clear text.
+    if (u.tls && !next->tls) {
+      signal_error(str_from_cstr("net: refusing redirect from https to http"));
+      return rt_str_new("", 0);
+    }
+    if (!same_origin(&u, next)) headers_strip_sensitive(&hdrs);
+    // 303 always becomes a GET; 301/302 turn a POST into a GET (the
+    // long-standing browser behavior). 307/308 keep method and body.
+    if (is_post && (hop.status == 303 || hop.status == 301 ||
+                    hop.status == 302)) {
+      is_post = 0;
+      body = 0;
+      headers_drop_content(&hdrs);
+    }
+    u = *next;
+    redirects++;
+  }
+}
+
+Str* rt_net_get(Str* url) { return http_request(url, 0, 0, 0); }
+Str* rt_net_post(Str* url, Str* body) { return http_request(url, body, 1, 0); }
+Str* rt_net_get_headers(Str* url, Map* headers) {
+  return http_request(url, 0, 0, headers);
+}
+Str* rt_net_post_headers(Str* url, Str* body, Map* headers) {
+  return http_request(url, body, 1, headers);
+}
+// Status of the most recent response received (the final hop after
+// redirects), or 0 when no response has been received yet.
+i64 rt_net_status(void) { return g_resp_status; }
+// Value of a header from the most recent response, matched
+// case-insensitively; repeated headers are joined with ", " and a
+// missing header (or no response yet) gives "".
+Str* rt_net_header(Str* name) {
+  u64 total = 0;
+  i64 found = 0;
+  for (i64 i = 0; i < g_resp_count; i++) {
+    if (ci_str_eq(g_resp_names[i], name)) {
+      total += (u64)g_resp_values[i]->len + (found ? 2 : 0);
+      found++;
+    }
+  }
+  if (!found) return rt_str_new("", 0);
+  Str* s = (Str*)rt_alloc(8 + total + 1);
+  s->len = (i64)total;
+  u64 n = 0;
+  int first = 1;
+  for (i64 i = 0; i < g_resp_count; i++) {
+    if (!ci_str_eq(g_resp_names[i], name)) continue;
+    if (!first) { s->bytes[n++] = ','; s->bytes[n++] = ' '; }
+    first = 0;
+    memcpy(s->bytes + n, g_resp_values[i]->bytes,
+           (u64)g_resp_values[i]->len);
+    n += (u64)g_resp_values[i]->len;
+  }
+  s->bytes[n] = 0;
+  return s;
+}

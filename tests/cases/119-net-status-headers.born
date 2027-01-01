@@ -1,0 +1,17 @@
+import net
+
+start
+  out net.status()
+  out net.header("X-Reply") == ""
+  out net.get("http://127.0.0.1:18791/status201")
+  out net.status()
+  out net.header("x-reply")
+  out net.header("X-Multi")
+  out net.header("X-Missing") == ""
+  out net.get("http://127.0.0.1:18791/notfound")
+  out net.status()
+  out net.get("http://127.0.0.1:18791/redirect-rel")
+  out net.status()
+  out net.header("X-Final")
+  out net.header("X-Reply") == ""
+end

@@ -1,0 +1,16 @@
+import fs
+
+start
+  var total = 0
+  var label = "sum"
+  for i in 0..8
+    try
+      var s = fs.read("missing-xyz.txt")
+      out s
+    else err
+      total += i
+      out "{i} caught {label}={total}"
+    end
+  end
+  out "done {total}"
+end

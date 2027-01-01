@@ -812,10 +812,14 @@ interpolation.
 
 ### 10.5 `net` — HTTP and HTTPS
 
-| Function              | Returns | Meaning                                       |
-|-----------------------|---------|-----------------------------------------------|
-| `net.get(url)`        | `str`   | Body of an HTTP or HTTPS GET request.         |
-| `net.post(url, body)` | `str`   | Body of the response to an HTTP or HTTPS POST with the given request body. |
+| Function                       | Returns | Meaning                                       |
+|--------------------------------|---------|-----------------------------------------------|
+| `net.get(url)`                 | `str`   | Body of an HTTP or HTTPS GET request.         |
+| `net.post(url, body)`          | `str`   | Body of the response to an HTTP or HTTPS POST with the given request body. |
+| `net.getH(url, headers)`       | `str`   | Like `net.get`, with custom request headers.  |
+| `net.postH(url, body, headers)`| `str`   | Like `net.post`, with custom request headers. |
+| `net.status()`                 | `int`   | Status code of the most recent response.      |
+| `net.header(name)`             | `str`   | A header from the most recent response.       |
 
 ```text
 import net
@@ -839,14 +843,72 @@ end
   the system OpenSSL (`libssl.so.3`, dynamically linked) on Linux.
   A certificate that does not verify — wrong host, expired, or
   untrusted issuer — is a failure, never silently accepted.
-- A failure (invalid URL, cannot connect, TLS or certificate
-  failure, bad response) raises inside `try`; outside `try` it
-  returns `""` and `lastError()` holds the message.
+- A failure (invalid URL, invalid header, cannot connect, TLS or
+  certificate failure, bad response, too many redirects) raises
+  inside `try`; outside `try` it returns `""` and `lastError()`
+  holds the message. A whole request, redirect chain included, has
+  a 30 second deadline.
 - On Linux, a program that uses `net` dynamically links
   `libssl.so.3` (present on most Linux systems). Programs that do
   not use `net` have no library dependencies at all. On Windows,
   `net` uses the operating system's `ws2_32.dll` and `winhttp.dll`.
-- POST sends the body as `Content-Type: text/plain`.
+- POST sends the body as `Content-Type: text/plain` unless a custom
+  `Content-Type` header overrides it.
+
+Custom headers are a `map str str`, sent in insertion order:
+
+```text
+import net
+
+start
+  var headers map str str = map()
+  headers["Authorization"] = "Bearer token"
+  headers["Content-Type"] = "application/json"
+  var reply = net.postH("https://api.example.com/items", "{}", headers)
+  out net.status()
+end
+```
+
+- Header names must be HTTP tokens (letters, digits and
+  `!#$%&'*+-.^_`|~`); header values must not contain control bytes
+  (tab is allowed). A name or value containing CR or LF is a failure
+  and nothing is sent, so a header can never inject extra headers
+  or a second request. Leading and trailing spaces in a value are
+  trimmed. At most 64 headers, each value at most 8192 bytes.
+- Headers Born manages itself cannot be set: `Host`,
+  `Content-Length`, `Connection`, `Transfer-Encoding`, `Trailer`,
+  `Upgrade`, `Expect`, `Keep-Alive`, `Proxy-Connection` and `TE`.
+  Setting one, or the same header twice under different casing, is
+  a failure. `Content-Type` may be set.
+
+Redirects are followed by all four request functions:
+
+- A 301, 302, 303, 307 or 308 response with a `Location` header is
+  followed, at most 5 redirects; a sixth is a failure
+  (`net: too many redirects (max 5)`), so loops always end. A
+  redirect status without `Location` returns its body as usual.
+- Relative locations are resolved against the current URL
+  (`/path`, `path`, `../path`, `?query` and `//host/path` all
+  work). Only `http` and `https` targets are followed.
+- A redirect from `https` to `http` is refused
+  (`net: refusing redirect from https to http`); `http` to `https`
+  is followed. Certificates are verified on every hop.
+- 303 turns a POST into a GET without a body, and so do 301 and
+  302; 307 and 308 keep the method and body. When the body is
+  dropped, `Content-*` custom headers are dropped with it.
+- Custom headers are resent on each hop, except `Authorization`,
+  `Cookie` and `Proxy-Authorization`, which are dropped when the
+  redirect changes origin (scheme, host or port) so credentials
+  never leak to a different server.
+
+`net.status()` and `net.header(name)` describe the most recent
+response received — the final hop after redirects, or the last
+response before a failure such as a refused downgrade. Before any
+response, `net.status()` is `0` and `net.header(name)` is `""`.
+Header names match case-insensitively, a repeated header is joined
+with `", "`, and a missing header is `""`. There is no cookie jar:
+pass a `Cookie` header with `getH`/`postH` and read `Set-Cookie`
+with `net.header("Set-Cookie")` if a program needs cookies.
 
 ### 10.6 `str` — string tools
 

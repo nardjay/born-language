@@ -1,0 +1,10 @@
+import net
+
+start
+  var h map str str = map()
+  h["Authorization"] = "Bearer secret"
+  h["Cookie"] = "session=abc"
+  h["X-Test"] = "keep"
+  out net.getH("http://127.0.0.1:18791/redirect-to-headers", h)
+  out net.getH("http://127.0.0.1:18791/redirect-cross-host", h)
+end

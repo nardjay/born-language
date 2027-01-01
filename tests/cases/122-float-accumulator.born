@@ -1,0 +1,7 @@
+start
+  var t = 0.0
+  for i in 0..1000
+    t += i
+  end
+  out t
+end

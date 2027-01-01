@@ -1,0 +1,4 @@
+import net
+start
+  out net.getH("http://127.0.0.1/", "nope")
+end

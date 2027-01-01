@@ -33,7 +33,7 @@ build.bat                  :: Windows: MinGW g++ if present, else MSVC cl
 Check:
 
 ```sh
-./born --version           # Born 2.0.0
+./born --version           # Born 2.1.0
 ./born build examples/main.born -o main && ./main
 # hello Xay / 45 / 55
 ```

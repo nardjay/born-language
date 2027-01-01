@@ -1,0 +1,19 @@
+x-test=abc
+authorization=Bearer token
+cookie=
+content-type=
+x-empty=
+body=
+x-test=posty
+authorization=
+cookie=
+content-type=application/json
+x-empty=
+body=payload
+x-test=
+authorization=
+cookie=
+content-type=text/plain
+x-empty=
+body=plain
+hello from server

@@ -4,8 +4,28 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
-## Unreleased
+## 2.1.0 — loop parity + production pack
 
+- **Loop parity:** the Born code generator now has accumulator
+  reassociation, unsigned magic division, and the conditional
+  power-of-two division trick (induction-variable strength
+  reduction was already equivalent). Born-generated code matches
+  C++-generated within noise on every benchmark; the 2.0.0 loop
+  gap (2.45x) is closed (loop sum 50M 11.70 vs 11.49 ms).
+  Stage 2 == stage 3 byte-identical (2,544,048 bytes).
+- **Net production features:** `net.getH`/`net.postH` custom
+  headers (`map str str`, injection rejected before sending),
+  bounded redirect following (max 5, https-to-http downgrade
+  refused, credentials dropped on origin change), and
+  `net.status()`/`net.header()` response access. No cookie jar;
+  manual Cookie/Set-Cookie documented.
+- **Windows try-unwind fix:** caught errors drifted the stack by
+  the 32-byte shadow space, corrupting locals on the next loop
+  iteration. Fixed in both compilers, regression tests added,
+  Wine-verified.
+- **C++ float-accumulator miscompile fix:** accumulator
+  reassociation now requires an `int` accumulator (the Born
+  compiler already did); regression test added.
 - **Sample app:** `examples/apps/api-client/` — weather, exchange
   rates, and a generic JSON GET in one Born file (no-key HTTPS
   endpoints, `try/else` errors). Verified against a local
@@ -16,6 +36,9 @@ compiling with the same meaning.
   plain-HTTP programs crashed on Windows. Found by running the
   sample app under Wine; fixed in `src/born.cpp` and
   `src-born/codegen.born`.
+- Historical plans archived under `docs/archive/`.
+- 166/166 tests with each compiler; 1,200 fuzz cases clean
+  against the Born compiler.
 
 ## 2.0.0 — self-hosted
 

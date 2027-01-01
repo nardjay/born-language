@@ -1,0 +1,17 @@
+import net
+
+start
+  out net.get("http://127.0.0.1:18791/chunked")
+  out net.status()
+  var empty = net.get("http://127.0.0.1:18791/empty204")
+  out len(empty)
+  out net.status()
+  out net.get("http://127.0.0.1:18791/early")
+  out net.status()
+  out net.get("http://127.0.0.1:18791/dup-te")
+  try
+    out net.get("http://127.0.0.1:18791/dup-cl")
+  else err
+    out err
+  end
+end

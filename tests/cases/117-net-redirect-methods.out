@@ -1,0 +1,8 @@
+GET::
+GET::
+GET::
+POST:ping:text/plain
+POST:ping:text/plain
+GET::
+GET::
+POST:ping:application/json

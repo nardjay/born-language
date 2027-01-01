@@ -63,15 +63,26 @@
 // lean frames when all locals are in registers, dead-function and
 // dead-runtime-chunk elimination, string-literal deduplication.
 //
-// Gaps vs the C++ codegen (correct, just slower): no unsigned magic
-// for proven-nonnegative operands (signed magic is used), no
-// accumulator reassociation or induction-variable strength reduction
-// (optimizer-side in C++), no Cond div-by-power-of-two trick, magic
-// hoisting only into r10/r11 and only for call-free loops, for-list
-// hoisting is disabled by any call in the body (C++ only checks
-// collectCalls), unrolling only under the same small-body rules but
-// without the reassociation special case. Inlining/CSE/accumulator
-// transform are optimizer.born's job, as in C++.
+// Loop-parity optimizations ported from the C++ codegen:
+// accumulator reassociation in the unrolled for-range main loop
+// (a lone acc += inv + k*i over a group of 4 collapses to one
+// multiply-add; int accumulators only -- the C++ version lacks
+// that check and miscompiles float accumulators), and unsigned
+// div/mod magic for proven-nonnegative dividends (for-range loop
+// variables starting at a nonnegative literal and never written
+// in the body, plus expressions built from them by %// by a
+// positive constant, len(), and Cond). The unsigned magic constant
+// has the same bits and shift as the signed one, so the existing
+// r10/r11 hoisting scan covers both forms. Induction-variable
+// strength reduction lives in optimizer.born, as in C++.
+//
+// Also ported: the Cond div-by-power-of-two trick
+// (cgTryCondDiv). Remaining gaps vs the C++ codegen (correct,
+// just slower): magic hoisting only into r10/r11 and only for
+// call-free loops, for-list hoisting is
+// disabled by any call in the body (C++ only checks collectCalls).
+// Inlining/CSE/accumulator transform are optimizer.born's job, as
+// in C++.
 //
 // Deterministic: no output depends on map iteration order (imports
 // are sorted, DLL order is fixed, chunks/functions/string literals
@@ -98,6 +109,7 @@ var cgLoopCont list str = []
 var cgLoopTry list int = []
 var cgMagicRegs map str int = map()
 var cgMagicVals list int = []
+var cgNonnegSyms list int = []
 var cgFuncName str = ""
 var cgFuncTop str = ""
 var cgReturnLabel str = ""
@@ -1291,10 +1303,96 @@ fun cgFieldType(recordType str, field str) str
 end
 
 // ------------------------------------------------------------ div/mod const
-// Signed division/remainder by a nonzero constant without idiv.
-// Input in rax, result in rax; uses rcx, rdx, r8, r9.
+// Division/remainder by a nonzero constant without idiv. Input in
+// rax, result in rax; uses rcx, rdx, r8, r9. When the dividend is
+// proven nonnegative, the unsigned Granlund-Montgomery form is
+// used: q = mulhi(M, x) >> l with M = ceil(2^(64+l)/|d|) and
+// l = floor(log2|d|). M has the same bit pattern as the signed
+// magic (ceil(2^(64+l)/|d|) - 2^64), so cgMagicSigned and the
+// r10/r11 hoisting scan serve both forms; only the multiply
+// (unsigned), the shift (logical), and the missing sign
+// corrections differ.
 
-fun cgGenDivModConst(op str, d int, xReg int)
+// True when any statement in body (at any nesting depth) writes
+// sym: assignment/compound target, a declaration reusing the sym,
+// a nested loop variable, or a try error variable. Calls cannot
+// write a caller's local, so they do not count.
+fun cgBodyWritesSym(body list Node, sym int) bool
+  var stack list Node = []
+  for s in body
+    push(stack, s)
+  end
+  var top = len(stack)
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if (cur.kind == "Assign" or cur.kind == "CompoundAssign") and len(cur.kids) > 0 and cur.kids[0].kind == "Ident" and cur.kids[0].sym == sym
+      ret true
+    end
+    if (cur.kind == "VarDecl" or cur.kind == "ForRange" or cur.kind == "ForList" or cur.kind == "Try") and cur.sym == sym
+      ret true
+    end
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+  end
+  ret false
+end
+
+// Proven-nonnegative test for a dividend expression. The base
+// case is a for-range loop variable in cgNonnegSyms (start is a
+// nonnegative literal, body never writes it; the loop bounds
+// keep it inside [start, end] so it can never wrap negative).
+// Derived cases are exact: x % c and x / c for x >= 0 and c > 0
+// (x % c also for c < 0, remainder takes the dividend's sign),
+// len(...) >= 0, nonnegative literals, and Cond with both
+// branches nonnegative. Addition/multiplication are NOT
+// included: wrap-around can make them negative.
+fun cgExprNonneg(e Node) bool
+  ret cgExprNonnegD(e, 0)
+end
+
+fun cgExprNonnegD(e Node, depth int) bool
+  if depth > 64 or e.typ != "int"
+    ret false
+  end
+  if e.kind == "IntLit"
+    ret e.ival >= 0
+  end
+  if e.kind == "Ident"
+    if e.sym < 0
+      ret false
+    end
+    for sym in cgNonnegSyms
+      if sym == e.sym
+        ret true
+      end
+    end
+    ret false
+  end
+  if e.kind == "Call" and e.name == "len"
+    ret true
+  end
+  if e.kind == "Cond" and len(e.kids) == 3
+    ret cgExprNonnegD(e.kids[1], depth + 1) and cgExprNonnegD(e.kids[2], depth + 1)
+  end
+  if e.kind == "Binary" and len(e.kids) == 2 and e.kids[1].kind == "IntLit"
+    if e.name == "%" and e.kids[1].ival != 0
+      ret cgExprNonnegD(e.kids[0], depth + 1)
+    end
+    if e.name == "/" and e.kids[1].ival > 0
+      ret cgExprNonnegD(e.kids[0], depth + 1)
+    end
+  end
+  ret false
+end
+
+fun cgGenDivModConst(op str, d int, xReg int, nonneg bool)
   if d == 1
     if op == "%"
       asmXorRegReg(ASM_RAX, ASM_RAX)
@@ -1315,6 +1413,19 @@ fun cgGenDivModConst(op str, d int, xReg int)
   end
   if cgIsPow2(ad) and ad <= 2147483648
     var shift = cgLog2Floor(ad)
+    if nonneg
+      // x >= 0: x / 2^k is a logical shift, x % 2^k a mask; the
+      // remainder keeps the dividend's sign for negative d too.
+      if op == "/"
+        asmShrRegImm(ASM_RAX, shift)
+        if d < 0
+          asmNegReg(ASM_RAX)
+        end
+      else
+        asmAndRegImm(ASM_RAX, ad - 1)
+      end
+      ret
+    end
     if op == "/"
       asmMovRegReg(ASM_RCX, ASM_RAX)
       if shift == 1
@@ -1361,6 +1472,37 @@ fun cgGenDivModConst(op str, d int, xReg int)
   var savedX = xReg
   if savedX < 0
     savedX = 9
+  end
+  if nonneg
+    // Unsigned form: q = mulhi(magic, x) >> l is x / |d| exactly
+    // for x >= 0 (magic bits are M in [2^63, 2^64)); no +x and no
+    // sign correction. For d < 0 the quotient negates and the
+    // remainder is still x - q*|d|.
+    if has(cgMagicRegs, str(magic))
+      asmMulOneReg(cgMagicRegs[str(magic)])
+    else
+      asmMovRegImm64(ASM_RCX, magic)
+      asmMulOneReg(ASM_RCX)
+    end
+    if l > 0
+      asmShrRegImm(ASM_RDX, l)
+    end
+    if op == "/"
+      asmMovRegReg(ASM_RAX, ASM_RDX)
+      if d < 0
+        asmNegReg(ASM_RAX)
+      end
+    else
+      if ad <= 2147483647
+        asmImulRegImm(ASM_RCX, ASM_RDX, ad)
+      else
+        asmMovRegImm64(ASM_RCX, ad)
+        asmImulRegReg(ASM_RCX, ASM_RDX)
+      end
+      asmMovRegReg(ASM_RAX, savedX)
+      asmSubRegReg(ASM_RAX, ASM_RCX)
+    end
+    ret
   end
   if has(cgMagicRegs, str(magic))
     asmImulOneReg(cgMagicRegs[str(magic)])
@@ -1501,7 +1643,7 @@ fun cgGenBinaryNode(e Node)
           if e.kids[0].kind == "Ident" and not cgIsGlobalSym(e.kids[0].sym, e.kids[0].name)
             xReg = cgSymReg(e.kids[0].sym, e.kids[0].name)
           end
-          cgGenDivModConst(op, r.ival, xReg)
+          cgGenDivModConst(op, r.ival, xReg, cgExprNonneg(e.kids[0]))
         else
           cgGenImmOp(ASM_RAX, op, r.ival)
         end
@@ -2125,7 +2267,147 @@ fun cgGenInterp(e Node)
   end
 end
 
+// Pure and cheap: no calls, input, indexing (bounds error),
+// division by a non-constant (zero error), allocation, or string
+// building. Same test as the optimizer's optIsPureSimple.
+fun cgIsPureSimple(e Node) bool
+  var stack list Node = [e]
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "IntLit" or cur.kind == "FloatLit" or cur.kind == "BoolLit" or cur.kind == "Ident"
+      continue
+    end
+    if cur.kind == "Unary" or cur.kind == "Field"
+      if len(cur.kids) != 1
+        ret false
+      end
+      if top < len(stack)
+        stack[top] = cur.kids[0]
+      else
+        push(stack, cur.kids[0])
+      end
+      top += 1
+      continue
+    end
+    if cur.kind == "Binary" or cur.kind == "Cond"
+      if cur.kind == "Binary" and (cur.name == "/" or cur.name == "%")
+        var r = cur.kids[1]
+        var constDivisor = false
+        if r.kind == "IntLit" and r.ival != 0 and r.ival != -1
+          constDivisor = true
+        end
+        if r.kind == "FloatLit" and r.fval != 0.0
+          constDivisor = true
+        end
+        if not constDivisor
+          ret false
+        end
+      end
+      if cur.kind == "Binary" and cur.kids[0].typ == "str"
+        ret false
+      end
+      for kid in cur.kids
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+      continue
+    end
+    ret false
+  end
+  ret true
+end
+
+// Structural equality for pure expressions (the C++ exprKey
+// comparison in tryCondDiv). Depth-capped: deeper means no match.
+fun cgExprEqual(a Node, b Node, depth int) bool
+  if depth > 256
+    ret false
+  end
+  if a.kind != b.kind or a.name != b.name or a.sym != b.sym or a.ival != b.ival or a.sval != b.sval or a.typ != b.typ
+    ret false
+  end
+  if a.fval != b.fval
+    ret false
+  end
+  if len(a.kids) != len(b.kids)
+    ret false
+  end
+  var i = 0
+  while i < len(a.kids)
+    if not cgExprEqual(a.kids[i], b.kids[i], depth + 1)
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+// Cond((e % 2^k) == 0, e / 2^k, else): in the taken branch e is
+// known divisible, so the division is a bare arithmetic shift
+// (no bias correction). e must be pure and identical in both
+// places (structural match; CSE temps make this common after
+// inlining). Port of the C++ tryCondDiv. Returns true when
+// emitted.
+fun cgTryCondDiv(e Node, reg int) bool
+  if len(e.kids) != 3
+    ret false
+  end
+  var cond = e.kids[0]
+  if cond.kind != "Binary" or cond.name != "==" or len(cond.kids) != 2
+    ret false
+  end
+  var mod = cond.kids[0]
+  if mod.kind != "Binary" or mod.name != "%" or len(mod.kids) != 2 or mod.typ != "int"
+    ret false
+  end
+  if cond.kids[1].kind != "IntLit" or cond.kids[1].ival != 0
+    ret false
+  end
+  if mod.kids[1].kind != "IntLit"
+    ret false
+  end
+  var d = mod.kids[1].ival
+  if d < 2 or d > 2147483648 or not cgIsPow2(d)
+    ret false
+  end
+  var thenE = e.kids[1]
+  if thenE.kind != "Binary" or thenE.name != "/" or len(thenE.kids) != 2 or thenE.typ != "int"
+    ret false
+  end
+  if thenE.kids[1].kind != "IntLit" or thenE.kids[1].ival != d
+    ret false
+  end
+  if not cgExprEqual(thenE.kids[0], mod.kids[0], 0)
+    ret false
+  end
+  if not cgIsPureSimple(mod.kids[0])
+    ret false
+  end
+  var elseLabel = cgNewLabel("cond_else")
+  var doneLabel = cgNewLabel("cond_done")
+  cgGenJumpIfFalse(cond, elseLabel)
+  cgGenExpr(mod.kids[0])
+  asmSarRegImm(ASM_RAX, cgLog2Floor(d))
+  if reg != ASM_RAX
+    asmMovRegReg(reg, ASM_RAX)
+  end
+  asmJmpLabel(doneLabel)
+  asmLabel(elseLabel)
+  cgGenExprToReg(e.kids[2], reg)
+  asmLabel(doneLabel)
+  ret true
+end
+
 fun cgGenExprToReg(e Node, reg int)
+  if e.kind == "Cond" and cgTryCondDiv(e, reg)
+    ret
+  end
   if e.kind == "Cond"
     var elseLabel = cgNewLabel("cond_else")
     var doneLabel = cgNewLabel("cond_done")
@@ -2495,6 +2777,14 @@ fun cgGenModuleCall(e Node)
     cgModRt(e, "rt_net_get", "str", "", "", "str")
   else if key == "net.post"
     cgModRt(e, "rt_net_post", "str", "str", "", "str")
+  else if key == "net.getH"
+    cgModRt(e, "rt_net_get_headers", "str", "map str str", "", "str")
+  else if key == "net.postH"
+    cgModRt(e, "rt_net_post_headers", "str", "str", "map str str", "str")
+  else if key == "net.status"
+    cgModRt(e, "rt_net_status", "", "", "", "int")
+  else if key == "net.header"
+    cgModRt(e, "rt_net_header", "str", "", "", "str")
   else if key == "str.split"
     cgModRt(e, "rt_str_split", "str", "str", "", "list str")
   else if key == "str.trim"
@@ -3354,6 +3644,219 @@ fun cgIncLoopVar(s Node)
   end
 end
 
+// ------------------------------------------------------------ accumulator reassociation
+// Decompose e into invariant + k*loopVar (port of the C++
+// optimizer's decomposeAffine, which exists only for this
+// codegen transform). The invariant part must be pure and free
+// of the loop variable and of writeSym (the accumulator): only
+// literals, unwritten locals, and +,-,* by literals qualify, so
+// evaluating it once per group of 4 instead of once per
+// iteration is exact, and wrap arithmetic makes the regrouping
+// acc += 4*inv + k*(4*i + 6) exact modulo 2^64. Results ride in
+// cgAffOk / cgAffInv (0 or 1 nodes); the return value is k.
+var cgAffOk bool = false
+var cgAffInv list Node = []
+
+fun cgAffLit(at Node, v int) Node
+  var e = makeNode("IntLit", at.line, at.col, at.file)
+  e.ival = v
+  e.typ = "int"
+  ret e
+end
+
+fun cgAffBin(at Node, op str, l Node, r Node) Node
+  var e = makeNode("Binary", at.line, at.col, at.file)
+  e.name = op
+  e.typ = "int"
+  push(e.kids, l)
+  push(e.kids, r)
+  ret e
+end
+
+fun cgDecomposeAffine(e Node, loopSym int, writeSym int) int
+  cgAffOk = false
+  cgAffInv = []
+  if e.typ != "int"
+    ret 0
+  end
+  if e.kind == "IntLit"
+    cgAffOk = true
+    if e.ival != 0
+      push(cgAffInv, e)
+    end
+    ret 0
+  end
+  if e.kind == "Ident"
+    if e.sym < 0
+      ret 0
+    end
+    if e.sym == loopSym
+      cgAffOk = true
+      ret 1
+    end
+    if cgIsGlobalSym(e.sym, e.name)
+      ret 0
+    end
+    if e.sym == writeSym
+      ret 0
+    end
+    cgAffOk = true
+    push(cgAffInv, e)
+    ret 0
+  end
+  if e.kind == "Unary"
+    if e.name != "-" or len(e.kids) != 1
+      ret 0
+    end
+    var ka = cgDecomposeAffine(e.kids[0], loopSym, writeSym)
+    if not cgAffOk
+      ret 0
+    end
+    if len(cgAffInv) > 0
+      var neg = makeNode("Unary", e.line, e.col, e.file)
+      neg.name = "-"
+      neg.typ = "int"
+      push(neg.kids, cgAffInv[0])
+      cgAffInv = [neg]
+    end
+    cgAffOk = true
+    ret 0 - ka
+  end
+  if e.kind == "Binary" and len(e.kids) == 2
+    if e.name == "+" or e.name == "-"
+      var ka2 = cgDecomposeAffine(e.kids[0], loopSym, writeSym)
+      if not cgAffOk
+        ret 0
+      end
+      var invA = cgAffInv
+      var kb = cgDecomposeAffine(e.kids[1], loopSym, writeSym)
+      if not cgAffOk
+        ret 0
+      end
+      var invB = cgAffInv
+      cgAffInv = []
+      if len(invA) > 0 and len(invB) > 0
+        push(cgAffInv, cgAffBin(e, e.name, invA[0], invB[0]))
+      else if len(invA) > 0
+        push(cgAffInv, invA[0])
+      else if len(invB) > 0 and e.name == "+"
+        push(cgAffInv, invB[0])
+      else if len(invB) > 0
+        var negB = makeNode("Unary", e.line, e.col, e.file)
+        negB.name = "-"
+        negB.typ = "int"
+        push(negB.kids, invB[0])
+        push(cgAffInv, negB)
+      end
+      cgAffOk = true
+      if e.name == "+"
+        ret ka2 + kb
+      end
+      ret ka2 - kb
+    end
+    if e.name == "*"
+      var c = 0
+      var sub = e.kids[0]
+      var hasLit = false
+      if e.kids[0].kind == "IntLit"
+        c = e.kids[0].ival
+        sub = e.kids[1]
+        hasLit = true
+      else if e.kids[1].kind == "IntLit"
+        c = e.kids[1].ival
+        sub = e.kids[0]
+        hasLit = true
+      end
+      if not hasLit
+        ret 0
+      end
+      var ks = cgDecomposeAffine(sub, loopSym, writeSym)
+      if not cgAffOk
+        ret 0
+      end
+      if len(cgAffInv) > 0 and c != 0
+        cgAffInv = [cgAffBin(e, "*", cgAffLit(e, c), cgAffInv[0])]
+      else
+        cgAffInv = []
+      end
+      cgAffOk = true
+      ret c * ks
+    end
+  end
+  ret 0
+end
+
+// Emit one unrolled group of 4 as a single reassociated
+// accumulator update when the body is a lone int acc += affine.
+// Returns false (emitting nothing) when the shape does not fit.
+// The peel iterations still run the original body, so order and
+// side effects are unchanged; the affine value has none.
+fun cgTryReassoc(body list Node, s Node, loopReg int) bool
+  if len(body) != 1
+    ret false
+  end
+  var stmt = body[0]
+  if stmt.kind != "CompoundAssign" or cgNormOp(stmt.name) != "+" or len(stmt.kids) != 2
+    ret false
+  end
+  var target = stmt.kids[0]
+  if target.kind != "Ident" or target.typ != "int" or stmt.kids[1].typ != "int"
+    ret false
+  end
+  if target.sym < 0 or target.sym == s.sym or cgIsGlobalSym(target.sym, target.name)
+    ret false
+  end
+  var accReg = cgSymReg(target.sym, target.name)
+  if accReg < 0
+    ret false
+  end
+  var k = cgDecomposeAffine(stmt.kids[1], s.sym, target.sym)
+  if not cgAffOk
+    ret false
+  end
+  var loopVar = makeNode("Ident", s.line, s.col, s.file)
+  loopVar.name = s.name
+  loopVar.sym = s.sym
+  loopVar.typ = "int"
+  // k*(4*i + 6) = (4k)*i + 6k, exact in wrap arithmetic even
+  // when 4k or 6k themselves wrap.
+  var combined = cgAffBin(stmt, "+", cgAffBin(stmt, "*", cgAffLit(stmt, 4 * k), loopVar), cgAffLit(stmt, 6 * k))
+  if len(cgAffInv) > 0
+    combined = cgAffBin(stmt, "+", cgAffBin(stmt, "*", cgAffLit(stmt, 4), cgAffInv[0]), combined)
+  end
+  cgGenExpr(combined)
+  asmAddRegReg(accReg, ASM_RAX)
+  asmAddRegImm(loopReg, 4)
+  ret true
+end
+
+// Mark the loop variable proven-nonnegative for body generation
+// when it starts at a nonnegative literal and the body never
+// writes it. Returns true when marked (caller must pop).
+fun cgPushNonneg(s Node, body list Node) bool
+  if s.sym < 0 or s.kids[0].kind != "IntLit" or s.kids[0].ival < 0
+    ret false
+  end
+  if cgBodyWritesSym(body, s.sym)
+    ret false
+  end
+  push(cgNonnegSyms, s.sym)
+  ret true
+end
+
+fun cgPopNonneg(marked bool)
+  if not marked
+    ret
+  end
+  var rest list int = []
+  var i = 0
+  while i < len(cgNonnegSyms) - 1
+    push(rest, cgNonnegSyms[i])
+    i += 1
+  end
+  cgNonnegSyms = rest
+end
+
 fun cgGenForRange(s Node)
   var body = cgBodyFrom(s, 2)
   var reg = cgSymReg(s.sym, s.name)
@@ -3379,6 +3882,7 @@ fun cgGenForRange(s Node)
   var done = cgNewLabel("for_done")
   var dummy = s.kids[0]
   var token = cgEnterLoopMagic(body, dummy, false)
+  var markedNonneg = cgPushNonneg(s, body)
   var canUnroll = not inclusive and reg >= 0 and (immEnd or cgSymReg(cgHiddenEnd(s), "$end") >= 0) and cgCanUnrollBody(body, s.sym, s.name)
   if canUnroll
     var top4 = cgNewLabel("for_top4")
@@ -3404,15 +3908,18 @@ fun cgGenForRange(s Node)
     asmLabel(top4)
     cgEmitRangeCmp(s, immEnd)
     asmJcc(4, done)
-    var k = 0
-    while k < 4
-      cgGenBlock(body)
-      asmAddRegImm(reg, 1)
-      k += 1
+    if not cgTryReassoc(body, s, reg)
+      var k = 0
+      while k < 4
+        cgGenBlock(body)
+        asmAddRegImm(reg, 1)
+        k += 1
+      end
     end
     asmJmpLabel(top4)
     asmLabel(done)
     cgExitLoopMagic(token)
+    cgPopNonneg(markedNonneg)
     ret
   end
   cgEmitRangeCmp(s, immEnd)
@@ -3438,6 +3945,7 @@ fun cgGenForRange(s Node)
   end
   asmLabel(done)
   cgExitLoopMagic(token)
+  cgPopNonneg(markedNonneg)
 end
 
 fun cgEmitListCmp(s Node, hoistLen bool)
@@ -3593,16 +4101,13 @@ fun cgGenTry(s Node)
   cgDepth = depthAtEntry
   asmJmpLabel(doneLabel)
   asmLabel(elseLabel)
-  var depthBeforeArgs = depthAtEntry + 10
-  var pad = 0
-  if depthBeforeArgs % 2 != 0
-    pad = 8
-  end
-  var shadow = 0
-  if cgTarget == "windows"
-    shadow = 32
-  end
-  asmAddRegImm(ASM_RSP, 80 + pad + shadow)
+  // Unwinding returns to just after the rt_try_enter call, so
+  // cgCallRuntime's post-call reclaim of its alignment pad and the
+  // Windows shadow space has already run; rsp is back at the
+  // TryFrame base. Reclaim only the frame itself -- adding
+  // pad/shadow again would drift rsp up on every caught error
+  // until the next frame overlaps the locals.
+  asmAddRegImm(ASM_RSP, 80)
   cgDepth = depthAtEntry
   cgCallRuntime("rt_last_error", [], false)
   cgStoreSym(s.sym, s.name)
@@ -3888,6 +4393,7 @@ fun cgGenProgram()
   cgLoopTry = []
   cgMagicRegs = map()
   cgMagicVals = []
+  cgNonnegSyms = []
   cgGenDepth = 0
   cgFuncIndex = map()
   var i = 0
@@ -4513,7 +5019,7 @@ fun cgDllOf(name str) str
   if name == "WSAStartup" or name == "socket" or name == "connect" or name == "send" or name == "recv" or name == "closesocket" or name == "getaddrinfo" or name == "freeaddrinfo" or name == "setsockopt"
     ret "ws2_32.dll"
   end
-  if name == "WinHttpOpen" or name == "WinHttpConnect" or name == "WinHttpOpenRequest" or name == "WinHttpSendRequest" or name == "WinHttpReceiveResponse" or name == "WinHttpQueryDataAvailable" or name == "WinHttpReadData" or name == "WinHttpCloseHandle" or name == "WinHttpSetTimeouts"
+  if name == "WinHttpOpen" or name == "WinHttpConnect" or name == "WinHttpOpenRequest" or name == "WinHttpSendRequest" or name == "WinHttpReceiveResponse" or name == "WinHttpQueryDataAvailable" or name == "WinHttpReadData" or name == "WinHttpCloseHandle" or name == "WinHttpSetTimeouts" or name == "WinHttpSetOption" or name == "WinHttpQueryHeaders"
     ret "winhttp.dll"
   end
   ret "kernel32.dll"

@@ -1,0 +1,16 @@
+import net
+
+start
+  var h map str str = map()
+  h["X-Test"] = "abc"
+  h["Authorization"] = "Bearer token"
+  h["X-Empty"] = ""
+  out net.getH("http://127.0.0.1:18791/headers", h)
+  var p map str str = map()
+  p["Content-Type"] = "application/json"
+  p["X-Test"] = "posty"
+  out net.postH("http://127.0.0.1:18791/headers", "payload", p)
+  out net.post("http://127.0.0.1:18791/headers", "plain")
+  var empty map str str = map()
+  out net.getH("http://127.0.0.1:18791/", empty)
+end

@@ -35,8 +35,9 @@
 // div-by-power-of-two trick, register allocation, shrink-wrapped
 // base cases, and dead function/runtime elimination. (The C++
 // optimizer section's decomposeAffine helper exists only for that
-// codegen reassociation, so it is not ported here; affineIn, the
-// part IV reduction uses, is.)
+// codegen reassociation, so it is ported in codegen.born
+// (cgDecomposeAffine), not here; affineIn, the part IV reduction
+// uses, is.)
 //
 // Fresh locals created here ($cse/$iv/$acc) are registered in the
 // checker's symbol table and locals lists, so codegen sees them

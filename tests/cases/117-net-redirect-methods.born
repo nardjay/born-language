@@ -1,0 +1,14 @@
+import net
+
+start
+  out net.post("http://127.0.0.1:18791/r301", "ping")
+  out net.post("http://127.0.0.1:18791/r302", "ping")
+  out net.post("http://127.0.0.1:18791/r303", "ping")
+  out net.post("http://127.0.0.1:18791/r307", "ping")
+  out net.post("http://127.0.0.1:18791/r308", "ping")
+  out net.get("http://127.0.0.1:18791/r303")
+  var h map str str = map()
+  h["Content-Type"] = "application/json"
+  out net.postH("http://127.0.0.1:18791/r303", "ping", h)
+  out net.postH("http://127.0.0.1:18791/r307", "ping", h)
+end

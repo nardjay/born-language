@@ -8,8 +8,8 @@ x86-64 machine code — a Windows `.exe` or a Linux ELF executable.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable.
 
-**Status:** Born 2.0.0, self-hosted (the compiler is written in
-Born; see [Self-hosting](#self-hosting-born-200)) · MIT license ·
+**Status:** Born 2.1.0, self-hosted (the compiler is written in
+Born; see [Self-hosting](#self-hosting-born-210)) · MIT license ·
 Windows and Linux · x86-64 only · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
 
 ## Contents
@@ -18,7 +18,7 @@ Windows and Linux · x86-64 only · [github.com/nardjay/born-language](https://g
 - [A first look](#a-first-look)
 - [Features](#features)
 - [Platform and limitations](#platform-and-limitations)
-- [Self-hosting (Born 2.0.0)](#self-hosting-born-200)
+- [Self-hosting (Born 2.1.0)](#self-hosting-born-210)
 - [Tests and benchmarks](#tests-and-benchmarks)
 - [Documentation](#documentation)
 - [Contributing and bug reports](#contributing-and-bug-reports)
@@ -173,7 +173,7 @@ Full list, stated plainly: [LIMITATIONS.md](LIMITATIONS.md).
 Windows output is verified under Wine; a run on a physical Windows
 PC is still to do.
 
-## Self-hosting (Born 2.0.0)
+## Self-hosting (Born 2.1.0)
 
 The Born compiler is written in Born. `src-born/` holds the whole
 compiler — lexer, parser, checker, loader, optimizer, assembler,
@@ -196,10 +196,10 @@ cmp born-born2 born-born3                         # identical
 
 | Stage | Size (bytes) | SHA-256 |
 |---|---:|---|
-| stage 1 `born-born` (built by C++) | 8,893,432 | `b0d57c0a7a0de76d77f8c0f7dd6e90065a587ced454e0469269b3548035854f7` |
-| stage 2 `born-born2` (built by stage 1) | 2,162,008 | `2f517bad888920bf85c4c765fd8eb54d00da377d902b8d836d5f28d5ac40a23a` |
-| stage 3 `born-born3` (built by stage 2) | 2,162,008 | `2f517bad888920bf85c4c765fd8eb54d00da377d902b8d836d5f28d5ac40a23a` |
-| Windows `born-born.exe` (built by stage 1/2, identical) | 2,215,936 | `8fdc4fcf979db9ae4181f5d7177bb46db99b7d73dcf06802cc75ae277e478c11` |
+| stage 1 `born-born` (built by C++) | 10,727,872 | `37c27c3b90ee8cc5519e8d7118f70fe8ad4e43d599956aca9048c00eda321257` |
+| stage 2 `born-born2` (built by stage 1) | 2,544,048 | `e039d1405d1e8250c00ed1e246f72654726c92fcba515d750281e5fd98f87ae2` |
+| stage 3 `born-born3` (built by stage 2) | 2,544,048 | `e039d1405d1e8250c00ed1e246f72654726c92fcba515d750281e5fd98f87ae2` |
+| Windows `born.exe` (built by stage 2) | 2,602,496 | `4298608a0f610d6aff430574d2213d20a3d012d29c0340f9eca0c1092baec175` |
 
 The stage-1 binary is larger because the C++ code generator emits
 the compiler's large constant data tables less compactly than the
@@ -225,18 +225,19 @@ compiler, size from stdin):
 
 | Program | C++-compiled | Born-compiled | Born/C++ |
 |---|---:|---:|---:|
-| fib(32) | 8.67 ms | 8.72 ms | 1.01x |
-| loop sum 50M | 11.27 ms | 27.62 ms | 2.45x |
-| list push/sum 2M | 15.46 ms | 16.43 ms | 1.06x |
+| fib(32) | 8.28 ms | 7.97 ms | 0.96x |
+| loop sum 50M | 11.49 ms | 11.70 ms | 1.02x |
+| nested 3000x3000 | 14.28 ms | 14.30 ms | 1.00x |
+| call-heavy 20M | 149.01 ms | 155.53 ms | 1.04x |
+| list push/sum 2M | 16.69 ms | 14.62 ms | 0.88x |
+| string building | 119.13 ms | 110.42 ms | 0.93x |
+| record access 1M | 28.81 ms | 28.77 ms | 1.00x |
 
-Stated plainly: the Born compiler compiles about as fast as the
-C++ one, and the code it generates matches on fib and list, but
-its loop code is currently slower because the Born code generator
-does not yet do accumulator reassociation (the C++ one collapses
-`total += i` over unrolled iterations). That and the other known
-code-generation gaps are listed in
-[LIMITATIONS.md](LIMITATIONS.md); they affect speed only, never
-correctness, and both compilers pass all 154 tests.
+Stated plainly: since 2.1.0 the Born code generator has the same
+loop optimizations as the C++ one (accumulator reassociation,
+induction-variable strength reduction, unsigned magic division),
+so generated code matches within measurement noise on every
+benchmark above. Both compilers pass all 166 tests.
 
 ## Tests and benchmarks
 
@@ -245,10 +246,10 @@ python3 tests/run_tests.py          # full suite (programs, errors, tooling)
 python3 benchmarks/run_benchmarks.py
 ```
 
-154 tests pass with both the C++ bootstrap compiler and the
-self-hosted Born compiler (113 program cases with exact expected
-output, including multi-file cases, 37 compile-error cases, and
-4 formatter/JSON tooling tests; 113 + 37 + 4 = 154), including
+166 tests pass with both the C++ bootstrap compiler and the
+self-hosted Born compiler (124 program cases with exact expected
+output, including multi-file cases, 38 compile-error cases, and
+4 formatter/JSON tooling tests; 124 + 38 + 4 = 166), including
 multi-file, error-handling, string-tool, and local HTTPS cases
 (trusted and untrusted certificates). The compiler is also
 fuzz-tested with `python3 tools/fuzz.py`. A GitHub Actions
@@ -295,8 +296,8 @@ are about 9 KB; programs using `net` on Linux also link
 | [benchmarks/RESULTS.md](benchmarks/RESULTS.md) | Benchmark method and numbers |
 | [examples/](examples/) | Runnable programs for every feature |
 | [examples/apps/api-client/](examples/apps/api-client/) | Sample app: weather/fx/JSON API client in Born |
-| [RESEARCH-NOTES.md](RESEARCH-NOTES.md) | Design research behind 1.3 |
-| [SPEED-PLAN.md](SPEED-PLAN.md), [SYNTAX-PLAN.md](SYNTAX-PLAN.md) | Historical design notes (see headers) |
+| [docs/archive/RESEARCH-NOTES.md](docs/archive/RESEARCH-NOTES.md) | Design research behind 1.3 |
+| [docs/archive/SPEED-PLAN.md](docs/archive/SPEED-PLAN.md), [docs/archive/SYNTAX-PLAN.md](docs/archive/SYNTAX-PLAN.md) | Historical design notes (see headers) |
 
 ## Contributing and bug reports
 

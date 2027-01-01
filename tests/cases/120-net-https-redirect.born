@@ -1,0 +1,18 @@
+import net
+
+start
+  try
+    out net.get("https://localhost:18793/redirect-rel")
+    out net.status()
+    out net.header("X-Final")
+    out net.get("http://127.0.0.1:18791/upgrade")
+    try
+      out net.get("https://localhost:18793/downgrade")
+    else err
+      out err
+    end
+    out net.status()
+  else err
+    out "https failed: {err}"
+  end
+end
