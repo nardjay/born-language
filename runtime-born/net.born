@@ -1,0 +1,1386 @@
+// Born runtime net section, written in Born (2.2.0): HTTP/HTTPS
+// get/post with custom headers, redirects and net.status/header.
+// Ported faithfully from the retired C runtime (docs/archive/runtime-c-2.1.c net
+// section); only the platform transport (sockets/DNS, Linux OpenSSL,
+// Windows WinHTTP) lives in platform-linux.born /
+// platform-windows.born behind the net*/platTls*/platHttpsHop hooks.
+//
+// Redirects (301/302/303/307/308 with a Location header) are
+// followed, at most 5, on every entry point; an https -> http
+// downgrade redirect is refused. On failure these signal an error:
+// inside try the else block runs with the message; outside try they
+// return "" and lastError() holds the message. HTTPS uses real TLS
+// with certificate verification on every hop, never disabled. There
+// is no cookie jar: pass a Cookie header explicitly and read
+// Set-Cookie with net.header if needed.
+//
+// Layouts (all pointers int):
+//   Url        alloc 2320: host bytes +0 (256, NUL), path bytes
+//              +256 (2048, NUL), port +2304, tls +2312
+//   ReqHeaders alloc 16: items +0, count +8; item 24 bytes:
+//              name +0, value +8, alive +16 (load32/store32)
+//   RespHeaders alloc 24: names +0, values +8, count +16
+//              (names/values are arrays of Str ptrs)
+//   Hop        alloc 40: status +0, names +8, values +16,
+//              count +24, body +32
+
+import raw
+
+// Error message of the last failed raw hop (the C code used an
+// out-parameter; Born returns one value).
+var gNetErr int = 0
+
+// Case-insensitive equality of buf[0..n) with a lowercase literal.
+fun ciEq(buf int, n int, lit str) bool
+  if strLen(litStr(lit)) != n
+    ret false
+  end
+  var i int = 0
+  while i < n
+    var c int = raw.load8(buf + i)
+    if c >= 65 and c <= 90
+      c += 32
+    end
+    if c != raw.load8(litBytes(lit) + i)
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+// Case-insensitive prefix test: buf[0..n) starts with lowercase lit.
+fun netCiPrefix(buf int, n int, lit str) bool
+  var ln int = strLen(litStr(lit))
+  if n < ln
+    ret false
+  end
+  ret ciEq(buf, ln, lit)
+end
+
+fun netCiStrEq(a int, b int) bool
+  if strLen(a) != strLen(b)
+    ret false
+  end
+  var i int = 0
+  while i < strLen(a)
+    var ca int = raw.load8(strBytes(a) + i)
+    var cb int = raw.load8(strBytes(b) + i)
+    if ca >= 65 and ca <= 90
+      ca += 32
+    end
+    if cb >= 65 and cb <= 90
+      cb += 32
+    end
+    if ca != cb
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+fun urlParse(p0 int, len int, outPtr int) bool
+  var p int = p0
+  var endPtr int = p + len
+  // Reject control bytes, DEL, space and NUL anywhere in the URL:
+  // they enable CRLF request injection and NUL host truncation.
+  var q int = p
+  while q < endPtr
+    var c int = raw.load8(q)
+    if c <= 32 or c == 127
+      ret false
+    end
+    q += 1
+  end
+  raw.store64(outPtr + 2312, 0)
+  if netCiPrefix(p, endPtr - p, "https://")
+    raw.store64(outPtr + 2312, 1)
+    p += 8
+  else if netCiPrefix(p, endPtr - p, "http://")
+    p += 7
+  else
+    ret false
+  end
+  // Host: [A-Za-z0-9.-] only (covers localhost and IPv4 literals).
+  // Anything else (@ userinfo, _ , [IPv6], %, ...) is rejected.
+  var hstart int = p
+  var scanning bool = true
+  while p < endPtr and scanning
+    var hc int = raw.load8(p)
+    if (hc >= 65 and hc <= 90) or (hc >= 97 and hc <= 122) or (hc >= 48 and hc <= 57) or hc == 46 or hc == 45
+      p += 1
+    else
+      scanning = false
+    end
+  end
+  var hlen int = p - hstart
+  if hlen == 0 or hlen >= 256
+    ret false
+  end
+  if raw.load8(hstart) == 46 or raw.load8(hstart) == 45
+    ret false
+  end
+  var i int = 1
+  while i < hlen
+    if raw.load8(hstart + i) == 46 and raw.load8(hstart + i - 1) == 46
+      ret false
+    end
+    i += 1
+  end
+  if p < endPtr and raw.load8(p) != 58 and raw.load8(p) != 47 and raw.load8(p) != 63 and raw.load8(p) != 35
+    ret false
+  end
+  memCopy(outPtr, hstart, hlen)
+  raw.store8(outPtr + hlen, 0)
+  var tls int = raw.load64(outPtr + 2312)
+  var port int = 80
+  if tls != 0
+    port = 443
+  end
+  raw.store64(outPtr + 2304, port)
+  if p < endPtr and raw.load8(p) == 58
+    p += 1
+    // Overflow-safe port: reject as soon as the value exceeds 65535,
+    // so e.g. 4294986187 cannot wrap into a valid port. Digits only,
+    // and the next byte must be / ? # or the end of the URL.
+    var pval int = 0
+    var any bool = false
+    while p < endPtr and raw.load8(p) >= 48 and raw.load8(p) <= 57
+      pval = pval * 10 + (raw.load8(p) - 48)
+      if pval > 65535
+        ret false
+      end
+      p += 1
+      any = true
+    end
+    if not any or pval <= 0
+      ret false
+    end
+    if p < endPtr and raw.load8(p) != 47 and raw.load8(p) != 63 and raw.load8(p) != 35
+      ret false
+    end
+    raw.store64(outPtr + 2304, pval)
+  end
+  // Fragment (#...) is stripped: it is never sent to the server.
+  var frag int = p
+  while frag < endPtr and raw.load8(frag) != 35
+    frag += 1
+  end
+  endPtr = frag
+  // Request target must start with '/': synthesize it when the URL
+  // has no path ("http://host", "http://host?x=1" -> "/?x=1").
+  if p >= endPtr
+    raw.store8(outPtr + 256, 47)
+    raw.store8(outPtr + 257, 0)
+  else if raw.load8(p) == 63
+    var plen int = (endPtr - p) + 1
+    if plen >= 2048
+      ret false
+    end
+    raw.store8(outPtr + 256, 47)
+    memCopy(outPtr + 257, p, endPtr - p)
+    raw.store8(outPtr + 256 + plen, 0)
+  else if raw.load8(p) == 47
+    var plen2 int = endPtr - p
+    if plen2 >= 2048
+      ret false
+    end
+    memCopy(outPtr + 256, p, plen2)
+    raw.store8(outPtr + 256 + plen2, 0)
+  else
+    ret false
+  end
+  ret true
+end
+
+// ---- custom request headers (validated before anything is sent) ----
+
+fun errQuotedSuffix(prefix str, detail int, suffix str) int
+  var pl int = strLen(litStr(prefix))
+  var sl int = strLen(litStr(suffix))
+  var dl int = strLen(detail)
+  var s int = rt_alloc(8 + pl + dl + 1 + sl + 1)
+  raw.store64(s, pl + dl + 1 + sl)
+  memCopy(s + 8, litBytes(prefix), pl)
+  memCopy(s + 8 + pl, strBytes(detail), dl)
+  raw.store8(s + 8 + pl + dl, 39)
+  memCopy(s + 8 + pl + dl + 1, litBytes(suffix), sl)
+  raw.store8(s + 8 + pl + dl + 1 + sl, 0)
+  ret s
+end
+
+// RFC 7230 token characters, the only bytes allowed in a header name.
+fun headerNameOk(n int) bool
+  if strLen(n) < 1 or strLen(n) > 128
+    ret false
+  end
+  var i int = 0
+  while i < strLen(n)
+    var c int = raw.load8(strBytes(n) + i)
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57)
+      i += 1
+      continue
+    end
+    // ! # $ % & ' * + - . ^ _ ` | ~
+    if c == 33 or c == 35 or c == 36 or c == 37 or c == 38 or c == 39 or c == 42 or c == 43 or c == 45 or c == 46 or c == 94 or c == 95 or c == 96 or c == 124 or c == 126
+      i += 1
+      continue
+    end
+    ret false
+  end
+  ret true
+end
+
+// Headers Born manages itself; setting them would corrupt the
+// request framing or fight the transport, so they are rejected up
+// front. Content-Type is deliberately not in this list: overriding
+// it (for example to application/json on a POST) is a normal use.
+fun headerReserved(n int) bool
+  var b int = strBytes(n)
+  var ln int = strLen(n)
+  if ciEq(b, ln, "host") or ciEq(b, ln, "content-length") or ciEq(b, ln, "connection") or ciEq(b, ln, "transfer-encoding") or ciEq(b, ln, "trailer") or ciEq(b, ln, "upgrade") or ciEq(b, ln, "expect") or ciEq(b, ln, "keep-alive") or ciEq(b, ln, "proxy-connection") or ciEq(b, ln, "te")
+    ret true
+  end
+  ret false
+end
+
+// Validate a user header map into a request header list. Returns 0
+// on success; on failure returns the error Str and nothing is sent.
+// CRLF or control bytes in a name or value are always rejected,
+// never stripped-and-sent, so a header can never inject extra
+// headers or a second request. Map layout: entryLen +16,
+// entries +24; entry 24 bytes: key +0, val +8, alive +16 (load32).
+fun headerValidate(m int, outPtr int) int
+  raw.store64(outPtr, 0)
+  raw.store64(outPtr + 8, 0)
+  if m == 0
+    ret 0
+  end
+  var entryLen int = raw.load64(m + 16)
+  var entries int = raw.load64(m + 24)
+  var alive int = 0
+  var e int = 0
+  while e < entryLen
+    if raw.load32(entries + e * 24 + 16) != 0
+      alive += 1
+    end
+    e += 1
+  end
+  if alive > 64
+    ret strFromCstr(litBytes("net: too many headers (max 64)"))
+  end
+  var capItems int = alive
+  if capItems < 1
+    capItems = 1
+  end
+  var items int = rt_alloc(capItems * 24)
+  var n int = 0
+  var total int = 0
+  e = 0
+  while e < entryLen
+    if raw.load32(entries + e * 24 + 16) != 0
+      var name int = raw.load64(entries + e * 24)
+      var value int = raw.load64(entries + e * 24 + 8)
+      if not headerNameOk(name)
+        // Do not echo the name: it may contain control bytes.
+        ret strFromCstr(litBytes("net: invalid header name"))
+      end
+      if headerReserved(name)
+        ret errQuotedSuffix("net: header '", name, " is managed by Born and cannot be set")
+      end
+      var i int = 0
+      while i < n
+        if netCiStrEq(raw.load64(items + i * 24), name)
+          ret errQuoted("net: duplicate header '", name)
+        end
+        i += 1
+      end
+      if strLen(value) > 8192
+        ret errQuotedSuffix("net: header value too large for '", name, "")
+      end
+      i = 0
+      while i < strLen(value)
+        var c int = raw.load8(strBytes(value) + i)
+        if c == 127 or (c < 32 and c != 9)
+          ret errQuotedSuffix("net: invalid header value for '", name, "")
+        end
+        i += 1
+      end
+      // Trim leading/trailing optional whitespace, as HTTP parsers do.
+      var vs int = 0
+      var ve int = strLen(value)
+      while vs < ve and (raw.load8(strBytes(value) + vs) == 32 or raw.load8(strBytes(value) + vs) == 9)
+        vs += 1
+      end
+      while ve > vs and (raw.load8(strBytes(value) + ve - 1) == 32 or raw.load8(strBytes(value) + ve - 1) == 9)
+        ve -= 1
+      end
+      total += strLen(name) + (ve - vs) + 4
+      if total > 32768
+        ret strFromCstr(litBytes("net: headers too large (max 32768 bytes)"))
+      end
+      raw.store64(items + n * 24, rt_str_new(strBytes(name), strLen(name)))
+      raw.store64(items + n * 24 + 8, rt_str_new(strBytes(value) + vs, ve - vs))
+      raw.store32(items + n * 24 + 16, 1)
+      n += 1
+    end
+    e += 1
+  end
+  raw.store64(outPtr, items)
+  raw.store64(outPtr + 8, n)
+  ret 0
+end
+
+fun headersHave(headers int, lit str) bool
+  var items int = raw.load64(headers)
+  var count int = raw.load64(headers + 8)
+  var i int = 0
+  while i < count
+    if raw.load32(items + i * 24 + 16) != 0
+      var name int = raw.load64(items + i * 24)
+      if ciEq(strBytes(name), strLen(name), lit)
+        ret true
+      end
+    end
+    i += 1
+  end
+  ret false
+end
+
+// On a cross-origin redirect, credentials must not leak to the new
+// origin: drop Authorization and Cookie style headers. Other custom
+// headers are kept, as browsers and curl do.
+fun headerStripSensitive(headers int)
+  var items int = raw.load64(headers)
+  var count int = raw.load64(headers + 8)
+  var i int = 0
+  while i < count
+    var name int = raw.load64(items + i * 24)
+    if ciEq(strBytes(name), strLen(name), "authorization") or ciEq(strBytes(name), strLen(name), "cookie") or ciEq(strBytes(name), strLen(name), "proxy-authorization")
+      raw.store32(items + i * 24 + 16, 0)
+    end
+    i += 1
+  end
+end
+
+// When a redirect turns a POST into a GET the body is dropped, and
+// so are the headers describing it.
+fun headerDropContent(headers int)
+  var items int = raw.load64(headers)
+  var count int = raw.load64(headers + 8)
+  var i int = 0
+  while i < count
+    var name int = raw.load64(items + i * 24)
+    if netCiPrefix(strBytes(name), strLen(name), "content-")
+      raw.store32(items + i * 24 + 16, 0)
+    end
+    i += 1
+  end
+end
+
+// ---- most recent response, for net.status() / net.header() ----
+
+fun setRespState(status int, names int, values int, count int)
+  gRespStatus = status
+  gRespNames = names
+  gRespValues = values
+  gRespCount = count
+end
+
+// Parse a header block (lines of "Name: value", CRLF or LF endings,
+// no status line) into name/value lists. Folded continuation lines
+// and lines without a colon are skipped, never unfolded. Returns
+// false only when the block has an unreasonable number of headers.
+fun parseRespHeaders(buf int, len int, outPtr int) bool
+  var lines int = 1
+  var i int = 0
+  while i < len
+    if raw.load8(buf + i) == 10
+      lines += 1
+    end
+    i += 1
+  end
+  if lines > 512
+    ret false
+  end
+  var names int = rt_alloc(lines * 8)
+  var values int = rt_alloc(lines * 8)
+  raw.store64(outPtr, names)
+  raw.store64(outPtr + 8, values)
+  raw.store64(outPtr + 16, 0)
+  var count int = 0
+  var pos int = 0
+  while pos < len
+    var lineStart int = pos
+    while pos < len and raw.load8(buf + pos) != 10
+      pos += 1
+    end
+    var lineEnd int = pos
+    if lineEnd > lineStart and raw.load8(buf + lineEnd - 1) == 13
+      lineEnd -= 1
+    end
+    if pos < len
+      pos += 1
+    end
+    if lineEnd != lineStart and raw.load8(buf + lineStart) != 32 and raw.load8(buf + lineStart) != 9
+      var colon int = lineStart
+      while colon < lineEnd and raw.load8(buf + colon) != 58
+        colon += 1
+      end
+      if colon < lineEnd
+        var nameEnd int = colon
+        while nameEnd > lineStart and (raw.load8(buf + nameEnd - 1) == 32 or raw.load8(buf + nameEnd - 1) == 9)
+          nameEnd -= 1
+        end
+        if nameEnd != lineStart
+          var vstart int = colon + 1
+          while vstart < lineEnd and (raw.load8(buf + vstart) == 32 or raw.load8(buf + vstart) == 9)
+            vstart += 1
+          end
+          var vend int = lineEnd
+          while vend > vstart and (raw.load8(buf + vend - 1) == 32 or raw.load8(buf + vend - 1) == 9)
+            vend -= 1
+          end
+          raw.store64(names + count * 8, rt_str_new(buf + lineStart, nameEnd - lineStart))
+          raw.store64(values + count * 8, rt_str_new(buf + vstart, vend - vstart))
+          count += 1
+          raw.store64(outPtr + 16, count)
+        end
+      end
+    end
+  end
+  ret true
+end
+
+fun respHeaderFirst(names int, values int, count int, lit str) int
+  var i int = 0
+  while i < count
+    var name int = raw.load64(names + i * 8)
+    if ciEq(strBytes(name), strLen(name), lit)
+      ret raw.load64(values + i * 8)
+    end
+    i += 1
+  end
+  ret 0
+end
+
+// ---- growable byte buffer (bufState: buf +0, len +8, cap +16) ----
+// Grows via rt_alloc (doubling, room for a trailing NUL which is
+// always maintained). No allocWouldOom pre-check: the C append_bytes
+// wrote into a pre-sized buffer, so callers that must close a
+// transport before an OOM unwind size/check the buffer themselves
+// before appending, exactly as the C callers did. Initialize
+// bufState zeroed ({0, 0, 0}) or with a real buf/cap pair.
+
+fun appendBytes(bufState int, bytes int, len int)
+  var buf int = raw.load64(bufState)
+  var cur int = raw.load64(bufState + 8)
+  var cap int = raw.load64(bufState + 16)
+  var need int = cur + len
+  if need + 1 > cap
+    var ncap int = cap * 2
+    if ncap < 64
+      ncap = 64
+    end
+    while ncap < need + 1
+      ncap = ncap * 2
+    end
+    var nb int = rt_alloc(ncap)
+    if buf != 0 and cur > 0
+      memCopy(nb, buf, cur)
+    end
+    buf = nb
+    cap = ncap
+    raw.store64(bufState, buf)
+    raw.store64(bufState + 16, cap)
+  end
+  if len > 0
+    memCopy(buf + cur, bytes, len)
+  end
+  raw.store64(bufState + 8, need)
+  raw.store8(buf + need, 0)
+end
+
+fun appendCstr(bufState int, cstr int)
+  appendBytes(bufState, cstr, cstrLen(cstr))
+end
+
+// Append into a pre-sized buffer at offset n; returns the new
+// offset (the C append_bytes/append_cstr pair).
+fun netAppendRaw(dst int, n int, s int, len int) int
+  memCopy(dst + n, s, len)
+  ret n + len
+end
+
+fun netAppendCstrRaw(dst int, n int, s int) int
+  ret netAppendRaw(dst, n, s, cstrLen(s))
+end
+
+fun netCloseTransport(isTls bool, sock int, handle int)
+  if isTls
+    platTlsClose(handle)
+  else
+    netClose(sock)
+  end
+end
+
+fun respBad(url int) bool
+  gNetErr = errQuoted("net: bad response from '", strFromCstr(url))
+  ret false
+end
+
+// Parse a complete response stream into hop. Interim 1xx responses
+// (100 Continue, 103 Early Hints, ...) carry headers only; skip
+// them and parse the final response that follows in the same
+// stream. 101 Switching Protocols is final.
+fun respParse(url int, buf int, len int, hop int) bool
+  var offset int = 0
+  var status int = 0
+  var split int = 0
+  var linesStart int = 0
+  var parsing bool = true
+  while parsing
+    var found bool = false
+    var i int = offset
+    while i + 3 < len and not found
+      if raw.load8(buf + i) == 13 and raw.load8(buf + i + 1) == 10 and raw.load8(buf + i + 2) == 13 and raw.load8(buf + i + 3) == 10
+        split = i + 4
+        found = true
+      else
+        i += 1
+      end
+    end
+    if not found
+      ret respBad(url)
+    end
+    // Status line must look like "HTTP/<digit>.<digit> <NNN>...".
+    if len - offset < 12 or not bytesEq(buf + offset, litBytes("HTTP/"), 5) or raw.load8(buf + offset + 5) < 48 or raw.load8(buf + offset + 5) > 57 or raw.load8(buf + offset + 6) != 46 or raw.load8(buf + offset + 7) < 48 or raw.load8(buf + offset + 7) > 57 or raw.load8(buf + offset + 8) != 32 or raw.load8(buf + offset + 9) < 48 or raw.load8(buf + offset + 9) > 57 or raw.load8(buf + offset + 10) < 48 or raw.load8(buf + offset + 10) > 57 or raw.load8(buf + offset + 11) < 48 or raw.load8(buf + offset + 11) > 57 or (raw.load8(buf + offset + 12) != 32 and raw.load8(buf + offset + 12) != 13)
+      ret respBad(url)
+    end
+    status = (raw.load8(buf + offset + 9) - 48) * 100 + (raw.load8(buf + offset + 10) - 48) * 10 + (raw.load8(buf + offset + 11) - 48)
+    if status < 100 or status > 599
+      ret respBad(url)
+    end
+    if status >= 100 and status < 200 and status != 101
+      offset = split
+    else
+      // Header lines start after the status line.
+      linesStart = offset
+      while linesStart + 1 < split and not (raw.load8(buf + linesStart) == 13 and raw.load8(buf + linesStart + 1) == 10)
+        linesStart += 1
+      end
+      linesStart += 2
+      parsing = false
+    end
+  end
+  var resp int = rt_alloc(24)
+  var headEnd int = split - 4
+  if linesStart > headEnd or not parseRespHeaders(buf + linesStart, headEnd - linesStart, resp)
+    ret respBad(url)
+  end
+  raw.store64(hop, status)
+  raw.store64(hop + 8, raw.load64(resp))
+  raw.store64(hop + 16, raw.load64(resp + 8))
+  raw.store64(hop + 24, raw.load64(resp + 16))
+  var names int = raw.load64(hop + 8)
+  var values int = raw.load64(hop + 16)
+  var count int = raw.load64(hop + 24)
+  var bodyP int = buf + split
+  var bodyLen int = len - split
+  // 204 No Content and 304 Not Modified have no body, whatever a
+  // stray Content-Length or Transfer-Encoding claims.
+  if status == 204 or status == 304
+    raw.store64(hop + 32, emptyStr())
+    ret true
+  end
+  // Chunked decoding applies only when a Transfer-Encoding header
+  // actually says so. Content-Length is honored otherwise.
+  var chunked bool = false
+  var hi int = 0
+  while hi < count
+    var hname int = raw.load64(names + hi * 8)
+    if ciEq(strBytes(hname), strLen(hname), "transfer-encoding")
+      // Comma-separated token list; chunked must be a whole token.
+      // Every Transfer-Encoding header counts, not just the first.
+      var te int = raw.load64(values + hi * 8)
+      var tb int = strBytes(te)
+      var tl int = strLen(te)
+      var t int = 0
+      while t < tl
+        var teEnd int = t
+        while teEnd < tl and raw.load8(tb + teEnd) != 44
+          teEnd += 1
+        end
+        var ts int = t
+        var tee int = teEnd
+        while ts < tee and (raw.load8(tb + ts) == 32 or raw.load8(tb + ts) == 9)
+          ts += 1
+        end
+        while tee > ts and (raw.load8(tb + tee - 1) == 32 or raw.load8(tb + tee - 1) == 9)
+          tee -= 1
+        end
+        if ciEq(tb + ts, tee - ts, "chunked")
+          chunked = true
+        end
+        t = teEnd + 1
+      end
+    end
+    hi += 1
+  end
+  if not chunked
+    // Repeated Content-Length headers must agree; differing values
+    // are a bad response, never a guess.
+    var hasCl bool = false
+    var clValue int = 0
+    hi = 0
+    while hi < count
+      var cname int = raw.load64(names + hi * 8)
+      if ciEq(strBytes(cname), strLen(cname), "content-length")
+        var cl int = raw.load64(values + hi * 8)
+        if strLen(cl) != 0
+          var v int = 0
+          var bad bool = false
+          var qi int = 0
+          while qi < strLen(cl) and not bad
+            var cc int = raw.load8(strBytes(cl) + qi)
+            if cc < 48 or cc > 57
+              bad = true
+            else
+              // Saturate instead of overflowing; a huge length
+              // simply means the body is shorter than promised.
+              // (C saturates near 2^60 in u64; any cap far above
+              // the arena gives the same bad-response outcome.)
+              if v < 1152921504606846976 and v <= 115292150460684697
+                v = v * 10 + (cc - 48)
+              end
+              qi += 1
+            end
+          end
+          if not bad
+            if hasCl and v != clValue
+              ret respBad(url)
+            end
+            hasCl = true
+            clValue = v
+          end
+        end
+      end
+      hi += 1
+    end
+    if hasCl
+      if bodyLen < clValue
+        ret respBad(url)
+      end
+      bodyLen = clValue
+    end
+    raw.store64(hop + 32, rt_str_new(bodyP, bodyLen))
+    ret true
+  end
+  // Decode chunks strictly: a malformed size line, a size larger
+  // than the bytes actually received, or a missing terminator is a
+  // bad response error, never a crash or a silent empty success.
+  if allocWouldOom(bodyLen + 1)
+    oomThrow()
+  end
+  var decoded int = rt_alloc(bodyLen + 1)
+  var on int = 0
+  var pos int = 0
+  var decoding bool = true
+  while decoding
+    if pos >= bodyLen
+      ret respBad(url)
+    end
+    var size int = 0
+    var digits int = 0
+    var hexing bool = true
+    while pos < bodyLen and hexing
+      var hc int = raw.load8(bodyP + pos)
+      var digit int = -1
+      if hc >= 48 and hc <= 57
+        digit = hc - 48
+      else if hc >= 97 and hc <= 102
+        digit = hc - 97 + 10
+      else if hc >= 65 and hc <= 70
+        digit = hc - 65 + 10
+      end
+      if digit < 0
+        hexing = false
+      else
+        digits += 1
+        if digits > 32
+          ret respBad(url)
+        end
+        // Overflow-checked accumulation (ffffffffffffffff must not
+        // wrap). C checks size > (~0 - digit) / 16 in u64, i.e.
+        // size > 2^60 - 1; a size that reaches 2^63 is already far
+        // larger than any received body.
+        if size < 0 or size > 1152921504606846975
+          ret respBad(url)
+        end
+        size = size * 16 + digit
+        pos += 1
+      end
+    end
+    if digits == 0
+      ret respBad(url)
+    end
+    if size < 0
+      ret respBad(url)
+    end
+    // Optional spaces, then optional ";extension", then CRLF or LF.
+    while pos < bodyLen and (raw.load8(bodyP + pos) == 32 or raw.load8(bodyP + pos) == 9)
+      pos += 1
+    end
+    if pos < bodyLen and raw.load8(bodyP + pos) == 59
+      while pos < bodyLen and raw.load8(bodyP + pos) != 10
+        pos += 1
+      end
+    end
+    if pos < bodyLen and raw.load8(bodyP + pos) == 13
+      pos += 1
+    end
+    if pos >= bodyLen or raw.load8(bodyP + pos) != 10
+      ret respBad(url)
+    end
+    pos += 1
+    if size == 0
+      // Trailer lines until a blank line or end of body.
+      var trailers bool = true
+      while pos < bodyLen and trailers
+        var ls int = pos
+        while pos < bodyLen and raw.load8(bodyP + pos) != 10
+          pos += 1
+        end
+        if pos >= bodyLen
+          trailers = false
+        else
+          var le int = pos
+          if le > ls and raw.load8(bodyP + le - 1) == 13
+            le -= 1
+          end
+          pos += 1
+          if le == ls
+            trailers = false
+          end
+        end
+      end
+      decoding = false
+    else
+      // Subtraction form: size must fit in the bytes remaining.
+      if size > bodyLen - pos
+        ret respBad(url)
+      end
+      memCopy(decoded + on, bodyP + pos, size)
+      on += size
+      pos += size
+      // Chunk data must be followed by CRLF or LF.
+      if pos < bodyLen and raw.load8(bodyP + pos) == 13
+        pos += 1
+      end
+      if pos >= bodyLen or raw.load8(bodyP + pos) != 10
+        ret respBad(url)
+      end
+      pos += 1
+    end
+  end
+  raw.store64(hop + 32, rt_str_new(decoded, on))
+  ret true
+end
+
+// Raw-socket hop: HTTP on both systems, HTTPS via the platform TLS
+// hooks (Linux OpenSSL). Windows HTTPS goes through platHttpsHop.
+// Returns the Hop, or 0 with gNetErr set. The transport is always
+// closed before an error is reported or an OOM unwinds.
+fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
+  var host int = url
+  var path int = url + 256
+  var port int = raw.load64(url + 2304)
+  var isTls bool = raw.load64(url + 2312) != 0
+  var sock int = -1
+  var handle int = 0
+  if isTls
+    handle = platTlsConnect(host, port)
+    if handle == 0
+      if gHopErr == 1
+        gNetErr = errQuoted("net: cannot connect to '", strFromCstr(host))
+      else
+        gNetErr = errQuoted("net: TLS handshake or certificate verification failed for '", strFromCstr(host))
+      end
+      ret 0
+    end
+  else
+    sock = netConnect(host, port)
+    if sock < 0
+      gNetErr = errQuoted("net: cannot connect to '", strFromCstr(host))
+      ret 0
+    end
+  end
+  // Build request head, sized for the path, host and custom headers.
+  var items int = raw.load64(headers)
+  var count int = raw.load64(headers + 8)
+  var hcap int = 512 + cstrLen(path) + cstrLen(host)
+  var i int = 0
+  while i < count
+    if raw.load32(items + i * 24 + 16) != 0
+      hcap += strLen(raw.load64(items + i * 24)) + strLen(raw.load64(items + i * 24 + 8)) + 4
+    end
+    i += 1
+  end
+  if allocWouldOom(hcap)
+    netCloseTransport(isTls, sock, handle)
+    oomThrow()
+  end
+  var head int = rt_alloc(hcap)
+  var hn int = 0
+  if isPost != 0
+    hn = netAppendCstrRaw(head, hn, litBytes("POST "))
+  else
+    hn = netAppendCstrRaw(head, hn, litBytes("GET "))
+  end
+  hn = netAppendCstrRaw(head, hn, path)
+  hn = netAppendCstrRaw(head, hn, litBytes(" HTTP/1.0\r\nHost: "))
+  hn = netAppendCstrRaw(head, hn, host)
+  var defPort int = 80
+  if isTls
+    defPort = 443
+  end
+  if port != defPort
+    raw.store8(head + hn, 58)
+    hn += 1
+    hn += fmtInt(head + hn, port)
+  end
+  hn = netAppendCstrRaw(head, hn, litBytes("\r\nUser-Agent: Born\r\nConnection: close\r\n"))
+  i = 0
+  while i < count
+    if raw.load32(items + i * 24 + 16) != 0
+      var name int = raw.load64(items + i * 24)
+      var value int = raw.load64(items + i * 24 + 8)
+      hn = netAppendRaw(head, hn, strBytes(name), strLen(name))
+      raw.store8(head + hn, 58)
+      hn += 1
+      if strLen(value) > 0
+        raw.store8(head + hn, 32)
+        hn += 1
+        hn = netAppendRaw(head, hn, strBytes(value), strLen(value))
+      end
+      raw.store8(head + hn, 13)
+      hn += 1
+      raw.store8(head + hn, 10)
+      hn += 1
+    end
+    i += 1
+  end
+  if isPost != 0
+    if not headersHave(headers, "content-type")
+      hn = netAppendCstrRaw(head, hn, litBytes("Content-Type: text/plain\r\n"))
+    end
+    hn = netAppendCstrRaw(head, hn, litBytes("Content-Length: "))
+    var blen int = 0
+    if body != 0
+      blen = strLen(body)
+    end
+    hn += fmtInt(head + hn, blen)
+    raw.store8(head + hn, 13)
+    hn += 1
+    raw.store8(head + hn, 10)
+    hn += 1
+  end
+  raw.store8(head + hn, 13)
+  hn += 1
+  raw.store8(head + hn, 10)
+  hn += 1
+  var sendOk bool = false
+  if isTls
+    sendOk = platTlsSend(handle, head, hn)
+    if sendOk and isPost != 0 and body != 0 and strLen(body) > 0
+      sendOk = platTlsSend(handle, strBytes(body), strLen(body))
+    end
+  else
+    sendOk = netSendAll(sock, head, hn)
+    if sendOk and isPost != 0 and body != 0 and strLen(body) > 0
+      sendOk = netSendAll(sock, strBytes(body), strLen(body))
+    end
+  end
+  if not sendOk
+    netCloseTransport(isTls, sock, handle)
+    gNetErr = errQuoted("net: request failed for '", strFromCstr(host))
+    ret 0
+  end
+  var cap int = 65536
+  var len int = 0
+  if allocWouldOom(cap)
+    netCloseTransport(isTls, sock, handle)
+    oomThrow()
+  end
+  var buf int = rt_alloc(cap)
+  var recvFailed bool = false
+  var receiving bool = true
+  while receiving
+    var remain int = deadline - rt_time_millis()
+    if remain <= 0
+      recvFailed = true
+      receiving = false
+    else
+      // Bound this recv by the time left, not a fresh per-recv window.
+      var tmo int = remain
+      if tmo > 15000
+        tmo = 15000
+      end
+      if isTls
+        platTlsSetTimeout(handle, tmo)
+      else
+        netSetRecvTimeout(sock, tmo)
+      end
+      if len + 32768 > cap
+        if allocWouldOom(cap * 2)
+          netCloseTransport(isTls, sock, handle)
+          oomThrow()
+        end
+        var nb int = rt_alloc(cap * 2)
+        memCopy(nb, buf, len)
+        buf = nb
+        cap = cap * 2
+      end
+      var got int = 0
+      if isTls
+        got = platTlsRecv(handle, buf + len, 32768)
+        if got <= 0
+          // platTlsRecv: -1 only for a WANT_READ/WANT_WRITE timeout,
+          // 0 for close/EOF (many servers close without
+          // close_notify); Content-Length / chunked validation
+          // catches a truncated body.
+          if got < 0
+            recvFailed = true
+          end
+          if rt_time_millis() >= deadline
+            recvFailed = true
+          end
+          receiving = false
+        end
+      else
+        got = netRecv(sock, buf + len, 32768)
+        if got < 0
+          recvFailed = true
+          receiving = false
+        else if got == 0
+          receiving = false
+        end
+      end
+      if receiving
+        len += got
+      end
+    end
+  end
+  netCloseTransport(isTls, sock, handle)
+  if recvFailed
+    gNetErr = errQuoted("net: request failed for '", strFromCstr(host))
+    ret 0
+  end
+  var hop int = rt_alloc(40)
+  if not respParse(url, buf, len, hop)
+    ret 0
+  end
+  ret hop
+end
+
+// ---- redirect Location resolution (RFC 3986 section 5) ----
+
+// Remove "." and ".." segments from an absolute path. in[0..len)
+// starts with '/'; out must hold len + 1 bytes. Returns the new
+// length (always >= 1: an empty result becomes "/").
+fun urlRemoveDotSegments(inp int, len int, outPtr int) int
+  var ip int = 0
+  var op int = 0
+  while ip < len
+    var rem int = len - ip
+    if rem >= 3 and bytesEq(inp + ip, litBytes("../"), 3)
+      ip += 3
+    else if rem >= 2 and bytesEq(inp + ip, litBytes("./"), 2)
+      ip += 2
+    else if rem >= 3 and bytesEq(inp + ip, litBytes("/./"), 3)
+      ip += 2
+    else if rem == 2 and bytesEq(inp + ip, litBytes("/."), 2)
+      raw.store8(outPtr + op, 47)
+      op += 1
+      ip = len
+    else if rem >= 4 and bytesEq(inp + ip, litBytes("/../"), 4)
+      ip += 3
+      while op > 0 and raw.load8(outPtr + op - 1) != 47
+        op -= 1
+      end
+      if op > 0
+        op -= 1
+      end
+    else if rem == 3 and bytesEq(inp + ip, litBytes("/.."), 3)
+      while op > 0 and raw.load8(outPtr + op - 1) != 47
+        op -= 1
+      end
+      if op > 0
+        op -= 1
+      end
+      raw.store8(outPtr + op, 47)
+      op += 1
+      ip = len
+    else if (rem == 1 and raw.load8(inp + ip) == 46) or (rem == 2 and bytesEq(inp + ip, litBytes(".."), 2))
+      ip = len
+    else
+      // Move one whole segment, including its leading '/' if present.
+      var segStart int = ip
+      if raw.load8(inp + ip) == 47
+        ip += 1
+      end
+      while ip < len and raw.load8(inp + ip) != 47
+        ip += 1
+      end
+      memCopy(outPtr + op, inp + segStart, ip - segStart)
+      op += ip - segStart
+    end
+  end
+  if op == 0
+    raw.store8(outPtr + op, 47)
+    op += 1
+  end
+  raw.store8(outPtr + op, 0)
+  ret op
+end
+
+// Normalize the path part of a parsed redirect target in place.
+fun urlNormalizePath(u int) bool
+  var path int = u + 256
+  var plen int = cstrLen(path)
+  var qi int = 0
+  while qi < plen and raw.load8(path + qi) != 63
+    qi += 1
+  end
+  var tmp int = rt_alloc(2048)
+  var n int = urlRemoveDotSegments(path, qi, tmp)
+  if n + (plen - qi) >= 2048
+    ret false
+  end
+  memCopy(tmp + n, path + qi, plen - qi)
+  raw.store8(tmp + n + (plen - qi), 0)
+  memCopy(path, tmp, n + (plen - qi) + 1)
+  ret true
+end
+
+// Resolve a Location header value against the current URL. Relative
+// references ("/path", "path", "../path", "?query", "//host/path")
+// follow RFC 3986; only http and https targets are accepted. The
+// server's value is never echoed into an error message. Returns 0
+// on success, else the error Str.
+fun urlResolveRedirect(cur int, loc int, outPtr int) int
+  var p int = strBytes(loc)
+  var len int = strLen(loc)
+  while len > 0 and (raw.load8(p) == 32 or raw.load8(p) == 9)
+    p += 1
+    len -= 1
+  end
+  while len > 0 and (raw.load8(p + len - 1) == 32 or raw.load8(p + len - 1) == 9)
+    len -= 1
+  end
+  var i int = 0
+  while i < len
+    var c int = raw.load8(p + i)
+    if c <= 32 or c == 127
+      ret strFromCstr(litBytes("net: invalid redirect location"))
+    end
+    i += 1
+  end
+  // Fragment is stripped, never sent.
+  i = 0
+  var fragFound bool = false
+  while i < len and not fragFound
+    if raw.load8(p + i) == 35
+      len = i
+      fragFound = true
+    else
+      i += 1
+    end
+  end
+  if len == 0
+    memCopy(outPtr, cur, 2320)
+    ret 0
+  end
+  if len > 4096
+    ret strFromCstr(litBytes("net: invalid redirect location"))
+  end
+  // A scheme is present when a ':' follows a valid scheme name
+  // before any '/', '?' or '#'.
+  var colon int = -1
+  if (raw.load8(p) >= 65 and raw.load8(p) <= 90) or (raw.load8(p) >= 97 and raw.load8(p) <= 122)
+    i = 1
+    var scanning bool = true
+    while i < len and scanning
+      var sc int = raw.load8(p + i)
+      if sc == 58
+        colon = i
+        scanning = false
+      else if (sc >= 65 and sc <= 90) or (sc >= 97 and sc <= 122) or (sc >= 48 and sc <= 57) or sc == 43 or sc == 45 or sc == 46
+        i += 1
+      else
+        scanning = false
+      end
+    end
+  end
+  // C allocated len + 512, which a long current path merged
+  // with a short Location can overrun; size for the merge too.
+  var cand int = rt_alloc(len + 2560)
+  var cn int = 0
+  var curTls bool = raw.load64(cur + 2312) != 0
+  if colon > 0
+    if not ciEq(p, colon, "http") and not ciEq(p, colon, "https")
+      ret strFromCstr(litBytes("net: refusing redirect to unsupported URL scheme"))
+    end
+    cn = netAppendRaw(cand, cn, p, len)
+  else
+    if curTls
+      cn = netAppendCstrRaw(cand, cn, litBytes("https:"))
+    else
+      cn = netAppendCstrRaw(cand, cn, litBytes("http:"))
+    end
+    if len >= 2 and raw.load8(p) == 47 and raw.load8(p + 1) == 47
+      // Scheme-relative: //host/path keeps the current scheme.
+      cn = netAppendRaw(cand, cn, p, len)
+    else
+      cn = netAppendCstrRaw(cand, cn, litBytes("//"))
+      cn = netAppendCstrRaw(cand, cn, cur)
+      var curPort int = raw.load64(cur + 2304)
+      var defPort int = 80
+      if curTls
+        defPort = 443
+      end
+      if curPort != defPort
+        raw.store8(cand + cn, 58)
+        cn += 1
+        cn += fmtInt(cand + cn, curPort)
+      end
+      if raw.load8(p) == 47
+        cn = netAppendRaw(cand, cn, p, len)
+      else if raw.load8(p) == 63
+        // Query-only: keep the current path, replace the query.
+        var curPlen int = cstrLen(cur + 256)
+        var qi int = 0
+        while qi < curPlen and raw.load8(cur + 256 + qi) != 63
+          qi += 1
+        end
+        cn = netAppendRaw(cand, cn, cur + 256, qi)
+        cn = netAppendRaw(cand, cn, p, len)
+      else
+        // Relative path: merge with the current path's directory.
+        var curPlen2 int = cstrLen(cur + 256)
+        var qi2 int = 0
+        while qi2 < curPlen2 and raw.load8(cur + 256 + qi2) != 63
+          qi2 += 1
+        end
+        var dir int = qi2
+        while dir > 0 and raw.load8(cur + 256 + dir - 1) != 47
+          dir -= 1
+        end
+        cn = netAppendRaw(cand, cn, cur + 256, dir)
+        cn = netAppendRaw(cand, cn, p, len)
+      end
+    end
+  end
+  raw.store8(cand + cn, 0)
+  if not urlParse(cand, cn, outPtr) or not urlNormalizePath(outPtr)
+    ret strFromCstr(litBytes("net: invalid redirect location"))
+  end
+  ret 0
+end
+
+fun urlSameOrigin(a int, b int) bool
+  if raw.load64(a + 2312) != raw.load64(b + 2312) or raw.load64(a + 2304) != raw.load64(b + 2304)
+    ret false
+  end
+  var n int = cstrLen(a)
+  if n != cstrLen(b)
+    ret false
+  end
+  var i int = 0
+  while i < n
+    var ca int = raw.load8(a + i)
+    var cb int = raw.load8(b + i)
+    if ca >= 65 and ca <= 90
+      ca += 32
+    end
+    if cb >= 65 and cb <= 90
+      cb += 32
+    end
+    if ca != cb
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+fun netHttpRequest(url int, body int, isPost int, headerMap int) int
+  setRespState(0, 0, 0, 0)
+  var u int = rt_alloc(2320)
+  if strHasNul(url) or not urlParse(strBytes(url), strLen(url), u)
+    // Do not echo a URL containing NUL/control bytes into the message.
+    if strHasNul(url)
+      signalError(strFromCstr(litBytes("net: invalid URL (embedded NUL)")))
+    else
+      signalError(errQuoted("net: invalid URL '", url))
+    end
+    ret emptyStr()
+  end
+  var hdrs int = rt_alloc(16)
+  var err int = headerValidate(headerMap, hdrs)
+  if err != 0
+    signalError(err)
+    ret emptyStr()
+  end
+  // One overall deadline for the whole request, redirect chain
+  // included, so a slow-drip server cannot hold it forever by
+  // resetting a per-recv timeout with one byte at a time.
+  var deadline int = rt_time_millis() + 30000
+  var redirects int = 0
+  var post bool = isPost != 0
+  var curBody int = body
+  while true
+    if rt_time_millis() > deadline
+      signalError(errQuoted("net: request failed for '", strFromCstr(u)))
+      ret emptyStr()
+    end
+    var postInt int = 0
+    if post
+      postInt = 1
+    end
+    var hop int = 0
+    if raw.load64(u + 2312) != 0
+      hop = platHttpsHop(u, postInt, curBody, hdrs, deadline)
+      if hop == -1
+        // Linux: raw hop with the TLS hooks.
+        hop = netRawHop(u, curBody, postInt, hdrs, deadline)
+        if hop == 0
+          signalError(gNetErr)
+          ret emptyStr()
+        end
+      else if hop == 0
+        if gHopErr == 4
+          signalError(errQuoted("net: bad response from '", strFromCstr(u)))
+        else
+          signalError(errQuoted("net: HTTPS request failed (connection or certificate verification) for '", strFromCstr(u)))
+        end
+        ret emptyStr()
+      end
+    else
+      hop = netRawHop(u, curBody, postInt, hdrs, deadline)
+      if hop == 0
+        signalError(gNetErr)
+        ret emptyStr()
+      end
+    end
+    var status int = raw.load64(hop)
+    setRespState(status, raw.load64(hop + 8), raw.load64(hop + 16), raw.load64(hop + 24))
+    var isRedirect bool = status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+    var location int = 0
+    if isRedirect
+      location = respHeaderFirst(raw.load64(hop + 8), raw.load64(hop + 16), raw.load64(hop + 24), "location")
+    end
+    if location == 0
+      clearError()
+      ret raw.load64(hop + 32)
+    end
+    if redirects >= 5
+      signalError(strFromCstr(litBytes("net: too many redirects (max 5)")))
+      ret emptyStr()
+    end
+    var nextUrl int = rt_alloc(2320)
+    err = urlResolveRedirect(u, location, nextUrl)
+    if err != 0
+      signalError(err)
+      ret emptyStr()
+    end
+    // Never follow a redirect that drops TLS: the response (and any
+    // credentials still attached) would travel in clear text.
+    if raw.load64(u + 2312) != 0 and raw.load64(nextUrl + 2312) == 0
+      signalError(strFromCstr(litBytes("net: refusing redirect from https to http")))
+      ret emptyStr()
+    end
+    if not urlSameOrigin(u, nextUrl)
+      headerStripSensitive(hdrs)
+    end
+    // 303 always becomes a GET; 301/302 turn a POST into a GET (the
+    // long-standing browser behavior). 307/308 keep method and body.
+    if post and (status == 303 or status == 301 or status == 302)
+      post = false
+      curBody = 0
+      headerDropContent(hdrs)
+    end
+    memCopy(u, nextUrl, 2320)
+    redirects += 1
+  end
+  ret emptyStr()
+end
+
+fun rt_net_get(url int) int
+  ret netHttpRequest(url, 0, 0, 0)
+end
+
+fun rt_net_post(url int, body int) int
+  ret netHttpRequest(url, body, 1, 0)
+end
+
+fun rt_net_get_headers(url int, headers int) int
+  ret netHttpRequest(url, 0, 0, headers)
+end
+
+fun rt_net_post_headers(url int, body int, headers int) int
+  ret netHttpRequest(url, body, 1, headers)
+end
+
+// Status of the most recent response received (the final hop after
+// redirects), or 0 when no response has been received yet. Does
+// not touch lastError.
+fun rt_net_status() int
+  ret gRespStatus
+end
+
+// Value of a header from the most recent response, matched
+// case-insensitively; repeated headers are joined with ", " and a
+// missing header (or no response yet) gives "". Does not touch
+// lastError.
+fun rt_net_header(name int) int
+  var total int = 0
+  var found int = 0
+  var i int = 0
+  while i < gRespCount
+    if netCiStrEq(raw.load64(gRespNames + i * 8), name)
+      total += strLen(raw.load64(gRespValues + i * 8))
+      if found != 0
+        total += 2
+      end
+      found += 1
+    end
+    i += 1
+  end
+  if found == 0
+    ret emptyStr()
+  end
+  var s int = rt_alloc(8 + total + 1)
+  raw.store64(s, total)
+  var n int = 0
+  var first bool = true
+  i = 0
+  while i < gRespCount
+    if netCiStrEq(raw.load64(gRespNames + i * 8), name)
+      if not first
+        raw.store8(s + 8 + n, 44)
+        n += 1
+        raw.store8(s + 8 + n, 32)
+        n += 1
+      end
+      first = false
+      var val int = raw.load64(gRespValues + i * 8)
+      memCopy(s + 8 + n, strBytes(val), strLen(val))
+      n += strLen(val)
+    end
+    i += 1
+  end
+  raw.store8(s + 8 + n, 0)
+  ret s
+end

@@ -1,0 +1,721 @@
+// Born runtime, Linux platform layer, written in Born.
+// Raw syscalls only (no libc); HTTPS uses the system OpenSSL
+// (libssl.so.3) with certificate + hostname verification always on.
+
+import raw
+
+fun sys6(n int, a int, b int, c int, d int, e int, f int) int
+  ret raw.syscall(n, a, b, c, d, e, f)
+end
+
+fun platInit()
+end
+
+fun platWrite(fd int, buf int, len int)
+  var p int = buf
+  var left int = len
+  while left > 0
+    var w int = sys6(1, fd, p, left, 0, 0, 0)
+    if w <= 0
+      break
+    end
+    p += w
+    left -= w
+  end
+end
+
+fun platReadStdin(buf int, cap int) int
+  ret sys6(0, 0, buf, cap, 0, 0, 0)
+end
+
+fun platExit(code int)
+  sys6(231, code, 0, 0, 0, 0, 0)
+end
+
+fun platArena(size int) int
+  // mmap(NULL, size, PROT_READ|PROT_WRITE,
+  //      MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0)
+  var r int = sys6(9, 0, size, 3, 16418, -1, 0)
+  if r < 0 and r > -4096
+    ret 0
+  end
+  ret r
+end
+
+// Stack-overflow guard: SIGSEGV on an alternate stack; a fault near
+// rsp becomes a clean runtime error, anything else re-faults with the
+// default handler. The restorer is a tiny compiler-emitted stub
+// (raw.sigRestorer), documented in SPEC.md.
+fun rt_segv_handler(sig int, info int, uctx int) int
+  var siCode int = raw.load32(info + 8)
+  var addr int = raw.load64(info + 16)
+  var rsp int = raw.load64(uctx + 160)
+  var diff int = addr - rsp
+  if diff < 0
+    diff = rsp - addr
+  end
+  if (siCode == 1 or siCode == 2) and diff < 4194304
+    platWrite(2, litBytes("runtime error: stack overflow\n"), 30)
+    platExit(1)
+  end
+  var act int = rt_alloc(32)
+  memSet(act, 0, 32)
+  sys6(13, 11, act, 0, 8, 0, 0)
+  ret 0
+end
+
+fun installStackGuard()
+  var alt int = platArena(65536)
+  if alt == 0
+    ret
+  end
+  var ss int = platArena(4096)
+  raw.store64(ss, alt)
+  raw.store32(ss + 8, 0)
+  raw.store64(ss + 16, 65536)
+  if sys6(131, ss, 0, 0, 0, 0, 0) != 0
+    ret
+  end
+  var act int = ss + 64
+  raw.store64(act, raw.funcAddr("rt_segv_handler"))
+  raw.store64(act + 8, 4 + 67108864 + 134217728)
+  raw.store64(act + 16, raw.sigRestorer())
+  raw.store64(act + 24, 0)
+  sys6(13, 11, act, 0, 8, 0, 0)
+end
+
+fun platNowSec() int
+  var ts int = rt_alloc(16)
+  raw.store64(ts, 0)
+  raw.store64(ts + 8, 0)
+  sys6(228, 0, ts, 0, 0, 0, 0)
+  ret raw.load64(ts)
+end
+
+fun platMillis() int
+  var ts int = rt_alloc(16)
+  raw.store64(ts, 0)
+  raw.store64(ts + 8, 0)
+  sys6(228, 1, ts, 0, 0, 0, 0)
+  ret raw.load64(ts) * 1000 + raw.load64(ts + 8) / 1000000
+end
+
+fun platSleep(ms int)
+  if ms <= 0
+    ret
+  end
+  var ts int = rt_alloc(16)
+  raw.store64(ts, ms / 1000)
+  raw.store64(ts + 8, (ms % 1000) * 1000000)
+  sys6(35, ts, 0, 0, 0, 0, 0)
+end
+
+// ---------------------------------------------------------------- fs/os hooks
+
+fun platOpenRead(path int) int
+  var fd int = sys6(2, path, 0, 0, 0, 0, 0)
+  if fd < 0
+    ret -1
+  end
+  ret fd
+end
+
+fun platRead(handle int, buf int, n int) int
+  while true
+    var got int = sys6(0, handle, buf, n, 0, 0, 0)
+    if got == -4
+      continue
+    end
+    ret got
+  end
+  ret -1
+end
+
+fun platCloseHandle(handle int)
+  sys6(3, handle, 0, 0, 0, 0, 0)
+end
+
+fun platOpenWrite(path int, append bool) int
+  var flags int = 1 + 64 + 512
+  if append
+    flags = 1 + 64 + 1024
+  end
+  var fd int = sys6(2, path, flags, 420, 0, 0, 0)
+  if fd < 0
+    ret -1
+  end
+  ret fd
+end
+
+fun platWriteHandle(handle int, buf int, len int) bool
+  var p int = buf
+  var left int = len
+  while left > 0
+    var w int = sys6(1, handle, p, left, 0, 0, 0)
+    if w == -4
+      continue
+    end
+    if w <= 0
+      ret false
+    end
+    p += w
+    left -= w
+  end
+  ret true
+end
+
+fun platExists(path int) bool
+  ret sys6(21, path, 0, 0, 0, 0, 0) == 0
+end
+
+fun platRemove(path int) bool
+  ret sys6(87, path, 0, 0, 0, 0, 0) == 0
+end
+
+fun platListDir(dir int) int
+  var res int = rt_list_new(16)
+  var fd int = sys6(2, strBytes(dir), 65536, 0, 0, 0, 0)
+  if fd < 0
+    ret 0
+  end
+  var buf int = rt_alloc(32768)
+  while true
+    var n int = sys6(217, fd, buf, 32768, 0, 0, 0)
+    if n <= 0
+      break
+    end
+    var off int = 0
+    while off < n
+      if off + 19 > n
+        break
+      end
+      var reclen int = raw.load16(buf + off + 16)
+      if reclen < 20 or off + reclen > n
+        break
+      end
+      var name int = buf + off + 19
+      var maxname int = reclen - 19
+      var nlen int = 0
+      while nlen < maxname and raw.load8(name + nlen) != 0
+        nlen += 1
+      end
+      if nlen == maxname
+        break
+      end
+      var dot bool = raw.load8(name) == 46 and (raw.load8(name + 1) == 0 or (raw.load8(name + 1) == 46 and raw.load8(name + 2) == 0))
+      if not dot
+        if allocWouldOom(65536)
+          sys6(3, fd, 0, 0, 0, 0, 0)
+          oomThrow()
+        end
+        rt_list_push(res, rt_str_new(name, nlen))
+      end
+      off += reclen
+    end
+  end
+  sys6(3, fd, 0, 0, 0, 0, 0)
+  ret res
+end
+
+fun platFileSize(path int) int
+  var st int = rt_alloc(144)
+  if sys6(262, -100, path, st, 0, 0, 0) != 0
+    ret -1
+  end
+  ret raw.load64(st + 48)
+end
+
+fun platIsDir(path int) bool
+  var st int = rt_alloc(144)
+  if sys6(262, -100, path, st, 0, 0, 0) != 0
+    ret false
+  end
+  var mode int = raw.load32(st + 24)
+  ret raw.band(mode, 61440) == 16384
+end
+
+fun platMkdir(path int) bool
+  ret sys6(83, path, 493, 0, 0, 0, 0) == 0
+end
+
+fun platChmod(path int, mode int) bool
+  ret sys6(90, path, mode, 0, 0, 0, 0) == 0
+end
+
+fun platCwd() int
+  var buf int = rt_alloc(4096)
+  var r int = sys6(79, buf, 4096, 0, 0, 0, 0)
+  if r <= 0
+    ret 0
+  end
+  ret strFromCstr(buf)
+end
+
+fun platArgs() int
+  var res int = rt_list_new(8)
+  if gInitialStack == 0
+    ret res
+  end
+  var argc int = raw.load64(gInitialStack)
+  var i int = 1
+  while i < argc
+    rt_list_push(res, strFromCstr(raw.load64(gInitialStack + (1 + i) * 8)))
+    i += 1
+  end
+  ret res
+end
+
+fun platEnv(name int) int
+  if gInitialStack == 0
+    ret 0
+  end
+  var argc int = raw.load64(gInitialStack)
+  var envp int = gInitialStack + (1 + argc + 1) * 8
+  var i int = 0
+  while raw.load64(envp + i * 8) != 0
+    var e int = raw.load64(envp + i * 8)
+    var j int = 0
+    while j < strLen(name) and raw.load8(e + j) != 0 and raw.load8(e + j) == raw.load8(strBytes(name) + j)
+      j += 1
+    end
+    if j == strLen(name) and raw.load8(e + j) == 61
+      ret strFromCstr(e + j + 1)
+    end
+    i += 1
+  end
+  ret 0
+end
+
+fun platOsName() int
+  ret litStr("linux")
+end
+
+// ---------------------------------------------------------------- net transport
+
+fun parseIpv4(s int, ip int) bool
+  var part int = 0
+  var val int = 0
+  var digits int = 0
+  var p int = s
+  while true
+    var c int = raw.load8(p)
+    if c >= 48 and c <= 57
+      val = val * 10 + (c - 48)
+      digits += 1
+      if val > 255
+        ret false
+      end
+    else if c == 46 or c == 0
+      if digits == 0 or part > 3
+        ret false
+      end
+      raw.store8(ip + part, val)
+      part += 1
+      val = 0
+      digits = 0
+      if c == 0
+        break
+      end
+    else
+      ret false
+    end
+    p += 1
+  end
+  ret part == 4
+end
+
+fun ciEqCstr(s int, lit str) bool
+  var n int = cstrLen(s)
+  if n != strLen(litStr(lit))
+    ret false
+  end
+  var i int = 0
+  while i < n
+    var c int = raw.load8(s + i)
+    if c >= 65 and c <= 90
+      c += 32
+    end
+    if c != raw.load8(litBytes(lit) + i)
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+fun dnsResolve(host int, ip int) bool
+  if parseIpv4(host, ip)
+    ret true
+  end
+  if ciEqCstr(host, "localhost") or ciEqCstr(host, "localhost.")
+    raw.store8(ip, 127)
+    raw.store8(ip + 1, 0)
+    raw.store8(ip + 2, 0)
+    raw.store8(ip + 3, 1)
+    ret true
+  end
+  var ns int = rt_alloc(16)
+  raw.store8(ns, 8)
+  raw.store8(ns + 1, 8)
+  raw.store8(ns + 2, 8)
+  raw.store8(ns + 3, 8)
+  var path int = strFromCstr(litBytes("/etc/resolv.conf"))
+  gSuppressError += 1
+  var conf int = rt_fs_read(path)
+  gSuppressError -= 1
+  var p int = strBytes(conf)
+  var endPos int = p + strLen(conf)
+  var foundNs bool = false
+  while p < endPos and not foundNs
+    if endPos - p >= 10 and bytesEq(p, litBytes("nameserver"), 10)
+      p += 10
+      while p < endPos and (raw.load8(p) == 32 or raw.load8(p) == 9)
+        p += 1
+      end
+      var buf int = rt_alloc(64)
+      var n int = 0
+      while p < endPos and raw.load8(p) != 10 and raw.load8(p) != 32 and raw.load8(p) != 9 and n < 63
+        raw.store8(buf + n, raw.load8(p))
+        n += 1
+        p += 1
+      end
+      raw.store8(buf + n, 0)
+      var parsed int = rt_alloc(16)
+      if parseIpv4(buf, parsed)
+        memCopy(ns, parsed, 4)
+        foundNs = true
+      end
+    end
+    while p < endPos and raw.load8(p) != 10
+      p += 1
+    end
+    if p < endPos
+      p += 1
+    end
+  end
+  gDnsCounter += 1
+  var mix int = rt_time_millis() * 2654435761
+  mix = raw.bxor(mix, sys6(39, 0, 0, 0, 0, 0, 0) * 40503)
+  mix = raw.bxor(mix, gDnsCounter * -7046029254386353131)
+  mix = raw.bxor(mix, raw.ushr(mix, 29))
+  var dnsId int = raw.band(mix, 65535)
+  var query int = rt_alloc(512)
+  var qn int = 0
+  raw.store8(query + qn, raw.ushr(dnsId, 8))
+  qn += 1
+  raw.store8(query + qn, raw.band(dnsId, 255))
+  qn += 1
+  raw.store8(query + qn, 1)
+  qn += 1
+  raw.store8(query + qn, 0)
+  qn += 1
+  raw.store8(query + qn, 0)
+  qn += 1
+  raw.store8(query + qn, 1)
+  qn += 1
+  var qi int = 0
+  while qi < 6
+    raw.store8(query + qn, 0)
+    qn += 1
+    qi += 1
+  end
+  var hp int = host
+  while raw.load8(hp) != 0
+    if raw.load8(hp) == 46 and raw.load8(hp + 1) == 0
+      break
+    end
+    var dot int = hp
+    while raw.load8(dot) != 0 and raw.load8(dot) != 46
+      dot += 1
+    end
+    var lab int = dot - hp
+    if lab == 0 or lab > 63 or qn + lab + 6 > 512
+      ret false
+    end
+    raw.store8(query + qn, lab)
+    qn += 1
+    memCopy(query + qn, hp, lab)
+    qn += lab
+    if raw.load8(dot) != 0
+      hp = dot + 1
+    else
+      hp = dot
+    end
+  end
+  raw.store8(query + qn, 0)
+  qn += 1
+  raw.store8(query + qn, 0)
+  qn += 1
+  raw.store8(query + qn, 1)
+  qn += 1
+  raw.store8(query + qn, 0)
+  qn += 1
+  raw.store8(query + qn, 1)
+  qn += 1
+  var s int = sys6(41, 2, 2, 17, 0, 0, 0)
+  if s < 0
+    ret false
+  end
+  var tv int = rt_alloc(16)
+  raw.store64(tv, 5)
+  raw.store64(tv + 8, 0)
+  sys6(54, s, 1, 20, tv, 16, 0)
+  var addr int = rt_alloc(16)
+  memSet(addr, 0, 16)
+  raw.store8(addr, 2)
+  raw.store8(addr + 3, 53)
+  memCopy(addr + 4, ns, 4)
+  if sys6(44, s, query, qn, 0, addr, 16) < 0
+    sys6(3, s, 0, 0, 0, 0, 0)
+    ret false
+  end
+  var resp int = rt_alloc(2048)
+  var rn int = -1
+  var deadline int = rt_time_millis() + 5000
+  while true
+    var remain int = deadline - rt_time_millis()
+    if remain <= 0
+      break
+    end
+    raw.store64(tv, remain / 1000)
+    raw.store64(tv + 8, (remain % 1000) * 1000)
+    sys6(54, s, 1, 20, tv, 16, 0)
+    var src int = rt_alloc(16)
+    memSet(src, 0, 16)
+    var srcLen int = rt_alloc(16)
+    raw.store32(srcLen, 16)
+    rn = sys6(45, s, resp, 2048, 0, src, srcLen)
+    if rn < 0
+      rn = -1
+      break
+    end
+    if rn < 12
+      continue
+    end
+    if raw.load8(src) != 2 or raw.load8(src + 2) != 0 or raw.load8(src + 3) != 53
+      continue
+    end
+    if not bytesEq(src + 4, ns, 4)
+      continue
+    end
+    if raw.load8(resp) != raw.ushr(dnsId, 8) or raw.load8(resp + 1) != raw.band(dnsId, 255)
+      continue
+    end
+    if raw.band(raw.load8(resp + 2), 128) == 0
+      continue
+    end
+    if raw.band(raw.load8(resp + 3), 15) != 0
+      rn = -1
+      break
+    end
+    break
+  end
+  sys6(3, s, 0, 0, 0, 0, 0)
+  if rn < 12
+    ret false
+  end
+  var qd int = raw.shl(raw.load8(resp + 4), 8) + raw.load8(resp + 5)
+  var an int = raw.shl(raw.load8(resp + 6), 8) + raw.load8(resp + 7)
+  var off int = 12
+  var i int = 0
+  while i < qd
+    var jumped bool = false
+    while off < rn and raw.load8(resp + off) != 0
+      if raw.band(raw.load8(resp + off), 192) == 192
+        off += 2
+        jumped = true
+        break
+      end
+      off += raw.load8(resp + off) + 1
+    end
+    if not jumped
+      off += 1
+    end
+    off += 4
+    if off > rn
+      ret false
+    end
+    i += 1
+  end
+  i = 0
+  while i < an
+    if off + 12 > rn
+      ret false
+    end
+    if raw.band(raw.load8(resp + off), 192) == 192
+      off += 2
+    else
+      while off < rn and raw.load8(resp + off) != 0
+        off += raw.load8(resp + off) + 1
+      end
+      off += 1
+    end
+    if off + 10 > rn
+      ret false
+    end
+    var typ int = raw.shl(raw.load8(resp + off), 8) + raw.load8(resp + off + 1)
+    var rdlen int = raw.shl(raw.load8(resp + off + 8), 8) + raw.load8(resp + off + 9)
+    off += 10
+    if off + rdlen > rn
+      ret false
+    end
+    if typ == 1 and rdlen == 4
+      memCopy(ip, resp + off, 4)
+      ret true
+    end
+    off += rdlen
+    i += 1
+  end
+  ret false
+end
+
+fun netConnect(host int, port int) int
+  var ip int = rt_alloc(16)
+  if not dnsResolve(host, ip)
+    ret -1
+  end
+  var s int = sys6(41, 2, 1, 6, 0, 0, 0)
+  if s < 0
+    ret -1
+  end
+  var tv int = rt_alloc(16)
+  raw.store64(tv, 15)
+  raw.store64(tv + 8, 0)
+  sys6(54, s, 1, 20, tv, 16, 0)
+  sys6(54, s, 1, 21, tv, 16, 0)
+  var addr int = rt_alloc(16)
+  memSet(addr, 0, 16)
+  raw.store8(addr, 2)
+  raw.store8(addr + 2, raw.ushr(port, 8))
+  raw.store8(addr + 3, raw.band(port, 255))
+  memCopy(addr + 4, ip, 4)
+  if sys6(42, s, addr, 16, 0, 0, 0) < 0
+    sys6(3, s, 0, 0, 0, 0, 0)
+    ret -1
+  end
+  ret s
+end
+
+fun netSendAll(sock int, buf int, len int) bool
+  var p int = buf
+  var left int = len
+  while left > 0
+    var w int = sys6(44, sock, p, left, 16384, 0, 0)
+    if w <= 0
+      ret false
+    end
+    p += w
+    left -= w
+  end
+  ret true
+end
+
+fun netRecv(sock int, buf int, cap int) int
+  ret sys6(45, sock, buf, cap, 0, 0, 0)
+end
+
+fun netClose(sock int)
+  sys6(3, sock, 0, 0, 0, 0, 0)
+end
+
+fun netSetRecvTimeout(sock int, ms int)
+  if ms < 1
+    ms = 1
+  end
+  var tv int = rt_alloc(16)
+  raw.store64(tv, ms / 1000)
+  raw.store64(tv + 8, (ms % 1000) * 1000)
+  sys6(54, sock, 1, 20, tv, 16, 0)
+end
+
+// HTTPS via system OpenSSL. Handle block: ssl+0, ctx+8, sock+16.
+fun platTlsConnect(host int, port int) int
+  var sock int = netConnect(host, port)
+  if sock < 0
+    gHopErr = 1
+    ret 0
+  end
+  var ctx int = raw.call("libssl.so.3", "SSL_CTX_new", raw.call("libssl.so.3", "TLS_client_method"))
+  if ctx == 0
+    netClose(sock)
+    gHopErr = 2
+    ret 0
+  end
+  raw.call("libssl.so.3", "SSL_CTX_set_verify", ctx, 1, 0)
+  if raw.call("libssl.so.3", "SSL_CTX_set_default_verify_paths", ctx) == 0
+    raw.call("libssl.so.3", "SSL_CTX_free", ctx)
+    netClose(sock)
+    gHopErr = 2
+    ret 0
+  end
+  var ssl int = raw.call("libssl.so.3", "SSL_new", ctx)
+  if ssl == 0
+    raw.call("libssl.so.3", "SSL_CTX_free", ctx)
+    netClose(sock)
+    gHopErr = 2
+    ret 0
+  end
+  raw.call("libssl.so.3", "SSL_set_fd", ssl, sock)
+  raw.call("libssl.so.3", "SSL_ctrl", ssl, 55, 0, host)
+  raw.call("libssl.so.3", "SSL_set1_host", ssl, host)
+  if raw.call("libssl.so.3", "SSL_connect", ssl) != 1 or raw.call("libssl.so.3", "SSL_get_verify_result", ssl) != 0
+    raw.call("libssl.so.3", "SSL_free", ssl)
+    raw.call("libssl.so.3", "SSL_CTX_free", ctx)
+    netClose(sock)
+    gHopErr = 2
+    ret 0
+  end
+  var h int = rt_alloc(24)
+  raw.store64(h, ssl)
+  raw.store64(h + 8, ctx)
+  raw.store64(h + 16, sock)
+  ret h
+end
+
+fun platTlsSend(handle int, buf int, len int) bool
+  var ssl int = raw.load64(handle)
+  var p int = buf
+  var left int = len
+  while left > 0
+    var chunk int = left
+    if chunk > 1048576
+      chunk = 1048576
+    end
+    var w int = raw.call("libssl.so.3", "SSL_write", ssl, p, chunk)
+    if w <= 0
+      ret false
+    end
+    p += w
+    left -= w
+  end
+  ret true
+end
+
+fun platTlsRecv(handle int, buf int, cap int) int
+  var ssl int = raw.load64(handle)
+  var got int = raw.call("libssl.so.3", "SSL_read", ssl, buf, cap)
+  if got <= 0
+    var e int = raw.call("libssl.so.3", "SSL_get_error", ssl, got)
+    if e == 2 or e == 3
+      ret -1
+    end
+    ret 0
+  end
+  ret got
+end
+
+fun platTlsClose(handle int)
+  var ssl int = raw.load64(handle)
+  raw.call("libssl.so.3", "SSL_shutdown", ssl)
+  raw.call("libssl.so.3", "SSL_free", ssl)
+  raw.call("libssl.so.3", "SSL_CTX_free", raw.load64(handle + 8))
+  netClose(raw.load64(handle + 16))
+end
+
+fun platTlsSetTimeout(handle int, ms int)
+  netSetRecvTimeout(raw.load64(handle + 16), ms)
+end
+
+fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
+  ret -1
+end

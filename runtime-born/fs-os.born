@@ -1,0 +1,344 @@
+// Born runtime fs/os, written in Born. Platform hooks (plat*) are in
+// platform-linux.born / platform-windows.born.
+
+import raw
+
+fun rt_fs_read(path int) int
+  if strHasNul(path)
+    signalError(strFromCstr(litBytes("fs.read: invalid path (embedded NUL)")))
+    ret emptyStr()
+  end
+  var h int = platOpenRead(strBytes(path))
+  if h < 0
+    signalError(errQuoted("fs.read: cannot open '", path))
+    ret emptyStr()
+  end
+  var cap int = 65536
+  var len int = 0
+  if allocWouldOom(cap)
+    platCloseHandle(h)
+    oomThrow()
+  end
+  var buf int = rt_alloc(cap)
+  while true
+    if len + 32768 > cap
+      if allocWouldOom(cap * 2)
+        platCloseHandle(h)
+        oomThrow()
+      end
+      var nb int = rt_alloc(cap * 2)
+      memCopy(nb, buf, len)
+      buf = nb
+      cap = cap * 2
+    end
+    var got int = platRead(h, buf + len, 32768)
+    if got < 0
+      platCloseHandle(h)
+      signalError(errQuoted("fs.read: cannot read '", path))
+      ret emptyStr()
+    end
+    if got == 0
+      break
+    end
+    len += got
+  end
+  platCloseHandle(h)
+  clearError()
+  ret rt_str_new(buf, len)
+end
+
+fun fsWriteMode(path int, text int, append bool) bool
+  var h int = platOpenWrite(strBytes(path), append)
+  if h < 0
+    ret false
+  end
+  var ok bool = platWriteHandle(h, strBytes(text), strLen(text))
+  platCloseHandle(h)
+  ret ok
+end
+
+fun rt_fs_write(path int, text int) int
+  if strHasNul(path)
+    signalError(strFromCstr(litBytes("fs.write: invalid path (embedded NUL)")))
+    ret 0
+  end
+  if fsWriteMode(path, text, false)
+    clearError()
+    ret 1
+  end
+  signalError(errQuoted("fs.write: cannot write '", path))
+  ret 0
+end
+
+fun rt_fs_append(path int, text int) int
+  if strHasNul(path)
+    signalError(strFromCstr(litBytes("fs.append: invalid path (embedded NUL)")))
+    ret 0
+  end
+  if fsWriteMode(path, text, true)
+    clearError()
+    ret 1
+  end
+  signalError(errQuoted("fs.append: cannot write '", path))
+  ret 0
+end
+
+fun rt_fs_exists(path int) int
+  if strHasNul(path)
+    signalError(strFromCstr(litBytes("fs.exists: invalid path (embedded NUL)")))
+    ret 0
+  end
+  clearError()
+  if platExists(strBytes(path))
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_fs_remove(path int) int
+  if strHasNul(path)
+    signalError(strFromCstr(litBytes("fs.remove: invalid path (embedded NUL)")))
+    ret 0
+  end
+  if platRemove(strBytes(path))
+    clearError()
+    ret 1
+  end
+  signalError(errQuoted("fs.remove: cannot remove '", path))
+  ret 0
+end
+
+fun rt_fs_list(dir int) int
+  if strHasNul(dir)
+    signalError(strFromCstr(litBytes("fs.list: invalid path (embedded NUL)")))
+    ret rt_list_new(4)
+  end
+  var res int = platListDir(dir)
+  if res == 0
+    signalError(errQuoted("fs.list: cannot open directory '", dir))
+    ret rt_list_new(16)
+  end
+  clearError()
+  ret res
+end
+
+fun rt_fs_read_bytes(path int) int
+  var s int = rt_fs_read(path)
+  var cap int = strLen(s)
+  if cap < 4
+    cap = 4
+  end
+  var res int = rt_list_new(cap)
+  if gLastError != 0
+    ret res
+  end
+  var i int = 0
+  while i < strLen(s)
+    rt_list_push(res, raw.load8(strBytes(s) + i))
+    i += 1
+  end
+  clearError()
+  ret res
+end
+
+fun bytesToStr(bytes int, who str) int
+  var s int = rt_alloc(8 + listLen(bytes) + 1)
+  raw.store64(s, listLen(bytes))
+  var i int = 0
+  while i < listLen(bytes)
+    var v int = listElem(bytes, i)
+    if v < 0 or v > 255
+      signalError(errDetailC(who, litBytes(": byte value out of range (must be 0 to 255)")))
+      ret 0
+    end
+    raw.store8(s + 8 + i, v)
+    i += 1
+  end
+  raw.store8(s + 8 + listLen(bytes), 0)
+  ret s
+end
+
+fun rt_fs_write_bytes(path int, bytes int) int
+  var s int = bytesToStr(bytes, "fs.writeBytes")
+  if s == 0
+    ret 0
+  end
+  ret rt_fs_write(path, s)
+end
+
+fun rt_fs_append_bytes(path int, bytes int) int
+  var s int = bytesToStr(bytes, "fs.appendBytes")
+  if s == 0
+    ret 0
+  end
+  ret rt_fs_append(path, s)
+end
+
+fun rt_fs_size(path int) int
+  if strHasNul(path)
+    signalError(strFromCstr(litBytes("fs.size: invalid path (embedded NUL)")))
+    ret -1
+  end
+  var size int = platFileSize(strBytes(path))
+  if size == -1
+    signalError(errQuoted("fs.size: cannot open '", path))
+    ret -1
+  end
+  if size == -2
+    signalError(errQuoted("fs.size: cannot size '", path))
+    ret -1
+  end
+  clearError()
+  ret size
+end
+
+fun rt_fs_is_dir(path int) int
+  if strHasNul(path)
+    signalError(strFromCstr(litBytes("fs.isDir: invalid path (embedded NUL)")))
+    ret 0
+  end
+  clearError()
+  if platIsDir(strBytes(path))
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_fs_mkdir(path int) int
+  if strHasNul(path)
+    signalError(strFromCstr(litBytes("fs.mkdir: invalid path (embedded NUL)")))
+    ret 0
+  end
+  if rt_fs_is_dir(path) != 0
+    clearError()
+    ret 1
+  end
+  if platMkdir(strBytes(path))
+    clearError()
+    ret 1
+  end
+  signalError(errQuoted("fs.mkdir: cannot create directory '", path))
+  ret 0
+end
+
+fun rt_fs_chmod(path int, mode int) int
+  if strHasNul(path)
+    signalError(strFromCstr(litBytes("fs.chmod: invalid path (embedded NUL)")))
+    ret 0
+  end
+  if mode < 0 or mode > 4095
+    signalError(strFromCstr(litBytes("fs.chmod: mode out of range (must be 0 to 4095; 493 is rwxr-xr-x)")))
+    ret 0
+  end
+  if platChmod(strBytes(path), mode)
+    clearError()
+    ret 1
+  end
+  signalError(errQuoted("fs.chmod: cannot chmod '", path))
+  ret 0
+end
+
+fun isSep(c int) bool
+  ret c == 47 or c == 92
+end
+
+fun rt_fs_join(a int, b int) int
+  clearError()
+  if strLen(a) == 0
+    ret rt_str_new(strBytes(b), strLen(b))
+  end
+  if strLen(b) == 0
+    ret rt_str_new(strBytes(a), strLen(a))
+  end
+  var need bool = not isSep(raw.load8(strBytes(a) + strLen(a) - 1)) and not isSep(raw.load8(strBytes(b)))
+  var extra int = 0
+  if need
+    extra = 1
+  end
+  var res int = rt_alloc(8 + strLen(a) + strLen(b) + 2)
+  raw.store64(res, strLen(a) + strLen(b) + extra)
+  memCopy(res + 8, strBytes(a), strLen(a))
+  if need
+    raw.store8(res + 8 + strLen(a), 47)
+  end
+  memCopy(res + 8 + strLen(a) + extra, strBytes(b), strLen(b))
+  raw.store8(res + 8 + strLen(a) + strLen(b) + extra, 0)
+  ret res
+end
+
+fun rt_fs_dirname(path int) int
+  clearError()
+  var endPos int = strLen(path)
+  while endPos > 1 and isSep(raw.load8(strBytes(path) + endPos - 1))
+    endPos -= 1
+  end
+  var i int = endPos - 1
+  while i >= 0 and not isSep(raw.load8(strBytes(path) + i))
+    i -= 1
+  end
+  if i < 0
+    ret rt_str_new(litBytes("."), 1)
+  end
+  if i == 0
+    ret rt_str_new(strBytes(path), 1)
+  end
+  ret rt_str_new(strBytes(path), i)
+end
+
+fun rt_fs_basename(path int) int
+  clearError()
+  var endPos int = strLen(path)
+  while endPos > 1 and isSep(raw.load8(strBytes(path) + endPos - 1))
+    endPos -= 1
+  end
+  var i int = endPos - 1
+  while i >= 0 and not isSep(raw.load8(strBytes(path) + i))
+    i -= 1
+  end
+  ret rt_str_new(strBytes(path) + i + 1, endPos - i - 1)
+end
+
+// ---------------------------------------------------------------- os
+
+fun rt_os_exit(code int)
+  platExit(code)
+end
+
+fun rt_os_err(s int)
+  platWrite(2, strBytes(s), strLen(s))
+  platWrite(2, litBytes("\n"), 1)
+  clearError()
+end
+
+fun rt_os_name() int
+  clearError()
+  ret strFromCstr(strBytes(platOsName()))
+end
+
+fun rt_os_cwd() int
+  var cwd int = platCwd()
+  if cwd == 0
+    signalError(strFromCstr(litBytes("os.cwd: cannot read current directory")))
+    ret emptyStr()
+  end
+  clearError()
+  ret cwd
+end
+
+fun rt_os_args() int
+  clearError()
+  ret platArgs()
+end
+
+fun rt_os_env(name int) int
+  if strHasNul(name)
+    signalError(strFromCstr(litBytes("os.env: invalid name (embedded NUL)")))
+    ret emptyStr()
+  end
+  clearError()
+  var v int = platEnv(name)
+  if v == 0
+    ret emptyStr()
+  end
+  ret v
+end

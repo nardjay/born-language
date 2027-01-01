@@ -1,0 +1,6 @@
+// Born runtime entry (Windows): pulls in the whole Born-written runtime.
+import "core.born"
+import "fs-os.born"
+import "json.born"
+import "net.born"
+import "platform-windows.born"

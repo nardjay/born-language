@@ -4,7 +4,13 @@ What Born protects, what it does not, and how to use it safely.
 Stated plainly, like [LIMITATIONS.md](LIMITATIONS.md).
 
 Since 2.0.0 the Born compiler is written in Born (`src-born/`),
-bootstrapped by the C++ compiler in `src/born.cpp`. The
+and since 2.2.0 the runtime is too (`runtime-born/`), bootstrapped
+by the C++ compiler in `src/born.cpp` (emergency bootstrap only;
+no C is in the shipped build path). The runtime's raw-memory/
+syscall intrinsics (`import raw`, SPEC.md 13.1) are enabled only
+by `born emit-runtime`; normal programs importing `raw` are
+rejected at compile time, so Born code keeps the memory-safety
+guarantees below. The
 self-host proof is a byte-identical fixed point: the Born
 compiler compiling itself twice produces identical binaries
 (stage 2 == stage 3, hashes in README.md), which is the standard

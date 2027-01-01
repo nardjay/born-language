@@ -39,6 +39,9 @@ import "common.born"
 import "lexer.born"
 import "parser.born"
 
+// False only for emit-runtime: the runtime entry file has no start
+// block (C++ Loader.requireStart).
+var loadRequireStart bool = true
 var loadDone map str bool = map()
 var loadStackCanon list str = []
 var loadStackDisplay list str = []
@@ -330,7 +333,7 @@ fun loadOne(displayPath str, isMain bool, siteFile str, siteLine int, siteCol in
   end
   var source = loadReadSrc
   var toks = lexTokenize(displayPath, source)
-  var own = parseProgram(displayPath, toks, isMain)
+  var own = parseProgramEx(displayPath, toks, isMain, isMain and loadRequireStart)
   loadDone[canon] = true
   loadPushStack(canon, displayPath)
   var result = makeProgram()
@@ -357,6 +360,11 @@ fun loadOne(displayPath str, isMain bool, siteFile str, siteLine int, siteCol in
 end
 
 fun loadProgram(mainFile str) Program
+  ret loadProgramEx(mainFile, true)
+end
+
+fun loadProgramEx(mainFile str, requireStart bool) Program
+  loadRequireStart = requireStart
   var emptyDone map str bool = map()
   loadDone = emptyDone
   loadStackCount = 0

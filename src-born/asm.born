@@ -526,6 +526,14 @@ fun asmStoreRip(dataLabel str, addend int, src int)
   asmAddFixup(ASM_FIX_DATA, dataLabel, addend)
 end
 
+// lea dst, [rip+disp] to a code label (raw.funcAddr / stubs)
+fun asmLeaCode(dst int, name str)
+  asmRex(true, dst, 0, 0)
+  asmByte(141)
+  asmModrm(0, dst, 5)
+  asmAddFixup(ASM_FIX_CODE, name, 0)
+end
+
 fun asmCallLabel(name str)
   asmByte(232)
   asmAddFixup(ASM_FIX_CODE, name, 0)
@@ -539,6 +547,13 @@ end
 fun asmCallImport(name str)
   asmByte(255)
   asmByte(21)
+  asmAddFixup(ASM_FIX_IMPORT, name, 0)
+end
+
+// Direct call to a Linux PLT stub (the import slot VA the linker
+// assigns on Linux is the stub itself, not a GOT slot).
+fun asmCallImportDirect(name str)
+  asmByte(232)
   asmAddFixup(ASM_FIX_IMPORT, name, 0)
 end
 

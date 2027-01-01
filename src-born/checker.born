@@ -377,6 +377,34 @@ fun chkInitModuleSigs()
   chkModuleSigs["bit.shr"] = "int,int>int"
   chkModuleSigs["bit.ushr"] = "int,int>int"
   chkModuleSigs["bit.not"] = "int>int"
+  // Runtime-only raw intrinsics (see gAllowRaw). raw.call and
+  // raw.addr are variadic / generic and checked specially below.
+  chkModuleSigs["raw.load8"] = "int>int"
+  chkModuleSigs["raw.load16"] = "int>int"
+  chkModuleSigs["raw.load32"] = "int>int"
+  chkModuleSigs["raw.load64"] = "int>int"
+  chkModuleSigs["raw.store8"] = "int,int>void"
+  chkModuleSigs["raw.store16"] = "int,int>void"
+  chkModuleSigs["raw.store32"] = "int,int>void"
+  chkModuleSigs["raw.store64"] = "int,int>void"
+  chkModuleSigs["raw.syscall"] = "int,int,int,int,int,int,int>int"
+  chkModuleSigs["raw.toStr"] = "int>str"
+  chkModuleSigs["raw.floatBits"] = "float>int"
+  chkModuleSigs["raw.bitsFloat"] = "int>float"
+  chkModuleSigs["raw.tryEnter"] = "int>int"
+  chkModuleSigs["raw.throw"] = "int>void"
+  chkModuleSigs["raw.sigRestorer"] = ">int"
+  chkModuleSigs["raw.vehHandler"] = ">int"
+  chkModuleSigs["raw.sinX87"] = "float>float"
+  chkModuleSigs["raw.cosX87"] = "float>float"
+  chkModuleSigs["raw.powX87"] = "float,float>float"
+  chkModuleSigs["raw.band"] = "int,int>int"
+  chkModuleSigs["raw.bor"] = "int,int>int"
+  chkModuleSigs["raw.bxor"] = "int,int>int"
+  chkModuleSigs["raw.shl"] = "int,int>int"
+  chkModuleSigs["raw.shr"] = "int,int>int"
+  chkModuleSigs["raw.ushr"] = "int,int>int"
+  chkModuleSigs["raw.bnot"] = "int>int"
 end
 
 fun chkModuleImported(node Node) bool
@@ -1038,6 +1066,32 @@ fun chkCheckExprInner(node Node, expected str) str
         end
       end
       ret result
+    end
+    if key == "raw.call" or key == "raw.addr" or key == "raw.funcAddr"
+      if key == "raw.addr"
+        if len(node.kids) != 1
+          chkErrorAt(node, "raw.addr takes 1 argument")
+        end
+        chkCheckExpr(node.kids[0], "unknown")
+        ret "int"
+      end
+      if key == "raw.funcAddr"
+        if len(node.kids) != 1 or node.kids[0].kind != "StrLit"
+          chkErrorAt(node, "raw.funcAddr needs one plain string literal, like raw.funcAddr(\"rt_segv_handler\")")
+        end
+        ret "int"
+      end
+      // raw.call("dll", "Name", intArgs...) -- OS function call.
+      if len(node.kids) < 2 or len(node.kids) > 10 or node.kids[0].kind != "StrLit" or node.kids[1].kind != "StrLit"
+        chkErrorAt(node, "raw.call needs a dll and function name as plain string literals plus up to 8 int arguments")
+      end
+      for i in 2..len(node.kids)
+        var got = chkCheckExpr(node.kids[i], "int")
+        if got != "int" and got != "bool"
+          chkErrorAt(node.kids[i], "raw.call arguments must be int")
+        end
+      end
+      ret "int"
     end
     if not has(chkModuleSigs, key)
       chkErrorAt(node, "module '" + node.name + "' has no function '" + node.sval + "'")

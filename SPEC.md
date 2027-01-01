@@ -1048,7 +1048,7 @@ collector pauses and no reference-counting overhead.
 
 ## 13. Compiler CLI
 
-The compiler is one binary with four commands:
+The compiler is one binary with five commands:
 
 ```text
 born build main.born                 compile main.born
@@ -1060,6 +1060,8 @@ born fmt main.born                   rewrite main.born in the canonical style
 born fmt --check main.born           report whether main.born is formatted
 born check --json main.born          machine-readable diagnostics
 born --version                       print the compiler version
+born emit-runtime runtime-born/main-linux.born --target linux
+                                     compile the Born runtime to chunks (maintainers)
 ```
 
 - `born build <file.born>` compiles the program (the main file plus
@@ -1086,6 +1088,42 @@ born --version                       print the compiler version
   Exit codes are unchanged. This is the interface for editors, CI,
   and AI fix loops.
 - `born --version` prints the compiler version.
+
+### 13.1 `import raw` — runtime-only intrinsics (not for programs)
+
+Since Born 2.2.0 the runtime itself is written in Born
+(`runtime-born/`). A runtime needs raw memory access, syscalls,
+and OS library calls, which normal Born deliberately does not
+expose. The single mechanism for this is `import raw`, a set of
+compiler intrinsics that is enabled **only** by
+`born emit-runtime`. A normal program that writes `import raw`
+is rejected with a compile error, so this unsafe surface is not
+part of the language programs are written in and cannot be used
+by accident.
+
+The intrinsics are: `raw.load8/16/32/64(addr)` and
+`raw.store8/16/32/64(addr, value)` (raw memory),
+`raw.syscall(n, a, b, c, d, e, f)` (Linux),
+`raw.call("dll", "Name", args...)` (an OS library call: a direct
+PLT call on Linux, a DLL import on Windows; the dll and name must
+be plain string literals), `raw.addr(x)` (address of a global, or
+a pointer value), `raw.toStr(ptr)`, `raw.floatBits(f)` /
+`raw.bitsFloat(bits)`, `raw.funcAddr("name")`,
+`raw.band/bor/bxor/bnot/shl/shr/ushr` (unchecked bit operations),
+`raw.sinX87/cosX87/powX87` (x87 math, matching the historical
+runtime exactly), and `raw.tryEnter(frame)` / `raw.throw(frame)`
+(try-frame capture and unwinding), plus `raw.sigRestorer()` and
+`raw.vehHandler()` (addresses of the two compiler-emitted stubs:
+the 9-byte Linux signal restorer and the 111-byte Windows
+stack-overflow exception handler — the only non-Born machine
+code in a shipped program, because both must run with almost no
+stack). `born emit-runtime <file> --target windows|linux [-o
+out.json]` compiles a runtime source file (no `start` block;
+`rt_*` functions use the platform ABI generated code calls them
+with, helpers keep the Born ABI) into the chunk/relocation JSON
+that `tools/gen_runtime.py` embeds into both compilers. Both
+compilers emit byte-identical JSON for the same runtime source.
+
 
 ## 14. Complete example
 

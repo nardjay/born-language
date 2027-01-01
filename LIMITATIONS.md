@@ -27,7 +27,7 @@ exactly what Born does and does not do.
   compiled the whole Born compiler to a byte-identical binary.
 - **Linux execution testing:** the full test suite runs on Linux
   under both compilers (C++ bootstrap and self-hosted Born):
-  166 tests passed, 0 failed with each, 2027-01-01 (2.1.0). The Born
+  168 tests passed, 0 failed with each, 2027-01-01 (2.2.0). The Born
   compiler is also fuzz-tested (`tools/fuzz.py`, 1,200 cases
   clean): malformed source must produce a clean error, never a
   crash or hang.
@@ -184,8 +184,9 @@ pre-compute the answer:
 
 ## Self-hosted compiler, stated plainly
 
-- The Born compiler (`src-born/`) and the C++ bootstrap compiler
-  accept the same language and pass the same 166 tests, and the
+- The Born compiler (`src-born/`), the Born runtime
+  (`runtime-born/`, since 2.2.0), and the C++ bootstrap compiler
+  accept the same language and pass the same 168 tests, and the
   Born compiler compiles itself to a byte-identical fixed point
   (stage 2 == stage 3). Since 2.1.0 their generated code matches
   within measurement noise on every benchmark (loop sum 50M
@@ -210,10 +211,11 @@ pre-compute the answer:
   `src-born/codegen.born` are not `fmt --check` clean. Both
   compilers format identically; this is a cosmetic quirk.
 
-## Production readiness (2.1.0), stated plainly
+## Production readiness (2.2.0), stated plainly
 
 Born is ready for its author's own tools and small production
-programs: self-hosted compiler, 166 tests under both compilers,
+programs: self-hosted compiler and runtime (zero C in the shipped
+build path), 168 tests under both compilers,
 fuzz-clean, explicit error handling, HTTPS with verification,
 custom headers and bounded redirects, and generated code that
 beats C/C++ on every fair benchmark except recursive fib

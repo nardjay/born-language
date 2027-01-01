@@ -3,7 +3,7 @@
 
 The C++ compiler embeds the runtime as RtBlob tables (code/data byte
 arrays plus chunk, symbol and relocation tables; see tools/gen_runtime.py
-for how runtime.c becomes those tables). The Born-in-Born compiler needs
+for how runtime-born/ becomes those tables). The Born-in-Born compiler needs
 the same tables as Born data, so this script re-emits them as Born
 global lists:
 
@@ -124,7 +124,7 @@ def emit_int_list(f, name, values, per_line=PER_LINE):
 
 def emit_str_list(f, name, values, per_line=4):
     for v in values:
-        if not re.fullmatch(r"[A-Za-z0-9_.\-]*", v):
+        if not re.fullmatch(r"[A-Za-z0-9_.\-!]*", v):
             raise SystemExit("string needs escaping, refusing: %r" % v)
     f.write("var %s list str = [" % name)
     if not values:

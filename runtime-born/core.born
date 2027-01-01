@@ -1,0 +1,1460 @@
+// Born runtime, written in Born (2.2.0). This is the runtime that is
+// embedded into every Born program: arena allocation, strings, lists,
+// maps, sorting, formatting/parsing, output/input, math, time, and
+// the try/error machinery. Platform parts (syscalls / Win32 calls,
+// stack guard, fs/os/net transport) live in platform-linux.born and
+// platform-windows.born; fs/os in fs-os.born, JSON in json.born, and
+// net in net.born.
+//
+// The runtime uses the runtime-only `raw` intrinsics (raw memory,
+// syscall, OS calls) that normal Born programs cannot import. See
+// SPEC.md, "Runtime-only raw intrinsics".
+//
+// Value layouts shared with the compiler (all pointers are int here):
+//   str    { len, bytes[len], nul }        bytes start at +8
+//   list   { len, cap, elems }             elems at +16
+//   map    { len, cap, entryLen, entries, slots, slotCap, slotUsed }
+//   record block of 64-bit fields
+// Memory is arena allocated: one large OS region at startup, bump
+// allocated, never individually freed. No garbage collector by design.
+
+import raw
+
+// ---------------------------------------------------------------- globals
+// Zero-initialized; runtime globals have no initializers (emit-runtime
+// does not run global initializer code).
+
+var gBornTryTop int = 0
+var gHeap int = 0
+var gHeapEnd int = 0
+var gLastError int = 0
+var gOomError int = 0
+var gSuppressError int = 0
+var gInitialStack int = 0
+var gInbuf int = 0
+var gInpos int = 0
+var gInlen int = 0
+var gStdout int = 0
+var gStdin int = 0
+var gRespStatus int = 0
+var gRespNames int = 0
+var gRespValues int = 0
+var gRespCount int = 0
+var gWsaStarted int = 0
+var gDnsCounter int = 0
+var gHopErr int = 0
+
+// ---------------------------------------------------------------- memory
+
+fun memCopy(dst int, src int, n int)
+  var i int = 0
+  while i + 32 <= n
+    raw.store64(dst + i, raw.load64(src + i))
+    raw.store64(dst + i + 8, raw.load64(src + i + 8))
+    raw.store64(dst + i + 16, raw.load64(src + i + 16))
+    raw.store64(dst + i + 24, raw.load64(src + i + 24))
+    i += 32
+  end
+  while i + 8 <= n
+    raw.store64(dst + i, raw.load64(src + i))
+    i += 8
+  end
+  while i < n
+    raw.store8(dst + i, raw.load8(src + i))
+    i += 1
+  end
+end
+
+fun memSet(dst int, val int, n int)
+  var i int = 0
+  while i < n
+    raw.store8(dst + i, val)
+    i += 1
+  end
+end
+
+fun cstrLen(s int) int
+  var n int = 0
+  while raw.load8(s + n) != 0
+    n += 1
+  end
+  ret n
+end
+
+fun bytesEq(a int, b int, n int) bool
+  var i int = 0
+  while i < n
+    if raw.load8(a + i) != raw.load8(b + i)
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+// Address of a string literal's Str object / its bytes.
+fun litStr(s str) int
+  ret raw.addr(s)
+end
+
+fun litBytes(s str) int
+  ret raw.addr(s) + 8
+end
+
+fun strLen(s int) int
+  ret raw.load64(s)
+end
+
+fun strBytes(s int) int
+  ret s + 8
+end
+
+// ---------------------------------------------------------------- errors
+// Library failures (fs/net/json) record lastError and unwind inside
+// try; outside try they return a sentinel. fail and checked runtime
+// errors unwind inside try, else print "runtime error: ..." exit 1.
+
+fun clearError()
+  gLastError = 0
+end
+
+fun throwTo(frame int)
+  gBornTryTop = raw.load64(frame)
+  raw.throw(frame)
+end
+
+fun signalError(msg int)
+  if gSuppressError != 0
+    ret
+  end
+  gLastError = msg
+  if gBornTryTop != 0
+    throwTo(gBornTryTop)
+  end
+end
+
+fun errDetail(prefix str, detail int) int
+  var pl int = strLen(litStr(prefix))
+  var dl int = strLen(detail)
+  var s int = rt_alloc(8 + pl + dl + 2)
+  raw.store64(s, pl + dl)
+  memCopy(s + 8, litBytes(prefix), pl)
+  memCopy(s + 8 + pl, strBytes(detail), dl)
+  raw.store8(s + 8 + pl + dl, 0)
+  ret s
+end
+
+fun errDetailC(prefix str, detail int) int
+  var pl int = strLen(litStr(prefix))
+  var dl int = cstrLen(detail)
+  var s int = rt_alloc(8 + pl + dl + 2)
+  raw.store64(s, pl + dl)
+  memCopy(s + 8, litBytes(prefix), pl)
+  memCopy(s + 8 + pl, detail, dl)
+  raw.store8(s + 8 + pl + dl, 0)
+  ret s
+end
+
+fun errQuoted(prefix str, detail int) int
+  var base int = errDetail(prefix, detail)
+  var bl int = strLen(base)
+  var s int = rt_alloc(8 + bl + 2)
+  raw.store64(s, bl + 1)
+  memCopy(s + 8, strBytes(base), bl)
+  raw.store8(s + 8 + bl, 39)
+  raw.store8(s + 8 + bl + 1, 0)
+  ret s
+end
+
+fun strHasNul(s int) bool
+  if strLen(s) < 0
+    ret true
+  end
+  ret cstrLen(strBytes(s)) != strLen(s)
+end
+
+fun printRuntimeError(msg int)
+  platWrite(2, litBytes("runtime error: "), 15)
+  platWrite(2, strBytes(msg), strLen(msg))
+  platWrite(2, litBytes("\n"), 1)
+  platExit(1)
+end
+
+fun rt_last_error() int
+  if gLastError != 0
+    ret gLastError
+  end
+  ret rt_str_new(litBytes(""), 0)
+end
+
+fun rt_clear_error()
+  gLastError = 0
+end
+
+fun rt_fail(msg int)
+  gLastError = msg
+  if gBornTryTop != 0 and gSuppressError == 0
+    throwTo(gBornTryTop)
+  end
+  printRuntimeError(msg)
+end
+
+fun rt_error(msg int)
+  // msg is a NUL-terminated C string (compiler-generated checks).
+  if gBornTryTop != 0 and gSuppressError == 0
+    gLastError = strFromCstr(msg)
+    throwTo(gBornTryTop)
+  end
+  platWrite(2, litBytes("runtime error: "), 15)
+  platWrite(2, msg, cstrLen(msg))
+  platWrite(2, litBytes("\n"), 1)
+  platExit(1)
+end
+
+fun rt_try_enter(frame int) int
+  ret raw.tryEnter(frame)
+end
+
+fun rt_try_pop()
+  if gBornTryTop != 0
+    gBornTryTop = raw.load64(gBornTryTop)
+  end
+end
+
+// ---------------------------------------------------------------- init/arena
+
+fun oomThrow()
+  if gBornTryTop != 0 and gSuppressError == 0
+    gLastError = gOomError
+    throwTo(gBornTryTop)
+  end
+  rt_error(litBytes("out of memory"))
+end
+
+fun rt_alloc(size int) int
+  var remaining int = gHeapEnd - gHeap
+  if size > remaining
+    oomThrow()
+  end
+  var rounded int = raw.band(size + 15, raw.bnot(15))
+  if rounded == 0
+    rounded = 16
+  end
+  if rounded > remaining
+    oomThrow()
+  end
+  var p int = gHeap
+  gHeap = p + rounded
+  ret p
+end
+
+fun allocWouldOom(size int) bool
+  var remaining int = gHeapEnd - gHeap
+  if size > remaining
+    ret true
+  end
+  var rounded int = raw.band(size + 15, raw.bnot(15))
+  if rounded == 0
+    rounded = 16
+  end
+  ret rounded > remaining
+end
+
+fun rt_init(initialStack int)
+  gInitialStack = initialStack
+  platInit()
+  installStackGuard()
+  var size int = 536870912
+  gHeap = platArena(size)
+  if gHeap == 0
+    platWrite(2, litBytes("runtime error: cannot allocate memory\n"), 38)
+    platExit(1)
+  end
+  gHeapEnd = gHeap + size
+  gOomError = strFromCstr(litBytes("out of memory"))
+  gInbuf = rt_alloc(8192)
+end
+
+// ---------------------------------------------------------------- strings
+
+fun rt_str_new(bytes int, len int) int
+  var s int = rt_alloc(8 + len + 1)
+  raw.store64(s, len)
+  memCopy(s + 8, bytes, len)
+  raw.store8(s + 8 + len, 0)
+  ret s
+end
+
+fun strFromCstr(c int) int
+  ret rt_str_new(c, cstrLen(c))
+end
+
+fun emptyStr() int
+  ret rt_str_new(litBytes(""), 0)
+end
+
+fun rt_str_concat(a int, b int) int
+  var al int = strLen(a)
+  var bl int = strLen(b)
+  var s int = rt_alloc(8 + al + bl + 1)
+  raw.store64(s, al + bl)
+  memCopy(s + 8, strBytes(a), al)
+  memCopy(s + 8 + al, strBytes(b), bl)
+  raw.store8(s + 8 + al + bl, 0)
+  ret s
+end
+
+fun rt_str_cmp(a int, b int) int
+  var al int = strLen(a)
+  var bl int = strLen(b)
+  var n int = al
+  if bl < n
+    n = bl
+  end
+  var i int = 0
+  while i < n
+    var ca int = raw.load8(strBytes(a) + i)
+    var cb int = raw.load8(strBytes(b) + i)
+    if ca != cb
+      if ca < cb
+        ret -1
+      end
+      ret 1
+    end
+    i += 1
+  end
+  if al == bl
+    ret 0
+  end
+  if al < bl
+    ret -1
+  end
+  ret 1
+end
+
+fun rt_str_index(s int, i int) int
+  if i < 0 or i >= strLen(s)
+    rt_error(litBytes("string index out of bounds"))
+  end
+  ret rt_str_new(strBytes(s) + i, 1)
+end
+
+// Format an integer into buf (at least 32 bytes). Returns length.
+fun fmtInt(buf int, v int) int
+  var tmp int = rt_alloc(32)
+  var n int = 0
+  var neg bool = false
+  var u int = v
+  if v < 0
+    neg = true
+    u = 0 - (v + 1) + 1
+  end
+  if u == 0
+    raw.store8(tmp + n, 48)
+    n += 1
+  end
+  while u != 0
+    // Unsigned divide by 10 via signed ops on the wrapped value:
+    // u is the magnitude; for INT64_MIN it is 2^63 (negative as
+    // signed), so divide the halved value and fix up.
+    var q int = 0
+    var r int = 0
+    if u > 0
+      q = u / 10
+      r = u % 10
+    else
+      var half int = raw.ushr(u, 1)
+      q = half / 5
+      r = u - q * 10
+    end
+    raw.store8(tmp + n, 48 + r)
+    n += 1
+    u = q
+  end
+  var res int = 0
+  if neg
+    raw.store8(buf + res, 45)
+    res += 1
+  end
+  while n > 0
+    n -= 1
+    raw.store8(buf + res, raw.load8(tmp + n))
+    res += 1
+  end
+  raw.store8(buf + res, 0)
+  ret res
+end
+
+// Format a double. Plain decimal in [1e-4, 1e16), scientific outside.
+// Up to 15 significant digits, trailing zeros trimmed. Same algorithm
+// (and same rounding) as the retired C runtime.
+fun fmtFloat(buf int, v float) int
+  var bits int = raw.floatBits(v)
+  var neg bool = raw.ushr(bits, 63) != 0
+  var exp int = raw.band(raw.ushr(bits, 52), 2047)
+  var frac int = raw.band(bits, 4503599627370495)
+  var res int = 0
+  if exp == 2047
+    var w str = "inf"
+    if frac != 0
+      w = "nan"
+    else if neg
+      w = "-inf"
+    end
+    var wl int = strLen(litStr(w))
+    memCopy(buf, litBytes(w), wl)
+    raw.store8(buf + wl, 0)
+    ret wl
+  end
+  if v == 0.0
+    raw.store8(buf, 48)
+    raw.store8(buf + 1, 0)
+    ret 1
+  end
+  if neg
+    raw.store8(buf + res, 45)
+    res += 1
+    v = 0.0 - v
+  end
+  var e int = 0
+  while v >= 10.0
+    v = v / 10.0
+    e += 1
+  end
+  while v < 1.0
+    v = v * 10.0
+    e -= 1
+  end
+  var dig int = rt_alloc(20)
+  var nd int = 0
+  var m float = v
+  var i int = 0
+  while i < 16
+    var d int = int(m)
+    if d > 9
+      d = 9
+    end
+    raw.store8(dig + nd, 48 + d)
+    nd += 1
+    m = (m - float(d)) * 10.0
+    i += 1
+  end
+  if raw.load8(dig + 15) >= 53
+    var j int = 14
+    while j >= 0 and raw.load8(dig + j) == 57
+      raw.store8(dig + j, 48)
+      j -= 1
+    end
+    if j < 0
+      raw.store8(dig, 49)
+      e += 1
+    else
+      raw.store8(dig + j, raw.load8(dig + j) + 1)
+    end
+  end
+  nd = 15
+  while nd > 1 and raw.load8(dig + nd - 1) == 48
+    nd -= 1
+  end
+  if e >= -4 and e < 16
+    if e >= 0
+      var intpart int = e + 1
+      i = 0
+      while i < intpart
+        if i < nd
+          raw.store8(buf + res, raw.load8(dig + i))
+        else
+          raw.store8(buf + res, 48)
+        end
+        res += 1
+        i += 1
+      end
+      if nd > intpart
+        raw.store8(buf + res, 46)
+        res += 1
+        i = intpart
+        while i < nd
+          raw.store8(buf + res, raw.load8(dig + i))
+          res += 1
+          i += 1
+        end
+      end
+    else
+      raw.store8(buf + res, 48)
+      res += 1
+      raw.store8(buf + res, 46)
+      res += 1
+      i = 0
+      while i < 0 - e - 1
+        raw.store8(buf + res, 48)
+        res += 1
+        i += 1
+      end
+      i = 0
+      while i < nd
+        raw.store8(buf + res, raw.load8(dig + i))
+        res += 1
+        i += 1
+      end
+    end
+  else
+    raw.store8(buf + res, raw.load8(dig))
+    res += 1
+    if nd > 1
+      raw.store8(buf + res, 46)
+      res += 1
+      i = 1
+      while i < nd
+        raw.store8(buf + res, raw.load8(dig + i))
+        res += 1
+        i += 1
+      end
+    end
+    raw.store8(buf + res, 101)
+    res += 1
+    if e < 0
+      raw.store8(buf + res, 45)
+      res += 1
+      e = 0 - e
+    else
+      raw.store8(buf + res, 43)
+      res += 1
+    end
+    if e < 10
+      raw.store8(buf + res, 48)
+      res += 1
+    end
+    res += fmtInt(buf + res, e)
+  end
+  raw.store8(buf + res, 0)
+  ret res
+end
+
+fun rt_int_str(v int) int
+  var buf int = rt_alloc(40)
+  var n int = fmtInt(buf, v)
+  ret rt_str_new(buf, n)
+end
+
+fun rt_float_str(v float) int
+  var buf int = rt_alloc(64)
+  var n int = fmtFloat(buf, v)
+  ret rt_str_new(buf, n)
+end
+
+fun rt_bool_str(v int) int
+  if v != 0
+    ret strFromCstr(litBytes("true"))
+  end
+  ret strFromCstr(litBytes("false"))
+end
+
+fun rt_parse_int(s int) int
+  var len int = strLen(s)
+  var b int = strBytes(s)
+  var i int = 0
+  var neg bool = false
+  while i < len and (raw.load8(b + i) == 32 or raw.load8(b + i) == 9)
+    i += 1
+  end
+  if i < len and (raw.load8(b + i) == 45 or raw.load8(b + i) == 43)
+    neg = raw.load8(b + i) == 45
+    i += 1
+  end
+  var v int = 0
+  var any bool = false
+  while i < len and raw.load8(b + i) >= 48 and raw.load8(b + i) <= 57
+    v = v * 10 + (raw.load8(b + i) - 48)
+    i += 1
+    any = true
+  end
+  if not any
+    ret 0
+  end
+  if neg
+    ret 0 - v
+  end
+  ret v
+end
+
+fun rt_parse_float(s int) float
+  var len int = strLen(s)
+  var b int = strBytes(s)
+  var i int = 0
+  var neg bool = false
+  while i < len and (raw.load8(b + i) == 32 or raw.load8(b + i) == 9)
+    i += 1
+  end
+  if i < len and (raw.load8(b + i) == 45 or raw.load8(b + i) == 43)
+    neg = raw.load8(b + i) == 45
+    i += 1
+  end
+  var v float = 0.0
+  var any bool = false
+  while i < len and raw.load8(b + i) >= 48 and raw.load8(b + i) <= 57
+    v = v * 10.0 + float(raw.load8(b + i) - 48)
+    i += 1
+    any = true
+  end
+  if i < len and raw.load8(b + i) == 46
+    i += 1
+    var scale float = 0.1
+    while i < len and raw.load8(b + i) >= 48 and raw.load8(b + i) <= 57
+      v += float(raw.load8(b + i) - 48) * scale
+      scale = scale / 10.0
+      i += 1
+      any = true
+    end
+  end
+  if not any
+    ret 0.0
+  end
+  if i < len and (raw.load8(b + i) == 101 or raw.load8(b + i) == 69)
+    i += 1
+    var eneg bool = false
+    if i < len and (raw.load8(b + i) == 45 or raw.load8(b + i) == 43)
+      eneg = raw.load8(b + i) == 45
+      i += 1
+    end
+    var e int = 0
+    while i < len and raw.load8(b + i) >= 48 and raw.load8(b + i) <= 57
+      if e < 100000
+        e = e * 10 + (raw.load8(b + i) - 48)
+      end
+      i += 1
+    end
+    if v == 0.0
+      if neg
+        ret raw.bitsFloat(raw.shl(1, 63))
+      end
+      ret 0.0
+    end
+    if e > 700
+      e = 700
+    end
+    while e > 0
+      if eneg
+        v = v / 10.0
+      else
+        v = v * 10.0
+      end
+      e -= 1
+    end
+  end
+  if neg
+    ret 0.0 - v
+  end
+  ret v
+end
+
+// ---------------------------------------------------------------- output/input
+
+fun rt_out_str(s int)
+  platWrite(1, strBytes(s), strLen(s))
+  platWrite(1, litBytes("\n"), 1)
+end
+
+fun rt_out_int(v int)
+  var buf int = rt_alloc(40)
+  var n int = fmtInt(buf, v)
+  platWrite(1, buf, n)
+  platWrite(1, litBytes("\n"), 1)
+end
+
+fun rt_out_float(v float)
+  var buf int = rt_alloc(64)
+  var n int = fmtFloat(buf, v)
+  platWrite(1, buf, n)
+  platWrite(1, litBytes("\n"), 1)
+end
+
+fun rt_out_bool(v int)
+  if v != 0
+    platWrite(1, litBytes("true\n"), 5)
+  else
+    platWrite(1, litBytes("false\n"), 6)
+  end
+end
+
+fun rt_out_nl()
+  platWrite(1, litBytes("\n"), 1)
+end
+
+fun rt_write_str(s int)
+  platWrite(1, strBytes(s), strLen(s))
+end
+
+fun rt_ask(prompt int) int
+  if prompt != 0
+    platWrite(1, strBytes(prompt), strLen(prompt))
+  end
+  var cap int = 256
+  var len int = 0
+  var buf int = rt_alloc(cap)
+  while true
+    if gInpos >= gInlen
+      gInlen = platReadStdin(gInbuf, 8192)
+      gInpos = 0
+      if gInlen <= 0
+        break
+      end
+    end
+    var c int = raw.load8(gInbuf + gInpos)
+    gInpos += 1
+    if c == 10
+      break
+    end
+    if len + 1 >= cap
+      var nb int = rt_alloc(cap * 2)
+      memCopy(nb, buf, len)
+      buf = nb
+      cap = cap * 2
+    end
+    raw.store8(buf + len, c)
+    len += 1
+  end
+  if len > 0 and raw.load8(buf + len - 1) == 13
+    len -= 1
+  end
+  ret rt_str_new(buf, len)
+end
+
+// ---------------------------------------------------------------- lists
+
+fun rt_list_new(cap int) int
+  var l int = rt_alloc(24)
+  if cap < 4
+    cap = 4
+  end
+  raw.store64(l, 0)
+  raw.store64(l + 8, cap)
+  raw.store64(l + 16, rt_alloc(cap * 8))
+  ret l
+end
+
+fun listLen(l int) int
+  ret raw.load64(l)
+end
+
+fun listElem(l int, i int) int
+  ret raw.load64(raw.load64(l + 16) + i * 8)
+end
+
+fun rt_list_push(l int, v int)
+  var len int = raw.load64(l)
+  var cap int = raw.load64(l + 8)
+  if len >= cap
+    var ncap int = cap * 2
+    var oldBytes int = raw.band(cap * 8 + 15, raw.bnot(15))
+    var newBytes int = raw.band(ncap * 8 + 15, raw.bnot(15))
+    var elems int = raw.load64(l + 16)
+    if elems + oldBytes == gHeap and newBytes - oldBytes <= gHeapEnd - gHeap
+      gHeap += newBytes - oldBytes
+      raw.store64(l + 8, ncap)
+    else
+      var ne int = rt_alloc(ncap * 8)
+      memCopy(ne, elems, len * 8)
+      raw.store64(l + 16, ne)
+      raw.store64(l + 8, ncap)
+    end
+  end
+  raw.store64(raw.load64(l + 16) + len * 8, v)
+  raw.store64(l, len + 1)
+end
+
+// ---------------------------------------------------------------- str tools
+// Byte-string semantics: ASCII-only case/trim, UTF-8 passes through.
+
+fun isSpaceByte(c int) bool
+  ret c == 32 or c == 9 or c == 10 or c == 13
+end
+
+fun rt_str_trim(s int) int
+  var a int = 0
+  var b int = strLen(s)
+  while a < b and isSpaceByte(raw.load8(strBytes(s) + a))
+    a += 1
+  end
+  while b > a and isSpaceByte(raw.load8(strBytes(s) + b - 1))
+    b -= 1
+  end
+  var res int = rt_str_new(strBytes(s) + a, b - a)
+  clearError()
+  ret res
+end
+
+fun strCase(s int, upper bool) int
+  var len int = strLen(s)
+  var res int = rt_alloc(8 + len + 1)
+  raw.store64(res, len)
+  var i int = 0
+  while i < len
+    var c int = raw.load8(strBytes(s) + i)
+    if upper and c >= 97 and c <= 122
+      c -= 32
+    end
+    if not upper and c >= 65 and c <= 90
+      c += 32
+    end
+    raw.store8(res + 8 + i, c)
+    i += 1
+  end
+  raw.store8(res + 8 + len, 0)
+  ret res
+end
+
+fun rt_str_upper(s int) int
+  var o int = strCase(s, true)
+  clearError()
+  ret o
+end
+
+fun rt_str_lower(s int) int
+  var o int = strCase(s, false)
+  clearError()
+  ret o
+end
+
+fun rt_str_contains(s int, sub int) int
+  clearError()
+  if strLen(sub) == 0
+    ret 1
+  end
+  if strLen(sub) > strLen(s)
+    ret 0
+  end
+  var i int = 0
+  while i + strLen(sub) <= strLen(s)
+    if bytesEq(strBytes(s) + i, strBytes(sub), strLen(sub))
+      ret 1
+    end
+    i += 1
+  end
+  ret 0
+end
+
+fun rt_str_starts_with(s int, pre int) int
+  clearError()
+  if strLen(pre) > strLen(s)
+    ret 0
+  end
+  if bytesEq(strBytes(s), strBytes(pre), strLen(pre))
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_str_ends_with(s int, suf int) int
+  clearError()
+  if strLen(suf) > strLen(s)
+    ret 0
+  end
+  if bytesEq(strBytes(s) + strLen(s) - strLen(suf), strBytes(suf), strLen(suf))
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_str_split(s int, sep int) int
+  var res int = rt_list_new(8)
+  if strLen(sep) == 0
+    var i int = 0
+    while i < strLen(s)
+      rt_list_push(res, rt_str_new(strBytes(s) + i, 1))
+      i += 1
+    end
+    clearError()
+    ret res
+  end
+  var startPos int = 0
+  var j int = 0
+  while j + strLen(sep) <= strLen(s)
+    if bytesEq(strBytes(s) + j, strBytes(sep), strLen(sep))
+      rt_list_push(res, rt_str_new(strBytes(s) + startPos, j - startPos))
+      j += strLen(sep)
+      startPos = j
+    else
+      j += 1
+    end
+  end
+  rt_list_push(res, rt_str_new(strBytes(s) + startPos, strLen(s) - startPos))
+  clearError()
+  ret res
+end
+
+fun rt_str_replace(s int, from int, to int) int
+  if strLen(from) == 0
+    var o int = rt_str_new(strBytes(s), strLen(s))
+    clearError()
+    ret o
+  end
+  var matches int = 0
+  var i int = 0
+  while i + strLen(from) <= strLen(s)
+    if bytesEq(strBytes(s) + i, strBytes(from), strLen(from))
+      matches += 1
+      i += strLen(from)
+    else
+      i += 1
+    end
+  end
+  if matches == 0
+    var o2 int = rt_str_new(strBytes(s), strLen(s))
+    clearError()
+    ret o2
+  end
+  var nlen int = strLen(s) + matches * (strLen(to) - strLen(from))
+  var res int = rt_alloc(8 + nlen + 1)
+  raw.store64(res, nlen)
+  var o int = 0
+  i = 0
+  while i < strLen(s)
+    if i + strLen(from) <= strLen(s) and bytesEq(strBytes(s) + i, strBytes(from), strLen(from))
+      memCopy(res + 8 + o, strBytes(to), strLen(to))
+      o += strLen(to)
+      i += strLen(from)
+    else
+      raw.store8(res + 8 + o, raw.load8(strBytes(s) + i))
+      o += 1
+      i += 1
+    end
+  end
+  raw.store8(res + 8 + nlen, 0)
+  clearError()
+  ret res
+end
+
+fun rt_str_join(parts int, sep int) int
+  var total int = 0
+  var i int = 0
+  while i < listLen(parts)
+    if i > 0
+      total += strLen(sep)
+    end
+    total += strLen(listElem(parts, i))
+    i += 1
+  end
+  var res int = rt_alloc(8 + total + 1)
+  raw.store64(res, total)
+  var o int = 0
+  i = 0
+  while i < listLen(parts)
+    if i > 0
+      memCopy(res + 8 + o, strBytes(sep), strLen(sep))
+      o += strLen(sep)
+    end
+    var part int = listElem(parts, i)
+    memCopy(res + 8 + o, strBytes(part), strLen(part))
+    o += strLen(part)
+    i += 1
+  end
+  raw.store8(res + 8 + total, 0)
+  clearError()
+  ret res
+end
+
+fun rt_str_byte(s int, i int) int
+  if i < 0 or i >= strLen(s)
+    rt_error(litBytes("string index out of bounds"))
+  end
+  clearError()
+  ret raw.load8(strBytes(s) + i)
+end
+
+fun rt_str_char(code int) int
+  if code < 0 or code > 255
+    rt_error(litBytes("str.char code out of range (must be 0 to 255)"))
+  end
+  var buf int = rt_alloc(16)
+  raw.store8(buf, code)
+  var res int = rt_str_new(buf, 1)
+  clearError()
+  ret res
+end
+
+fun rt_str_slice(s int, startPos int, endPos int) int
+  if startPos < 0
+    startPos = 0
+  end
+  if endPos > strLen(s)
+    endPos = strLen(s)
+  end
+  if startPos > strLen(s)
+    startPos = strLen(s)
+  end
+  if endPos < startPos
+    endPos = startPos
+  end
+  var res int = rt_str_new(strBytes(s) + startPos, endPos - startPos)
+  clearError()
+  ret res
+end
+
+fun rt_str_index_of(s int, sub int) int
+  clearError()
+  if strLen(sub) == 0
+    ret 0
+  end
+  var i int = 0
+  while i + strLen(sub) <= strLen(s)
+    if bytesEq(strBytes(s) + i, strBytes(sub), strLen(sub))
+      ret i
+    end
+    i += 1
+  end
+  ret -1
+end
+
+fun rt_str_repeat(s int, n int) int
+  if n < 0
+    rt_error(litBytes("str.repeat count cannot be negative"))
+  end
+  if strLen(s) > 0 and n > 1099511627776 / strLen(s)
+    oomThrow()
+  end
+  var res int = rt_alloc(8 + strLen(s) * n + 1)
+  raw.store64(res, strLen(s) * n)
+  var i int = 0
+  while i < n
+    memCopy(res + 8 + i * strLen(s), strBytes(s), strLen(s))
+    i += 1
+  end
+  raw.store8(res + 8 + strLen(s) * n, 0)
+  clearError()
+  ret res
+end
+
+// ---------------------------------------------------------------- math
+
+fun rt_pow(x float, y float) float
+  clearError()
+  if y == 0.0
+    ret 1.0
+  end
+  if x == 0.0
+    if y > 0.0
+      ret 0.0
+    end
+    ret raw.bitsFloat(9218868437227405312)
+  end
+  var neg bool = false
+  if x < 0.0
+    var iy int = int(y)
+    if float(iy) != y
+      ret raw.bitsFloat(9221120237041090560)
+    end
+    neg = raw.band(iy, 1) != 0
+    x = 0.0 - x
+  end
+  var r float = raw.powX87(x, y)
+  if neg
+    ret 0.0 - r
+  end
+  ret r
+end
+
+fun rt_sin(x float) float
+  clearError()
+  ret raw.sinX87(x)
+end
+
+fun rt_cos(x float) float
+  clearError()
+  ret raw.cosX87(x)
+end
+
+// ---------------------------------------------------------------- time
+
+fun rt_time_now() int
+  clearError()
+  ret platNowSec()
+end
+
+fun rt_time_millis() int
+  clearError()
+  ret platMillis()
+end
+
+fun rt_time_sleep(ms int)
+  clearError()
+  platSleep(ms)
+end
+
+fun rt_time_date() int
+  clearError()
+  var days int = rt_time_now() / 86400
+  var z int = days + 719468
+  var era int = 0
+  if z >= 0
+    era = z / 146097
+  else
+    era = (z - 146096) / 146097
+  end
+  var doe int = z - era * 146097
+  var yoe int = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  var y int = yoe + era * 400
+  var doy int = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  var mp int = (5 * doy + 2) / 153
+  var d int = doy - (153 * mp + 2) / 5 + 1
+  var m int = mp + 3
+  if mp >= 10
+    m = mp - 9
+  end
+  if m <= 2
+    y += 1
+  end
+  var buf int = rt_alloc(32)
+  var n int = 0
+  var ybuf int = rt_alloc(24)
+  var yn int = fmtInt(ybuf, y)
+  var i int = yn
+  while i < 4
+    raw.store8(buf + n, 48)
+    n += 1
+    i += 1
+  end
+  memCopy(buf + n, ybuf, yn)
+  n += yn
+  raw.store8(buf + n, 45)
+  n += 1
+  raw.store8(buf + n, 48 + m / 10)
+  n += 1
+  raw.store8(buf + n, 48 + m % 10)
+  n += 1
+  raw.store8(buf + n, 45)
+  n += 1
+  raw.store8(buf + n, 48 + d / 10)
+  n += 1
+  raw.store8(buf + n, 48 + d % 10)
+  n += 1
+  ret rt_str_new(buf, n)
+end
+
+// ---------------------------------------------------------------- map
+// Layout: len+0 cap+8 entryLen+16 entries+24 slots+32 slotCap+40
+// slotUsed+48. Entry (24 bytes): key+0 val+8 alive+16 (int).
+
+fun mapHash(k int) int
+  var h int = 1469598103934665603
+  var i int = 0
+  while i < strLen(k)
+    h = raw.bxor(h, raw.load8(strBytes(k) + i))
+    h = h * 1099511628211
+    i += 1
+  end
+  ret h
+end
+
+fun strEq(a int, b int) bool
+  ret strLen(a) == strLen(b) and bytesEq(strBytes(a), strBytes(b), strLen(a))
+end
+
+// Returns entry index (>= 0) when found; when absent returns
+// -1 - insertSlot, so callers that insert can recover the slot.
+fun mapFind(m int, key int) int
+  var slotCap int = raw.load64(m + 40)
+  var mask int = slotCap - 1
+  var i int = raw.band(mapHash(key), mask)
+  var firstTomb int = -1
+  var slots int = raw.load64(m + 32)
+  var entries int = raw.load64(m + 24)
+  while true
+    var slot int = raw.load64(slots + i * 8)
+    if slot == 0
+      if firstTomb >= 0
+        ret -1 - firstTomb
+      end
+      ret -1 - i
+    end
+    if slot == -1
+      if firstTomb < 0
+        firstTomb = i
+      end
+    else if strEq(raw.load64(entries + (slot - 1) * 24), key)
+      ret slot - 1
+    end
+    i = raw.band(i + 1, mask)
+  end
+  ret -1
+end
+
+fun mapRehash(m int, newCap int)
+  var slots int = rt_alloc(newCap * 8)
+  var i int = 0
+  while i < newCap
+    raw.store64(slots + i * 8, 0)
+    i += 1
+  end
+  raw.store64(m + 32, slots)
+  raw.store64(m + 40, newCap)
+  raw.store64(m + 48, 0)
+  var entries int = raw.load64(m + 24)
+  var entryLen int = raw.load64(m + 16)
+  var e int = 0
+  while e < entryLen
+    if raw.load32(entries + e * 24 + 16) != 0
+      var at int = -1 - mapFind(m, raw.load64(entries + e * 24))
+      raw.store64(slots + at * 8, e + 1)
+      raw.store64(m + 48, raw.load64(m + 48) + 1)
+    end
+    e += 1
+  end
+end
+
+fun rt_map_new() int
+  var m int = rt_alloc(56)
+  raw.store64(m, 0)
+  raw.store64(m + 8, 16)
+  raw.store64(m + 16, 0)
+  var entries int = rt_alloc(16 * 24)
+  var i int = 0
+  while i < 16
+    raw.store64(entries + i * 24, 0)
+    raw.store32(entries + i * 24 + 16, 0)
+    i += 1
+  end
+  raw.store64(m + 24, entries)
+  raw.store64(m + 40, 32)
+  raw.store64(m + 48, 0)
+  var slots int = rt_alloc(32 * 8)
+  i = 0
+  while i < 32
+    raw.store64(slots + i * 8, 0)
+    i += 1
+  end
+  raw.store64(m + 32, slots)
+  ret m
+end
+
+fun rt_map_set(m int, key int, val int)
+  var found int = mapFind(m, key)
+  var at int = -1 - found
+  if found >= 0
+    raw.store64(raw.load64(m + 24) + found * 24 + 8, val)
+    clearError()
+    ret
+  end
+  if (raw.load64(m + 48) + 1) * 10 > raw.load64(m + 40) * 7
+    mapRehash(m, raw.load64(m + 40) * 2)
+    at = -1 - mapFind(m, key)
+  end
+  var n int = raw.load64(m + 16)
+  if n >= raw.load64(m + 8)
+    var cap int = raw.load64(m + 8)
+    var ncap int = cap * 2
+    var ne int = rt_alloc(ncap * 24)
+    memCopy(ne, raw.load64(m + 24), cap * 24)
+    var i int = cap
+    while i < ncap
+      raw.store64(ne + i * 24, 0)
+      raw.store32(ne + i * 24 + 16, 0)
+      i += 1
+    end
+    raw.store64(m + 24, ne)
+    raw.store64(m + 8, ncap)
+  end
+  var entries int = raw.load64(m + 24)
+  raw.store64(entries + n * 24, rt_str_new(strBytes(key), strLen(key)))
+  raw.store64(entries + n * 24 + 8, val)
+  raw.store32(entries + n * 24 + 16, 1)
+  var slots int = raw.load64(m + 32)
+  if raw.load64(slots + at * 8) == 0
+    raw.store64(m + 48, raw.load64(m + 48) + 1)
+  end
+  raw.store64(slots + at * 8, n + 1)
+  raw.store64(m + 16, n + 1)
+  raw.store64(m, raw.load64(m) + 1)
+  clearError()
+end
+
+fun rt_map_get(m int, key int) int
+  var found int = mapFind(m, key)
+  if found < 0
+    rt_fail(errQuoted("map key not found: '", key))
+    ret 0
+  end
+  clearError()
+  ret raw.load64(raw.load64(m + 24) + found * 24 + 8)
+end
+
+fun rt_map_has(m int, key int) int
+  clearError()
+  if mapFind(m, key) >= 0
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_map_erase(m int, key int) int
+  clearError()
+  var mask int = raw.load64(m + 40) - 1
+  var i int = raw.band(mapHash(key), mask)
+  var slots int = raw.load64(m + 32)
+  var entries int = raw.load64(m + 24)
+  while true
+    var slot int = raw.load64(slots + i * 8)
+    if slot == 0
+      ret 0
+    end
+    if slot > 0 and strEq(raw.load64(entries + (slot - 1) * 24), key)
+      raw.store32(entries + (slot - 1) * 24 + 16, 0)
+      raw.store64(slots + i * 8, -1)
+      raw.store64(m, raw.load64(m) - 1)
+      ret 1
+    end
+    i = raw.band(i + 1, mask)
+  end
+  ret 0
+end
+
+fun rt_map_keys(m int) int
+  var cap int = raw.load64(m)
+  if cap < 4
+    cap = 4
+  end
+  var res int = rt_list_new(cap)
+  var entries int = raw.load64(m + 24)
+  var e int = 0
+  while e < raw.load64(m + 16)
+    if raw.load32(entries + e * 24 + 16) != 0
+      rt_list_push(res, raw.load64(entries + e * 24))
+    end
+    e += 1
+  end
+  clearError()
+  ret res
+end
+
+// ---------------------------------------------------------------- sort
+// Stable merge sort, in place. kind: 0 int/bool, 1 float, 2 str.
+
+fun sortCmp(a int, b int, kind int) int
+  if kind == 2
+    ret rt_str_cmp(a, b)
+  end
+  if kind == 1
+    var x float = raw.bitsFloat(a)
+    var y float = raw.bitsFloat(b)
+    var xn bool = x != x
+    var yn bool = y != y
+    if xn or yn
+      if xn == yn
+        ret 0
+      end
+      if xn
+        ret 1
+      end
+      ret -1
+    end
+    if x < y
+      ret -1
+    end
+    if x > y
+      ret 1
+    end
+    ret 0
+  end
+  if a < b
+    ret -1
+  end
+  if a > b
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_list_sort(l int, kind int)
+  clearError()
+  var n int = listLen(l)
+  if n < 2
+    ret
+  end
+  var elems int = raw.load64(l + 16)
+  var tmp int = rt_alloc(n * 8)
+  var width int = 1
+  while width < n
+    var lo int = 0
+    while lo < n
+      var mid int = lo + width
+      if mid > n
+        mid = n
+      end
+      var hi int = lo + 2 * width
+      if hi > n
+        hi = n
+      end
+      var i int = lo
+      var j int = mid
+      var k int = lo
+      while i < mid and j < hi
+        if sortCmp(raw.load64(elems + i * 8), raw.load64(elems + j * 8), kind) <= 0
+          raw.store64(tmp + k * 8, raw.load64(elems + i * 8))
+          i += 1
+        else
+          raw.store64(tmp + k * 8, raw.load64(elems + j * 8))
+          j += 1
+        end
+        k += 1
+      end
+      while i < mid
+        raw.store64(tmp + k * 8, raw.load64(elems + i * 8))
+        i += 1
+        k += 1
+      end
+      while j < hi
+        raw.store64(tmp + k * 8, raw.load64(elems + j * 8))
+        j += 1
+        k += 1
+      end
+      lo += 2 * width
+    end
+    memCopy(elems, tmp, n * 8)
+    width = width * 2
+  end
+end
+
+// ---------------------------------------------------------------- bit
+
+fun rt_bit_and(a int, b int) int
+  clearError()
+  ret raw.band(a, b)
+end
+
+fun rt_bit_or(a int, b int) int
+  clearError()
+  ret raw.bor(a, b)
+end
+
+fun rt_bit_xor(a int, b int) int
+  clearError()
+  ret raw.bxor(a, b)
+end
+
+fun rt_bit_not(a int) int
+  clearError()
+  ret raw.bnot(a)
+end
+
+fun checkShift(n int)
+  if n < 0 or n > 63
+    rt_error(litBytes("shift count out of range (must be 0 to 63)"))
+  end
+end
+
+fun rt_bit_shl(a int, n int) int
+  checkShift(n)
+  clearError()
+  ret raw.shl(a, n)
+end
+
+fun rt_bit_shr(a int, n int) int
+  checkShift(n)
+  clearError()
+  ret raw.shr(a, n)
+end
+
+fun rt_bit_ushr(a int, n int) int
+  checkShift(n)
+  clearError()
+  ret raw.ushr(a, n)
+end

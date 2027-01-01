@@ -120,6 +120,18 @@ var cgRecordIndex map str int = map()
 var cgGlobalBySym map str int = map()
 var cgGlobalByName map str int = map()
 var cgGenDepth int = 0
+// emit-runtime mode: compile runtime-born/ into runtime chunks.
+// rt_* functions use the platform ABI (that is how generated user
+// code calls them); helpers keep the Born ABI. No start block, no
+// global initializers (runtime globals are zero-initialized).
+var cgEmitRuntime bool = false
+var cgPlatformAbi bool = false
+var cgRtBegins list int = []
+var cgRtEnds list int = []
+var cgStubSigBegin int = 0
+var cgStubSigEnd int = 0
+var cgStubVehBegin int = 0
+var cgStubVehEnd int = 0
 
 // Current frame / locals. cgLocalSyms holds checker sym ids and
 // negative pseudo ids for hidden loop variables.
@@ -141,7 +153,18 @@ var cgLoopOrdinal int = 0
 fun cgGenerate(prog Program, target str) list int
   cgProg = prog
   cgTarget = target
+  cgEmitRuntime = false
   ret cgBuildImage()
+end
+
+// emit-runtime entry: returns the runtime chunk JSON (C++
+// genRuntimeProgram + runtimeJson), ending with a newline.
+fun cgEmitRuntimeJson(prog Program, target str) str
+  cgProg = prog
+  cgTarget = target
+  cgEmitRuntime = true
+  cgGenRuntimeProgram()
+  ret cgRuntimeJson()
 end
 
 fun generate(prog Program, target str) list int
@@ -689,7 +712,9 @@ fun cgScanStmt(s Node, loopDepth int)
       end
       cgAddLocal(endSym, "$end")
       cgAddCount(lsym, 3 * w)
-      cgAddCount(endSym, 3 * w)
+      if len(s.kids) > 1 and s.kids[1].kind != "IntLit"
+        cgAddCount(endSym, 3 * w)
+      end
       if len(s.kids) > 0
         cgScanExprUses(s.kids[0], w)
       end
@@ -796,8 +821,11 @@ fun cgContainsTry(body list Node) bool
     if cur.kind == "Try"
       ret true
     end
+    if cur.kind == "ModuleCall" and cur.name == "raw" and cur.sval == "tryEnter"
+      ret true
+    end
     for kid in cur.kids
-      if cgIsStmtKind(kid.kind)
+      if true
         if top < len(stack)
           stack[top] = kid
         else
@@ -982,7 +1010,14 @@ fun cgAssignLocals(body list Node, paramCount int)
   end
 end
 
-fun cgSetupLocals(body list Node, paramSyms list int, paramNames list str, paramTypes list str)
+// sink is the locals owner: function name, "" for the start block,
+// "$none" for the global-initializer frame (no locals). Locals are
+// pre-added in checker order (C++ localsInOrder: params, declared
+// locals and hidden loop variables in declaration order, then the
+// optimizer's $cse/$iv locals appended), so slot numbering matches
+// the C++ compiler even for dead-store-removed declarations; the
+// scan below then only accumulates use counts.
+fun cgSetupLocals(body list Node, paramSyms list int, paramNames list str, paramTypes list str, sink str)
   cgLocalSyms = []
   cgLocalNames = []
   cgLocalCounts = []
@@ -995,6 +1030,17 @@ fun cgSetupLocals(body list Node, paramSyms list int, paramNames list str, param
   while i < len(paramSyms)
     cgAddLocal(paramSyms[i], paramNames[i])
     i += 1
+  end
+  if sink != "$none"
+    var ordered list int = []
+    if sink == ""
+      ordered = chkStartLocals()
+    else
+      ordered = chkFuncLocals(sink)
+    end
+    for sym in ordered
+      cgAddLocal(sym, symNameOf(sym))
+    end
   end
   for s in body
     cgScanStmt(s, 0)
@@ -2583,6 +2629,10 @@ fun cgGenCall(e Node)
   end
   var fn = cgProg.funcs[cgFuncIndex[name]]
   var paramCount = cgFuncParamCount(fn)
+  if cgEmitRuntime and cgStartsWith(name, "rt_")
+    cgGenPlatformCall(name, e)
+    ret
+  end
   if len(e.kids) <= 3
     var fast = true
     var i = 0
@@ -2647,6 +2697,380 @@ fun cgGenCall(e Node)
   cgDepth = depthBeforeArgs
 end
 
+// Platform-ABI call to an rt_* function defined in runtime-born
+// (emit-runtime mode only). Arguments are evaluated and pushed
+// left-to-right, then loaded into platform registers.
+fun cgGenPlatformCall(name str, e Node)
+  var fn = cgProg.funcs[cgFuncIndex[name]]
+  var paramCount = cgFuncParamCount(fn)
+  var isFloat list bool = []
+  var i = 0
+  while i < len(e.kids)
+    cgGenExpr(e.kids[i])
+    if i < paramCount and fn.kids[i].decl == "float" and e.kids[i].typ == "int"
+      cgConvertIntToFloat()
+    end
+    push(isFloat, i < paramCount and fn.kids[i].decl == "float")
+    cgPush(ASM_RAX)
+    i += 1
+  end
+  var argc = len(e.kids)
+  var linuxRegs = [7, 6, 2, 1, 8, 9]
+  var winRegs = [1, 2, 8, 9]
+  if cgTarget == "windows"
+    var j = 0
+    while j < argc and j < 4
+      var off = (argc - 1 - j) * 8
+      if isFloat[j]
+        asmMovqXmmRsp(j, off)
+      else
+        asmLoadRsp(winRegs[j], off)
+      end
+      j += 1
+    end
+  else
+    var intIdx = 0
+    var xmmIdx = 0
+    var j2 = 0
+    while j2 < argc
+      var off2 = (argc - 1 - j2) * 8
+      if isFloat[j2]
+        asmMovqXmmRsp(xmmIdx, off2)
+        xmmIdx += 1
+      else
+        asmLoadRsp(linuxRegs[intIdx], off2)
+        intIdx += 1
+      end
+      j2 += 1
+    end
+  end
+  var depthBeforeArgs = cgDepth - argc
+  var pad = 0
+  if depthBeforeArgs % 2 != 0
+    pad = 8
+  end
+  if cgTarget == "windows"
+    // Shadow space plus stack arguments (5th+) above it.
+    var stackArgs = 0
+    if argc > 4
+      stackArgs = argc - 4
+    end
+    var total = 32 + stackArgs * 8 + pad
+    asmSubRegImm(ASM_RSP, total)
+    var k = 4
+    while k < argc
+      asmLoadRsp(ASM_RAX, total + (argc - 1 - k) * 8)
+      asmStore(ASM_RSP, 32 + (k - 4) * 8, ASM_RAX)
+      k += 1
+    end
+    asmCallLabel("fun:" + name)
+    asmAddRegImm(ASM_RSP, total)
+    if argc > 0
+      asmAddRegImm(ASM_RSP, argc * 8)
+    end
+  else
+    if argc > 0
+      asmAddRegImm(ASM_RSP, argc * 8)
+    end
+    if pad != 0
+      asmSubRegImm(ASM_RSP, pad)
+    end
+    asmCallLabel("fun:" + name)
+    if pad != 0
+      asmAddRegImm(ASM_RSP, pad)
+    end
+  end
+  cgDepth = depthBeforeArgs
+  if fn.decl == "float"
+    asmMovqRegXmm(ASM_RAX, 0)
+  end
+  cgRestoreMagic()
+end
+
+// Runtime-only raw intrinsics (import raw; emit-runtime only).
+// Result in rax (float as bits), like every other expression.
+fun cgGenRawCall(e Node)
+  var fn = e.sval
+  if fn == "" and cgStartsWith(e.name, "raw.")
+    fn = str.slice(e.name, 4, len(e.name))
+  end
+  if fn == "load8" or fn == "load16" or fn == "load32" or fn == "load64"
+    cgGenExpr(e.kids[0])
+    // movzx eax, byte/word ptr [rax] / mov eax,[rax] / mov rax,[rax]
+    if fn == "load8"
+      asmBytes([15, 182, 0])
+    else if fn == "load16"
+      asmBytes([15, 183, 0])
+    else if fn == "load32"
+      asmBytes([139, 0])
+    else
+      asmLoad(ASM_RAX, ASM_RAX, 0)
+    end
+    ret
+  end
+  if fn == "store8" or fn == "store16" or fn == "store32" or fn == "store64"
+    cgGenExpr(e.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    cgPop(ASM_RCX)
+    // rcx = address, rax = value
+    if fn == "store8"
+      asmBytes([136, 1])
+    else if fn == "store16"
+      asmBytes([102, 137, 1])
+    else if fn == "store32"
+      asmBytes([137, 1])
+    else
+      asmStore(ASM_RCX, 0, ASM_RAX)
+    end
+    asmMovRegImm64(ASM_RAX, 0)
+    ret
+  end
+  if fn == "syscall"
+    var i = 0
+    while i < 7
+      cgGenExpr(e.kids[i])
+      cgPush(ASM_RAX)
+      i += 1
+    end
+    // Stack: [rsp]=f ... [rsp+48]=n. Load rdi,rsi,rdx,r10,r8,r9,rax.
+    var regs = [7, 6, 2, 10, 8, 9]
+    var j = 0
+    while j < 6
+      asmLoadRsp(regs[j], (5 - j) * 8)
+      j += 1
+    end
+    asmLoadRsp(ASM_RAX, 48)
+    asmAddRegImm(ASM_RSP, 56)
+    cgDepth -= 7
+    asmBytes([15, 5])
+    cgRestoreMagic()
+    ret
+  end
+  if fn == "call"
+    var dll = e.kids[0].sval
+    var name = e.kids[1].sval
+    var argc = len(e.kids) - 2
+    var i2 = 0
+    while i2 < argc
+      cgGenExpr(e.kids[i2 + 2])
+      cgPush(ASM_RAX)
+      i2 += 1
+    end
+    var linuxRegs = [7, 6, 2, 1, 8, 9]
+    var winRegs = [1, 2, 8, 9]
+    var depthBeforeArgs = cgDepth - argc
+    var pad = 0
+    if depthBeforeArgs % 2 != 0
+      pad = 8
+    end
+    if cgTarget != "windows"
+      if argc > 6
+        cgInternal("raw.call with >6 args on linux is not supported")
+      end
+      var j2 = 0
+      while j2 < argc
+        asmLoadRsp(linuxRegs[j2], (argc - 1 - j2) * 8)
+        j2 += 1
+      end
+      if argc > 0
+        asmAddRegImm(ASM_RSP, argc * 8)
+      end
+      if pad != 0
+        asmSubRegImm(ASM_RSP, pad)
+      end
+      asmCallImportDirect(name)
+      if pad != 0
+        asmAddRegImm(ASM_RSP, pad)
+      end
+    else
+      var j3 = 0
+      while j3 < argc and j3 < 4
+        asmLoadRsp(winRegs[j3], (argc - 1 - j3) * 8)
+        j3 += 1
+      end
+      var stackArgs = 0
+      if argc > 4
+        stackArgs = argc - 4
+      end
+      var total = 32 + stackArgs * 8 + pad
+      asmSubRegImm(ASM_RSP, total)
+      var k = 4
+      while k < argc
+        asmLoadRsp(ASM_RAX, total + (argc - 1 - k) * 8)
+        asmStore(ASM_RSP, 32 + (k - 4) * 8, ASM_RAX)
+        k += 1
+      end
+      asmCallImport(dll + "!" + name)
+      asmAddRegImm(ASM_RSP, total)
+      if argc > 0
+        asmAddRegImm(ASM_RSP, argc * 8)
+      end
+    end
+    cgDepth = depthBeforeArgs
+    cgRestoreMagic()
+    ret
+  end
+  if fn == "addr"
+    var a0 = e.kids[0]
+    if a0.kind == "Ident" and cgIsGlobalSym(a0.sym, a0.name)
+      asmLeaRip(ASM_RAX, "globals", cgGlobalIdxOf(a0.sym, a0.name) * 8)
+    else
+      cgGenExpr(a0)
+    end
+    ret
+  end
+  if fn == "toStr" or fn == "floatBits" or fn == "bitsFloat"
+    cgGenExpr(e.kids[0])
+    if fn == "floatBits" and e.kids[0].typ == "int"
+      cgConvertIntToFloat()
+    end
+    ret
+  end
+  if fn == "funcAddr"
+    asmLeaCode(ASM_RAX, "fun:" + e.kids[0].sval)
+    ret
+  end
+  if fn == "sigRestorer"
+    asmLeaCode(ASM_RAX, "stub:sig_restorer")
+    ret
+  end
+  if fn == "vehHandler"
+    asmLeaCode(ASM_RAX, "stub:veh_handler")
+    ret
+  end
+  if fn == "tryEnter"
+    // Only valid as the body of rt_try_enter: capture the caller's
+    // rsp/rip and callee-saved registers into the TryFrame.
+    // Frame layout: prev, rsp, rip, rbx, rbp, r12..r15 (8 bytes each).
+    // At this point rbp is rt_try_enter's frame base: [rbp] is the
+    // caller's rbp, [rbp+8] the return address, rbp+16 the caller's
+    // rsp before the call. Callee-saved regs still hold caller
+    // values (prologue only pushed copies).
+    cgGenExpr(e.kids[0])
+    asmBytes([72, 141, 77, 16])
+    asmStore(ASM_RAX, 8, ASM_RCX)
+    asmLoad(ASM_RCX, ASM_RBP, 8)
+    asmStore(ASM_RAX, 16, ASM_RCX)
+    asmStore(ASM_RAX, 24, ASM_RBX)
+    asmLoad(ASM_RCX, ASM_RBP, 0)
+    asmStore(ASM_RAX, 32, ASM_RCX)
+    asmStore(ASM_RAX, 40, 12)
+    asmStore(ASM_RAX, 48, 13)
+    asmStore(ASM_RAX, 56, 14)
+    asmStore(ASM_RAX, 64, 15)
+    // prev = gBornTryTop; gBornTryTop = frame. The global is looked
+    // up by name; its slot is not assumed.
+    var idx = -1
+    var gi = 0
+    while gi < len(cgProg.globals)
+      if cgProg.globals[gi].name == "gBornTryTop"
+        idx = gi
+      end
+      gi += 1
+    end
+    if idx < 0
+      cgInternal("raw.tryEnter needs global gBornTryTop")
+    end
+    asmLoadRip(ASM_RCX, "globals", idx * 8)
+    asmStore(ASM_RAX, 0, ASM_RCX)
+    asmStoreRip("globals", idx * 8, ASM_RAX)
+    asmMovRegImm64(ASM_RAX, 0)
+    ret
+  end
+  if fn == "throw"
+    cgGenExpr(e.kids[0])
+    asmLoad(ASM_RBX, ASM_RAX, 24)
+    asmLoad(ASM_RBP, ASM_RAX, 32)
+    asmLoad(12, ASM_RAX, 40)
+    asmLoad(13, ASM_RAX, 48)
+    asmLoad(14, ASM_RAX, 56)
+    asmLoad(15, ASM_RAX, 64)
+    asmLoad(ASM_RCX, ASM_RAX, 16)
+    asmLoad(ASM_RDX, ASM_RAX, 8)
+    asmBytes([72, 141, 98, 248])
+    asmBytes([72, 137, 12, 36])
+    asmMovRegImm64(ASM_RAX, 1)
+    asmRet()
+    ret
+  end
+  if fn == "sinX87" or fn == "cosX87"
+    cgGenExpr(e.kids[0])
+    if e.kids[0].typ == "int"
+      cgConvertIntToFloat()
+    end
+    cgPush(ASM_RAX)
+    asmBytes([221, 4, 36])
+    if fn == "sinX87"
+      asmBytes([217, 254])
+    else
+      asmBytes([217, 255])
+    end
+    asmBytes([221, 28, 36])
+    cgPop(ASM_RAX)
+    ret
+  end
+  if fn == "powX87"
+    // x^y via x87: fyl2x / frndint / f2xm1 / fscale, matching the
+    // retired C runtime exactly. Special cases are handled in
+    // Born (rt_pow) before calling this.
+    cgGenExpr(e.kids[0])
+    if e.kids[0].typ == "int"
+      cgConvertIntToFloat()
+    end
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    if e.kids[1].typ == "int"
+      cgConvertIntToFloat()
+    end
+    cgPush(ASM_RAX)
+    asmBytes([221, 4, 36])
+    asmBytes([221, 68, 36, 8])
+    asmBytes([217, 241])
+    asmBytes([217, 192])
+    asmBytes([217, 252])
+    asmBytes([217, 201])
+    asmBytes([216, 225])
+    asmBytes([217, 240])
+    asmBytes([217, 232])
+    asmBytes([222, 193])
+    asmBytes([217, 253])
+    asmBytes([221, 217])
+    asmBytes([221, 28, 36])
+    cgPop(ASM_RAX)
+    asmAddRegImm(ASM_RSP, 8)
+    cgDepth -= 1
+    ret
+  end
+  if fn == "band" or fn == "bor" or fn == "bxor" or fn == "shl" or fn == "shr" or fn == "ushr"
+    cgGenExpr(e.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    asmMovRegReg(ASM_RCX, ASM_RAX)
+    cgPop(ASM_RAX)
+    if fn == "band"
+      asmBytes([72, 33, 200])
+    else if fn == "bor"
+      asmBytes([72, 9, 200])
+    else if fn == "bxor"
+      asmBytes([72, 49, 200])
+    else if fn == "shl"
+      asmBytes([72, 211, 224])
+    else if fn == "shr"
+      asmBytes([72, 211, 248])
+    else
+      asmBytes([72, 211, 232])
+    end
+    ret
+  end
+  if fn == "bnot"
+    cgGenExpr(e.kids[0])
+    asmBytes([72, 247, 208])
+    ret
+  end
+  cgInternal("unmapped raw intrinsic " + fn)
+end
+
 fun cgModuleKey(e Node) str
   if e.sval != ""
     ret e.name + "." + e.sval
@@ -2669,6 +3093,10 @@ fun cgModRt(e Node, rtName str, p0 str, p1 str, p2 str, retType str)
 end
 
 fun cgGenModuleCall(e Node)
+  if e.name == "raw" or cgStartsWith(e.name, "raw.")
+    cgGenRawCall(e)
+    ret
+  end
   var key = cgModuleKey(e)
   if key == "math.sqrt"
     cgGenExpr(e.kids[0])
@@ -3019,7 +3447,13 @@ fun cgScanMagicNode(root Node)
     if cur.kind == "Call" and cur.name != "push"
       cgScanCallFree = false
     end
-    if cur.kind == "ModuleCall" or cur.kind == "Ask" or cur.kind == "ListLit" or cur.kind == "RecordLit" or cur.kind == "Interp" or cur.kind == "Out" or cur.kind == "Try" or cur.kind == "Fail"
+    // Raw intrinsics do not clobber r10/r11 (syscall and raw.call
+    // restore the magic registers), so they keep a loop call-free
+    // for magic hoisting, as in the C++ scanMagicExpr.
+    if cur.kind == "ModuleCall" and cur.name != "raw" and not cgStartsWith(cur.name, "raw.")
+      cgScanCallFree = false
+    end
+    if cur.kind == "Ask" or cur.kind == "ListLit" or cur.kind == "RecordLit" or cur.kind == "Interp" or cur.kind == "Out" or cur.kind == "Try" or cur.kind == "Fail"
       cgScanCallFree = false
     end
     if cur.kind == "Index" and len(cur.kids) > 0 and (cgIsMapType(cur.kids[0].typ) or cur.kids[0].typ == "str")
@@ -4148,7 +4582,7 @@ fun cgGenRet(s Node)
       ret
     end
   end
-  if not cgInStart and cgDepth == 0 and cgTryDepth == 0 and len(s.kids) > 0 and s.kids[0].kind == "Call" and has(cgFuncIndex, s.kids[0].name)
+  if not cgEmitRuntime and not cgInStart and cgDepth == 0 and cgTryDepth == 0 and len(s.kids) > 0 and s.kids[0].kind == "Call" and has(cgFuncIndex, s.kids[0].name)
     var callee = cgProg.funcs[cgFuncIndex[s.kids[0].name]]
     var paramCount = cgFuncParamCount(callee)
     var ok2 = len(s.kids[0].kids) == paramCount and callee.decl == cgReturnType
@@ -4213,6 +4647,9 @@ fun cgGenRet(s Node)
   end
   if not cgInStart and cgDepth == 0
     cgEpilogue()
+    if cgPlatformAbi and cgReturnType == "float"
+      asmMovqXmmReg(0, ASM_RAX)
+    end
     asmRet()
   else
     asmJmpLabel(cgReturnLabel)
@@ -4380,7 +4817,8 @@ fun cgGenShrinkWrap(fn Node, body list Node)
   asmLabel(frameLabel)
 end
 
-fun cgGenProgram()
+// Shared codegen state reset + globals data area (zero-initialized).
+fun cgGenInit()
   asmReset()
   cgData = []
   cgDataLabels = map()
@@ -4427,6 +4865,10 @@ fun cgGenProgram()
     push(cgData, 0)
     i += 1
   end
+end
+
+fun cgGenProgram()
+  cgGenInit()
   asmLabel("_entry")
   asmMovRegReg(ASM_RAX, ASM_RSP)
   asmBytes([72, 131, 228, 240])
@@ -4434,7 +4876,7 @@ fun cgGenProgram()
   cgPush(ASM_RAX)
   cgCallRuntime("rt_init", [false], false)
   asmSubRegImm(ASM_RSP, 8)
-  cgSetupLocals([], [], [], [])
+  cgSetupLocals([], [], [], [], "$none")
   cgAssignLocals([], 0)
   cgPrologue()
   cgInStart = false
@@ -4455,7 +4897,7 @@ fun cgGenProgram()
     cgStoreSym(g.sym, g.name)
   end
   cgEpilogue()
-  cgSetupLocals(cgProg.startBody, [], [], [])
+  cgSetupLocals(cgProg.startBody, [], [], [], "")
   cgTryDepth = 0
   cgPrologue()
   cgInStart = true
@@ -4479,12 +4921,13 @@ fun cgGenProgram()
   var reachable = cgReachableFuncs()
   for fn in cgProg.funcs
     if has(reachable, fn.name)
-      cgGenFunction(fn)
+      cgGenFunction(fn, false)
     end
   end
 end
 
-fun cgGenFunction(fn Node)
+fun cgGenFunction(fn Node, platformAbi bool)
+  cgPlatformAbi = platformAbi
   asmLabel("fun:" + fn.name)
   var body = cgFuncBody(fn)
   var paramCount = cgFuncParamCount(fn)
@@ -4502,20 +4945,73 @@ fun cgGenFunction(fn Node)
     push(paramTypes, fn.kids[i].decl)
     i += 1
   end
-  cgSetupLocals(body, paramSyms, paramNames, paramTypes)
+  cgSetupLocals(body, paramSyms, paramNames, paramTypes, fn.name)
   cgTryDepth = 0
-  cgGenShrinkWrap(fn, body)
+  if not platformAbi
+    cgGenShrinkWrap(fn, body)
+  end
   cgPrologue()
-  var paramRegs = [7, 6, 2, 1, 8, 9, 10, 11]
-  i = 0
-  while i < paramCount
-    var li = cgLocalIdxOf(paramSyms[i], paramNames[i])
-    if li >= 0 and cgLocalReg[li] >= 0
-      asmMovRegReg(cgLocalReg[li], paramRegs[i])
-    else if li >= 0 and cgLocalReg[li] == -1
-      asmStore(ASM_RBP, cgLocalDisp(li), paramRegs[i])
+  if not platformAbi
+    var paramRegs = [7, 6, 2, 1, 8, 9, 10, 11]
+    i = 0
+    while i < paramCount
+      var li = cgLocalIdxOf(paramSyms[i], paramNames[i])
+      if li >= 0 and cgLocalReg[li] >= 0
+        asmMovRegReg(cgLocalReg[li], paramRegs[i])
+      else if li >= 0 and cgLocalReg[li] == -1
+        asmStore(ASM_RBP, cgLocalDisp(li), paramRegs[i])
+      end
+      i += 1
     end
-    i += 1
+  else
+    // Platform ABI entry (rt_* in emit-runtime mode): int/pointer
+    // params in platform registers, float params in xmm registers
+    // (Linux: sequential among floats; Windows: by position).
+    var linuxRegs = [7, 6, 2, 1, 8, 9]
+    var winRegs = [1, 2, 8, 9]
+    var intIdx = 0
+    var xmmIdx = 0
+    i = 0
+    while i < paramCount
+      var li2 = cgLocalIdxOf(paramSyms[i], paramNames[i])
+      var reg = -2
+      if li2 >= 0
+        reg = cgLocalReg[li2]
+      end
+      if reg == -2
+        if paramTypes[i] == "float"
+          xmmIdx += 1
+        else
+          intIdx += 1
+        end
+      else
+        var src = ASM_RAX
+        if paramTypes[i] == "float"
+          var x = i
+          if cgTarget != "windows"
+            x = xmmIdx
+            xmmIdx += 1
+          end
+          asmMovqRegXmm(ASM_RAX, x)
+          src = ASM_RAX
+          if cgTarget == "windows"
+            intIdx += 1
+          end
+        else if cgTarget != "windows"
+          src = linuxRegs[intIdx]
+          intIdx += 1
+        else
+          src = winRegs[intIdx]
+          intIdx += 1
+        end
+        if reg >= 0
+          asmMovRegReg(reg, src)
+        else if reg == -1
+          asmStore(ASM_RBP, cgLocalDisp(li2), src)
+        end
+      end
+      i += 1
+    end
   end
   cgInStart = false
   cgReturnType = fn.decl
@@ -4532,7 +5028,225 @@ fun cgGenFunction(fn Node)
   end
   asmLabel(cgReturnLabel)
   cgEpilogue()
+  if platformAbi and fn.decl == "float"
+    asmMovqXmmReg(0, ASM_RAX)
+  end
   asmRet()
+end
+
+// Emit runtime-born/ as runtime chunks (JSON via cgRuntimeJson).
+// Every function becomes one code chunk; rt_* functions use the
+// platform ABI, helpers the Born ABI. Globals and string literals
+// become data chunks. Two tiny compiler-emitted stubs remain: the
+// Linux signal restorer and the Windows vectored-exception handler,
+// both of which must run with almost no stack / in signal context.
+fun cgGenRuntimeProgram()
+  cgEmitRuntime = true
+  cgGenInit()
+  cgRtBegins = []
+  cgRtEnds = []
+  for fn in cgProg.funcs
+    push(cgRtBegins, asmHere())
+    cgGenFunction(fn, cgStartsWith(fn.name, "rt_"))
+    push(cgRtEnds, asmHere())
+  end
+  // Stub: Linux rt_sigreturn restorer.
+  cgStubSigBegin = asmHere()
+  asmLabel("stub:sig_restorer")
+  asmBytes([72, 199, 192, 15, 0, 0, 0])
+  asmBytes([15, 5])
+  cgStubSigEnd = asmHere()
+  // Stub: Windows vectored exception handler for stack overflow.
+  // Runs on the exhausted stack, so it is hand-sized asm: check
+  // the exception code, write the message, exit 1; otherwise
+  // return EXCEPTION_CONTINUE_SEARCH (0).
+  cgStubVehBegin = asmHere()
+  asmLabel("stub:veh_handler")
+  asmBytes([72, 139, 1])
+  asmBytes([129, 56, 253, 0, 0, 192])
+  asmBytes([117, 67])
+  asmBytes([72, 131, 236, 56])
+  asmBytes([72, 199, 193, 244, 255, 255, 255])
+  asmCallImport("kernel32.dll!GetStdHandle")
+  asmBytes([72, 137, 193])
+  asmBytes([72, 141, 21, 43, 0, 0, 0])
+  asmBytes([73, 199, 192, 30, 0, 0, 0])
+  asmBytes([76, 141, 76, 36, 40])
+  asmBytes([72, 199, 68, 36, 32, 0, 0, 0, 0])
+  asmCallImport("kernel32.dll!WriteFile")
+  asmBytes([72, 199, 193, 1, 0, 0, 0])
+  asmCallImport("kernel32.dll!ExitProcess")
+  asmBytes([49, 192])
+  asmRet()
+  var msg = "runtime error: stack overflow\n"
+  var mi = 0
+  while mi < len(msg)
+    asmByte(str.byte(msg, mi))
+    mi += 1
+  end
+  cgStubVehEnd = asmHere()
+end
+
+fun cgHexBytes(bytes list int) str
+  var hex = "0123456789abcdef"
+  var parts list str = []
+  for b in bytes
+    push(parts, str.slice(hex, b / 16, b / 16 + 1) + str.slice(hex, b % 16, b % 16 + 1))
+  end
+  ret str.join(parts, "")
+end
+
+fun cgRuntimeJson() str
+  // Chunk list: functions + stubs (code), then data labels sorted
+  // by offset.
+  var chunkNames list str = []
+  var chunkSec list int = []
+  var chunkOff list int = []
+  var chunkSize list int = []
+  var chunkIdx map str int = map()
+  var i = 0
+  while i < len(cgProg.funcs)
+    chunkIdx[cgProg.funcs[i].name] = len(chunkNames)
+    push(chunkNames, cgProg.funcs[i].name)
+    push(chunkSec, 0)
+    push(chunkOff, cgRtBegins[i])
+    push(chunkSize, cgRtEnds[i] - cgRtBegins[i])
+    i += 1
+  end
+  chunkIdx["stub:sig_restorer"] = len(chunkNames)
+  push(chunkNames, "stub:sig_restorer")
+  push(chunkSec, 0)
+  push(chunkOff, cgStubSigBegin)
+  push(chunkSize, cgStubSigEnd - cgStubSigBegin)
+  chunkIdx["stub:veh_handler"] = len(chunkNames)
+  push(chunkNames, "stub:veh_handler")
+  push(chunkSec, 0)
+  push(chunkOff, cgStubVehBegin)
+  push(chunkSize, cgStubVehEnd - cgStubVehBegin)
+  var dlNames = keys(cgDataLabels)
+  // Sort by (offset, name), like the C++ pair sort.
+  var a = 0
+  while a < len(dlNames)
+    var b = a + 1
+    while b < len(dlNames)
+      var oa = cgDataLabels[dlNames[a]]
+      var ob = cgDataLabels[dlNames[b]]
+      if ob < oa or (ob == oa and dlNames[b] < dlNames[a])
+        var tmp = dlNames[a]
+        dlNames[a] = dlNames[b]
+        dlNames[b] = tmp
+      end
+      b += 1
+    end
+    a += 1
+  end
+  i = 0
+  while i < len(dlNames)
+    var off = cgDataLabels[dlNames[i]]
+    var endPos = len(cgData)
+    if i + 1 < len(dlNames)
+      endPos = cgDataLabels[dlNames[i + 1]]
+    end
+    chunkIdx[dlNames[i]] = len(chunkNames)
+    push(chunkNames, dlNames[i])
+    push(chunkSec, 1)
+    push(chunkOff, off)
+    push(chunkSize, endPos - off)
+    i += 1
+  end
+  var parts list str = []
+  push(parts, "\{\"code\":\"" + cgHexBytes(asmCode) + "\",\"data\":\"" + cgHexBytes(cgData) + "\",\"chunks\":[")
+  i = 0
+  while i < len(chunkNames)
+    if i > 0
+      push(parts, ",")
+    end
+    push(parts, "[\"" + chunkNames[i] + "\"," + str(chunkSec[i]) + "," + str(chunkOff[i]) + "," + str(chunkSize[i]) + ",16]")
+    i += 1
+  end
+  push(parts, "],\"symbols\":[")
+  i = 0
+  while i < len(cgProg.funcs)
+    if i > 0
+      push(parts, ",")
+    end
+    push(parts, "[\"" + cgProg.funcs[i].name + "\"," + str(chunkIdx[cgProg.funcs[i].name]) + ",0]")
+    i += 1
+  end
+  push(parts, "],\"relocs\":[")
+  var first = true
+  var fi = 0
+  while fi < len(asmFixKind)
+    var patch = -1
+    var ci = 0
+    while ci < len(chunkNames)
+      if chunkSec[ci] == 0 and asmFixOff[fi] >= chunkOff[ci] and asmFixOff[fi] < chunkOff[ci] + chunkSize[ci]
+        patch = ci
+        ci = len(chunkNames)
+      else
+        ci += 1
+      end
+    end
+    if patch < 0
+      cgInternal("runtime fixup outside any chunk")
+    end
+    var patchOff = asmFixOff[fi] - chunkOff[patch]
+    var tSection = 0
+    var tChunk = -1
+    var tOff = 0
+    var importName = ""
+    if asmFixKind[fi] == ASM_FIX_IMPORT
+      tSection = 2
+      importName = asmFixName[fi]
+    else if asmFixKind[fi] == ASM_FIX_DATA
+      tSection = 1
+      tChunk = 0
+      if has(chunkIdx, asmFixName[fi])
+        tChunk = chunkIdx[asmFixName[fi]]
+      end
+    else if asmFixKind[fi] == ASM_FIX_RUNTIME
+      tChunk = 0
+      if has(chunkIdx, asmFixName[fi])
+        tChunk = chunkIdx[asmFixName[fi]]
+      end
+    else
+      if cgStartsWith(asmFixName[fi], "fun:")
+        var fname = str.slice(asmFixName[fi], 4, len(asmFixName[fi]))
+        tChunk = 0
+        if has(chunkIdx, fname)
+          tChunk = chunkIdx[fname]
+        end
+      else if cgStartsWith(asmFixName[fi], "stub:")
+        tChunk = 0
+        if has(chunkIdx, asmFixName[fi])
+          tChunk = chunkIdx[asmFixName[fi]]
+        end
+      else
+        var loff = asmLabelOffset(asmFixName[fi])
+        if loff < 0
+          loff = 0
+        end
+        var cj = 0
+        while cj < len(chunkNames)
+          if chunkSec[cj] == 0 and loff >= chunkOff[cj] and loff < chunkOff[cj] + chunkSize[cj]
+            tChunk = cj
+            cj = len(chunkNames)
+          else
+            cj += 1
+          end
+        end
+        tOff = loff - chunkOff[tChunk]
+      end
+    end
+    if not first
+      push(parts, ",")
+    end
+    first = false
+    push(parts, "[" + str(patch) + ",0," + str(patchOff) + ",0," + str(tSection) + "," + str(tChunk) + "," + str(tOff) + "," + str(asmFixAdd[fi] - 4) + ",\"" + importName + "\"]")
+    fi += 1
+  end
+  push(parts, "]\}\n")
+  ret str.join(parts, "")
 end
 
 // ------------------------------------------------------------ image output
@@ -5012,9 +5726,9 @@ fun cgFillLinuxDyn(code list int, imgData list int, imports list str, pltOff int
   end
 end
 
-// DLL classification for Windows imports. WinHttpSetTimeouts is
-// winhttp.dll here; the C++ table omits it and files it under
-// kernel32.dll, which would fail to load on Windows.
+// DLL classification for plain Windows import names. Runtime-born
+// raw.call imports carry their dll as "dll!Name" and are grouped by
+// that dll instead (cgImportDllOf / cgImportFnOf below).
 fun cgDllOf(name str) str
   if name == "WSAStartup" or name == "socket" or name == "connect" or name == "send" or name == "recv" or name == "closesocket" or name == "getaddrinfo" or name == "freeaddrinfo" or name == "setsockopt"
     ret "ws2_32.dll"
@@ -5023,6 +5737,22 @@ fun cgDllOf(name str) str
     ret "winhttp.dll"
   end
   ret "kernel32.dll"
+end
+
+fun cgImportDllOf(name str) str
+  var bang = str.indexOf(name, "!")
+  if bang >= 0
+    ret str.slice(name, 0, bang)
+  end
+  ret cgDllOf(name)
+end
+
+fun cgImportFnOf(name str) str
+  var bang = str.indexOf(name, "!")
+  if bang >= 0
+    ret str.slice(name, bang + 1, len(name))
+  end
+  ret name
 end
 
 // Appends the PE import directory to imgData. Returns
@@ -5041,20 +5771,31 @@ fun cgBuildWindowsImports(imgData list int, chunkUsed list bool, dataOffInImage 
     i += 1
   end
   sort(names)
-  var dllOrder = ["kernel32.dll", "winhttp.dll", "ws2_32.dll"]
+  // Group by dll, dlls in sorted order (C++ std::map), functions
+  // in sorted import-name order within each dll.
   var dlls list str = []
+  for name in names
+    var dll = cgImportDllOf(name)
+    var seenDll = false
+    for d0 in dlls
+      if d0 == dll
+        seenDll = true
+      end
+    end
+    if not seenDll
+      push(dlls, dll)
+    end
+  end
+  sort(dlls)
   var dllFuncs list list str = []
-  for dll in dllOrder
+  for dll in dlls
     var funcs list str = []
     for name in names
-      if cgDllOf(name) == dll
+      if cgImportDllOf(name) == dll
         push(funcs, name)
       end
     end
-    if len(funcs) > 0
-      push(dlls, dll)
-      push(dllFuncs, funcs)
-    end
+    push(dllFuncs, funcs)
   end
   var importOff = asmAlignUp(len(imgData), 16)
   while len(imgData) < importOff
@@ -5076,7 +5817,7 @@ fun cgBuildWindowsImports(imgData list int, chunkUsed list bool, dataOffInImage 
     for fn in dllFuncs[d]
       cursor = asmAlignUp(cursor, 2)
       push(offs, cursor)
-      cursor += 2 + len(fn) + 1
+      cursor += 2 + len(cgImportFnOf(fn)) + 1
     end
     push(funcNameOffs, offs)
     push(dllNameOffs, cursor)
@@ -5096,7 +5837,7 @@ fun cgBuildWindowsImports(imgData list int, chunkUsed list bool, dataOffInImage 
     var f = 0
     while f < len(dllFuncs[d])
       var fn2 = dllFuncs[d][f]
-      asmCopyStrInto(blob, funcNameOffs[d][f] + 2, fn2)
+      asmCopyStrInto(blob, funcNameOffs[d][f] + 2, cgImportFnOf(fn2))
       var entry = 4096 + dataOffInImage + importOff + funcNameOffs[d][f]
       asmPut64(blob, iltOffs[d] + f * 8, entry)
       asmPut64(blob, iatOffs[d] + f * 8, entry)

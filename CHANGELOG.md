@@ -4,6 +4,55 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 2.2.0 — runtime in Born, zero C
+
+- **The runtime is now written in Born.** `runtime-born/`
+  (about 5,200 lines: core, fs-os, json, net, and per-platform
+  Linux/Windows files) implements everything the C runtime did:
+  arena allocator, strings/lists/maps, fs, net including HTTPS
+  via the OS TLS stack (OpenSSL on Linux, WinHTTP on Windows,
+  certificate verification always on), json, math/time, os, try
+  unwinding, stack-overflow handling, and float
+  formatting/parsing, with the same semantics and error messages.
+  The C runtime is retired to `docs/archive/runtime-c-2.1.c`
+  (historical reference, not built). No C is in the build path of
+  the shipped compiler or of Born programs; the C++ compiler
+  remains only as the emergency bootstrap, and Python is
+  build/test tooling only.
+- **`import raw` intrinsics (runtime-only).** Raw load/store,
+  syscall, OS-library call, bit operations, x87 math, and
+  try-frame capture/throw, enabled only by the new
+  `born emit-runtime` command. Normal programs importing `raw`
+  are rejected at compile time. Documented in SPEC.md 13.1. The
+  only non-Born code in a shipped program is two compiler-emitted
+  stubs (Linux signal restorer, 9 bytes; Windows stack-overflow
+  handler, 111 bytes) plus OS libraries.
+- **Pipeline:** `tools/gen_runtime.py --born <compiler>` runs
+  `emit-runtime` on `runtime-born/` and regenerates
+  `src/runtime_blobs.h` and `src-born/runtime-data.born`
+  deterministically. The C++ bootstrap and born-born emit
+  byte-identical runtime JSON; the shipped blobs are generated
+  by born-born.
+- **Bugs found by the port, fixed in both compilers:**
+  platform-ABI float returns from `rt_*` functions missed the
+  xmm0 conversion on inline `ret` paths (float parsing returned
+  garbage); `raw.tryEnter` assumed an rbp frame that lean frames
+  do not have (try unwinding looped); Linux `raw.call` used an
+  indirect call through the PLT stub address instead of a direct
+  call (HTTPS segfaulted). Regression tests added
+  (float parse/format, raw rejection).
+- 168/168 tests with each compiler (125 program + 39 error + 4
+  tooling), including local HTTPS trusted/untrusted; 1,200 fuzz
+  cases clean; stage 2 == stage 3 byte-identical (2,659,376
+  bytes); Windows `born.exe` (Born-built) verified under Wine:
+  version, `main.exe`, api-client help, try and float programs,
+  and a full self-compile under Wine byte-identical to the
+  shipped `born.exe`. Physical Windows PC run still pending.
+- Benchmarks (median of 11, same VM): no regression beyond the
+  VM's coarse time-slice quantization — loop/nested/list/record
+  at or ahead of C, fib still about 2x C on the small workload,
+  startup about 1.4 ms, compile far ahead of C/C++.
+
 ## 2.1.0 — loop parity + production pack
 
 - **Loop parity:** the Born code generator now has accumulator

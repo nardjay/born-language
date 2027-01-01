@@ -1,0 +1,16 @@
+import json
+import math
+start
+  out float("0.0")
+  out float("3.14")
+  out float("0.5")
+  out float("2.5")
+  out float("-0.25")
+  out str(3.14)
+  out 0.1 + 0.2
+  out math.sin(0.0)
+  out math.cos(0.0)
+  out math.pow(2.0, 0.5)
+  var doc = "\{\"x\": 2.5\}"
+  out json.getFloat(doc, "x")
+end

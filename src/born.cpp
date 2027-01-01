@@ -32,7 +32,13 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 2.1.0";
+static const char* kVersion = "Born 2.2.0";
+// The raw module (raw memory / syscall / OS-call intrinsics) exists
+// only so the Born-written runtime (runtime-born/) can be compiled.
+// It is enabled solely by `born emit-runtime`; normal programs that
+// try to import it get a clear error. See SPEC.md "Runtime-only raw
+// intrinsics".
+static bool gAllowRaw = false;
 
 // Safety limits. The compiler must report a clean error, never crash
 // with a stack overflow, on hostile or generated input -- including on
@@ -638,7 +644,11 @@ struct Parser {
           continue;
         }
         std::string mod = expectName("module");
-        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit"};
+        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit", "raw"};
+        if (mod == "raw" && !gAllowRaw)
+          error(t, "module 'raw' is runtime-only (it exists so the Born "
+                   "runtime itself can be written in Born); normal "
+                   "programs cannot import it");
         if (!known.count(mod))
           error(t, "unknown module '" + mod +
                        "' (modules are: fs, net, json, math, time, str, os, bit; "
@@ -1136,7 +1146,7 @@ struct Parser {
       take();
       std::string name = t.text;
       // Module call or constant: fs.read(...), math.PI
-      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit"};
+      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit", "raw"};
       if (modules.count(name) && cur().kind == Tok::Dot &&
           peekAt(1).kind == Tok::Ident) {
         take();  // dot
@@ -1719,6 +1729,33 @@ struct Checker {
       for (const char* f : {"and", "or", "xor", "shl", "shr", "ushr"})
         sigs[std::string("bit.") + f] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
       sigs["bit.not"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      // Runtime-only raw intrinsics (see gAllowRaw). raw.call and
+      // raw.addr are variadic / generic and checked specially below.
+      for (const char* f : {"load8", "load16", "load32", "load64"})
+        sigs[std::string("raw.") + f] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      for (const char* f : {"store8", "store16", "store32", "store64"})
+        sigs[std::string("raw.") + f] = {
+            {T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["raw.syscall"] = {{T(TypeKind::Int), T(TypeKind::Int),
+                              T(TypeKind::Int), T(TypeKind::Int),
+                              T(TypeKind::Int), T(TypeKind::Int),
+                              T(TypeKind::Int)},
+                             T(TypeKind::Int)};
+      sigs["raw.toStr"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["raw.floatBits"] = {{T(TypeKind::Float)}, T(TypeKind::Int)};
+      sigs["raw.bitsFloat"] = {{T(TypeKind::Int)}, T(TypeKind::Float)};
+      sigs["raw.tryEnter"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["raw.throw"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["raw.sigRestorer"] = {{}, T(TypeKind::Int)};
+      sigs["raw.vehHandler"] = {{}, T(TypeKind::Int)};
+      sigs["raw.sinX87"] = {{T(TypeKind::Float)}, T(TypeKind::Float)};
+      sigs["raw.cosX87"] = {{T(TypeKind::Float)}, T(TypeKind::Float)};
+      sigs["raw.powX87"] = {{T(TypeKind::Float), T(TypeKind::Float)},
+                             T(TypeKind::Float)};
+      for (const char* f : {"band", "bor", "bxor", "shl", "shr", "ushr"})
+        sigs[std::string("raw.") + f] = {
+            {T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["raw.bnot"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
     }
     return sigs;
   }
@@ -1917,6 +1954,37 @@ struct Checker {
             if (a.kind == TypeKind::Float || b.kind == TypeKind::Float)
               result = Type::simple(TypeKind::Float);
           }
+          break;
+        }
+        if (key == "raw.call" || key == "raw.addr" ||
+            key == "raw.funcAddr") {
+          if (key == "raw.addr") {
+            if (e->args.size() != 1)
+              errorAt(*e, "raw.addr takes 1 argument");
+            checkExpr(e->args[0], Type());
+            result = Type::simple(TypeKind::Int);
+            break;
+          }
+          if (key == "raw.funcAddr") {
+            if (e->args.size() != 1 ||
+                e->args[0]->kind != Expr::StrLit)
+              errorAt(*e, "raw.funcAddr needs one plain string literal, "
+                          "like raw.funcAddr(\"rt_segv_handler\")");
+            result = Type::simple(TypeKind::Int);
+            break;
+          }
+          // raw.call("dll", "Name", intArgs...) -- OS function call.
+          if (e->args.size() < 2 || e->args.size() > 10 ||
+              e->args[0]->kind != Expr::StrLit ||
+              e->args[1]->kind != Expr::StrLit)
+            errorAt(*e, "raw.call needs a dll and function name as plain "
+                        "string literals plus up to 8 int arguments");
+          for (size_t i = 2; i < e->args.size(); i++) {
+            Type got = checkExpr(e->args[i], Type::simple(TypeKind::Int));
+            if (got.kind != TypeKind::Int && got.kind != TypeKind::Bool)
+              errorAt(*e->args[i], "raw.call arguments must be int");
+          }
+          result = Type::simple(TypeKind::Int);
           break;
         }
         auto it = moduleSigs().find(key);
@@ -2313,6 +2381,11 @@ struct Asm {
     fixups.push_back({code.size(), Fixup::DataLabel, dataLabel, addend});
     imm32(0);
   }
+  void leaCode(int dst, const std::string& name) {  // lea dst, [rip+disp] to code label
+    rex(true, dst, 0, 0); byte(0x8D); modrm(0, dst, 5);
+    fixups.push_back({code.size(), Fixup::CodeLabel, name, 0});
+    imm32(0);
+  }
   void callLabel(const std::string& name) {
     byte(0xE8);
     fixups.push_back({code.size(), Fixup::CodeLabel, name, 0});
@@ -2325,6 +2398,13 @@ struct Asm {
   }
   void callImport(const std::string& name) {
     byte(0xFF); byte(0x15);
+    fixups.push_back({code.size(), Fixup::Import, name, 0});
+    imm32(0);
+  }
+  // Direct call to a Linux PLT stub (the import slot VA the linker
+  // assigns on Linux is the stub itself, not a GOT slot).
+  void callImportDirect(const std::string& name) {
+    byte(0xE8);
     fixups.push_back({code.size(), Fixup::Import, name, 0});
     imm32(0);
   }
@@ -2497,6 +2577,7 @@ static void mergeProgram(Program& dst, Program& src) {
 }
 
 struct Loader {
+  bool requireStart = true;  // false only for emit-runtime
   std::set<std::string> done;          // canonical paths already merged
   std::vector<std::string> stackCanon; // import chain (cycle detection)
   std::vector<std::string> stackDisplay;
@@ -2541,7 +2622,7 @@ struct Loader {
     }
     Lexer lexer(displayPath, source);
     Parser parser(displayPath, lexer, lexer.run());
-    Program own = parser.parseProgram(isMain, isMain);
+    Program own = parser.parseProgram(isMain, isMain && requireStart);
     done.insert(canon);
     stackCanon.push_back(canon);
     stackDisplay.push_back(displayPath);
@@ -4129,6 +4210,13 @@ struct CodeGen {
   Type currentReturn = Type::simple(TypeKind::Void);
   bool inStart = false;
   int savedCount = 0;
+  // emit-runtime mode: compile runtime-born/ into runtime chunks.
+  // rt_* functions use the platform ABI (that is how generated user
+  // code calls them); helpers keep the Born ABI. No start block, no
+  // global initializers (runtime globals are zero-initialized).
+  bool emitRuntime = false;
+  bool currentPlatformAbi = false;
+  std::map<std::string, std::pair<size_t, size_t>> funcRanges;
 
   CodeGen(Program& p, Checker& c, Target t) : prog(p), checker(c), target(t) {}
 
@@ -4348,11 +4436,30 @@ struct CodeGen {
     return need;
   }
 
+  static bool exprHasTryEnter(const ExprPtr& e) {
+    if (!e) return false;
+    if (e->kind == Expr::ModuleCall && e->text == "raw" &&
+        e->text2 == "tryEnter")
+      return true;
+    for (auto& a : e->args) if (exprHasTryEnter(a)) return true;
+    for (auto& f : e->fields) if (exprHasTryEnter(f.second)) return true;
+    return false;
+  }
   static bool containsTry(const std::vector<StmtPtr>& body) {
     for (auto& s : body) {
       if (s->kind == Stmt::Try) return true;
+      // raw.tryEnter (runtime rt_try_enter) captures the caller's
+      // frame through rbp and callee-saved registers, so its
+      // function needs a real rbp frame and stack-slot locals,
+      // exactly like a function containing try.
+      if (exprHasTryEnter(s->expr) || exprHasTryEnter(s->expr2) ||
+          exprHasTryEnter(s->target))
+        return true;
       if (containsTry(s->body) || containsTry(s->elseBody)) return true;
-      for (auto& ei : s->elseIfs) if (containsTry(ei.second)) return true;
+      for (auto& ei : s->elseIfs) {
+        if (exprHasTryEnter(ei.first)) return true;
+        if (containsTry(ei.second)) return true;
+      }
     }
     return false;
   }
@@ -4535,105 +4642,292 @@ struct CodeGen {
     }
     for (auto& name : prog.functionOrder) {
       if (!reachable.count(name)) continue;
-      FuncDecl& fn = prog.functions[name];
-      a.label("fun:" + name);
-      FrameInfo fi = assignLocals(fn.localsInOrder, fn.body, fn.params.size());
-      tryDepth = 0;
-      static const int paramRegs[8] = {RDI, RSI, RDX, RCX, 8, 9, 10, 11};
-      // Shrink-wrapping: a leading base-case check
-      //   if p < imm  ret <simple expr over params>
-      // is tested in the argument registers before any frame setup,
-      // so the common recursive base case pays no prologue at all.
-      {
-        auto paramIndex = [&](const ExprPtr& e) -> int {
-          if (e->kind != Expr::Ident || !e->symbol) return -1;
-          for (size_t i = 0; i < fn.params.size(); i++)
-            if (fn.localsInOrder[i].get() == e->symbol.get()) return (int)i;
-          return -1;
-        };
-        bool wrapped = false;
-        if (!fn.body.empty() && fn.body[0]->kind == Stmt::If &&
-            !fn.body[0]->hasElse && fn.body[0]->elseIfs.empty() &&
-            fn.body[0]->body.size() == 1 &&
-            fn.body[0]->body[0]->kind == Stmt::Ret &&
-            fn.body[0]->body[0]->expr &&
-            fn.returnType.kind == TypeKind::Int) {
-          ExprPtr cond = fn.body[0]->expr;
-          ExprPtr retE = fn.body[0]->body[0]->expr;
-          int lp = -1, rp = -1;
-          bool condOk = cond->kind == Expr::Binary &&
-                        isComparison(cond->text) &&
-                        cond->args[0]->type.kind == TypeKind::Int &&
-                        (lp = paramIndex(cond->args[0])) >= 0 &&
-                        ((cond->args[1]->kind == Expr::IntLit &&
-                          cond->args[1]->intVal >= -2147483648LL &&
-                          cond->args[1]->intVal <= 2147483647LL) ||
-                         (rp = paramIndex(cond->args[1])) >= 0);
-          // ret expr: param, imm, param +/- imm, imm + param,
-          // param + param, param * imm.
-          int a1 = paramIndex(retE);
-          bool retOk = a1 >= 0 || retE->kind == Expr::IntLit;
-          int b1 = -1, b2 = -1;
-          if (!retOk && retE->kind == Expr::Binary &&
-              (retE->text == "+" || retE->text == "-" ||
-               retE->text == "*")) {
-            b1 = paramIndex(retE->args[0]);
-            b2 = paramIndex(retE->args[1]);
-            bool lImm = retE->args[0]->kind == Expr::IntLit;
-            bool rImm = retE->args[1]->kind == Expr::IntLit &&
-                        retE->args[1]->intVal >= -2147483648LL &&
-                        retE->args[1]->intVal <= 2147483647LL;
-            retOk = (b1 >= 0 && (rImm || b2 >= 0)) ||
-                    (lImm && b2 >= 0 && retE->text == "+");
-          }
-          if (condOk && retOk) {
-            std::string frameLabel = newLabel("frame");
-            if (rp >= 0) a.cmpRegReg(paramRegs[lp], paramRegs[rp]);
-            else a.cmpRegImm(paramRegs[lp], (int32_t)cond->args[1]->intVal);
-            a.jcc(inverseCond(cond->text), frameLabel);
-            if (a1 >= 0) {
-              a.movRegReg(RAX, paramRegs[a1]);
-            } else if (retE->kind == Expr::IntLit) {
-              a.movRegImm64(RAX, (uint64_t)retE->intVal);
-            } else if (b1 >= 0 && b2 >= 0) {
-              a.movRegReg(RAX, paramRegs[b1]);
-              if (retE->text == "+") a.addRegReg(RAX, paramRegs[b2]);
-              else if (retE->text == "-") a.subRegReg(RAX, paramRegs[b2]);
-              else a.imulRegReg(RAX, paramRegs[b2]);
-            } else if (b1 >= 0) {
-              a.movRegReg(RAX, paramRegs[b1]);
-              genImmOp(RAX, retE->text, retE->args[1]->intVal);
-            } else {
-              a.movRegReg(RAX, paramRegs[b2]);
-              genImmOp(RAX, "+", retE->args[0]->intVal);
-            }
-            a.ret();
-            a.label(frameLabel);
-            wrapped = true;
-          }
+      genFunction(name, false);
+    }
+  }
+
+  void genFunction(const std::string& name, bool platformAbi) {
+    currentPlatformAbi = platformAbi;
+    FuncDecl& fn = prog.functions[name];
+    a.label("fun:" + name);
+    FrameInfo fi = assignLocals(fn.localsInOrder, fn.body, fn.params.size());
+    tryDepth = 0;
+    static const int paramRegs[8] = {RDI, RSI, RDX, RCX, 8, 9, 10, 11};
+    // Shrink-wrapping: a leading base-case check
+    //   if p < imm  ret <simple expr over params>
+    // is tested in the argument registers before any frame setup,
+    // so the common recursive base case pays no prologue at all.
+    if (!platformAbi) {
+      auto paramIndex = [&](const ExprPtr& e) -> int {
+        if (e->kind != Expr::Ident || !e->symbol) return -1;
+        for (size_t i = 0; i < fn.params.size(); i++)
+          if (fn.localsInOrder[i].get() == e->symbol.get()) return (int)i;
+        return -1;
+      };
+      bool wrapped = false;
+      if (!fn.body.empty() && fn.body[0]->kind == Stmt::If &&
+          !fn.body[0]->hasElse && fn.body[0]->elseIfs.empty() &&
+          fn.body[0]->body.size() == 1 &&
+          fn.body[0]->body[0]->kind == Stmt::Ret &&
+          fn.body[0]->body[0]->expr &&
+          fn.returnType.kind == TypeKind::Int) {
+        ExprPtr cond = fn.body[0]->expr;
+        ExprPtr retE = fn.body[0]->body[0]->expr;
+        int lp = -1, rp = -1;
+        bool condOk = cond->kind == Expr::Binary &&
+                      isComparison(cond->text) &&
+                      cond->args[0]->type.kind == TypeKind::Int &&
+                      (lp = paramIndex(cond->args[0])) >= 0 &&
+                      ((cond->args[1]->kind == Expr::IntLit &&
+                        cond->args[1]->intVal >= -2147483648LL &&
+                        cond->args[1]->intVal <= 2147483647LL) ||
+                       (rp = paramIndex(cond->args[1])) >= 0);
+        // ret expr: param, imm, param +/- imm, imm + param,
+        // param + param, param * imm.
+        int a1 = paramIndex(retE);
+        bool retOk = a1 >= 0 || retE->kind == Expr::IntLit;
+        int b1 = -1, b2 = -1;
+        if (!retOk && retE->kind == Expr::Binary &&
+            (retE->text == "+" || retE->text == "-" ||
+             retE->text == "*")) {
+          b1 = paramIndex(retE->args[0]);
+          b2 = paramIndex(retE->args[1]);
+          bool lImm = retE->args[0]->kind == Expr::IntLit;
+          bool rImm = retE->args[1]->kind == Expr::IntLit &&
+                      retE->args[1]->intVal >= -2147483648LL &&
+                      retE->args[1]->intVal <= 2147483647LL;
+          retOk = (b1 >= 0 && (rImm || b2 >= 0)) ||
+                  (lImm && b2 >= 0 && retE->text == "+");
         }
-        (void)wrapped;
+        if (condOk && retOk) {
+          std::string frameLabel = newLabel("frame");
+          if (rp >= 0) a.cmpRegReg(paramRegs[lp], paramRegs[rp]);
+          else a.cmpRegImm(paramRegs[lp], (int32_t)cond->args[1]->intVal);
+          a.jcc(inverseCond(cond->text), frameLabel);
+          if (a1 >= 0) {
+            a.movRegReg(RAX, paramRegs[a1]);
+          } else if (retE->kind == Expr::IntLit) {
+            a.movRegImm64(RAX, (uint64_t)retE->intVal);
+          } else if (b1 >= 0 && b2 >= 0) {
+            a.movRegReg(RAX, paramRegs[b1]);
+            if (retE->text == "+") a.addRegReg(RAX, paramRegs[b2]);
+            else if (retE->text == "-") a.subRegReg(RAX, paramRegs[b2]);
+            else a.imulRegReg(RAX, paramRegs[b2]);
+          } else if (b1 >= 0) {
+            a.movRegReg(RAX, paramRegs[b1]);
+            genImmOp(RAX, retE->text, retE->args[1]->intVal);
+          } else {
+            a.movRegReg(RAX, paramRegs[b2]);
+            genImmOp(RAX, "+", retE->args[0]->intVal);
+          }
+          a.ret();
+          a.label(frameLabel);
+          wrapped = true;
+        }
       }
-      genPrologue(fi);
+      (void)wrapped;
+    }
+    genPrologue(fi);
+    if (!platformAbi) {
       for (size_t i = 0; i < fn.params.size(); i++) {
         auto sym = fn.localsInOrder[i];
         if (sym->reg >= 0) a.movRegReg(sym->reg, paramRegs[i]);
         else if (sym->reg == -1) a.store(RBP, localDisp(sym), paramRegs[i]);
       }
-      inStart = false;
-      currentReturn = fn.returnType;
-      currentFuncName = name;
-      currentParams.assign(fn.localsInOrder.begin(),
-                           fn.localsInOrder.begin() + fn.params.size());
-      funcTopLabel = newLabel("func_top");
-      a.label(funcTopLabel);
-      returnLabel = newLabel("ret");
-      for (auto& s : fn.body) genStmt(s);
-      if (!blockTerminates(fn.body)) a.movRegImm64(RAX, 0);
-      a.label(returnLabel);
-      genEpilogue(fi);
-      a.ret();
+    } else {
+      // Platform ABI entry (rt_* in emit-runtime mode): int/pointer
+      // params in platform registers, float params in xmm registers
+      // (Linux: sequential among floats; Windows: by position).
+      static const int linuxRegs[6] = {RDI, RSI, RDX, RCX, 8, 9};
+      static const int winRegs[4] = {RCX, RDX, 8, 9};
+      int intIdx = 0, xmmIdx = 0;
+      for (size_t i = 0; i < fn.params.size(); i++) {
+        auto sym = fn.localsInOrder[i];
+        if (sym->reg == -2) {
+          if (fn.params[i].type.kind == TypeKind::Float) xmmIdx++;
+          else intIdx++;
+          continue;
+        }
+        int src;
+        if (fn.params[i].type.kind == TypeKind::Float) {
+          int x = target == Target::Linux ? xmmIdx++ : (int)i;
+          a.movqRegXmm(RAX, x);
+          src = RAX;
+          if (target == Target::Windows) intIdx++;
+        } else if (target == Target::Linux) {
+          src = linuxRegs[intIdx++];
+        } else {
+          src = winRegs[intIdx++];
+        }
+        if (sym->reg >= 0) a.movRegReg(sym->reg, src);
+        else if (sym->reg == -1) a.store(RBP, localDisp(sym), src);
+      }
     }
+    inStart = false;
+    currentReturn = fn.returnType;
+    currentFuncName = name;
+    currentParams.assign(fn.localsInOrder.begin(),
+                         fn.localsInOrder.begin() + fn.params.size());
+    funcTopLabel = newLabel("func_top");
+    a.label(funcTopLabel);
+    returnLabel = newLabel("ret");
+    for (auto& s : fn.body) genStmt(s);
+    if (!blockTerminates(fn.body)) a.movRegImm64(RAX, 0);
+    a.label(returnLabel);
+    genEpilogue(fi);
+    if (platformAbi && fn.returnType.kind == TypeKind::Float)
+      a.movqXmmReg(0, RAX);  // platform ABI returns float in xmm0
+    a.ret();
+  }
+
+  // Emit runtime-born/ as runtime chunks (JSON on stdout via
+  // runtimeJson()). Every function becomes one code chunk; rt_*
+  // functions use the platform ABI, helpers the Born ABI. Globals
+  // and string literals become data chunks. Two tiny compiler-
+  // emitted stubs remain (documented in SPEC.md): the Linux signal
+  // restorer and the Windows vectored-exception handler, both of
+  // which must run with almost no stack / in signal context.
+  void genRuntimeProgram() {
+    emitRuntime = true;
+    {
+      while (data.size() % 8) data.push_back(0);
+      dataLabels["globals"] = data.size();
+      data.resize(data.size() + std::max<size_t>(prog.globals.size(), 1) * 8, 0);
+    }
+    for (auto& name : prog.functionOrder) {
+      size_t begin = a.here();
+      genFunction(name, name.rfind("rt_", 0) == 0);
+      funcRanges[name] = {begin, a.here()};
+    }
+    // Stub: Linux rt_sigreturn restorer.
+    {
+      size_t begin = a.here();
+      a.label("stub:sig_restorer");
+      a.bytes({0x48, 0xC7, 0xC0, 15, 0, 0, 0});  // mov rax, 15
+      a.bytes({0x0F, 0x05});                    // syscall
+      funcRanges["stub:sig_restorer"] = {begin, a.here()};
+    }
+    // Stub: Windows vectored exception handler for stack overflow.
+    // Runs on the exhausted stack, so it is hand-sized asm: check
+    // the exception code, write the message, exit 1; otherwise
+    // return EXCEPTION_CONTINUE_SEARCH (0).
+    {
+      size_t begin = a.here();
+      a.label("stub:veh_handler");
+      a.bytes({0x48, 0x8B, 0x01});              // mov rax, [rcx]
+      a.bytes({0x81, 0x38, 0xFD, 0x00, 0x00, 0xC0});  // cmp dword [rax], 0xC00000FD
+      a.bytes({0x75, 0x43});                    // jne +67 (to ret0)
+      a.bytes({0x48, 0x83, 0xEC, 0x38});        // sub rsp, 56
+      a.bytes({0x48, 0xC7, 0xC1, 0xF4, 0xFF, 0xFF, 0xFF});  // mov rcx, -12
+      a.callImport("kernel32.dll!GetStdHandle");
+      a.bytes({0x48, 0x89, 0xC1});              // mov rcx, rax
+      // lea rdx, [rip + msg]  (msg follows the ret0 below)
+      a.bytes({0x48, 0x8D, 0x15, 0x2B, 0x00, 0x00, 0x00});
+      a.bytes({0x49, 0xC7, 0xC0, 30, 0, 0, 0}); // mov r8, 30 (msg len)
+      a.bytes({0x4C, 0x8D, 0x4C, 0x24, 0x28});  // lea r9, [rsp+40]
+      a.bytes({0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0});  // mov [rsp+32], 0
+      a.callImport("kernel32.dll!WriteFile");
+      a.bytes({0x48, 0xC7, 0xC1, 1, 0, 0, 0});  // mov rcx, 1
+      a.callImport("kernel32.dll!ExitProcess");
+      a.bytes({0x31, 0xC0});                    // ret0: xor eax, eax
+      a.ret();
+      const char* msg = "runtime error: stack overflow\n";
+      for (const char* q = msg; *q; q++) a.byte((uint8_t)*q);
+      funcRanges["stub:veh_handler"] = {begin, a.here()};
+    }
+  }
+
+  std::string runtimeJson() {
+    // Chunk list: functions + stubs (code), then data labels.
+    struct Chunk { std::string name; int section; size_t off, size; };
+    std::vector<Chunk> chunks;
+    std::map<std::string, int> chunkIdx;
+    for (auto& name : prog.functionOrder) {
+      auto r = funcRanges[name];
+      chunkIdx[name] = (int)chunks.size();
+      chunks.push_back({name, 0, r.first, r.second - r.first});
+    }
+    for (const char* stub : {"stub:sig_restorer", "stub:veh_handler"}) {
+      auto r = funcRanges[stub];
+      chunkIdx[stub] = (int)chunks.size();
+      chunks.push_back({stub, 0, r.first, r.second - r.first});
+    }
+    std::vector<std::pair<size_t, std::string>> dl;
+    for (auto& kv : dataLabels) dl.push_back({kv.second, kv.first});
+    std::sort(dl.begin(), dl.end());
+    for (size_t i = 0; i < dl.size(); i++) {
+      size_t off = dl[i].first;
+      size_t end = i + 1 < dl.size() ? dl[i + 1].first : data.size();
+      chunkIdx[dl[i].second] = (int)chunks.size();
+      chunks.push_back({dl[i].second, 1, off, end - off});
+    }
+    auto chunkOfCode = [&](size_t off) -> int {
+      for (size_t i = 0; i < chunks.size(); i++)
+        if (chunks[i].section == 0 && off >= chunks[i].off &&
+            off < chunks[i].off + chunks[i].size)
+          return (int)i;
+      return -1;
+    };
+    auto hex = [](const std::vector<uint8_t>& b) {
+      static const char* d = "0123456789abcdef";
+      std::string out;
+      out.reserve(b.size() * 2);
+      for (uint8_t c : b) { out += d[c >> 4]; out += d[c & 15]; }
+      return out;
+    };
+    std::string out = "{\"code\":\"" + hex(a.code) + "\",\"data\":\"" +
+                      hex(data) + "\",\"chunks\":[";
+    for (size_t i = 0; i < chunks.size(); i++) {
+      if (i) out += ",";
+      out += "[\"" + chunks[i].name + "\"," +
+             std::to_string(chunks[i].section) + "," +
+             std::to_string(chunks[i].off) + "," +
+             std::to_string(chunks[i].size) + ",16]";
+    }
+    out += "],\"symbols\":[";
+    bool first = true;
+    for (auto& name : prog.functionOrder) {
+      if (!first) out += ",";
+      first = false;
+      out += "[\"" + name + "\"," + std::to_string(chunkIdx[name]) + ",0]";
+    }
+    out += "],\"relocs\":[";
+    first = true;
+    for (auto& fx : a.fixups) {
+      int patch = chunkOfCode(fx.offset);
+      if (patch < 0) internalError("runtime fixup outside any chunk");
+      size_t patchOff = fx.offset - chunks[patch].off;
+      int tSection = 0, tChunk = -1;
+      size_t tOff = 0;
+      std::string importName;
+      if (fx.kind == Fixup::Import) {
+        tSection = 2;
+        importName = fx.name;
+      } else if (fx.kind == Fixup::DataLabel) {
+        tSection = 1;
+        tChunk = chunkIdx[fx.name];
+      } else if (fx.kind == Fixup::RuntimeSym) {
+        tChunk = chunkIdx[fx.name];
+      } else {  // CodeLabel
+        if (fx.name.rfind("fun:", 0) == 0) {
+          tChunk = chunkIdx[fx.name.substr(4)];
+        } else if (fx.name.rfind("stub:", 0) == 0) {
+          tChunk = chunkIdx[fx.name];
+        } else {
+          size_t loff = a.labels[fx.name];
+          tChunk = chunkOfCode(loff);
+          tOff = loff - chunks[tChunk].off;
+        }
+      }
+      if (!first) out += ",";
+      first = false;
+      out += "[" + std::to_string(patch) + ",0," + std::to_string(patchOff) +
+             ",0," + std::to_string(tSection) + "," + std::to_string(tChunk) +
+             "," + std::to_string(tOff) + "," +
+             std::to_string(fx.addend - 4) + ",\"" + importName + "\"]";
+    }
+    out += "]}\n";
+    return out;
   }
 
   // ---------------------------------------------------------- expressions
@@ -5470,6 +5764,12 @@ struct CodeGen {
       return;
     }
     FuncDecl& fn = prog.functions[name];
+    if (emitRuntime && name.rfind("rt_", 0) == 0) {
+      std::vector<Type> pts;
+      for (auto& prm : fn.params) pts.push_back(prm.type);
+      genPlatformCall(name, e->args, pts, fn.returnType);
+      return;
+    }
     // Fast path: up to three simple arguments go straight into the
     // argument registers (rdi/rsi/rdx; rcx is the scratch), with no
     // stack traffic. Types must match exactly (no conversion).
@@ -5509,7 +5809,292 @@ struct CodeGen {
     depth = depthBeforeArgs;
   }
 
+  // Platform-ABI call to an rt_* function defined in runtime-born
+  // (emit-runtime mode only). Arguments are evaluated and pushed
+  // left-to-right, then loaded into platform registers.
+  void genPlatformCall(const std::string& name, const std::vector<ExprPtr>& args,
+                       const std::vector<Type>& paramTypes, Type retType) {
+    std::vector<bool> isFloat;
+    for (size_t i = 0; i < args.size(); i++) {
+      genExpr(args[i]);
+      if (paramTypes[i].kind == TypeKind::Float &&
+          args[i]->type.kind == TypeKind::Int)
+        convertIntToFloat();
+      isFloat.push_back(paramTypes[i].kind == TypeKind::Float);
+      push(RAX);
+    }
+    int argc = (int)args.size();
+    static const int linuxIntRegs[6] = {RDI, RSI, RDX, RCX, 8, 9};
+    static const int winIntRegs[4] = {RCX, RDX, 8, 9};
+    if (target == Target::Linux) {
+      int intIdx = 0, xmmIdx = 0;
+      for (int i = 0; i < argc; i++) {
+        int32_t off = (argc - 1 - i) * 8;
+        if (isFloat[i]) a.movqXmmRsp(xmmIdx++, off);
+        else a.loadRsp(linuxIntRegs[intIdx++], off);
+      }
+    } else {
+      for (int i = 0; i < argc && i < 4; i++) {
+        int32_t off = (argc - 1 - i) * 8;
+        if (isFloat[i]) a.movqXmmRsp(i, off);
+        else a.loadRsp(winIntRegs[i], off);
+      }
+    }
+    int depthBeforeArgs = depth - argc;
+    int pad = (depthBeforeArgs % 2 != 0) ? 8 : 0;
+    if (target == Target::Windows) {
+      // Shadow space plus stack arguments (5th+) above it.
+      int stackArgs = argc > 4 ? argc - 4 : 0;
+      int total = 32 + stackArgs * 8 + pad;
+      a.subRegImm(RSP, total);
+      for (int i = 4; i < argc; i++) {
+        a.loadRsp(RAX, total + (argc - 1 - i) * 8);
+        a.store(RSP, 32 + (i - 4) * 8, RAX);
+      }
+      a.callLabel("fun:" + name);
+      a.addRegImm(RSP, total);
+      if (argc > 0) a.addRegImm(RSP, argc * 8);
+    } else {
+      if (argc > 0) a.addRegImm(RSP, argc * 8);
+      if (pad) a.subRegImm(RSP, pad);
+      a.callLabel("fun:" + name);
+      if (pad) a.addRegImm(RSP, pad);
+    }
+    depth = depthBeforeArgs;
+    if (retType.kind == TypeKind::Float) a.movqRegXmm(RAX, 0);
+    for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
+  }
+
+  // Runtime-only raw intrinsics (import raw; emit-runtime only).
+  // Result in rax (float as bits), like every other expression.
+  void genRawCall(ExprPtr e) {
+    const std::string& fn = e->text2;
+    auto genIntArg = [&](size_t i) {
+      genExpr(e->args[i]);
+    };
+    if (fn.rfind("load", 0) == 0) {
+      int bits = std::stoi(fn.substr(4));
+      genIntArg(0);
+      // movzx eax, byte/word ptr [rax] / mov eax,[rax] / mov rax,[rax]
+      if (bits == 8) a.bytes({0x0F, 0xB6, 0x00});
+      else if (bits == 16) a.bytes({0x0F, 0xB7, 0x00});
+      else if (bits == 32) a.bytes({0x8B, 0x00});
+      else a.load(RAX, RAX, 0);
+      return;
+    }
+    if (fn.rfind("store", 0) == 0) {
+      int bits = std::stoi(fn.substr(5));
+      genIntArg(0); push(RAX);
+      genIntArg(1);
+      pop(RCX);  // rcx = address, rax = value
+      if (bits == 8) a.bytes({0x88, 0x01});        // mov [rcx], al
+      else if (bits == 16) a.bytes({0x66, 0x89, 0x01});  // mov [rcx], ax
+      else if (bits == 32) a.bytes({0x89, 0x01});        // mov [rcx], eax
+      else a.store(RCX, 0, RAX);
+      a.movRegImm64(RAX, 0);
+      return;
+    }
+    if (fn == "syscall") {
+      for (size_t i = 0; i < 7; i++) { genIntArg(i); push(RAX); }
+      // Stack: [rsp]=f ... [rsp+48]=n. Load rdi,rsi,rdx,r10,r8,r9,rax.
+      static const int regs[6] = {RDI, RSI, RDX, 10, 8, 9};
+      for (int i = 0; i < 6; i++) a.loadRsp(regs[i], (5 - i) * 8);
+      a.loadRsp(RAX, 48);
+      a.addRegImm(RSP, 56);
+      depth -= 7;
+      a.bytes({0x0F, 0x05});  // syscall (clobbers rcx, r11)
+      for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
+      return;
+    }
+    if (fn == "call") {
+      std::string dll = e->args[0]->text;
+      std::string name = e->args[1]->text;
+      int argc = (int)e->args.size() - 2;
+      for (int i = 0; i < argc; i++) { genIntArg(i + 2); push(RAX); }
+      static const int linuxRegs[6] = {RDI, RSI, RDX, RCX, 8, 9};
+      static const int winRegs[4] = {RCX, RDX, 8, 9};
+      int depthBeforeArgs = depth - argc;
+      int pad = (depthBeforeArgs % 2 != 0) ? 8 : 0;
+      if (target == Target::Linux) {
+        for (int i = 0; i < argc && i < 6; i++)
+          a.loadRsp(linuxRegs[i], (argc - 1 - i) * 8);
+        int stackArgs = argc > 6 ? argc - 6 : 0;
+        if (stackArgs == 0) {
+          if (argc > 0) a.addRegImm(RSP, argc * 8);
+          if (pad) a.subRegImm(RSP, pad);
+          a.callImportDirect(name);
+          if (pad) a.addRegImm(RSP, pad);
+        } else {
+          // Keep stack args in place: they already sit at the right
+          // offsets once the register args are popped conceptually.
+          // Move rsp so [rsp] is argument 7, preserving alignment.
+          int drop = 6 * 8;
+          int alignPad = ((depthBeforeArgs + stackArgs) % 2 != 0) ? 8 : 0;
+          // Save stack args, realign, restore: simplest correct path.
+          for (int i = 6; i < argc; i++)
+            a.loadRsp(RAX, (argc - 1 - i) * 8), push(RAX);
+          // NOTE: pushes above disturbed offsets; see genRawCallStack.
+          (void)drop; (void)alignPad;
+          internalError("raw.call with >6 args on linux is not supported");
+        }
+      } else {
+        for (int i = 0; i < argc && i < 4; i++)
+          a.loadRsp(winRegs[i], (argc - 1 - i) * 8);
+        int stackArgs = argc > 4 ? argc - 4 : 0;
+        int total = 32 + stackArgs * 8 + pad;
+        a.subRegImm(RSP, total);
+        for (int i = 4; i < argc; i++) {
+          a.loadRsp(RAX, total + (argc - 1 - i) * 8);
+          a.store(RSP, 32 + (i - 4) * 8, RAX);
+        }
+        a.callImport(dll + "!" + name);
+        a.addRegImm(RSP, total);
+        if (argc > 0) a.addRegImm(RSP, argc * 8);
+      }
+      depth = depthBeforeArgs;
+      for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
+      return;
+    }
+    if (fn == "addr") {
+      ExprPtr a0 = e->args[0];
+      if (a0->kind == Expr::Ident && a0->symbol &&
+          a0->symbol->kind == Symbol::Global) {
+        a.leaRip(RAX, "globals", a0->symbol->index * 8);
+      } else {
+        genExpr(a0);
+      }
+      return;
+    }
+    if (fn == "toStr" || fn == "floatBits" || fn == "bitsFloat") {
+      genExpr(e->args[0]);
+      if (fn == "floatBits" && e->args[0]->type.kind == TypeKind::Int)
+        convertIntToFloat();
+      return;
+    }
+    if (fn == "funcAddr") {
+      a.leaCode(RAX, "fun:" + e->args[0]->text);
+      return;
+    }
+    if (fn == "sigRestorer") {
+      a.leaCode(RAX, "stub:sig_restorer");
+      return;
+    }
+    if (fn == "vehHandler") {
+      a.leaCode(RAX, "stub:veh_handler");
+      return;
+    }
+    if (fn == "tryEnter") {
+      // Only valid as the body of rt_try_enter: capture the caller's
+      // rsp/rip and callee-saved registers into the TryFrame.
+      // Frame layout: prev, rsp, rip, rbx, rbp, r12..r15 (8 bytes each).
+      // At this point rbp is rt_try_enter's frame base: [rbp] is the
+      // caller's rbp, [rbp+8] the return address, rbp+16 the caller's
+      // rsp before the call. Callee-saved regs still hold caller
+      // values (prologue only pushed copies).
+      genIntArg(0);  // rax = frame
+      a.bytes({0x48, 0x8D, 0x4D, 0x10});  // lea rcx, [rbp+16]
+      a.store(RAX, 8, RCX);
+      a.load(RCX, RBP, 8);
+      a.store(RAX, 16, RCX);
+      a.store(RAX, 24, RBX);
+      a.load(RCX, RBP, 0);
+      a.store(RAX, 32, RCX);
+      a.store(RAX, 40, 12);
+      a.store(RAX, 48, 13);
+      a.store(RAX, 56, 14);
+      a.store(RAX, 64, 15);
+      // prev = g_born_try_top; g_born_try_top = frame. The global is
+      // the runtime-born global named gBornTryTop (first global slot
+      // is not assumed; look it up).
+      int idx = -1;
+      for (size_t i = 0; i < prog.globals.size(); i++)
+        if (prog.globals[i].name == "gBornTryTop") idx = (int)i;
+      if (idx < 0) internalError("raw.tryEnter needs global gBornTryTop");
+      a.loadRip(RCX, "globals", idx * 8);
+      a.store(RAX, 0, RCX);
+      a.storeRip("globals", idx * 8, RAX);
+      a.movRegImm64(RAX, 0);
+      return;
+    }
+    if (fn == "throw") {
+      genIntArg(0);  // rax = frame
+      a.load(RBX, RAX, 24);
+      a.load(RBP, RAX, 32);
+      a.load(12, RAX, 40);
+      a.load(13, RAX, 48);
+      a.load(14, RAX, 56);
+      a.load(15, RAX, 64);
+      a.load(RCX, RAX, 16);  // rip
+      a.load(RDX, RAX, 8);   // rsp
+      a.bytes({0x48, 0x8D, 0x62, 0xF8});  // lea rsp, [rdx-8]
+      a.bytes({0x48, 0x89, 0x0C, 0x24});  // mov [rsp], rcx
+      a.movRegImm64(RAX, 1);
+      a.ret();
+      return;
+    }
+    if (fn == "sinX87" || fn == "cosX87") {
+      genExpr(e->args[0]);
+      if (e->args[0]->type.kind == TypeKind::Int) convertIntToFloat();
+      push(RAX);
+      a.bytes({0xDD, 0x04, 0x24});  // fld qword [rsp]
+      if (fn == "sinX87") a.bytes({0xD9, 0xFE});  // fsin
+      else a.bytes({0xD9, 0xFF});                 // fcos
+      a.bytes({0xDD, 0x1C, 0x24});  // fstp qword [rsp]
+      pop(RAX);
+      return;
+    }
+    if (fn == "powX87") {
+      // x^y via x87: fyl2x / frndint / f2xm1 / fscale, matching the
+      // retired C runtime exactly. Special cases are handled in
+      // Born (rt_pow) before calling this.
+      genExpr(e->args[0]);
+      if (e->args[0]->type.kind == TypeKind::Int) convertIntToFloat();
+      push(RAX);
+      genExpr(e->args[1]);
+      if (e->args[1]->type.kind == TypeKind::Int) convertIntToFloat();
+      push(RAX);  // [rsp]=y, [rsp+8]=x
+      a.bytes({0xDD, 0x04, 0x24});        // fld y
+      a.bytes({0xDD, 0x44, 0x24, 0x08});  // fld x
+      a.bytes({0xD9, 0xF1});              // fyl2x  -> y*log2(x)
+      a.bytes({0xD9, 0xC0});              // fld st(0)
+      a.bytes({0xD9, 0xFC});              // frndint
+      a.bytes({0xD9, 0xC9});              // fxch
+      a.bytes({0xD8, 0xE1});              // fsub st, st(1)  (fraction)
+      a.bytes({0xD9, 0xF0});              // f2xm1
+      a.bytes({0xD9, 0xE8});              // fld1
+      a.bytes({0xDE, 0xC1});              // faddp
+      a.bytes({0xD9, 0xFD});              // fscale
+      a.bytes({0xDD, 0xD9});              // fstp st(1)
+      a.bytes({0xDD, 0x1C, 0x24});        // fstp qword [rsp]
+      pop(RAX);
+      a.addRegImm(RSP, 8);
+      depth -= 1;
+      return;
+    }
+    if (fn == "band" || fn == "bor" || fn == "bxor" || fn == "shl" ||
+        fn == "shr" || fn == "ushr") {
+      genIntArg(0); push(RAX);
+      genIntArg(1);
+      a.movRegReg(RCX, RAX);
+      pop(RAX);
+      if (fn == "band") a.bytes({0x48, 0x21, 0xC8});       // and rax, rcx
+      else if (fn == "bor") a.bytes({0x48, 0x09, 0xC8});   // or rax, rcx
+      else if (fn == "bxor") a.bytes({0x48, 0x31, 0xC8});  // xor rax, rcx
+      else if (fn == "shl") a.bytes({0x48, 0xD3, 0xE0});   // shl rax, cl
+      else if (fn == "shr") a.bytes({0x48, 0xD3, 0xF8});   // sar rax, cl
+      else a.bytes({0x48, 0xD3, 0xE8});                    // shr rax, cl
+      return;
+    }
+    if (fn == "bnot") {
+      genIntArg(0);
+      a.bytes({0x48, 0xF7, 0xD0});  // not rax
+      return;
+    }
+    internalError("unmapped raw intrinsic " + fn);
+  }
+
   void genModuleCall(ExprPtr e) {
+    if (e->text == "raw") { genRawCall(e); return; }
     std::string key = e->text + "." + e->text2;
     auto F = Type::simple(TypeKind::Float);
     auto I = Type::simple(TypeKind::Int);
@@ -6568,8 +7153,8 @@ struct CodeGen {
             break;
           }
         }
-        if (!inStart && depth == 0 && tryDepth == 0 && s->expr &&
-            s->expr->kind == Expr::Call &&
+        if (!emitRuntime && !inStart && depth == 0 && tryDepth == 0 &&
+            s->expr && s->expr->kind == Expr::Call &&
             prog.functions.count(s->expr->text)) {
           FuncDecl& callee = prog.functions[s->expr->text];
           bool ok = s->expr->args.size() == callee.params.size() &&
@@ -6616,6 +7201,9 @@ struct CodeGen {
         }
         if (!inStart && depth == 0) {
           genEpilogue(currentFrame);
+          if (currentPlatformAbi &&
+              currentReturn.kind == TypeKind::Float)
+            a.movqXmmReg(0, RAX);
           a.ret();
         } else {
           a.jmpLabel(returnLabel);
@@ -7021,11 +7609,21 @@ struct CodeGen {
           "WinHttpCloseHandle", "WinHttpSetTimeouts", "WinHttpSetOption",
           "WinHttpQueryHeaders"};
       std::map<std::string, std::vector<std::string>> byDll;
-      for (auto& n : importNames)
-        byDll[ws2.count(n) ? "ws2_32.dll"
-                           : winhttp.count(n) ? "winhttp.dll"
-                                              : "kernel32.dll"]
-            .push_back(n);
+      std::map<std::string, std::string> fnOf;  // import key -> function name
+      for (auto& n : importNames) {
+        // Runtime-born raw.call imports carry their dll: "dll!Name".
+        size_t bang = n.find('!');
+        if (bang != std::string::npos) {
+          byDll[n.substr(0, bang)].push_back(n);
+          fnOf[n] = n.substr(bang + 1);
+        } else {
+          byDll[ws2.count(n) ? "ws2_32.dll"
+                             : winhttp.count(n) ? "winhttp.dll"
+                                                : "kernel32.dll"]
+              .push_back(n);
+          fnOf[n] = n;
+        }
+      }
       importOff = alignUp(imgData.size(), 16);
       // Layout: descriptors, then per-dll ILT, IAT, hint/name entries, dll names.
       size_t descSize = (byDll.size() + 1) * 20;
@@ -7039,7 +7637,7 @@ struct CodeGen {
         for (auto& fn : kv.second) {
           cursor = alignUp(cursor, 2);
           lay.names[fn] = cursor;
-          cursor += 2 + fn.size() + 1;
+          cursor += 2 + fnOf[fn].size() + 1;
         }
         lay.dllName = cursor;
         cursor += kv.first.size() + 1;
@@ -7060,7 +7658,8 @@ struct CodeGen {
         for (size_t i = 0; i < kv.second.size(); i++) {
           const std::string& fn = kv.second[i];
           size_t nameOff = lay.names.at(fn);
-          memcpy(importBlob.data() + nameOff + 2, fn.c_str(), fn.size() + 1);
+          memcpy(importBlob.data() + nameOff + 2, fnOf[fn].c_str(),
+                 fnOf[fn].size() + 1);
           uint64_t entry = rvaOf(nameOff);
           put64(importBlob, lay.ilt + i * 8, entry);
           put64(importBlob, lay.iat + i * 8, entry);
@@ -7587,6 +8186,7 @@ static void printUsage() {
   printf("  born build <file.born> [-o <output>] [--target windows|linux] [--json]\n");
   printf("  born check <file.born> [--json]\n");
   printf("  born fmt <file.born> [--check] [--json]\n");
+  printf("  born emit-runtime <file.born> --target windows|linux [-o <out.json>]\n");
   printf("  born --version\n\n");
   printf("build compiles a Born program directly to a native executable:\n");
   printf("a Windows .exe with --target windows, a Linux ELF with --target linux.\n");
@@ -7698,7 +8298,8 @@ static int runMain(int argc, char** argv, bool json) {
     return 0;
   }
   if (cmd == "--help" || cmd == "help" || cmd == "-h") { printUsage(); return 0; }
-  if (cmd != "build" && cmd != "check" && cmd != "fmt")
+  if (cmd != "build" && cmd != "check" && cmd != "fmt" &&
+      cmd != "emit-runtime")
     return cliFail("unknown command '" + cmd + "'", true);
   std::string sourcePath;
   std::string outputPath;
@@ -7711,12 +8312,12 @@ static int runMain(int argc, char** argv, bool json) {
   for (int i = 2; i < argc; i++) {
     std::string arg = argv[i];
     if (arg == "-o") {
-      if (cmd != "build")
+      if (cmd != "build" && cmd != "emit-runtime")
         return cliFail("unknown option '-o' for born " + cmd);
       if (i + 1 >= argc) return cliFail("-o needs an output path");
       outputPath = argv[++i];
     } else if (arg == "--target") {
-      if (cmd != "build")
+      if (cmd != "build" && cmd != "emit-runtime")
         return cliFail("unknown option '--target' for born " + cmd);
       if (i + 1 >= argc) return cliFail("--target needs windows or linux");
       std::string t = argv[++i];
@@ -7792,7 +8393,9 @@ static int runMain(int argc, char** argv, bool json) {
       fail(outputPath, 0, 0, "cannot write " + outputPath + " (it is a directory)", "");
   }
 
+  if (cmd == "emit-runtime") gAllowRaw = true;
   Loader loader;
+  loader.requireStart = cmd != "emit-runtime";
   Program prog = loader.load(sourcePath, true, nullptr);
   if (cmd == "build") {
     // The output must not overwrite an imported file either.
@@ -7815,6 +8418,17 @@ static int runMain(int argc, char** argv, bool json) {
   Optimizer optimizer(prog, checker);
   optimizer.run();
   CodeGen gen(prog, checker, target);
+  if (cmd == "emit-runtime") {
+    gen.genRuntimeProgram();
+    std::string jsonOut = gen.runtimeJson();
+    if (outputPath.empty()) {
+      fwrite(jsonOut.data(), 1, jsonOut.size(), stdout);
+    } else if (!writeFileChecked(outputPath, jsonOut.data(),
+                                  jsonOut.size())) {
+      fail(outputPath, 0, 0, "cannot write " + outputPath, "");
+    }
+    return 0;
+  }
   std::vector<uint8_t> image = gen.buildImage();
   if (!writeFileChecked(outputPath, (const char*)image.data(), image.size()))
     fail(outputPath, 0, 0, "cannot write " + outputPath, "");

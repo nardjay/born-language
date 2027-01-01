@@ -125,6 +125,13 @@ fix maxSourceBytes = 67108864
 // point at the right file and line (C++ g_sourceLines).
 var gSourceLines map str list str = map()
 
+// The raw module (raw memory / syscall / OS-call intrinsics) exists
+// only so the Born-written runtime (runtime-born/) can be compiled.
+// It is enabled solely by `born emit-runtime`; normal programs that
+// try to import it get a clear error (C++ gAllowRaw). The CLI sets
+// this before loading.
+var gAllowRaw bool = false
+
 fun makeNode(kind str, line int, col int, file str) Node
   var emptyKids list Node = []
   var emptyStrs list str = []
@@ -468,7 +475,7 @@ fun isModuleName(s str) bool
   if s == "fs" or s == "net" or s == "json" or s == "math"
     ret true
   end
-  ret s == "time" or s == "str" or s == "os" or s == "bit"
+  ret s == "time" or s == "str" or s == "os" or s == "bit" or s == "raw"
 end
 
 // ------------------------------------------------------------------ imports

@@ -1,0 +1,681 @@
+// Born runtime, Windows platform layer, written in Born.
+// Win32 / Winsock / WinHTTP calls via raw.call; HTTPS uses WinHTTP
+// (the OS TLS stack) with certificate verification always on, and
+// WinHTTP's own redirect/cookie/auth handling disabled so Born's
+// shared redirect logic decides everything, exactly as on Linux.
+
+import raw
+
+fun platInit()
+  gStdout = raw.call("kernel32.dll", "GetStdHandle", -11)
+  gStdin = raw.call("kernel32.dll", "GetStdHandle", -10)
+end
+
+fun platWrite(fd int, buf int, len int)
+  var h int = gStdout
+  if fd != 1
+    h = raw.call("kernel32.dll", "GetStdHandle", -12)
+  end
+  var p int = buf
+  var left int = len
+  var written int = rt_alloc(16)
+  while left > 0
+    var chunk int = left
+    if chunk > 1073741824
+      chunk = 1073741824
+    end
+    raw.store32(written, 0)
+    var ok int = raw.call("kernel32.dll", "WriteFile", h, p, chunk, written, 0)
+    var w int = raw.load32(written)
+    if ok == 0 or w == 0
+      break
+    end
+    p += w
+    left -= w
+  end
+end
+
+fun platReadStdin(buf int, cap int) int
+  var got int = rt_alloc(16)
+  raw.store32(got, 0)
+  if raw.call("kernel32.dll", "ReadFile", gStdin, buf, cap, got, 0) == 0
+    ret -1
+  end
+  ret raw.load32(got)
+end
+
+fun platExit(code int)
+  raw.call("kernel32.dll", "ExitProcess", raw.band(code, 4294967295))
+end
+
+fun platArena(size int) int
+  ret raw.call("kernel32.dll", "VirtualAlloc", 0, size, 12288, 4)
+end
+
+fun installStackGuard()
+  raw.call("kernel32.dll", "AddVectoredExceptionHandler", 1, raw.vehHandler())
+end
+
+fun platNowSec() int
+  var ft int = rt_alloc(16)
+  raw.store64(ft, 0)
+  raw.call("kernel32.dll", "GetSystemTimeAsFileTime", ft)
+  ret raw.load64(ft) / 10000000 - 11644473600
+end
+
+fun platMillis() int
+  ret raw.call("kernel32.dll", "GetTickCount64")
+end
+
+fun platSleep(ms int)
+  if ms > 0
+    raw.call("kernel32.dll", "Sleep", ms)
+  end
+end
+
+// ---------------------------------------------------------------- fs/os hooks
+
+fun platOpenRead(path int) int
+  var h int = raw.call("kernel32.dll", "CreateFileA", path, 2147483648, 1, 0, 3, 128, 0)
+  if h == -1
+    ret -1
+  end
+  ret h
+end
+
+fun platRead(handle int, buf int, n int) int
+  var got int = rt_alloc(16)
+  raw.store32(got, 0)
+  if raw.call("kernel32.dll", "ReadFile", handle, buf, n, got, 0) == 0
+    ret -1
+  end
+  ret raw.load32(got)
+end
+
+fun platCloseHandle(handle int)
+  raw.call("kernel32.dll", "CloseHandle", handle)
+end
+
+fun platOpenWrite(path int, append bool) int
+  var disp int = 2
+  if append
+    disp = 4
+  end
+  var h int = raw.call("kernel32.dll", "CreateFileA", path, 1073741824, 0, 0, disp, 128, 0)
+  if h == -1
+    ret -1
+  end
+  if append
+    raw.call("kernel32.dll", "SetFilePointer", h, 0, 0, 2)
+  end
+  ret h
+end
+
+fun platWriteHandle(handle int, buf int, len int) bool
+  var p int = buf
+  var left int = len
+  var written int = rt_alloc(16)
+  while left > 0
+    var chunk int = left
+    if chunk > 1073741824
+      chunk = 1073741824
+    end
+    raw.store32(written, 0)
+    var ok int = raw.call("kernel32.dll", "WriteFile", handle, p, chunk, written, 0)
+    var w int = raw.load32(written)
+    if ok == 0 or w == 0
+      ret false
+    end
+    p += w
+    left -= w
+  end
+  ret true
+end
+
+fun platExists(path int) bool
+  ret raw.call("kernel32.dll", "GetFileAttributesA", path) != 4294967295
+end
+
+fun platRemove(path int) bool
+  ret raw.call("kernel32.dll", "DeleteFileA", path) != 0
+end
+
+fun platListDir(dir int) int
+  var res int = rt_list_new(16)
+  var dlen int = strLen(dir)
+  var pat int = rt_alloc(dlen + 4)
+  memCopy(pat, strBytes(dir), dlen)
+  var n int = dlen
+  if n > 0 and raw.load8(pat + n - 1) != 92 and raw.load8(pat + n - 1) != 47
+    raw.store8(pat + n, 92)
+    n += 1
+  end
+  raw.store8(pat + n, 42)
+  n += 1
+  raw.store8(pat + n, 0)
+  var fd int = rt_alloc(320)
+  var h int = raw.call("kernel32.dll", "FindFirstFileA", pat, fd)
+  if h == -1
+    if raw.call("kernel32.dll", "GetFileAttributesA", strBytes(dir)) == 4294967295
+      ret 0
+    end
+    ret res
+  end
+  var more bool = true
+  while more
+    var name int = fd + 44
+    var dot bool = raw.load8(name) == 46 and (raw.load8(name + 1) == 0 or (raw.load8(name + 1) == 46 and raw.load8(name + 2) == 0))
+    if not dot
+      rt_list_push(res, strFromCstr(name))
+    end
+    more = raw.call("kernel32.dll", "FindNextFileA", h, fd) != 0
+  end
+  raw.call("kernel32.dll", "FindClose", h)
+  ret res
+end
+
+fun platFileSize(path int) int
+  var h int = raw.call("kernel32.dll", "CreateFileA", path, 2147483648, 1, 0, 3, 128, 0)
+  if h == -1
+    ret -1
+  end
+  var size int = rt_alloc(16)
+  raw.store64(size, -1)
+  var ok int = raw.call("kernel32.dll", "GetFileSizeEx", h, size)
+  raw.call("kernel32.dll", "CloseHandle", h)
+  if ok == 0
+    ret -2
+  end
+  ret raw.load64(size)
+end
+
+fun platIsDir(path int) bool
+  var a int = raw.call("kernel32.dll", "GetFileAttributesA", path)
+  ret a != 4294967295 and raw.band(a, 16) != 0
+end
+
+fun platMkdir(path int) bool
+  ret raw.call("kernel32.dll", "CreateDirectoryA", path, 0) != 0
+end
+
+fun platChmod(path int, mode int) bool
+  var a int = raw.call("kernel32.dll", "GetFileAttributesA", path)
+  if a == 4294967295
+    ret false
+  end
+  var want int = raw.bor(a, 1)
+  if raw.band(mode, 128) != 0
+    want = raw.band(a, raw.bnot(1))
+  end
+  if want == a
+    ret true
+  end
+  ret raw.call("kernel32.dll", "SetFileAttributesA", path, want) != 0
+end
+
+fun platCwd() int
+  var buf int = rt_alloc(4096)
+  var n int = raw.call("kernel32.dll", "GetCurrentDirectoryA", 4096, buf)
+  if n == 0 or n >= 4096
+    ret 0
+  end
+  ret rt_str_new(buf, n)
+end
+
+fun platArgs() int
+  var res int = rt_list_new(8)
+  var p int = raw.call("kernel32.dll", "GetCommandLineA")
+  var first bool = true
+  while raw.load8(p) != 0
+    while raw.load8(p) == 32 or raw.load8(p) == 9
+      p += 1
+    end
+    if raw.load8(p) == 0
+      break
+    end
+    var buf int = rt_alloc(8192)
+    var n int = 0
+    var quoted bool = false
+    while raw.load8(p) != 0 and (quoted or (raw.load8(p) != 32 and raw.load8(p) != 9))
+      if raw.load8(p) == 92 and raw.load8(p + 1) == 34
+        if n < 8191
+          raw.store8(buf + n, 34)
+          n += 1
+        end
+        p += 2
+        continue
+      end
+      if raw.load8(p) == 34
+        quoted = not quoted
+        p += 1
+        continue
+      end
+      if n < 8191
+        raw.store8(buf + n, raw.load8(p))
+        n += 1
+      end
+      p += 1
+    end
+    if first
+      first = false
+    else
+      rt_list_push(res, rt_str_new(buf, n))
+    end
+  end
+  ret res
+end
+
+fun platEnv(name int) int
+  var block int = raw.call("kernel32.dll", "GetEnvironmentStringsA")
+  if block == 0
+    ret 0
+  end
+  var e int = block
+  while raw.load8(e) != 0
+    var i int = 0
+    var match bool = true
+    while i < strLen(name) and raw.load8(e + i) != 0 and raw.load8(e + i) != 61
+      var a int = raw.load8(e + i)
+      var b int = raw.load8(strBytes(name) + i)
+      if a >= 97 and a <= 122
+        a -= 32
+      end
+      if b >= 97 and b <= 122
+        b -= 32
+      end
+      if a != b
+        match = false
+        break
+      end
+      i += 1
+    end
+    if match and i == strLen(name) and raw.load8(e + i) == 61
+      ret strFromCstr(e + i + 1)
+    end
+    e += cstrLen(e) + 1
+  end
+  ret 0
+end
+
+fun platOsName() int
+  ret litStr("windows")
+end
+
+// ---------------------------------------------------------------- net transport
+
+fun wsaStart() bool
+  if gWsaStarted != 0
+    ret true
+  end
+  var wsadata int = rt_alloc(512)
+  if raw.call("ws2_32.dll", "WSAStartup", 514, wsadata) != 0
+    ret false
+  end
+  gWsaStarted = 1
+  ret true
+end
+
+fun netConnect(host int, port int) int
+  if not wsaStart()
+    ret -1
+  end
+  var portbuf int = rt_alloc(16)
+  fmtInt(portbuf, port)
+  var hints int = rt_alloc(48)
+  memSet(hints, 0, 48)
+  raw.store32(hints + 4, 2)
+  raw.store32(hints + 8, 1)
+  var res int = rt_alloc(16)
+  raw.store64(res, 0)
+  if raw.call("ws2_32.dll", "getaddrinfo", host, portbuf, hints, res) != 0 or raw.load64(res) == 0
+    ret -1
+  end
+  var s int = raw.call("ws2_32.dll", "socket", 2, 1, 6)
+  if s == -1
+    raw.call("ws2_32.dll", "freeaddrinfo", raw.load64(res))
+    ret -1
+  end
+  var tmo int = rt_alloc(16)
+  raw.store32(tmo, 15000)
+  raw.call("ws2_32.dll", "setsockopt", s, 65535, 4102, tmo, 4)
+  raw.call("ws2_32.dll", "setsockopt", s, 65535, 4101, tmo, 4)
+  var ai int = raw.load64(res)
+  var rc int = raw.call("ws2_32.dll", "connect", s, raw.load64(ai + 32), raw.load64(ai + 16))
+  raw.call("ws2_32.dll", "freeaddrinfo", ai)
+  if rc != 0
+    raw.call("ws2_32.dll", "closesocket", s)
+    ret -1
+  end
+  ret s
+end
+
+fun netSendAll(sock int, buf int, len int) bool
+  var p int = buf
+  var left int = len
+  while left > 0
+    var chunk int = left
+    if chunk > 1048576
+      chunk = 1048576
+    end
+    var w int = raw.call("ws2_32.dll", "send", sock, p, chunk, 0)
+    if w <= 0
+      ret false
+    end
+    p += w
+    left -= w
+  end
+  ret true
+end
+
+fun netRecv(sock int, buf int, cap int) int
+  var r int = raw.call("ws2_32.dll", "recv", sock, buf, cap, 0)
+  if r < 0
+    ret -1
+  end
+  ret r
+end
+
+fun netClose(sock int)
+  raw.call("ws2_32.dll", "closesocket", sock)
+end
+
+fun netSetRecvTimeout(sock int, ms int)
+  if ms < 1
+    ms = 1
+  end
+  var tmo int = rt_alloc(16)
+  raw.store32(tmo, ms)
+  raw.call("ws2_32.dll", "setsockopt", sock, 65535, 4102, tmo, 4)
+end
+
+fun platTlsConnect(host int, port int) int
+  gHopErr = 2
+  ret 0
+end
+
+fun platTlsSend(handle int, buf int, len int) bool
+  ret false
+end
+
+fun platTlsRecv(handle int, buf int, cap int) int
+  ret -1
+end
+
+fun platTlsClose(handle int)
+end
+
+fun platTlsSetTimeout(handle int, ms int)
+end
+
+// ---------------------------------------------------------------- WinHTTP hop
+
+fun toWide(s int) int
+  var n int = cstrLen(s)
+  var buf int = rt_alloc((n + 1) * 2 + 2)
+  if raw.call("kernel32.dll", "MultiByteToWideChar", 65001, 0, s, -1, buf, n + 1) == 0
+    var i int = 0
+    while i < n
+      raw.store16(buf + i * 2, raw.load8(s + i))
+      i += 1
+    end
+    raw.store16(buf + n * 2, 0)
+  end
+  ret buf
+end
+
+fun wideLit(s str) int
+  ret toWide(litBytes(s))
+end
+
+fun winClose3(a int, b int, c int)
+  if a != 0
+    raw.call("winhttp.dll", "WinHttpCloseHandle", a)
+  end
+  if b != 0
+    raw.call("winhttp.dll", "WinHttpCloseHandle", b)
+  end
+  if c != 0
+    raw.call("winhttp.dll", "WinHttpCloseHandle", c)
+  end
+end
+
+fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
+  var remain int = deadline - rt_time_millis()
+  if remain <= 0
+    gHopErr = 2
+    ret 0
+  end
+  var session int = raw.call("winhttp.dll", "WinHttpOpen", wideLit("Born"), 1, 0, 0, 0)
+  if session == 0
+    gHopErr = 2
+    ret 0
+  end
+  var cap int = remain
+  if cap > 30000
+    cap = 30000
+  end
+  var tResolve int = cap
+  if tResolve > 10000
+    tResolve = 10000
+  end
+  var t15 int = cap
+  if t15 > 15000
+    t15 = 15000
+  end
+  raw.call("winhttp.dll", "WinHttpSetTimeouts", session, tResolve, t15, t15, cap)
+  var host int = url
+  var path int = url + 256
+  var port int = raw.load64(url + 2304)
+  var conn int = raw.call("winhttp.dll", "WinHttpConnect", session, toWide(host), port, 0)
+  if conn == 0
+    winClose3(session, 0, 0)
+    gHopErr = 2
+    ret 0
+  end
+  var method int = wideLit("GET")
+  if isPost != 0
+    method = wideLit("POST")
+  end
+  var req int = raw.call("winhttp.dll", "WinHttpOpenRequest", conn, method, toWide(path), 0, 0, 0, 8388608)
+  if req == 0
+    winClose3(conn, session, 0)
+    gHopErr = 2
+    ret 0
+  end
+  var disable int = rt_alloc(16)
+  raw.store32(disable, 7)
+  if raw.call("winhttp.dll", "WinHttpSetOption", req, 63, disable, 4) == 0
+    winClose3(req, conn, session)
+    gHopErr = 2
+    ret 0
+  end
+  raw.store32(disable, 0)
+  raw.call("winhttp.dll", "WinHttpSetOption", req, 88, disable, 4)
+  var items int = raw.load64(headers)
+  var count int = raw.load64(headers + 8)
+  var hcap int = 64
+  var i int = 0
+  while i < count
+    if raw.load32(items + i * 24 + 16) != 0
+      hcap += strLen(raw.load64(items + i * 24)) + strLen(raw.load64(items + i * 24 + 8)) + 4
+    end
+    i += 1
+  end
+  var hbuf int = rt_alloc(hcap)
+  var hn int = 0
+  i = 0
+  while i < count
+    if raw.load32(items + i * 24 + 16) != 0
+      var name int = raw.load64(items + i * 24)
+      var value int = raw.load64(items + i * 24 + 8)
+      memCopy(hbuf + hn, strBytes(name), strLen(name))
+      hn += strLen(name)
+      raw.store8(hbuf + hn, 58)
+      hn += 1
+      if strLen(value) > 0
+        raw.store8(hbuf + hn, 32)
+        hn += 1
+        memCopy(hbuf + hn, strBytes(value), strLen(value))
+        hn += strLen(value)
+      end
+      raw.store8(hbuf + hn, 13)
+      hn += 1
+      raw.store8(hbuf + hn, 10)
+      hn += 1
+    end
+    i += 1
+  end
+  if isPost != 0 and not headersHave(headers, "content-type")
+    var ct int = litBytes("Content-Type: text/plain\r\n")
+    memCopy(hbuf + hn, ct, cstrLen(ct))
+    hn += cstrLen(ct)
+  end
+  raw.store8(hbuf + hn, 0)
+  var bodyLen int = 0
+  var bodyPtr int = 0
+  if isPost != 0 and body != 0
+    bodyLen = strLen(body)
+    if bodyLen > 0
+      bodyPtr = strBytes(body)
+    end
+  end
+  var hdrPtr int = 0
+  var hdrLen int = 0
+  if hn > 0
+    hdrPtr = toWide(hbuf)
+    hdrLen = -1
+  end
+  var ok bool = raw.call("winhttp.dll", "WinHttpSendRequest", req, hdrPtr, hdrLen, bodyPtr, bodyLen, bodyLen, 0) != 0
+  if ok
+    ok = raw.call("winhttp.dll", "WinHttpReceiveResponse", req, 0) != 0
+  end
+  if not ok
+    winClose3(req, conn, session)
+    gHopErr = 2
+    ret 0
+  end
+  var statusBuf int = rt_alloc(16)
+  raw.store32(statusBuf, 0)
+  var slen int = rt_alloc(16)
+  raw.store32(slen, 4)
+  if raw.call("winhttp.dll", "WinHttpQueryHeaders", req, 536870931, 0, statusBuf, slen, 0) == 0
+    winClose3(req, conn, session)
+    gHopErr = 2
+    ret 0
+  end
+  var status int = raw.load32(statusBuf)
+  if status < 100 or status > 599
+    winClose3(req, conn, session)
+    gHopErr = 2
+    ret 0
+  end
+  var hlenBuf int = rt_alloc(16)
+  raw.store32(hlenBuf, 0)
+  raw.call("winhttp.dll", "WinHttpQueryHeaders", req, 22, 0, 0, hlenBuf, 0)
+  var hlen int = raw.load32(hlenBuf)
+  if hlen == 0 or allocWouldOom(hlen + 2)
+    winClose3(req, conn, session)
+    if hlen != 0
+      oomThrow()
+    end
+    gHopErr = 2
+    ret 0
+  end
+  var wbuf int = rt_alloc(hlen + 2)
+  if raw.call("winhttp.dll", "WinHttpQueryHeaders", req, 22, 0, wbuf, hlenBuf, 0) == 0
+    winClose3(req, conn, session)
+    gHopErr = 2
+    ret 0
+  end
+  var need int = raw.call("kernel32.dll", "WideCharToMultiByte", 65001, 0, wbuf, -1, 0, 0, 0, 0)
+  if need <= 0 or allocWouldOom(need)
+    winClose3(req, conn, session)
+    if need > 0
+      oomThrow()
+    end
+    gHopErr = 2
+    ret 0
+  end
+  var rawBuf int = rt_alloc(need)
+  if raw.call("kernel32.dll", "WideCharToMultiByte", 65001, 0, wbuf, -1, rawBuf, need, 0, 0) <= 0
+    winClose3(req, conn, session)
+    gHopErr = 2
+    ret 0
+  end
+  var rawLen int = need - 1
+  var hstart int = 0
+  if rawLen >= 5 and bytesEq(rawBuf, litBytes("HTTP/"), 5)
+    while hstart < rawLen and raw.load8(rawBuf + hstart) != 10
+      hstart += 1
+    end
+    if hstart < rawLen
+      hstart += 1
+    end
+  end
+  var resp int = rt_alloc(24)
+  if not parseRespHeaders(rawBuf + hstart, rawLen - hstart, resp)
+    winClose3(req, conn, session)
+    gHopErr = 4
+    ret 0
+  end
+  var capb int = 65536
+  var len int = 0
+  if allocWouldOom(capb)
+    winClose3(req, conn, session)
+    oomThrow()
+  end
+  var buf int = rt_alloc(capb)
+  var readOk bool = true
+  while readOk
+    if rt_time_millis() > deadline
+      readOk = false
+      break
+    end
+    var availBuf int = rt_alloc(16)
+    raw.store32(availBuf, 0)
+    if raw.call("winhttp.dll", "WinHttpQueryDataAvailable", req, availBuf) == 0
+      readOk = false
+      break
+    end
+    var avail int = raw.load32(availBuf)
+    if avail == 0
+      break
+    end
+    if len + avail + 1 > capb
+      if allocWouldOom(capb * 2 + avail)
+        winClose3(req, conn, session)
+        oomThrow()
+      end
+      var nb int = rt_alloc(capb * 2 + avail)
+      memCopy(nb, buf, len)
+      buf = nb
+      capb = capb * 2 + avail
+    end
+    var gotBuf int = rt_alloc(16)
+    raw.store32(gotBuf, 0)
+    if raw.call("winhttp.dll", "WinHttpReadData", req, buf + len, avail, gotBuf) == 0
+      readOk = false
+      break
+    end
+    var got int = raw.load32(gotBuf)
+    if got == 0
+      break
+    end
+    len += got
+  end
+  winClose3(req, conn, session)
+  if not readOk
+    gHopErr = 2
+    ret 0
+  end
+  if status == 204 or status == 304
+    len = 0
+  end
+  var hop int = rt_alloc(40)
+  raw.store64(hop, status)
+  raw.store64(hop + 8, raw.load64(resp))
+  raw.store64(hop + 16, raw.load64(resp + 8))
+  raw.store64(hop + 24, raw.load64(resp + 16))
+  raw.store64(hop + 32, rt_str_new(buf, len))
+  ret hop
+end

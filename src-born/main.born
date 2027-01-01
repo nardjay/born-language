@@ -3,6 +3,7 @@
 //   born build <file.born> [-o <output>] [--target windows|linux] [--json]
 //   born check <file.born> [--json]
 //   born fmt <file.born> [--check] [--json]
+//   born emit-runtime <file.born> --target windows|linux [-o <out.json>]
 //   born --version
 // Exit codes match the C++ compiler: 0 success, 1 compile or file
 // error, 2 CLI usage error. --json prints exactly one JSON object
@@ -16,11 +17,12 @@
 //              the gSourceLines registry map file -> source lines.
 //   lexer:     lexTokenize(file, src) -> list Token
 //   parser:    parseProgramEx(file, toks, isMain, requireStart)
-//   loader:    loadProgram(mainFile) -> Program
+//   loader:    loadProgramEx(mainFile, requireStart) -> Program
 //   checker:   checkProgram(prog)
 //   optimizer: optimizeProgram(prog)
 //   codegen:   cgGenerate(prog, target) -> list int (image bytes,
-//              target is "linux" or "windows")
+//              target is "linux" or "windows");
+//              cgEmitRuntimeJson(prog, target) -> str (runtime JSON)
 //   fmt:       formatSource(src) -> str
 // A did-you-mean suggestion travels inside the message text
 // ("... (did you mean 'x'?)", appended by the checker like the
@@ -55,7 +57,7 @@ import "codegen.born"
 import "runtime-data.born"
 import "fmt.born"
 
-fix BORN_VERSION = "2.1.0"
+fix BORN_VERSION = "2.2.0"
 
 type CliDiag
   file str
@@ -68,7 +70,7 @@ type CliDiag
 end
 
 fun cliPrintUsage()
-  out "Born {BORN_VERSION}\n\nUsage:\n  born build <file.born> [-o <output>] [--target windows|linux] [--json]\n  born check <file.born> [--json]\n  born fmt <file.born> [--check] [--json]\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux.\nThe default target is the operating system the compiler runs on.\ncheck reports compile errors without building. fmt rewrites a\nfile in the canonical style (--check only reports). --json prints\nmachine-readable diagnostics for tools and AI."
+  out "Born {BORN_VERSION}\n\nUsage:\n  born build <file.born> [-o <output>] [--target windows|linux] [--json]\n  born check <file.born> [--json]\n  born fmt <file.born> [--check] [--json]\n  born emit-runtime <file.born> --target windows|linux [-o <out.json>]\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux.\nThe default target is the operating system the compiler runs on.\ncheck reports compile errors without building. fmt rewrites a\nfile in the canonical style (--check only reports). --json prints\nmachine-readable diagnostics for tools and AI."
 end
 
 fun cliTruncate(s str, cap int) str
@@ -627,7 +629,7 @@ fun cliRun(args list str, jsonMode bool) int
     cliPrintUsage()
     ret 0
   end
-  if cmd != "build" and cmd != "check" and cmd != "fmt"
+  if cmd != "build" and cmd != "check" and cmd != "fmt" and cmd != "emit-runtime"
     ret cliFail(jsonOut, "unknown command '" + cmd + "'", true)
   end
   var sourcePath = ""
@@ -640,7 +642,7 @@ fun cliRun(args list str, jsonMode bool) int
   while i < len(args)
     var arg = args[i]
     if arg == "-o"
-      if cmd != "build"
+      if cmd != "build" and cmd != "emit-runtime"
         ret cliFail(jsonOut, "unknown option '-o' for born " + cmd, false)
       end
       if i + 1 >= len(args)
@@ -649,7 +651,7 @@ fun cliRun(args list str, jsonMode bool) int
       i += 1
       outputPath = args[i]
     else if arg == "--target"
-      if cmd != "build"
+      if cmd != "build" and cmd != "emit-runtime"
         ret cliFail(jsonOut, "unknown option '--target' for born " + cmd, false)
       end
       if i + 1 >= len(args)
@@ -735,7 +737,8 @@ fun cliRun(args list str, jsonMode bool) int
     end
   end
 
-  var prog = loadProgram(sourcePath)
+  gAllowRaw = cmd == "emit-runtime"
+  var prog = loadProgramEx(sourcePath, cmd != "emit-runtime")
   if cmd == "build"
     // The output must not overwrite an imported file either.
     var files = keys(gSourceLines)
@@ -757,6 +760,18 @@ fun cliRun(args list str, jsonMode bool) int
     ret 0
   end
   optimizeProgram(prog)
+  if cmd == "emit-runtime"
+    var jsonOut = cgEmitRuntimeJson(prog, target)
+    if outputPath == ""
+      // jsonOut already ends with a newline; out adds one, so
+      // strip it to print exactly the JSON C++ prints.
+      out str.slice(jsonOut, 0, len(jsonOut) - 1)
+    else if not cliTryWriteText(outputPath, jsonOut)
+      compileError(outputPath, 0, 0, "cannot write " + outputPath)
+      ret 1
+    end
+    ret 0
+  end
   var image = cgGenerate(prog, target)
   if not cliTryWriteBytes(outputPath, image)
     compileError(outputPath, 0, 0, "cannot write " + outputPath)

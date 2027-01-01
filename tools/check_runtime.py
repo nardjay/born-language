@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Verify src/runtime_blobs.h is current with src/runtime.c.
+"""Verify src/runtime_blobs.h is current with runtime-born/.
 
-Regenerates the runtime blobs (tools/gen_runtime.py, needs clang)
+Regenerates the runtime blobs (tools/gen_runtime.py, needs a Born
+compiler with emit-runtime; --born is passed through if given)
 and compares with the checked-in header. Exits 0 when identical,
 1 when the header is stale (the original file is restored either
 way, so this check never leaves the tree modified).
@@ -24,7 +25,8 @@ def digest(data: bytes) -> str:
 def main() -> int:
     before = HEADER.read_bytes()
     result = subprocess.run(
-        [sys.executable, str(ROOT / "tools" / "gen_runtime.py")],
+        [sys.executable, str(ROOT / "tools" / "gen_runtime.py")]
+        + sys.argv[1:],
         capture_output=True, text=True)
     if result.returncode != 0:
         HEADER.write_bytes(before)
@@ -34,10 +36,10 @@ def main() -> int:
         return 1
     after = HEADER.read_bytes()
     if digest(before) == digest(after):
-        print("runtime_blobs.h is current with runtime.c")
+        print("runtime_blobs.h is current with runtime-born/")
         return 0
     HEADER.write_bytes(before)
-    print("runtime_blobs.h is STALE: runtime.c changed without "
+    print("runtime_blobs.h is STALE: runtime-born/ changed without "
           "regenerating. Run: python3 tools/gen_runtime.py")
     return 1
 

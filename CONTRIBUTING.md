@@ -10,8 +10,6 @@ itself. To learn the language, start with [TUTORIAL.md](TUTORIAL.md).
 - A C++17 compiler: g++ 11+ or clang 14+ on Linux; MinGW-w64 g++ or
   MSVC (Visual Studio 2022) on Windows.
 - Python 3.9+ for the test runner and benchmarks.
-- clang (any recent version) only if you change `src/runtime.c`
-  and need to regenerate the runtime blobs.
 - On Linux, `libssl.so.3` (OpenSSL 3) at run time for Born programs
   that use `net` (HTTPS). Building the compiler does not need it.
 
@@ -33,7 +31,7 @@ build.bat                  :: Windows: MinGW g++ if present, else MSVC cl
 Check:
 
 ```sh
-./born --version           # Born 2.1.0
+./born --version           # Born 2.2.0
 ./born build examples/main.born -o main && ./main
 # hello Xay / 45 / 55
 ```
@@ -99,14 +97,19 @@ speed: a faster wrong program is a bug.
 
 ## Runtime blobs
 
-`src/runtime.c` is compiled ahead of time into position-independent
-machine code and embedded in the compiler as `src/runtime_blobs.h`
-(generated, checked in, so building the compiler needs no clang).
-When you change `src/runtime.c`, regenerate:
+The runtime is written in Born (`runtime-born/`) and compiled
+ahead of time into position-independent machine code chunks,
+embedded in both compilers as `src/runtime_blobs.h` and
+`src-born/runtime-data.born` (generated, checked in). The runtime
+uses `import raw` intrinsics that only `born emit-runtime`
+enables; normal programs cannot import `raw` (SPEC.md 13.1).
+When you change `runtime-born/`, regenerate with born-born (the
+shipped chain) or the C++ bootstrap — both emit byte-identical
+chunks:
 
 ```sh
-python3 tools/gen_runtime.py       # needs clang on PATH
-python3 tools/gen_runtime_born.py  # regenerates src-born/runtime-data.born
+./born build src-born/main.born -o born-born   # stage 1, if needed
+python3 tools/gen_runtime.py --born ./born-born
 ```
 
 Verify the checked-in header is current:
@@ -126,9 +129,10 @@ src-born/             the Born compiler, written in Born (lexer,
                       codegen, fmt, main; DESIGN.md explains it)
 src/born.cpp          the C++ bootstrap compiler (same language;
                       builds src-born/ the first time)
-src/runtime.c         runtime library embedded into Born programs
+runtime-born/         the Born runtime, written in Born (core,
+                      fs-os, json, net, platform-linux/windows)
 src/runtime_blobs.h   generated runtime machine code (do not edit)
-tools/gen_runtime.py  regenerates runtime_blobs.h from runtime.c
+tools/gen_runtime.py  regenerates runtime blobs from runtime-born/
 tools/check_runtime.py  verifies runtime_blobs.h is current
 tools/fuzz.py           bounded compiler fuzz harness (see below)
 examples/             runnable programs (must stay born-fmt clean)
@@ -193,9 +197,9 @@ always be valid JSON. Run it after parser/checker/codegen changes.
    README.md, TUTORIAL.md, LIMITATIONS.md, ROADMAP.md, and
    CHANGELOG.md in the same change. Claims must match reality:
    do not say CI runs or a release exists until they do.
-2. Regenerate runtime blobs if `src/runtime.c` changed
-   (`python3 tools/gen_runtime.py`), then
-   `python3 tools/check_runtime.py`.
+2. Regenerate runtime blobs if `runtime-born/` changed
+   (`python3 tools/gen_runtime.py --born ./born-born`), then
+   `python3 tools/check_runtime.py --born ./born-born`.
 3. Build on Linux (`./build.sh`), run the full suite
    (`python3 tests/run_tests.py`) plus `python3 tools/fuzz.py`,
    then bootstrap the Born compiler (stage 1/2/3 above), require
