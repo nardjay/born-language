@@ -1,34 +1,36 @@
-# Born Tutorial
+# Born Guide
 
-Born is a programming language that is easy for humans and AI to
-write, and stupidly fast to run. It compiles directly to native
-x86-64 machine code: a Windows `.exe` or a Linux ELF executable —
-or, since 2.7.0, to a WebAssembly module for the browser
-(chapter 14). There is no interpreter and no transpiler.
+Born is easy to write and fast to run. This guide is the short path:
+install Born, write a small program, make a window app, then build an
+Android APK. Copy the code, run it, change it.
 
-This tutorial teaches the whole language. [SPEC.md](SPEC.md) is the
-complete reference; [LIMITATIONS.md](LIMITATIONS.md) states the
-known limits plainly.
+You do not need to learn everything at once. Stop after any step and
+you already have a working program. The long tour of every feature
+is in [docs/TUTORIAL-FULL.md](docs/TUTORIAL-FULL.md).
 
-## 1. Install and first program
+## 1. Install Born
 
-Born is one compiler binary, `born.exe` on Windows or `born` on
-Linux. There is no published GitHub Release yet: build it from
-source (see README.md) or use a release zip provided by the
-maintainer, checking the SHA-256 checksums inside it. Put the
-binary somewhere on your `PATH`, or just use it from its folder.
+Download a release zip from
+[GitHub Releases](https://github.com/nardjay/born-language/releases),
+unzip it, and use the `born` program inside it (`born.exe` on
+Windows). Or try Born first in the
+[playground](https://born-language.vercel.app/playground.html) — no
+install, it runs in your browser.
 
-Check it works:
+Check that Born works:
 
-```bat
+```text
 born --version
 ```
 
-```text
-Born 2.7.0
-```
+You should see a version like `Born 3.1.0`.
 
-Create a file `hello.born`:
+That is the whole install. Born is one program. You do not need
+Node, Python, Java, or an SDK to write Born programs.
+
+## 2. Hello, Born
+
+Make a file named `hello.born`:
 
 ```text
 start
@@ -36,489 +38,125 @@ start
 end
 ```
 
-Compile and run it. On Windows:
+Build and run it:
 
-```bat
+```text
 born build hello.born
-hello.exe
 ```
 
-On Linux:
-
-```sh
-born build hello.born
-./hello
-```
-
-Output:
+On Windows, run `hello.exe`. On Linux, run `./hello`. Output:
 
 ```text
 hello, Born
 ```
 
-Every Born program runs inside `start ... end`, like `int main()` in
-C++. Blocks close with `end`. There are no semicolons. Comments start
-with `//`.
+Three rules explain most of Born:
 
-Useful commands:
+- Your program runs inside `start ... end`.
+- Every block closes with `end`.
+- There are no semicolons. `out` prints a line.
 
-```text
-born build main.born                  compile to a native executable
-born build main.born -o app           name the output
-born build main.born --target linux   build for the other OS
-born build main.born --target wasm    build a WebAssembly module
-born build main.born --target wasm    build a WebAssembly module
-born build main.born --target wasm    build a WebAssembly module
-born check main.born                  check only, no executable
-born fmt main.born                    format the file (canonical style)
-born check --json main.born           machine-readable errors (for AI/tools)
-born --version
-```
-
-## 2. Variables, types, output, input
+## 3. Variables and functions
 
 ```text
+fun double(n int) int
+  ret n * 2
+end
+
 start
-  var name = "Xay"        // type inferred: str
-  var age int = 20        // type written out
-  fix PI = 3.14           // constant, cannot change
-  age += 1                // age = age + 1 (also -=, *=, /=)
+  var name = "Xay"
+  var age = 20
+  age += 1
   out "hello {name}, age {age}"
-  out "next year: {age + 1}"
+  out double(21)
 end
 ```
 
-Types: `int` (64-bit whole number), `float` (64-bit decimal),
-`bool`, `str`, `list T`, and your own record types (section 6).
-Types are inferred where possible and written where they clarify.
+Output:
 
-`out` prints a value and a newline. `out` alone prints an empty
-line. Inside a string, `{expr}` inserts a value. Literal braces are
-written `\{` and `\}`.
+```text
+hello Xay, age 21
+42
+```
 
-`ask` reads a line of input:
+- `var` makes a variable you can change.
+- `fix` makes a constant you cannot change: `fix PI = 3.14`.
+- `fun` makes a function. `ret` gives back a value.
+- Inside a string, `{age}` inserts a value.
+
+Types are simple: `int` (whole number), `float` (decimal),
+`bool` (`true` / `false`), and `str` (text). Born usually guesses
+the type for you. Write it when it helps: `var age int = 20`.
+
+Ask the user for input with `ask`:
 
 ```text
 start
   var name = ask "what is your name? "
-  var age = int(ask "how old are you? ")
-  out "hello {name}, age {age}"
+  out "hello {name}"
 end
 ```
 
-Conversions: `int(x)`, `float(x)`, `str(x)`. `len(x)` is the length
-of a string (in bytes) or a list.
-
-## 3. Decisions and loops
+## 4. Decisions and loops
 
 ```text
 start
   var age = 20
-  if age >= 18 and age < 65
+  if age >= 18
     out "adult"
-  else if age >= 65
-    out "senior"
   else
     out "minor"
   end
 
-  for i in 1..10        // 1 through 9
+  for i in 1..=5
     out i
-  end
-  for i in 1..=10       // 1 through 10
-    out i
-  end
-
-  var count = 0
-  while count < 3
-    out count
-    count += 1
   end
 end
 ```
 
-Logic uses the words `and`, `or`, `not` — and they short-circuit.
-Comparisons: `==`, `!=`, `<`, `>`, `<=`, `>=`. Math: `+ - * / %`.
-Integer division truncates: `7 / 2` is `3`, `7.0 / 2` is `3.5`.
+- `1..=5` means 1, 2, 3, 4, 5. `1..5` stops before 5.
+- Logic uses words: `and`, `or`, `not`.
+- `while` repeats while a condition is true. `break` stops a loop.
 
-`break` exits a loop; `continue` skips to the next iteration.
+## 5. Lists and maps
 
-## 4. Functions
-
-```text
-fun add(a int, b int) int
-  ret a + b
-end
-
-fun greet(name str)
-  out "hello {name}"
-end
-
-fun fib(n int) int
-  if n < 2
-    ret n
-  end
-  ret fib(n - 1) + fib(n - 2)
-end
-
-start
-  greet("Xay")
-  out add(2, 3)
-  out fib(10)
-end
-```
-
-Parameters are typed; the return type comes after the parameter
-list. No return type means the function returns nothing. `ret`
-returns a value, or exits early with no value. Functions can call
-themselves and each other, and can be used before they are defined.
-At most 8 parameters.
-
-`ret` inside `start` sets the exit code: `ret 1` exits with code 1.
-
-## 5. Lists
+A list is an ordered group of values:
 
 ```text
 start
   var items = ["sword", "shield", "potion"]
   push(items, "elixir")
-  out len(items)          // 4
-  out items[0]            // sword
-  items[1] = "armor"
+  out len(items)
+  out items[0]
   for item in items
     out item
   end
-  var scores list int = []   // empty list needs its type written
-  push(scores, 10)
 end
 ```
 
-Lists can nest: `[[1, 2], [3, 4]]` is a `list list int`. Indexing a
-string gives the byte at that position as a 1-character string:
-strings are byte strings, so UTF-8 text passes through unchanged
-but `len` counts bytes. To count characters (Unicode code points)
-instead, use `str.charLen` (section 9).
-
-## 6. Records
+A map looks up a value by name:
 
 ```text
-type Player
-  name str
-  hp int
-end
-
 start
-  var p = Player { name: "Xay", hp: 100 }
-  p.hp -= 10
-  out "{p.name} has {p.hp} hp"
-  var party = [Player { name: "Xay", hp: 90 },
-               Player { name: "Kathlea", hp: 80 }]
-  for member in party
-    out member.name
-  end
-end
-```
-
-A record literal must give every field exactly once. Records are
-how Born expresses structured data — there are no classes.
-
-Globals: `var`/`fix` at the top level, outside `start`, are visible
-everywhere. Their initializers run before `start`.
-
-## 7. Error handling: try, else, fail
-
-Failures are explicit in Born. A `try` block runs; if anything in it
-fails, the `else` block runs with the message in `err`:
-
-```text
-import fs
-
-start
-  var text = "fallback"
+  var prices map str int = map()
+  prices["apple"] = 30
+  prices["banana"] = 15
+  out prices["apple"]
+  out has(prices, "banana")
   try
-    text = fs.read("notes.txt")
+    out prices["mango"]
   else err
-    out "could not read notes: {err}"
-  end
-  out text
-end
-```
-
-The `else` block is required — errors are never silently swallowed.
-What can fail inside `try`:
-
-- library calls: `fs.read` on a missing file, a `net` request that
-  cannot connect or fails certificate verification, `json.get` with
-  a missing key;
-- checked runtime errors: division by zero, index out of bounds;
-- `fail "message"` — in your code or any function you call.
-
-Use `fail` to report problems from your own functions:
-
-```text
-fun loadName(path str) str
-  try
-    ret fs.read(path)
-  else err
-    fail "cannot load name: {err}"
+    out "not found: {err}"
   end
 end
 ```
 
-Outside `try`, library calls keep their simple sentinel returns
-(`""`, `false`, `0`) and `lastError()` gives the message:
+Reading a missing map key is an error. Use `has` to check first,
+or catch errors with `try ... else err ... end` as above.
 
-```text
-import fs
+## 6. Your first window app
 
-start
-  if fs.read("missing.txt") == ""
-    out lastError()     // fs.read: cannot open 'missing.txt'
-  end
-end
-```
-
-`break`, `continue`, and `ret` work inside `try`. Variables declared
-inside `try` stay inside it; assign to an outer variable to keep a
-result (as in the first example).
-
-## 8. Splitting a program across files
-
-`import "helper.born"` brings another file's functions, types, and
-constants into the program. Paths are relative to the importing
-file.
-
-```text
-// helper.born
-fix GREETING = "hello"
-
-fun shout(name str) str
-  ret GREETING + " " + name
-end
-```
-
-```text
-// main.born
-import "helper.born"
-
-start
-  out shout("xay")
-end
-```
-
-Only the main file has `start`. Imported files can import more
-files; importing the same file twice includes it once. Circular
-imports and duplicate names across files are compile errors that
-name the files involved. See `examples/modules/` for a runnable
-example.
-
-Standard library imports are per file: a file that uses `fs` must
-itself say `import fs`.
-
-## 9. Files, JSON, math, time, strings, network
-
-Modules are imported before use and accessed through the module
-name. A program only carries the parts it uses.
-
-### fs — files
-
-```text
-import fs
-
-start
-  fs.write("notes.txt", "hello\n")
-  fs.append("notes.txt", "world\n")
-  out fs.exists("notes.txt")
-  out fs.read("notes.txt")
-  for name in fs.list(".")
-    out name
-  end
-  fs.remove("notes.txt")
-end
-```
-
-`fs.chmod(path, mode)` sets file permissions and returns `true`
-on success. The mode is a decimal number (Born has no octal
-literals): `493` means rwxr-xr-x, `420` means rw-r--r--, `384`
-means rw-------. On Windows only the owner-write bit matters
-(it controls the read-only attribute); the rest is ignored.
-
-### json — JSON text
-
-```text
-import json
-
-start
-  var doc = "\{\"name\": \"Xay\", \"age\": 20\}"
-  out json.valid(doc)
-  out json.get(doc, "name")
-  out json.getInt(doc, "age")
-  out json.quote("he said \"hi\"")
-end
-```
-
-Literal braces in a string are `\{` and `\}` so they are not read as
-interpolation. `json.getFloat`, `json.getBool`, and `json.escape`
-work the same way. A missing key fails inside `try` (section 7).
-
-### math and time
-
-```text
-import math
-import time
-
-start
-  out math.sqrt(16.0)
-  out math.pow(2.0, 10.0)
-  out math.abs(-7)
-  out math.floor(3.9)
-  out math.PI
-  out time.date()
-  var t0 = time.millis()
-  time.sleep(100)
-  out time.millis() - t0
-end
-```
-
-### str — string tools
-
-```text
-import str
-
-start
-  var parts = str.split("sword,shield,potion", ",")
-  out str.join(parts, " + ")
-  out str.trim("  hi  ")
-  out str.contains("hello", "ell")
-  out str.replace("hello world", "world", "Born")
-  out str.upper("born")
-  out str.lower("BORN")
-  out str.startsWith("hello", "he")
-  out str.endsWith("hello", "lo")
-end
-```
-
-The byte tools work on bytes and UTF-8 text passes through
-unchanged; `trim` handles ASCII whitespace. Since 2.11.0 the
-`str.char*` tools count Unicode code points, and
-`upper`/`lower` also handle Latin-1 letters:
-
-```text
-import str
-
-start
-  var text = "Kumusta 😀 ñ"
-  out len(text)              // 15 bytes
-  out str.charLen(text)      // 11 characters
-  out str.charAt(text, 8)    // 😀
-  out str.charSlice(text, 0, 7)
-  out str.reverse("ab😀é")
-  out str.upper("café ñandú")  // CAFÉ ÑANDÚ
-  out str.validUtf8(text)
-end
-```
-
-A character is one code point, not a grapheme cluster: a
-combining mark counts separately from its base letter. The
-`char*` tools require valid UTF-8 — invalid bytes are a
-catchable error naming the byte offset, so test untrusted input
-with `str.validUtf8` first. `upper`/`lower` never fail; invalid
-bytes pass through unchanged. SPEC section 10.6 has the exact
-rules.
-
-### net — HTTP and HTTPS
-
-```text
-import net
-import str
-
-start
-  try
-    var page = net.get("https://example.com/")
-    out "received {len(page)} bytes"
-    out str.contains(page, "Example Domain")
-    out net.post("https://example.com/echo", "ping")
-  else err
-    out "request failed: {err}"
-  end
-end
-```
-
-HTTPS uses real TLS with certificate verification always on
-(WinHTTP on Windows, OpenSSL on Linux). A bad certificate is an
-error in `try`, never silently accepted. On Linux, programs that
-use `net` link the system `libssl.so.3`; programs that do not use
-`net` have no library dependencies. IPv6 literals use brackets —
-`net.get("https://[::1]:8443/")` — and hostnames resolve IPv6
-(AAAA) first with IPv4 fallback.
-
-## 10. Maps, args, bits, and bytes
-
-A `map str T` is a hash map with `str` keys — a compiler's symbol
-table is the classic use:
-
-```text
-start
-  var symbols map str int = map()
-  symbols["main"] = 4096
-  symbols["helper"] = 8192
-  out symbols["main"]
-  out has(symbols, "helper")
-  for name in symbols
-    out "{name} = {symbols[name]}"
-  end
-end
-```
-
-Reading a missing key is an error you can `try`; `has` tests first.
-Keys iterate in insertion order. `erase(m, key)` removes,
-`keys(m)` lists, `len(m)` counts. `sort(list)` sorts in place.
-
-Programs that take command-line arguments, report errors, and write
-binary files — like a compiler — use `os`, `bit`, and byte IO:
-
-```text
-import os
-import bit
-import fs
-
-start
-  var args = os.args()
-  if len(args) == 0
-    os.err("usage: app <output>")
-    os.exit(1)
-  end
-  var bytes = [66, 0, bit.and(300, 255)]
-  fs.writeBytes(args[0], bytes)
-  out fs.size(args[0])
-end
-```
-
-`os.env(name)`, `os.name()`, and `os.cwd()` round out `os`.
-`os.run(["git", "status"])` runs a program directly (no shell)
-and returns its exit code; `os.capture(["git", "--version"])`
-returns its stdout as a string and fails catchably on a nonzero
-exit.
-`bit.and/or/xor/not/shl/shr/ushr` work on `int`; shift counts must
-be 0..63. `fs.readBytes` reads a file back as `list int` bytes,
-exactly, and `fs.join/dirname/basename/isDir/mkdir` handle paths.
-String extras: `str.byte`, `str.char`, `str.slice`, `str.indexOf`,
-`str.repeat`. The full combined demo is
-`examples/selfhost-ready.born`.
-
-Memory is garbage-collected: unreachable strings, lists, maps, and
-records (including cycles) are reclaimed automatically, so a
-long-running loop that keeps allocating runs in bounded memory.
-You never need to do anything; `import gc` only adds optional
-control and statistics (`gc.collect()`, `gc.liveBytes()`,
-`gc.heapUsed()`, `gc.collections()`, `gc.allocations()`).
-
-## 11. A desktop window: `gui`
-
-`import gui` opens one dark window with widgets you place by pixel
-position, or auto-place with `gui.row` / `gui.col` layout
-containers. Born has no callbacks, so the pattern is a poll loop:
-`gui.poll()` waits for the next event, then you ask what happened.
+This is a real app with a button. Save it as `counter.born`:
 
 ```text
 import gui
@@ -528,11 +166,6 @@ start
   var label = gui.label("Count: 0", 20, 20, 380, 24)
   var btn = gui.button("Count", 20, 60, 120, 38)
   var name = gui.input("Xay", 20, 112, 240, 38)
-  var check = gui.checkbox("Dark mode", 20, 166, 200, 28)
-  gui.setChecked(check, true)
-  var items = gui.list(280, 60, 120, 136)
-  gui.listAdd(items, "Apple")
-  gui.listAdd(items, "Banana")
   var count = 0
   while gui.poll()
     if gui.clicked(btn)
@@ -542,410 +175,137 @@ start
     if gui.changed(name)
       gui.setText(label, "Hello {gui.text(name)}")
     end
-    if gui.changed(items)
-      gui.setText(label, "Selected: {gui.selected(items)}")
-    end
   end
 end
 ```
 
-The loop ends when the user closes the window (`gui.poll()` returns
-`false`). Tab moves focus between widgets, Space and Enter
-activate, arrow keys move in the list, and the mouse wheel scrolls
-it. `gui.text(id)` reads an input, `gui.checked(id)` a checkbox,
-`gui.selected(id)` a list index (-1 for none). On Windows the
-program builds as a GUI executable with no console window; on Linux
-it uses X11. The basic sample is `examples/apps/gui-counter/`.
-
-Since 2.13.0 the same poll loop also covers the pieces a real app
-or a small game needs. Layout containers place widgets for you:
-`var page = gui.col(0, 28, 12, 10)` then `gui.add(page, widget)`;
-containers auto-size and nest, and absolute placement still works.
-`gui.loadImage("logo.png")` decodes a BMP or PNG file (in Born, no
-image library) and `gui.image(img, x, y, w, h)` shows it scaled.
-`gui.menu("File")` plus `gui.menuItem(menu, "Quit")` builds a menu
-bar across the top 28 px; check `gui.menuClicked(item)` after
-`poll()`. `gui.timer(16)` wakes `poll()` about 60 times a second
-(`gui.timerFired(id)`), which is how animation works.
-`gui.canvas(x, y, w, h)` is a pixel buffer you draw into with
-`gui.canvasRect` / `canvasCircle` / `canvasLine` / `canvasText`
-(0xRRGGBB colors), then `gui.redraw()`. For games, `gui.key()`,
-`gui.keyPressed()`, and `gui.keyHeld(code)` report key presses,
-releases, and held keys (letters use ASCII codes, arrows are
-1001–1004), and `gui.mouseX()` / `gui.mouseY()` /
-`gui.mouseDown()` track the mouse, including drags. The sample
-that uses all of it is `examples/apps/gui-paint/` (paint plus a
-bouncing-ball game), and the reference is SPEC.md section 10.10.
-
-## 12. Threads and an HTTP/HTTPS server
-
-`import thread` starts real OS threads. Born has no closures, so
-`thread.spawn(worker, arg)` names a `fun(int) int` function
-directly; `thread.join(id)` waits and returns its result. If the
-worker fails and nothing catches it, `join` rethrows the error in
-your thread. If nobody will ever join a worker — a server
-handling each client on its own thread — call
-`thread.detach(id)` instead, so the runtime reaps it when it
-finishes and the thread table does not fill up; its result and
-uncaught error are then discarded.
+Build and run it the same way:
 
 ```text
-import thread
-
-fun square(n int) int
-  ret n * n
-end
-
-start
-  var id = thread.spawn(square, 12)
-  out thread.join(id)
-end
+born build counter.born
 ```
 
-Shared data needs guarding. A mutex allows one thread at a time
-into a section; a channel passes ints between threads and blocks
-when full or empty. Closing a channel lets the receiver drain
-what is left, then `thread.recv` fails (catch it with `try`).
+How it works, in plain words:
+
+- `gui.window` opens one dark window.
+- `gui.label`, `gui.button`, and `gui.input` add widgets. The
+  numbers are position and size in pixels: `x, y, width, height`.
+- `while gui.poll()` waits for the next tap or click, then you ask
+  what happened: `gui.clicked(btn)`, `gui.changed(name)`.
+- Closing the window ends the loop and the program.
+
+That is the whole pattern. Lists, checkboxes, menus, images,
+timers, and a drawing canvas use the same loop. See
+`examples/apps/gui-counter/` and `examples/apps/gui-paint/`.
+
+## 7. Build an Android APK
+
+The same program can become a phone app. No Android SDK, Gradle,
+or Kotlin needed:
 
 ```text
-import thread
-
-var counter = 0
-var lock = 0
-
-fun bumper(n int) int
-  var i = 0
-  while i < n
-    thread.lock(lock)
-    counter += 1
-    thread.unlock(lock)
-    i += 1
-  end
-  ret n
-end
-
-fun producer(ch int) int
-  var i = 1
-  while i <= 100
-    thread.send(ch, i)
-    i += 1
-  end
-  thread.close(ch)
-  ret 100
-end
-
-start
-  lock = thread.mutex()
-  var a = thread.spawn(bumper, 10000)
-  var b = thread.spawn(bumper, 10000)
-  thread.join(a)
-  thread.join(b)
-  out counter
-  var ch = thread.channel(8)
-  var p = thread.spawn(producer, ch)
-  var sum = 0
-  var done = false
-  while not done
-    try
-      sum += thread.recv(ch)
-    else err
-      done = true
-    end
-  end
-  thread.join(p)
-  out sum
-end
+born build counter.born --target android
 ```
 
-Rules worth remembering: errors and `lastError()` are per-thread;
-`gui` is main-thread only; when `start` returns the process exits
-even if workers still run, so join what matters; unsynchronized
-shared mutation is a data race (the garbage collector stays safe
-regardless). Full reference: SPEC.md section 10.11.
+That writes `counter.apk`, a signed APK. Copy it to an ARM64
+Android phone and install it (allow install from your file app if
+Android asks). Rebuilds reuse the same signing key, so a new build
+updates the installed app in place.
 
-`import server` is a small HTTP/1.1 server, plain HTTP or HTTPS.
-One thread per client is the intended shape:
+On the phone, touch works like the mouse. The **KB** button shows
+or hides the on-screen keyboard for text inputs.
+
+Honest limits on Android: plain HTTP works, HTTPS does not work
+yet and fails with a clear error. The GUI font is a simple ASCII
+bitmap font. Details are in [LIMITATIONS.md](LIMITATIONS.md).
+
+Born Notes, a notes app written in Born, was tested on a real
+OPPO A18: it installs, opens, the UI works, and the keyboard
+works, with no crash.
+
+## 8. Packages
+
+A package is a folder with a `born.toml` file. Start one:
 
 ```text
-import server
-import thread
-
-fun handle(client int) int
-  while server.next(client)
-    if server.path(client) == "/"
-      server.respond(client, 200, "text/plain", "hello")
-    else
-      server.respond(client, 404, "text/plain", "not found")
-    end
-  end
-  server.closeClient(client)
-  ret 0
-end
-
-start
-  var srv = server.listen(8080)
-  while true
-    var client = server.accept(srv)
-    thread.detach(thread.spawn(handle, client))
-  end
-end
-```
-
-`server.next` parses one request and returns `false` when the
-connection ends; looping on it gives keep-alive. Inside the loop,
-`server.method`, `server.path` (query string included),
-`server.body`, and `server.header(client, name)` read the
-request, and `server.respond` answers it exactly once. Limits:
-16 KiB headers, 1 MiB body, 10-second timeouts, one complete
-request within 30 seconds; malformed requests are answered 400.
-The listener binds all interfaces, dual-stack IPv6+IPv4
-(`server.listen6` is IPv6 only). A complete concurrent JSON API
-is in `examples/apps/api-server/`; the reference is SPEC.md
-section 10.12.
-
-For HTTPS, change one line — everything else stays the same:
-
-```text
-  var srv = server.listenTls(8443, "cert.pem", "key.pem")
-```
-
-`cert.pem` is a PEM certificate chain (leaf first) and `key.pem`
-an unencrypted PEM private key; bad files fail with a clear,
-catchable error. TLS 1.2 or newer runs on the OS stack (OpenSSL
-on Linux, SChannel on Windows), the handshake happens in the
-handler thread on the first `server.next`, and plain HTTP sent
-to the TLS port is rejected cleanly. `server.listenTls6` is the
-IPv6-only form. A complete sample with self-signed certificate
-instructions is in `examples/apps/https-server/`.
-
-## 13. Formatting, machine-readable errors, and editor support
-
-`born fmt main.born` rewrites a file in the one canonical style
-(two-space indent, spaces around operators). It is idempotent and
-preserves comments and string contents. `born fmt --check` only
-reports. Run it before committing; CI can check it.
-
-For editors, CI, and AI fix loops, `--json` prints exactly one JSON
-object:
-
-```text
-$ born check --json main.born
-{"ok":false,"diagnostics":[{"file":"main.born","line":3,"column":7,"message":"unknown name 'coutn' (did you mean 'count'?)","suggestion":"count","source":"  out coutn"}]}
-```
-
-Since 2.9.0 the compiler is also a language server:
-
-```text
-born lsp
-```
-
-It speaks the Language Server Protocol on stdio — diagnostics
-from the real checker as you type (on the unsaved buffer),
-completion, hover, go-to-definition, document symbols, and
-formatting. For VS Code, `editors/vscode/` in the repo/zip has
-highlighting, snippets, and a zero-dependency client; copy that
-folder to `~/.vscode/extensions/born-3.0.0` (Windows:
-`%USERPROFILE%\.vscode\extensions\born-3.0.0`), reload, and set
-`born.serverPath` if `born` is not on your PATH. The full rules
-are SPEC section 13.3.
-
-
-## 14. Debugging: born debug
-
-Since 2.12.0 the compiler has an interactive debugger. Run a
-program under it with `born debug`:
-
-```text
-$ born debug examples/debug.born
-Stopped: entry (type 'help' for commands; set breakpoints, then 'run') at examples/debug.born:21 in start
-=> 21  var total = 0
-(born-debug) break 23
-Breakpoint 1 at examples/debug.born:23
-(born-debug) run
-Stopped: breakpoint 1 at examples/debug.born:23 in start
-=> 23  total = add(total, i)
-(born-debug) print total
-total = 0
-(born-debug) step
-Stopped: step at examples/debug.born:16 in add
-=> 16  var sum = a + b
-(born-debug) locals
-a (int) = 0
-b (int) = 1
-(born-debug) bt
-#0 add at examples/debug.born:16
-#1 start at examples/debug.born:23
-(born-debug) finish
-(born-debug) continue
-```
-
-The session stops at the first statement so you can set
-breakpoints before anything runs. Breakpoints hit **before**
-the line executes, so `print total` shows the value before the
-assignment. `break` takes a line, `file:line`, a function name
-(`break add`), or a condition (`break 23 if i == 3` — stop
-only when the condition is true). `step` goes into calls,
-`next` steps over them, `finish` runs until the current
-function returns, and `continue` (or `run`) goes to the next
-breakpoint. `print` takes any expression over the variables in
-scope — `print total + i`, `print hero.hp`, `print len(items)`
-— but does not call your functions. `locals`, `globals`, `bt`
-(backtrace), and `list` (source around the current line, with
-`*` marking breakpoints) show where you are. `help` lists
-every command; `quit` exits. Program arguments go after `--`:
-`born debug main.born -- arg1`.
-
-If the program hits an uncaught `fail` or a checked runtime
-error such as division by zero, the debugger stops there with
-the failing frame's variables ready to `print`; `continue`
-then prints the error and exits with code 1. Errors your code
-catches with `try` do not stop.
-
-`born build main.born --debug` writes an instrumented
-executable plus `main.bdbg` JSON debug info (every statement
-site with its file, line, function, and variable locations).
-Running that executable directly also stops at the prompt;
-preset breakpoints with `BORN_DEBUG_BREAKS=23` or
-`BORN_DEBUG_BREAKS=main.born:23,add`. Debug builds skip the
-optimizer so stepping matches your source, and they are larger
-and slower than release builds; a plain `born build` is
-unchanged. The full rules are SPEC section 13.4.
-
-## 15. WebAssembly and the playground
-
-Since 2.7.0 Born also compiles to WebAssembly, so a Born program
-can run in a browser. The fastest way to see it is the
-[playground](https://born-language.vercel.app/playground.html):
-the real Born compiler, itself compiled to WebAssembly
-(`born.wasm`, about 4.5 MB, downloaded only when you first press
-Run), compiles your code on your device and runs the module it
-produced. Nothing is sent to a server. Pick a preset example or
-write your own, press Run (or Ctrl+Enter), and use Share to copy a
-link with your code encoded in the URL. The standard-input box
-feeds `ask`, one line per answer.
-
-To build a module yourself:
-
-```text
-born build hello.born --target wasm
-```
-
-That writes `hello.wasm` (a hello-world module is about 55 KB)
-and a small host page `hello.html` beside it; serve both from the
-same folder and open the page. The JavaScript in the host page is
-glue only — stdout/stdin, clock, math, and an in-memory virtual
-file system. The Born program itself, garbage collector and
-`try`/`fail` included, runs as WebAssembly. Under Node,
-`node tools/wasm-host.mjs hello.wasm` runs a module from the
-command line (in a source checkout).
-
-What works in the browser is the console core: the full language
-plus `fs`, `os`, `json`, `math`, `time`, `str`, `bit`, and `gc`.
-Two things to know:
-
-- `net`, `gui`, `thread`, and `server` are not supported on the
-  wasm target. Importing one is a compile error:
-  `module 'net' is not supported on the wasm target`. For those,
-  build natively for Windows or Linux.
-- `fs` reads and writes an in-memory file system that starts
-  empty on every run (your real files are never touched),
-  `os.name()` returns `"wasm"`, a single `time.sleep` is capped
-  at 5 seconds in the playground, very deep recursion ends in the
-  clean stack-overflow error, and an infinite loop freezes the
-  tab — there is no worker isolation yet, so save your code with
-  Share before running something that might not stop.
-
-The reference is SPEC.md section 13.2; the limits are stated in
-LIMITATIONS.md.
-
-## 16. Namespaces and packages
-
-Plain `import "helper.born"` shares one namespace, so two
-libraries that both define `describe` collide. Namespaced imports
-fix that: only `pub` declarations are visible through the alias.
-
-```text
-// mathx.born
-pub fun describe(n int) str
-  ret "mathx {n}"
-end
-
-fun helper(n int) int
-  ret n * 2
-end
-```
-
-```text
-import "mathx.born" as mathx
-import "textx.born" as textx
-
-start
-  out mathx.describe(21)
-  out textx.describe(21)
-end
-```
-
-`mathx.helper(1)` is a compile error: private names stay private.
-
-A package is a folder with `born.toml`. Depend on packages by
-registry name, git URL, or local path, then import them by name —
-the package name is the namespace:
-
-```sh
 born init myapp
-born search math          # list registry packages
-born add mathx            # latest version from the registry
-born add mathx@1.0.0      # exactly this version
-born add https://github.com/user/mathx@v1.0.0
-born add --path ../textx
-born install
-born build
-./myapp
 ```
 
-The registry is one JSON index file (the default lives in the
-Born repository; `[registry] url` in `born.toml` or
-`$BORN_REGISTRY` picks another, including a local `file://`
-index). Adding by name writes a plain git dependency into
-`born.toml`, so the lock and offline behavior below are the
-same however the package was added.
+Add a package by name, build, and run:
+
+```text
+born add mathx
+born build
+```
+
+Then import it by name. The package name is its namespace, so two
+packages can both have a `describe` function without a clash:
 
 ```text
 import "mathx"
-import "textx"
 
 start
   out mathx.describe(21)
-  out textx.describe(21)
 end
 ```
 
-`born install` fetches git dependencies into a cache and writes
-`born.lock` with a SHA-256 hash of every package; builds verify
-the lock before compiling, never re-read the registry, and
-`--offline` builds from the cache alone. Installing never runs
-package code. See `examples/packages/` for two packages and an
-app, `registry/README.md` for publishing your own package, and
-SPEC sections 3.2–3.4 for the full rules.
+Useful package commands:
 
-## 17. Where to go next
+```text
+born search math       find packages
+born add mathx@1.0.0   add an exact version
+born install           fetch dependencies, write born.lock
+born build --offline   build from the local cache only
+```
 
-- The [playground](https://born-language.vercel.app/playground.html)
-  — run Born in the browser, no install.
-- The [playground](https://born-language.vercel.app/playground.html)
-  — run Born in the browser, no install.
-- The [playground](https://born-language.vercel.app/playground.html)
-  — run Born in the browser, no install.
-- `examples/` — runnable programs for every feature, including
-  `examples/modules/` for multi-file programs and
-  `examples/apps/api-client/` for a real-world sample app
-  (weather, exchange rates, JSON over HTTPS), and
-  `examples/apps/gui-counter/` for a desktop GUI app, and
-  `examples/apps/api-server/` for a concurrent HTTP JSON API.
-- `editors/vscode/` — VS Code highlighting, snippets, and the
-  `born lsp` client (see section 13).
-- [SPEC.md](SPEC.md) — the complete language reference.
-- [LIMITATIONS.md](LIMITATIONS.md) — known limits, stated plainly.
-- [benchmarks/RESULTS.md](benchmarks/RESULTS.md) — measured speed
-  against C and C++, wins and losses.
-- [CONTRIBUTING.md](CONTRIBUTING.md) — building the compiler itself.
+Installing a package never runs its code. Builds check the
+lockfile hashes before compiling. See `examples/packages/`.
+
+## 9. Handy commands
+
+```text
+born build main.born                  build for this computer
+born build main.born -o app           name the output
+born build main.born --target android build an Android APK
+born build main.born --target wasm    build for the browser
+born check main.born                  check errors, build nothing
+born fmt main.born                    format the file
+born debug main.born                  step through the program
+born --version                        show the version
+```
+
+## 10. FAQ
+
+**Do I need C, C++, or Java to use Born?**
+No. Born compiles straight to native machine code. The Android APK
+contains a small Java host shell that opens the window and keyboard;
+your app code, runtime, and GUI are Born. You never write or
+install Java yourself.
+
+**Which platforms does Born support?**
+Windows and Linux on x86-64, Android on ARM64, and WebAssembly for
+the browser console. macOS is not supported for now.
+
+**Is Born fast?**
+Yes. It compiles to native code with no interpreter, and compiles
+in milliseconds. Measured numbers, wins and losses, are in
+`benchmarks/RESULTS.md`.
+
+**How do I read and write files?**
+`import fs`, then `fs.read("notes.txt")` and
+`fs.write("notes.txt", "hello")`. Wrap file code in `try` so a
+missing file is a message, not a crash.
+
+**How do I talk to other languages?**
+Three ways: call native libraries, run another program with
+`os.run`, or use HTTP and JSON with `import net` and
+`import json`. Any language with a library, a process, or an API
+can work with Born.
+
+**Where do I learn more?**
+Run the programs in `examples/`. The full tour is
+[docs/TUTORIAL-FULL.md](docs/TUTORIAL-FULL.md), the complete
+reference is [SPEC.md](SPEC.md), and known limits are stated
+plainly in [LIMITATIONS.md](LIMITATIONS.md). The
+[playground](https://born-language.vercel.app/playground.html) is
+the fastest way to try an idea.

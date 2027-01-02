@@ -288,8 +288,9 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   speed, compile time, or executable size without an explicit,
   measured reason. As of 2.6.0 (the measured native build) every fair benchmark workload is at
   or ahead of C/C++ on the build VM; keep it that way.
-- **Windows and Linux, x86-64 only for now.** No Mac and no Android
-  until Xay changes that decision.
+- **Windows and Linux on x86-64, Android on ARM64 (since
+  3.1.0), WebAssembly for the browser.** No Mac until Xay
+  changes that decision.
 - **Clean and small.** New features must fit Born's own syntax and
   avoid bloat, duplicate ways to do the same thing, and Rust-copy
   design.
@@ -308,7 +309,8 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   editor support / LSP (2.9.0),
   HTTPS server + IPv6 (2.10.0),
   Unicode strings (2.11.0),
-  debugger (2.12.0).
+  debugger (2.12.0), GUI polish (2.13.0), package registry
+  (2.14.0), stability promise (3.0.0), Android target (3.1.0).
 
 ### Born 2.8.0 — namespaces and packages
 
@@ -473,9 +475,46 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   under both, wasm 127/127 applicable, stage 2 == stage 3
   byte-identical, Wine smoke, website dist rebuilt, zip
   verified from a clean extract.
-- Remaining gaps: physical Windows PC run, GitHub Release/tag
-  (maintainer steps), no Mac/Android/ARM, grapheme clusters,
-  HTTP/2, JPEG, DAP, registry ecosystem size, independent audit.
+- Remaining gaps at 3.0.0: physical Windows PC run, GitHub
+  Release/tag (maintainer steps), no Mac/Android/ARM (Android
+  ARM64 arrived in 3.1.0, below), grapheme clusters, HTTP/2,
+  JPEG, DAP, registry ecosystem size, independent audit.
+
+### Born 3.1.0 — Android target (ARM64 APK, Java host shell)
+
+- ARM64 backend and APK packager/signer in the Born-written
+  compiler (`src-born/android.born`, `src-born/apk.born`):
+  `--target android` writes a signed APK (minSdk 24, targetSdk
+  34), `--target android-console` an ARM64 ELF. No Android SDK,
+  Gradle, or Kotlin needed at build time; the C++ bootstrap
+  cannot build this target and says so.
+- The APK host is a minimal Java Activity shell
+  (`com.born.BornActivity`, `SurfaceView` + hidden `EditText` +
+  KB toggle, about 8.2 KB of prebuilt dex embedded in
+  `apk.born`) hosting Born ARM64 `libborn.so` over JNI — host
+  glue only, like JavaScript in the WASM playground. App code,
+  runtime, GUI rendering (`ANativeWindow` software rendering,
+  bitmap font), compiler, and APK builder/signing are Born.
+  The first, pure-Born `NativeActivity` path crashed on the
+  maintainer's OPPO A18 even as a minimal diagnostic build
+  (root cause not isolated; no emulator/logcat on the build
+  VM), so the Java shell is the default and NativeActivity is
+  kept only as a builder option (`apkBuildEx(...,
+  javaShell=false)`). Maintainers regenerate the dex with
+  `android-shell/regen.sh` (`javac` + `d8`).
+- Soft keyboard implemented through the shell (KB button
+  toggles the IME; characters/backspace forwarded to GUI text
+  inputs; touch and hardware keys forwarded). HTTPS on Android
+  still fails cleanly (no app-accessible `libssl`); plain HTTP
+  works. Android heap is 128 MiB. ASCII bitmap font remains.
+- Proof so far: qemu-aarch64 program cases, stage 2 == stage 3
+  byte-identical, `apksigner` v2 on the diagnostic and Born
+  Notes APKs, `aapt2` badging, `dexdump` natives, `.so` JNI
+  exports. Physical OPPO A18 proof done: Born Notes installs
+  and opens, UI working, keyboard working, no crash.
+- Next: only measured, clean
+  additions (for example Android HTTPS if a TLS path that fits
+  Born's size and honesty rules appears).
 
 ## Ideas, not committed
 
@@ -501,11 +540,12 @@ that keeps Born clean before they become roadmap commitments:
    stage 2 == stage 3 byte-identical)
 4. C++ version stays as the bootstrap compiler in the repo
 
-## Not for now (Xay, 2027-01-01)
+## Not for now
 
-- No Mac, no Android for now ("wag muna ang mac at android").
-  Born stays Windows + Linux, x86-64 natively, plus the
-  WebAssembly target (2.7.0) for the browser console core.
+- No Mac for now. Born targets Windows + Linux on x86-64,
+  Android on ARM64 (since 3.1.0, Java host shell, device-
+  tested on an OPPO A18), plus the WebAssembly target (2.7.0)
+  for the browser console core.
 - Editor tools only if Xay asks later. (GUI shipped in 2.5.0
   after Xay approved it on 2027-01-02; LSP + VS Code extension
   shipped in 2.9.0 as part of the production pack.)

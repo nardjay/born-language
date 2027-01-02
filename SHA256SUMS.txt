@@ -1,5 +1,5 @@
 # SHA-256 of the prebuilt binaries in this release zip.
 # Verify: sha256sum -c SHA256SUMS.txt
-927fa0793ec43aa8f260cb9d33416d1742da008166d9e65fe9fb550a565ac543  born.exe
+8300a19c036f2bb317ad232feda13da189ccd54f5873035f98f8601fa6e2e1db  born.exe
 bfe80fd69906fe2626b932c6f287a3f5e666e274e830502d21f68f6ef13a1a27  main.exe
-ac062203da8953226e328c84c6e8f9881c7d756c6c0543433f13f563d4fc519a  website/born.wasm
+a60e704e6cb999a64b839f52a4e55f736f5876296c1d155588e9f80846d67da7  website/born.wasm

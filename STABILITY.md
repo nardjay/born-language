@@ -1,4 +1,4 @@
-# Born stability promise (3.0.0)
+# Born stability promise (since 3.0.0; current release 3.1.0)
 
 Born 3.0.0 is the first release with a written stability promise.
 This document is that promise. It is deliberately simple: no
@@ -96,10 +96,18 @@ Stable (covered by this promise and the test suite):
   language (no `net`/`gui`/`thread`/`server`; see SPEC.md
   section 13.2). The wasm host interface described in SPEC.md is
   part of the promise within 3.x.
+- **Android ARM64** (since 3.1.0) — `--target android` (signed
+  APK with a minimal Java host shell) and
+  `--target android-console` (ARM64 ELF); see SPEC.md section
+  13.5 for the stated gaps (HTTPS fails cleanly, 128 MiB heap,
+  ASCII bitmap font). The ARM64 code is qemu-tested and APKs
+  are structurally and signature verified, and Born Notes was
+  device-tested on an OPPO A18 (UI and keyboard working, no
+  crash). Other Android devices are not yet tested.
 
-Not supported in 3.x: macOS, Android, ARM64, and 32-bit targets.
-Adding a platform would be a minor release; it will only happen
-with real testing capacity behind it.
+Not supported in 3.x: macOS and 32-bit targets. Adding a
+platform is a minor release; it will only happen with real
+testing capacity behind it.
 
 ## Support window, stated honestly
 
@@ -142,3 +150,5 @@ this promise:
   semantic-versioning intent informally (see README.md); 3.0.0
   makes it a written commitment and is itself a major bump so the
   promise starts clean.
+- 3.1.0: Android ARM64 added as a supported platform (minor
+  release, backward compatible; device-tested on an OPPO A18).

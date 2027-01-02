@@ -5,6 +5,84 @@ All notable changes to Born. Versions follow semantic versioning
 3.0.0): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 3.1.0 — Android target (ARM64 APK, minimal Java host shell)
+
+- **Android is a first-class target.** `born build main.born
+  --target android` produces a signed APK and
+  `--target android-console` an ARM64 ELF for an Android shell.
+  The Born-written compiler contains a new ARM64 backend
+  (`src-born/android.born`: codegen, linker, ELF writer) and an
+  APK packager/signer (`src-born/apk.born`: binary manifest,
+  stored ZIP with 16 KiB-aligned `.so`, JAR/v1 + APK Signing
+  Block v2, RSA-2048/SHA-256 with its own bignum/Miller-Rabin).
+  No Android SDK, Gradle, or Kotlin is needed at build time.
+  The signing key is generated once at
+  `~/.born/android.key.pem` and reused so rebuilds update in
+  place.
+- **The APK host is a minimal Java Activity shell.** An APK
+  contains `com.born.BornActivity` (a `SurfaceView`, a hidden
+  `EditText`, and a KB toggle button; `classes.dex` is about
+  8.2 KB, prebuilt and embedded in `src-born/apk.born`) hosting
+  the Born ARM64 `libborn.so` over JNI (`nativeStart`,
+  `nativeSurface`, `nativeTouch`, `nativeKey`, `nativeClose`).
+  The Java is host glue only, the same role JavaScript plays in
+  the WebAssembly playground: the app code, runtime, GUI
+  rendering (`ANativeWindow` software rendering, bitmap font),
+  compiler, and APK builder/signing are all Born. Maintainers
+  can regenerate the dex with `android-shell/regen.sh`
+  (`javac` + `d8`); Born users never need Java or the SDK.
+  Why not pure native: the first Android path was a
+  `NativeActivity` APK with no Java at all, and it crashed on
+  the maintainer's OPPO A18 even as a minimal diagnostic build.
+  The root cause was not isolated (no emulator or logcat was
+  available on the build VM), so the Java shell — the standard,
+  well-tested hosting path — is the default. The NativeActivity
+  packaging remains in the builder as an option
+  (`apkBuildEx(..., javaShell=false)`), not the default.
+- **Runtime on Android** (`runtime-born/platform-android.born`):
+  the full core, GC (128 MiB heap on this target), `try`/`fail`,
+  `fs` in app internal storage, `json`/`math`/`time`/`str`/
+  Unicode, threads (pthreads, futex, SIGUSR1 GC
+  stop-the-world), plain-HTTP `net`/`server` with bionic
+  `getaddrinfo` DNS, and `gui` software-rendered on
+  `ANativeWindow` (dark theme, embedded bitmap font, touch as
+  mouse, hardware keys). Console output mirrors to logcat.
+  The soft keyboard is implemented through the Java shell: the
+  KB button toggles the IME, and characters and backspace are
+  forwarded to Born GUI text inputs; touch and hardware keys
+  are forwarded too. Stated gaps (LIMITATIONS.md): HTTPS
+  client/TLS server still fail cleanly on Android (no
+  app-accessible `libssl`; no bundled TLS yet, never a silent
+  plaintext downgrade) while plain HTTP works, the GUI bitmap
+  font is ASCII, `os.run` is degraded by W^X policy, and a
+  server is subject to Android background freezing.
+- **Proof, and what is not proven yet**: ARM64 console programs
+  run under `qemu-aarch64` against the program test cases —
+  129 of 130 applicable cases pass exactly (the one harness
+  artifact is `fs.list` counting the test binary itself in its
+  working directory; it passes isolated), plus thread
+  spawn/join/mutex/channel/fail/detach cases and a live HTTP
+  server+client round trip on ARM64. Stage 2 == stage 3 is
+  byte-identical. `apksigner` v2 verifies the diagnostic and
+  Born Notes APKs, `aapt2` badging reports `com.born.diag` and
+  `com.born.bornnotes`, `dexdump` shows `BornActivity` with its
+  five native methods, and the `.so` exports the five JNI
+  entry points plus the legacy `onCreate`. Physical-device
+  proof: Born Notes was installed and opened on the
+  maintainer's OPPO A18; the UI works and the soft keyboard
+  works, with no crash. Other Android devices are not yet
+  tested, and this release does not claim otherwise.
+- **C++ bootstrap** stays the emergency first build for
+  windows/linux/wasm and now says plainly that it cannot build
+  the Android target (the Born-written backend does); it
+  learned `raw.sp`/`raw.callF`
+  checking so it still bootstraps the full compiler source.
+  Stage 2 == stage 3 byte-identical on x86-64 as before.
+- No language change: every 3.0.0 program compiles unchanged.
+  ARM64 code is stack-slot based (no register allocation yet),
+  so Android binaries are larger/slower than x86-64; no Android
+  benchmark numbers are claimed (qemu numbers would be fiction).
+
 ## 3.0.0 — Stability promise, final production pack
 
 - **Written stability promise** ([STABILITY.md](STABILITY.md)):

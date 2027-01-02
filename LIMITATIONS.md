@@ -7,15 +7,16 @@ exactly what Born does and does not do.
 
 ## Platform
 
-- **x86-64 only (native).** The compiler emits native x86-64
-  machine code. Other architectures (ARM64, 32-bit x86) are not
+- **Native x86-64 and ARM64.** The compiler emits native x86-64
+  machine code for Windows/Linux and, since 3.1.0, ARM64 machine
+  code for Android (below). 32-bit x86 and macOS are not
   supported. Since 2.7.0 there is also a WebAssembly target
   (below), which runs wherever a browser or Node runs.
-- **Windows, Linux, and WebAssembly targets.** `born build` targets
-  the compiler's host OS by default; `--target windows|linux|wasm`
-  selects explicitly. Windows and Linux have the same language
-  semantics; wasm is the console core (next section). Other
-  operating systems are not supported.
+- **Windows, Linux, Android, and WebAssembly targets.** `born
+  build` targets the compiler's host OS by default; `--target
+  windows|linux|wasm|android|android-console` selects explicitly.
+  Windows, Linux, and Android have the same language semantics
+  with the Android gaps stated below; wasm is the console core.
 - **Windows execution testing:** Windows `.exe` programs produced by
   Born, and the Windows `born.exe` compiler itself, were executed and
   verified under Wine 12.0-rc2 on Linux (2027-01-01): compiling
@@ -56,6 +57,92 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   (`0x140000000`). This is normal for a standalone executable; it only
   matters if that address range is already taken in the process, which
   cannot happen for the main executable image.
+
+## Android target (since 3.1.0), stated plainly
+
+- **What you get.** `born build main.born --target android`
+  produces a signed APK (ARM64, minSdk 24, targetSdk 34) with
+  no Android SDK, Gradle, or Kotlin needed at build time: the
+  Born-written compiler emits the ARM64 `.so`, a binary
+  `AndroidManifest.xml`, and JAR/v1 + APK Signing Block v2
+  signatures itself (RSA-2048/SHA-256).
+  `--target android-console` produces an ARM64 ELF for an
+  Android shell (`/system/bin/linker64` interpreter).
+- **The Java host shell, stated plainly.** The APK is not pure
+  Born: it contains a minimal Java Activity shell,
+  `com.born.BornActivity` (a `SurfaceView`, a hidden
+  `EditText`, and a KB toggle button; `classes.dex` is about
+  8.2 KB, prebuilt and embedded in the compiler's APK
+  builder), which hosts the Born ARM64 `libborn.so` over JNI
+  (`nativeStart`/`nativeSurface`/`nativeTouch`/`nativeKey`/
+  `nativeClose`). The Java is host glue only, like the
+  JavaScript in the WebAssembly playground; the app code,
+  runtime, GUI rendering, compiler, and APK builder/signing
+  are Born. Maintainers regenerate the dex with
+  `android-shell/regen.sh` (`javac` + `d8`); Born users never
+  need Java or the SDK. Why: the first Android path was a
+  pure-Born `NativeActivity` APK with no Java, and it crashed
+  on the maintainer's OPPO A18 even as a minimal diagnostic
+  build. The root cause was not isolated (no emulator or
+  logcat on the build VM), so the Java shell is the default
+  and the NativeActivity packaging is kept only as a builder
+  option (`apkBuildEx(..., javaShell=false)`).
+- **Signing key.** Generated once and kept at
+  `~/.born/android.key.pem` (or `$BORN_ANDROID_KEY`) so rebuilds
+  keep the same signer and update in place. It is a self-signed
+  development key, not a Play Store upload key. On Linux/Android
+  the key material comes from `/dev/urandom`; on Windows the
+  current fallback is time-seeded and weaker — generate the key
+  on Linux/Android and copy it over if that matters to you.
+  Deleting the key file makes the next build a different signer
+  (uninstall the old app first).
+- **What runs.** The full core language, GC, `try`/`fail`,
+  `fs`/`os` (in the app's internal storage; the process starts
+  there), `json`, `math`, `time`, `str` (including Unicode code
+  points), `bit`, `gc`, threads, plain-HTTP `net` client and
+  `server`, and the `gui` module mapped to a software-rendered
+  `ANativeWindow` surface (dark theme, embedded bitmap font,
+  touch as mouse press/move/release, hardware keys, and the
+  soft keyboard through the Java shell — see GUI limits
+  below). The Android heap is 128 MiB (512 MiB elsewhere).
+  Console
+  output inside an APK is mirrored to logcat (tag `Born`);
+  `ask` reads EOF there. `os.name()` returns `"android"`.
+- **HTTPS does not work on Android yet.** There is no
+  app-accessible `libssl` on Android, and Born does not bundle
+  its own TLS stack, so `https://` client requests and
+  `server.listenTls` fail cleanly with a clear error on this
+  target instead of silently downgrading to plaintext. Plain
+  HTTP and raw sockets work. The APK requests the `INTERNET`
+  permission.
+- **GUI limits.** The soft keyboard is implemented through
+  the Java shell: the KB button toggles the IME, and
+  characters and backspace are forwarded to GUI text inputs;
+  touch and hardware keys are forwarded too. It is not yet
+  verified on a physical device (see Verification below).
+  Text renders with an embedded 8x16 bitmap font
+  (ASCII; other code points draw as `?`). One window, no
+  Android views, no notifications, no background service: a
+  `server` in an APK is subject to normal Android background
+  freezing/Doze. `os.run`/`os.capture` are degraded by Android's
+  W^X policy and generally cannot exec helper programs.
+- **Verification, honestly.** The ARM64 console target is tested
+  under `qemu-aarch64` against the program test cases (see
+  CHANGELOG 3.1.0 for the count). Stage 2 == stage 3 is
+  byte-identical; `apksigner` v2 verifies the diagnostic and
+  Born Notes APKs; `aapt2` badging reports `com.born.diag` and
+  `com.born.bornnotes`; `dexdump` shows `BornActivity` with its
+  five native methods; and the `.so` exports the five JNI entry
+  points plus the legacy `onCreate`. Physical-device proof:
+  Born Notes was installed and opened on the maintainer's OPPO
+  A18; the UI works and the soft keyboard works, with no crash.
+  Other Android devices are not yet tested.
+  The C++ bootstrap compiler cannot build the Android target
+  (it says so plainly); the shipped Born-written compiler does.
+  ARM64 code is larger and less optimized than x86-64 code
+  (stack-slot values, no register allocation yet), so Android
+  binaries are bigger and slower than the same program on
+  x86-64; no Android benchmark numbers are claimed.
 
 ## WebAssembly target (since 2.7.0), stated plainly
 
@@ -149,7 +236,8 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
 ## Memory
 
 - **Garbage-collected heap (since 2.4.0).** Strings, lists, maps,
-  and records live on a 512 MiB heap managed by a conservative,
+  and records live on a 512 MiB heap (128 MiB on Android)
+  managed by a conservative,
   non-moving mark-sweep collector in the Born runtime. Unreachable
   objects, including cycles, are reclaimed automatically; there is
   no manual free and no finalizer. Collection triggers when bytes
@@ -164,7 +252,8 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   pointers, and stale words past a list's length can do the same.
   The collector never moves objects, so fragmentation is real: a
   large allocation can fail while enough total free bytes remain
-  split across blocks. The 512 MiB heap is a hard cap — live data
+  split across blocks. The heap cap (512 MiB, 128 MiB on
+  Android) is hard — live data
   beyond it is an out-of-memory error, and there is no option to
   raise it. Allocation carries a 16-byte header per block, so a
   million small live records cost about twice their field bytes.
@@ -267,15 +356,18 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   draws with X11 core fonts via `libX11.so.6` (linked only by GUI
   programs; console programs stay static) and assumes a TrueColor
   visual, the norm on current X servers. No Wayland-native path;
-  XWayland works through X11.
+  XWayland works through X11. Android software-renders on
+  `ANativeWindow` inside the Java host shell (touch as mouse,
+  hardware keys and soft keyboard forwarded; ASCII bitmap font;
+  not yet device-verified — see the Android section above).
 - **Text input is printable ASCII in v1.** UTF-8 text passed to
   labels and buttons renders as the platform font allows, but
   typing multi-byte characters does not work yet. Strings remain
   byte strings everywhere.
 - **Verification:** Linux rendering and synthetic events under
   Xvfb, Windows rendering and synthetic events under Wine. A
-  physical Windows PC run and a real Linux desktop run are still
-  to do.
+  physical Windows PC run, a real Linux desktop run, and a
+  physical Android device run are still to do.
 
 ## Threads and server (since 2.6.0), stated plainly
 
@@ -520,7 +612,7 @@ verified before timing:
   instructions. Through either entry point the debug
   executable and `.bdbg` are byte-identical.
 
-## Production readiness (3.0.0), stated plainly
+## Production readiness (3.1.0), stated plainly
 
 Born is ready for its author's own tools and small production
 programs: self-hosted compiler and runtime (zero C in the shipped
@@ -533,8 +625,8 @@ custom headers and bounded redirects, a garbage collector that
 bounds long-running allocating programs, and generated code that
 is at or ahead of C/C++ on every fair benchmark workload measured,
 including recursive fib. It is not yet a full production ecosystem:
-no physical Windows PC verification yet and no published
-GitHub Release yet (maintainer steps; CI does run on GitHub
+no physical Windows PC verification yet (releases are published
+on GitHub Releases; CI runs on GitHub
 Actions, Linux and Windows on every push, first green
 2027-01-02), a 512 MiB heap cap with
 stop-the-world pauses proportional to live data, byte strings
@@ -543,6 +635,9 @@ networking with no proxy or cookie jar, a small GUI
 (one window, no dialogs or multiple windows), a young package
 registry (one JSON index, seed entries only, no ecosystem yet),
 one maintainer (support window in STABILITY.md),
-and no independent security audit. The wasm target (2.7.0) is the
+and no independent security audit. The Android target (3.1.0)
+is new: structurally verified and qemu-tested, with a minimal
+Java host shell, device-tested on an OPPO A18 (UI and
+keyboard working, no crash; see the Android section above). The wasm target (2.7.0) is the
 console core only: virtual file system, host-limited recursion,
 and no worker isolation in the playground yet.

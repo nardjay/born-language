@@ -54,7 +54,7 @@ PER_LINE = 20  # byte values per source line, matching gen_runtime.py
 def parse_header(text):
     """Return {target: dict(code, data, chunks, symbols, relocs)}."""
     targets = {}
-    for target in ("Linux", "Windows", "Wasm"):
+    for target in ("Linux", "Windows", "Wasm", "Android"):
         blob = {}
         for field, label in (("code", "Code"), ("data", "Data")):
             m = re.search(
@@ -279,7 +279,7 @@ def main():
         f.write("// 0 REL32, 1 ADDR64, 2 ADDR32. Sections: 0 code,\n")
         f.write("// 1 data, 2 import.\n\n")
         f.write("import str\n\n")
-        for target in ("Linux", "Windows", "Wasm"):
+        for target in ("Linux", "Windows", "Wasm", "Android"):
             emit_target(f, target, targets[target])
             f.write("\n")
         f.write("// Unified view of the selected target (rtbLoad sets these).\n")
@@ -288,7 +288,7 @@ def main():
         f.write(DECODER)
         f.write("\nfun rtbLoad(target str)\n")
         for branch, target in (("if", "Windows"), ("else if", "Wasm"),
-                               ("else", "Linux")):
+                               ("else if", "Android"), ("else", "Linux")):
             if branch == "else":
                 f.write("  else\n")
             else:
@@ -305,7 +305,7 @@ def main():
                             % (suffix, target, suffix))
         f.write("  end\n")
         f.write("end\n")
-    for target in ("Linux", "Windows", "Wasm"):
+    for target in ("Linux", "Windows", "Wasm", "Android"):
         b = targets[target]
         print("%s: code=%d data=%d chunks=%d symbols=%d relocs=%d" %
               (target.lower(), len(b["code"]), len(b["data"]),

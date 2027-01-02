@@ -2,18 +2,20 @@
 
 Born is a programming language designed to be easy for humans and AI to
 write, and stupidly fast to run. It has a C++-like structure with cleaner
-syntax, and it compiles directly to native x86-64 machine code or,
-since 2.7.0, to a WebAssembly module. There is
+syntax, and it compiles directly to native machine code — x86-64
+for Windows and Linux, ARM64 for Android since 3.1.0 — or, since
+2.7.0, to a WebAssembly module. There is
 no interpreter and no transpiler: a Born program becomes a native
-executable or a real `.wasm` module.
+executable, an Android APK, or a real `.wasm` module.
 
-- Target platforms: Windows PC (`.exe`) and Linux (ELF) with the same
-  semantics, plus WebAssembly (`.wasm`, section 13.2) for the console
-  core of the language.
+- Target platforms: Windows PC (`.exe`), Linux (ELF), and Android
+  (ARM64 APK or ELF, section 13.5) with the same semantics apart
+  from the stated Android gaps, plus WebAssembly (`.wasm`,
+  section 13.2) for the console core of the language.
 - Source files use the `.born` extension.
 - Born is open source under the MIT license (see `LICENSE`).
 
-This specification describes Born 3.0.0. Compatibility across
+This specification describes Born 3.1.0. Compatibility across
 releases is governed by [STABILITY.md](STABILITY.md): within
 3.x, programs that compile keep compiling with the same meaning.
 
@@ -25,8 +27,8 @@ A reader who follows this specification can write correct Born programs.
 
 - **Easy to write.** One clear way to do each thing. Readable symbols and
   short keywords. No semicolons, no braces for blocks.
-- **Stupidly fast.** Direct native x86-64 machine code, no runtime
-  interpreter in the way.
+- **Stupidly fast.** Direct native machine code (x86-64, and ARM64
+  on Android), no runtime interpreter in the way.
 - **Small core, tools by import.** The core language is deliberately
   small. Heavier tools live in importable standard library modules
   (`fs`, `net`, `json`, `math`, `time`, `str`, `os`, `bit`, `gc`) and are only present
@@ -1083,7 +1085,11 @@ start
 end
 ```
 
-- Both `http://` and `https://` URLs work. The default port is 80
+- Both `http://` and `https://` URLs work on Windows and Linux.
+  On Android only plain HTTP works for now: an `https://` URL
+  fails cleanly with a clear error (no app-accessible `libssl`;
+  section 13.5), never a silent plaintext downgrade. The
+  default port is 80
   for HTTP and 443 for HTTPS; an explicit port (`https://host:8443/`)
   is honored. The response body is returned whatever the HTTP status
   code; chunked transfer encoding is decoded.
@@ -1280,7 +1286,7 @@ copies the whole string each time and is quadratic for many parts.
 | `os.env(name)`  | `str`       | Environment variable value, or `""` when unset (an answer, not a failure). |
 | `os.exit(code)` | —           | Exit the process immediately with `code`.         |
 | `os.err(text)`  | —           | Print `text` plus a newline to standard error.   |
-| `os.name()`     | `str`       | `"windows"`, `"linux"`, or `"wasm"`, the target the program was built for. |
+| `os.name()`     | `str`       | `"windows"`, `"linux"`, `"android"`, or `"wasm"`, the target the program was built for. |
 | `os.cwd()`      | `str`       | Current working directory. Failure raises in `try`, else `""`. |
 | `os.run(cmd)`   | `int`       | Run a program directly, no shell: `cmd` is a `list str`, program first (searched on `PATH`), then arguments. Inherits stdout/stderr; returns the exit code (128 + signal when killed on Linux). Cannot-start is a catchable failure. |
 | `os.capture(cmd)` | `str`     | Like `os.run`, but stdout is captured and returned; stderr is inherited. A nonzero exit or cannot-start is a catchable failure. |
@@ -1348,8 +1354,11 @@ collection at a quiet moment or observe the heap.
 ### 10.10 `gui` — desktop window and widgets (since 2.5.0; layout, images, menus, timers, canvas since 2.13.0)
 
 One dark-themed window with custom-drawn widgets, the same API and
-look on Windows (native Win32: `user32`/`gdi32`, no toolkit) and
-Linux (X11 via `libX11.so.6`). Born has no closures, so events use a
+look on Windows (native Win32: `user32`/`gdi32`, no toolkit),
+Linux (X11 via `libX11.so.6`), and Android (software rendering on
+`ANativeWindow` inside the Java host shell, section 13.5; touch
+acts as the mouse, and the shell forwards hardware keys and the
+soft keyboard). Born has no closures, so events use a
 poll model: `gui.poll()` waits for the next event, then your code
 checks what happened (`gui.clicked`, `gui.changed`,
 `gui.menuClicked`, `gui.timerFired`, `gui.key`). Widgets are
@@ -1643,6 +1652,9 @@ Rules and limits:
   `false` with no response.
 - HTTPS (`listenTls`/`listenTls6`) uses the operating system TLS
   stack: OpenSSL (`libssl.so.3`) on Linux, SChannel on Windows.
+  On Android `listenTls`/`listenTls6` fail cleanly with a clear
+  error (no app-accessible `libssl`; section 13.5); plain HTTP
+  listeners work.
   TLS 1.2 or newer with strong ciphers by default; ALPN offers
   only `http/1.1` (no HTTP/2). The TLS handshake runs lazily on
   the first `server.next(client)` in the handler thread, with a
@@ -1748,7 +1760,8 @@ exceed max(8 MiB, the live bytes measured at that
 collection), when an allocation cannot otherwise be satisfied
 (collect, retry, then a clean catchable `out of memory` error), or
 when the program calls `gc.collect()` (section 10.9). The heap
-region is 512 MiB; a program whose live data plus fragmentation
+region is 512 MiB (128 MiB on Android); a program whose live data
+plus fragmentation
 exceeds it fails with that same out-of-memory error. Because
 scanning is conservative, a stale word that merely looks like a
 heap pointer can retain some garbage longer than strictly
@@ -1768,11 +1781,8 @@ reference stress program (42M allocations of strings, lists, maps,
 and cyclic records with about 82 KB live) holds its heap flat at
 about 8.5 MiB. See LIMITATIONS.md for the stated costs. On the
 WebAssembly target the same collector and 512 MiB heap live inside
-the module's linear memory (section 13.2). On the
-WebAssembly target the same collector and 512 MiB heap live inside
-the module's linear memory (section 13.2). On the
-WebAssembly target the same collector and 512 MiB heap live inside
-the module's linear memory (section 13.2).
+the module's linear memory (section 13.2); on Android the heap
+region is 128 MiB (section 13.5).
 
 ## 13. Compiler CLI
 
@@ -1784,6 +1794,9 @@ born build main.born -o app          name the output executable "app"
 born build main.born --target windows
 born build main.born --target linux
 born build main.born --target wasm      WebAssembly module + host .html
+born build main.born --target android   signed Android APK (ARM64)
+born build main.born --target android-console
+                                     ARM64 ELF for an Android shell
 born build main.born --debug            debug build + main.bdbg debug info
 born debug main.born                    interactive debugger (section 13.4)
 born check main.born                 check the program, produce no executable
@@ -1808,12 +1821,15 @@ born emit-runtime runtime-born/main-wasm.born --target wasm
   everything it imports) to a native executable. The default target
   is the operating system the compiler itself is running on. On
   Windows the output is a `.exe`; on Linux it is an ELF executable.
-- `--target windows|linux|wasm` selects the target explicitly.
-  Windows and Linux have the same language semantics; `wasm`
+- `--target windows|linux|wasm|android|android-console` selects
+  the target explicitly. Windows, Linux, and Android have the
+  same language semantics (Android gaps: section 13.5); `wasm`
   (section 13.2) writes a WebAssembly module (`<name>.wasm`) plus a
   small host page (`<name>.html`) beside it. With `-o <output>`,
   the module is `<output>` if it already ends in `.wasm`, else
   `<output>.wasm`, and the host page takes the same base name.
+  `android` writes `<name>.apk` by default; `android-console`
+  writes an ARM64 ELF with no extension added.
 - `-o <output>` sets the output file name.
 - `born check <file.born>` parses and type-checks the program and
   reports any errors, without producing an executable.
@@ -1893,7 +1909,7 @@ Born frame exists). On the wasm target the native-only intrinsics
 (syscall, OS-library call, thread creation, stub addresses) lower
 to harmless stubs that the wasm runtime never calls, and
 `raw.host*` lowers to direct `env` import calls. `born
-emit-runtime <file> --target windows|linux|wasm [-o out.json]`
+emit-runtime <file> --target windows|linux|wasm|android [-o out.json]`
 compiles a runtime source file (no `start` block; `rt_*` functions
 use the platform ABI generated code calls them with, helpers keep
 the Born ABI) into the chunk/relocation JSON
@@ -1982,6 +1998,8 @@ Semantics and limits, stated plainly:
   in the playground it freezes the tab (no Web Worker isolation
   yet). The same is true of a native program, but there the OS
   can kill the process; in a tab, only the browser can.
+
+
 
 
 ### 13.3 `born lsp` — language server (since 2.9.0)
@@ -2182,6 +2200,58 @@ beside the bootstrap executable), so the debug executable and
 Without a Born-built compiler to delegate to, the bootstrap
 exits with code 2 and a message saying how to build one. The
 shipped `born.exe` is Born-built and debugs directly.
+
+### 13.5 Android target (since 3.1.0)
+
+`born build main.born --target android` compiles the program to
+ARM64 machine code and packages it as a signed APK:
+`lib/arm64-v8a/libborn.so` stored 16 KiB-aligned, a binary
+manifest (minSdk 24, targetSdk 34, `INTERNET` permission),
+JAR/v1 and APK Signing Block v2 signatures (RSA-2048/SHA-256),
+all produced by the compiler itself. No Android SDK, Gradle,
+or Kotlin is needed at build time. The signing key is
+generated once at `~/.born/android.key.pem` (or
+`$BORN_ANDROID_KEY`) and reused so rebuilds update in place;
+it is a self-signed development key.
+`--target android-console` instead writes a plain ARM64 ELF
+(interpreter `/system/bin/linker64`) for an Android shell.
+
+The APK's host is a minimal Java Activity shell:
+`com.born.BornActivity`, a fullscreen `SurfaceView` plus a
+hidden `EditText` and a KB toggle button, shipped as a
+prebuilt `classes.dex` (about 8.2 KB, embedded in the
+compiler's APK builder) that hosts `libborn.so` over JNI
+(`nativeStart`, `nativeSurface`, `nativeTouch`, `nativeKey`,
+`nativeClose`). The Java is host glue only, the same role
+JavaScript plays for a WebAssembly build (section 13.2): the
+app code, the runtime, and the GUI rendering are Born, as are
+the compiler and the APK builder/signing. Maintainers can
+regenerate the dex from `android-shell/` with `javac` + `d8`
+(`android-shell/regen.sh`); building an APK needs no Java
+toolchain. An earlier pure-native `NativeActivity` packaging
+(no Java at all) crashed on the maintainer's OPPO A18 even as
+a minimal diagnostic build, with the root cause not isolated;
+it remains in the builder as an option
+(`apkBuildEx(..., javaShell=false)`) and is not the default.
+
+Semantics match native with these stated gaps: the process
+starts in the app's internal storage, so `fs` paths land there;
+console output in an APK mirrors to logcat (tag `Born`) and
+`ask` reads EOF; `os.name()` returns `"android"`; the heap
+region is 128 MiB; HTTPS client and TLS server fail cleanly
+with a clear error (there is no app-accessible `libssl` and
+Born bundles no TLS stack yet), while plain HTTP, sockets, and
+threads work. The `gui` module software-renders on
+`ANativeWindow` with an embedded ASCII bitmap font; touch acts
+as the mouse, and the Java shell forwards hardware keys and
+the soft keyboard (the KB button toggles the IME; characters
+and backspace reach GUI text inputs). The soft keyboard is
+device-tested on an OPPO A18 (Born Notes: UI and keyboard
+working, no crash); other Android devices are not yet tested. The
+C++ bootstrap compiler does not build this target and says so;
+the Born-written compiler does. `born emit-runtime
+runtime-born/main-android.born --target android` is the
+maintainer runtime-chunk path, like the other targets.
 
 ## 14. Complete example
 

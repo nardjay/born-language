@@ -25,6 +25,9 @@ __pycache__/
 Thumbs.db
 *.pdb
 
+# Android shell scratch build (dex is embedded in src-born/apk.born)
+/android-shell/build/
+
 # Local cross-tooling downloads (not part of the repo)
 /tools/zig-*/
 /tools/wine-*/

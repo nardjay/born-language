@@ -146,7 +146,7 @@ def main():
     if born is None:
         born = os.path.join(ROOT, "born.exe" if os.name == "nt" else "born")
     lines = [HEADER]
-    for target in ("linux", "windows", "wasm"):
+    for target in ("linux", "windows", "wasm", "android"):
         d = emit(born, target)
         lines += blob_lines(target, d)
         lines.append("")

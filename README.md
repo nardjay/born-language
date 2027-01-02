@@ -4,14 +4,15 @@
 
 Born is a programming language built to be easy for humans and AI to
 write, and stupidly fast to run. It compiles directly to native
-x86-64 machine code — a Windows `.exe` or a Linux ELF executable —
-or, since 2.7.0, to a WebAssembly module that runs in a browser.
+machine code — a Windows `.exe` or a Linux ELF executable on
+x86-64, an Android APK or ARM64 ELF since 3.1.0 — or, since 2.7.0,
+to a WebAssembly module that runs in a browser.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable or a real `.wasm` module.
 
-**Status:** Born 3.0.0, fully self-hosted (the compiler and the
+**Status:** Born 3.1.0, fully self-hosted (the compiler and the
 runtime are both written in Born; see [Self-hosting](#self-hosting-born-2130)) · MIT license ·
-Windows, Linux, and WebAssembly · native x86-64 only ·
+Windows, Linux, Android (ARM64), and WebAssembly ·
 [playground](https://born-language.vercel.app/playground.html) ·
 [born-language.vercel.app](https://born-language.vercel.app) · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
 
@@ -26,6 +27,7 @@ Windows, Linux, and WebAssembly · native x86-64 only ·
 - [Unicode strings (Born 2.11.0)](#unicode-strings-born-2110)
 - [Editor support: born lsp (Born 2.9.0)](#editor-support-born-lsp-born-290)
 - [WebAssembly and the playground (Born 2.7.0)](#webassembly-and-the-playground-born-270)
+- [Android (Born 3.1.0)](#android-born-310)
 - [Debugger: born debug (Born 2.12.0)](#debugger-born-debug-born-2120)
 - [Self-hosting (Born 2.13.0)](#self-hosting-born-2130)
 - [Tests and benchmarks](#tests-and-benchmarks)
@@ -37,10 +39,10 @@ Windows, Linux, and WebAssembly · native x86-64 only ·
 ## Quick start
 
 Prerequisites: the Born compiler binary (`born.exe` on Windows,
-`born` on Linux). There is no published GitHub Release yet, so
-build the compiler from source in one command (below). No
-official binary download is published yet. No other installs are
-needed to write Born
+`born` on Linux). Download a release zip from
+[GitHub Releases](https://github.com/nardjay/born-language/releases),
+or build the compiler from source in one command (below). No
+other installs are needed to write Born
 programs. On Linux, programs that use the `net` module or
 `server.listenTls` also use the system OpenSSL (`libssl.so.3`,
 present on most systems); programs that use the `gui` module use
@@ -128,8 +130,11 @@ raises them, and library failures are never silent.
 
 Implemented (nothing here is planned-only):
 
-- Direct native x86-64 code generation: Windows PE and Linux ELF
-  from the same source, same semantics. Since 2.7.0 also a
+- Direct native code generation: Windows PE and Linux ELF on
+  x86-64 from the same source, same semantics; since 3.1.0 also
+  Android ARM64 (`--target android` writes a signed APK,
+  `--target android-console` an ARM64 ELF — see
+  [Android](#android-born-310) below). Since 2.7.0 also a
   WebAssembly target (`--target wasm`): a real `.wasm` module plus
   a small host `.html` page, with the same core semantics, garbage
   collector, and `try`/`fail` errors (see below for what the
@@ -159,7 +164,8 @@ Implemented (nothing here is planned-only):
   heap statistics; never required), `gui` (dark desktop window with
   label/button/input/checkbox/list widgets, row/col layout, BMP/PNG
   images, menus, timers, and a pixel canvas for 2D games, all in a
-  poll-event loop; native Win32 on Windows, X11 on Linux — see
+  poll-event loop; native Win32 on Windows, X11 on Linux,
+  software-rendered on Android — see
   `examples/apps/gui-counter/` and `examples/apps/gui-paint/`), `thread` (real OS threads:
   spawn/join, mutexes, bounded int channels; per-thread errors,
   stop-the-world GC scans every thread's stack and registers),
@@ -198,6 +204,9 @@ born build main.born -o app          name the output executable "app"
 born build main.born --target windows
 born build main.born --target linux
 born build main.born --target wasm     WebAssembly module + host page
+born build main.born --target android  signed Android APK (ARM64)
+born build main.born --target android-console
+                                       ARM64 ELF for an Android shell
 born check main.born                 check only, no executable
 born fmt main.born                   format in the canonical style
 born fmt --check main.born           report only
@@ -219,20 +228,23 @@ born --version
 
 | | |
 |---|---|
-| Targets | Windows x86-64 (`.exe`), Linux x86-64 (ELF), WebAssembly (`.wasm` + host `.html`) |
-| Not supported | macOS, Android, ARM64, 32-bit (for now, by decision); on wasm also `net`/`gui`/`thread`/`server` (compile error) |
-| Memory | Garbage-collected 512 MiB heap (conservative mark-sweep, `import gc` for stats) |
+| Targets | Windows x86-64 (`.exe`), Linux x86-64 (ELF), Android ARM64 (signed APK or ELF, since 3.1.0), WebAssembly (`.wasm` + host `.html`) |
+| Not supported | macOS and 32-bit (for now, by decision); on wasm also `net`/`gui`/`thread`/`server` (compile error); on Android, HTTPS (fails cleanly — see below) |
+| Memory | Garbage-collected heap, 512 MiB (128 MiB on Android; conservative mark-sweep, `import gc` for stats) |
 | Strings | Byte strings; `len` counts bytes, UTF-8 passes through; `str.char*` counts Unicode code points (2.11.0) |
-| HTTPS client | WinHTTP on Windows; system OpenSSL (`libssl.so.3`) on Linux; TLS 1.2+, verification always on, IPv6 literals + AAAA/A fallback |
-| HTTPS server | `server.listenTls(port, certFile, keyFile)`: SChannel on Windows, OpenSSL on Linux; TLS 1.2+, strong ciphers, ALPN `http/1.1` only |
+| HTTPS client | WinHTTP on Windows; system OpenSSL (`libssl.so.3`) on Linux; TLS 1.2+, verification always on, IPv6 literals + AAAA/A fallback; on Android HTTPS fails cleanly (no app-accessible `libssl`), plain HTTP works |
+| HTTPS server | `server.listenTls(port, certFile, keyFile)`: SChannel on Windows, OpenSSL on Linux; TLS 1.2+, strong ciphers, ALPN `http/1.1` only; not on Android (same reason) |
 | Non-goals | Classes/OOP, English-sentence syntax; no registry server (the registry is one JSON index file, git stays the distribution mechanism) |
-| GUI | `import gui`: one dark window, label/button/input/checkbox/list, row/col layout, BMP/PNG images, menu bar, timers, pixel canvas, key/mouse events, poll model, main thread only; no dialogs or multiple windows yet |
+| GUI | `import gui`: one dark window, label/button/input/checkbox/list, row/col layout, BMP/PNG images, menu bar, timers, pixel canvas, key/mouse events, poll model, main thread only; no dialogs or multiple windows yet; on Android it software-renders in the Java host shell (touch, hardware keys, soft keyboard; ASCII bitmap font) |
 | Threads | `import thread`: OS threads (Linux pthreads, links `libc.so.6`; Windows CreateThread), mutexes, channels; shared-data races are the program's responsibility |
 | Server | `import server`: HTTP/1.1 + HTTPS, dual-stack IPv6+IPv4 (or IPv6-only `listen6`/`listenTls6`), 16 KiB headers / 1 MiB body / 10 s timeouts / 30 s request deadline |
 
 Full list, stated plainly: [LIMITATIONS.md](LIMITATIONS.md).
 Windows output is verified under Wine; a run on a physical Windows
-PC is still to do.
+PC is still to do. Android APKs are structurally verified, the ARM64 console
+target is qemu-tested, and Born Notes was tested on a real
+OPPO A18: UI working, keyboard working, no crash (see
+[Android](#android-born-310)).
 
 ## Namespaces, packages, and the registry (Born 2.8.0/2.14.0)
 
@@ -296,8 +308,9 @@ ordinary git dependency into `born.toml`, so everything below
 is unchanged; publishing is a pull request adding an index
 entry (rules in [`registry/README.md`](registry/README.md)).
 The seed `mathx`/`textx` entries point at the example packages
-in `examples/packages/` and become installable from the default
-registry once this release is pushed and tagged `v3.0.0`.
+in `examples/packages/` (the index pins the `v3.0.0` tag) and
+become installable from the default registry once that tag is
+pushed.
 
 `born install` fetches git dependencies into a cache
 (`$BORN_CACHE`, else `~/.born/cache`) with the system `git` and
@@ -355,6 +368,54 @@ in the clean `runtime error: stack overflow`, exit code 1. There
 is no worker isolation yet, so an infinite loop freezes the
 playground tab until the browser stops it. Native Windows/Linux
 builds keep the full language.
+
+## Android (Born 3.1.0)
+
+`born build main.born --target android` writes a signed APK
+(ARM64, minSdk 24, targetSdk 34); `--target android-console`
+writes a plain ARM64 ELF for an Android shell. The Born-written
+compiler contains the ARM64 backend and the APK packager/signer
+(binary manifest, stored ZIP with 16 KiB-aligned `.so`, JAR/v1 +
+APK Signing Block v2), so no Android SDK, Gradle, or Kotlin is
+needed at build time. The signing key is generated once at
+`~/.born/android.key.pem` and reused so rebuilds update in place.
+
+The APK host is a minimal Java Activity shell,
+`com.born.BornActivity` (a `SurfaceView`, a hidden `EditText`,
+and a KB toggle button; `classes.dex` is about 8.2 KB, prebuilt
+and embedded in the compiler), hosting the Born ARM64
+`libborn.so` over JNI. The Java is host glue only, like the
+JavaScript in the WebAssembly playground: the app code, runtime,
+GUI rendering (`ANativeWindow` software rendering, bitmap font),
+compiler, and APK builder/signing are Born. The first Android
+path was a pure-Born `NativeActivity` APK with no Java; it
+crashed on the maintainer's OPPO A18 even as a minimal
+diagnostic build, with the root cause not isolated, so the Java
+shell is the default and NativeActivity remains only as a
+builder option (`apkBuildEx(..., javaShell=false)`).
+Maintainers can regenerate the dex with `android-shell/regen.sh`
+(`javac` + `d8`); see [android-shell/README.md](android-shell/README.md).
+
+On Android the full core, GC (128 MiB heap), `fs` in app
+internal storage, threads, and plain-HTTP `net`/`server` work,
+and `gui` software-renders with touch as the mouse; the shell
+forwards hardware keys and the soft keyboard (the KB button
+toggles the IME, characters and backspace reach GUI text
+inputs). HTTPS still fails cleanly on Android — there is no
+app-accessible `libssl` and Born bundles no TLS stack yet —
+while plain HTTP works, and the GUI bitmap font is ASCII. The
+C++ bootstrap compiler cannot build the Android target; the
+Born-written compiler does.
+
+Verification, honestly: the ARM64 console target passes the
+program test cases under `qemu-aarch64` (129 of 130 applicable;
+see CHANGELOG.md), stage 2 == stage 3 is byte-identical,
+`apksigner` v2 verifies the diagnostic and Born Notes APKs,
+`aapt2` badging and `dexdump` show the expected package and
+`BornActivity` natives, and the `.so` exports the five JNI entry
+points plus the legacy `onCreate`. Physical-device proof:
+Born Notes was installed and opened on the maintainer's OPPO
+A18; the UI works and the soft keyboard works, with no crash.
 
 ## HTTPS server and IPv6 (Born 2.10.0)
 
@@ -455,7 +516,7 @@ shipped `born.exe` runs it directly.
 
 For VS Code, [`editors/vscode/`](editors/vscode/) has syntax
 highlighting, snippets, and a zero-dependency client (no npm, no
-build step): copy the folder to `~/.vscode/extensions/born-3.0.0`
+build step): copy the folder to `~/.vscode/extensions/born-3.1.0`
 and reload. Any other LSP client can run `born lsp` the same
 way. Rules and limits: SPEC section 13.3.
 
@@ -519,12 +580,15 @@ limits: SPEC section 13.4 and LIMITATIONS.md.
 The Born compiler and the Born runtime are both written in Born.
 `src-born/` holds the whole compiler — lexer, parser, checker,
 loader, optimizer, assembler, code generator, WebAssembly backend
-(`src-born/wasm.born`), package manager (`src-born/package.born`),
+(`src-born/wasm.born`), ARM64 Android backend and APK
+packager/signer (`src-born/android.born`, `src-born/apk.born`),
+package manager (`src-born/package.born`),
 formatter, language server (`src-born/lsp.born`), and CLI
 (about 25,500 lines of Born, plus generated runtime data) — and
 `runtime-born/` holds the whole runtime (about 16,800 lines:
 garbage collector, strings/lists/maps, fs, net including HTTPS via
-the OS TLS stack, json, math/time, os, gui widgets/layout/images/menus/timers/canvas (Win32/X11), threads and the HTTP/HTTPS server,
+the OS TLS stack, json, math/time, os, gui widgets/layout/images/menus/timers/canvas (Win32/X11/Android), threads and the HTTP/HTTPS server,
+the Android platform layer (`platform-android.born`) and
 the WebAssembly platform layer (`platform-wasm.born`, entered via
 `main-wasm.born`: core + fs/os + json only),
 try unwinding,
@@ -551,9 +615,13 @@ SPEC.md section 13.1. The only non-Born code left in a shipped
 program is three tiny compiler-emitted stubs (the Linux signal
 restorer, 9 bytes, the Windows stack-overflow exception
 handler, 111 bytes, and the Windows thread entry, 12 bytes —
-they must run with almost no stack or before any Born frame), plus
+they must run with almost no stack or before any Born frame),
 the operating system's own libraries (OpenSSL on Linux,
-WinHTTP/Winsock/kernel32 on Windows) for TLS and OS services.
+WinHTTP/Winsock/kernel32 on Windows) for TLS and OS services,
+and — in an Android APK only — the minimal Java host shell
+(`com.born.BornActivity`, about 8.2 KB of dex; host glue like
+the playground's JavaScript, with all app code, runtime, and
+GUI rendering in Born; see [Android](#android-born-310)).
 Python remains build/test tooling only.
 
 Bootstrap proof (Linux x86-64, 2027-01-02; stage 2 and stage 3
@@ -647,7 +715,9 @@ character counts, code points, and error offsets all matched). CI runs on GitHub
 (`.github/workflows/ci.yml`) on Linux and Windows on every push
 to the GitHub repository; the first green run was 2027-01-02.
 
-Native benchmarks measured for 3.0.0 on an AMD EPYC Linux VM,
+Native benchmarks measured for 3.0.0 (the latest published
+native benchmark run; 3.1.0 adds the Android target and does not
+republish x86-64 numbers) on an AMD EPYC Linux VM,
 median of 11 interleaved whole-process runs, fair workloads (size
 from stdin so nothing is pre-computed, outputs verified); method
 and full tables (including C++ and the constant-size rows) in
@@ -675,7 +745,7 @@ compiler-optimization comparison, not loop throughput; the fair
 loop-input row above is the throughput comparison. Record access
 is parity (64.75 vs 64.57 ms is inside VM slice noise).
 
-Stated plainly: Born 3.0.0 is at or ahead of C/C++ on every fair
+Stated plainly: in that 3.0.0 run Born is at or ahead of C/C++ on every fair
 workload above, including recursive fib, the last remaining loss.
 The fib win comes from two general optimizations, not from
 recognizing the benchmark: small pure self-recursive functions are
@@ -713,6 +783,7 @@ runtime code: the split runtime only links what a program uses.
 | [ROADMAP.md](ROADMAP.md) | What is done, what is next, with status |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build/test/benchmark the compiler |
+| [android-shell/README.md](android-shell/README.md) | The minimal Java Android host shell: why it exists, the JNI contract, regenerating the dex |
 | [benchmarks/RESULTS.md](benchmarks/RESULTS.md) | Benchmark method and numbers |
 | [examples/](examples/) | Runnable programs for every feature |
 | [examples/apps/api-client/](examples/apps/api-client/) | Sample app: weather/fx/JSON API client in Born |
@@ -732,14 +803,15 @@ output. `born check --json yourfile.born` output helps too.
 
 ## Versioning
 
-Born 3.0.0 carries a written stability promise:
+Since 3.0.0 Born carries a written stability promise:
 [STABILITY.md](STABILITY.md). In short: semantic versioning, no
 editions; within 3.x a program that compiles keeps compiling
 with the same meaning; breaking syntax, standard-library, CLI, or
 package-format changes wait for a major version with a migration
 note in [CHANGELOG.md](CHANGELOG.md); deprecations are announced
 in a minor release and removed at the next major at the earliest.
-Supported platforms are Windows x86-64, Linux x86-64, and the
+Supported platforms are Windows x86-64, Linux x86-64, Android
+ARM64 (since 3.1.0; device-tested on an OPPO A18), and the
 WebAssembly console core; only the latest 3.x release receives
 fixes (one maintainer — see STABILITY.md for the honest support
 window). 2.0.0 was a major bump because the compiler became

@@ -43,7 +43,10 @@ not claim otherwise.
 - **TLS verification is always on.** HTTPS (`net.get`/`net.post`
   with an `https://` URL) verifies the certificate chain and the
   hostname — WinHTTP on Windows, system OpenSSL on Linux, TLS 1.2
-  or newer with strong cipher suites on Linux. There is
+  or newer with strong cipher suites on Linux. On Android there
+  is no app-accessible `libssl`, so HTTPS fails cleanly with a
+  clear error instead of downgrading to plaintext; plain HTTP
+  on Android is plain HTTP, with the warnings below. There is
   no option to disable verification, and an untrusted or
   wrong-host certificate is a failure, never silently accepted.
   IPv6 literal hosts are verified against IP subject alternative
@@ -147,7 +150,8 @@ not claim otherwise.
   numbers. Be careful with money, sizes, and counters near
   `9223372036854775807`.
 - **Heap memory growth.** Programs allocate from a garbage-collected
-  512 MiB heap (section 12 of SPEC.md). Garbage is reclaimed
+  512 MiB heap (128 MiB on Android; section 12 of SPEC.md).
+  Garbage is reclaimed
   automatically, so allocation churn alone does not grow memory
   without bound; a program whose *live* data grows without bound
   still fills the heap, then fails with a catchable
@@ -170,6 +174,25 @@ not claim otherwise.
   or NaN `x` yields `-9223372036854775808`; `int("...")` of an
   out-of-range number wraps. These are documented semantics, not
   errors.
+
+## Android APKs (since 3.1.0)
+
+An Android APK contains a minimal Java host shell
+(`com.born.BornActivity`, about 8.2 KB of prebuilt dex embedded
+in the compiler) that hosts the Born ARM64 `libborn.so` over
+JNI. The shell is host glue only — surface, touch, keys, and
+the soft keyboard — and contains no app logic; the app code,
+runtime, and GUI rendering are Born. It is the one piece of
+non-Born code in an APK, stated plainly in LIMITATIONS.md and
+`android-shell/README.md`, and its source is in the repo
+(`android-shell/`) so it can be audited and the dex
+regenerated (`android-shell/regen.sh`). The APK signing key
+(`~/.born/android.key.pem`) is a self-signed development key:
+protect it like any signing key, because whoever holds it can
+sign updates your installed app will accept. HTTPS does not
+work on Android yet and fails cleanly (above); do not send
+secrets over plain HTTP from an Android build. Born Notes was device-tested on an OPPO A18 (UI and keyboard
+working, no crash); other Android devices are not yet tested.
 
 ## Language server (`born lsp`, since 2.9.0)
 

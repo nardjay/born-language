@@ -16,11 +16,18 @@ itself. To learn the language, start with [TUTORIAL.md](TUTORIAL.md).
   programs do not link OpenSSL. Building the compiler does not
   need either.
 
-No other dependencies. Born targets Windows and Linux, x86-64
-natively, plus WebAssembly (`--target wasm`) — please do not add
-macOS/Android/ARM64 work without a roadmap decision first. Node is
+No other dependencies. Born targets Windows and Linux (x86-64),
+Android (ARM64, `--target android`, Born-written compiler only;
+the C++ bootstrap cannot build it), plus WebAssembly
+(`--target wasm`) — please do not add macOS work
+without a roadmap decision first. Node is
 only needed to run the wasm test harness
-(`tools/run_wasm_tests.mjs`).
+(`tools/run_wasm_tests.mjs`). Building an APK needs no Java,
+Android SDK, Gradle, or Kotlin: the minimal Java host shell
+ships as a prebuilt dex embedded in `src-born/apk.born`. Only
+maintainers editing the shell need a JDK and the Android SDK
+platform jar, to run `android-shell/regen.sh` (`javac` + `d8`;
+see `android-shell/README.md`).
 
 ## Build
 
@@ -36,7 +43,7 @@ build.bat                  :: Windows: MinGW g++ if present, else MSVC cl
 Check:
 
 ```sh
-./born --version           # Born 3.0.0
+./born --version           # Born 3.1.0
 ./born build examples/main.born -o main && ./main
 # hello Xay / 45 / 55
 ```
@@ -135,14 +142,17 @@ speed: a faster wrong program is a bug.
 
 The runtime is written in Born (`runtime-born/`) and compiled
 ahead of time into position-independent chunks (native machine
-code for linux/windows, wasm function bodies/data for the wasm
-target), embedded in both compilers as `src/runtime_blobs.h` and
-`src-born/runtime-data.born` (generated, checked in).
-`tools/gen_runtime.py` regenerates all three targets
-(`main-linux.born`, `main-windows.born`, `main-wasm.born`); a
+code for linux/windows/android, wasm function bodies/data for
+the wasm target), embedded in both compilers as
+`src/runtime_blobs.h` and `src-born/runtime-data.born`
+(generated, checked in).
+`tools/gen_runtime.py` regenerates the targets
+(`main-linux.born`, `main-windows.born`, `main-wasm.born`,
+`main-android.born`); a
 change to shared runtime code (`core.born`, `fs-os.born`,
-`json.born`) affects every target, and a change to
-`platform-wasm.born` affects only wasm. The runtime
+`json.born`) affects every target, a change to
+`platform-wasm.born` affects only wasm, and a change to
+`platform-android.born` affects only Android. The runtime
 uses `import raw` intrinsics that only `born emit-runtime`
 enables; normal programs cannot import `raw` (SPEC.md 13.1).
 When you change `runtime-born/`, regenerate with born-born (the
@@ -174,17 +184,23 @@ is embedded in the compiler the same way: after editing it, run
 ```text
 src-born/             the Born compiler, written in Born (lexer,
                       parser, checker, loader, optimizer, asm,
-                      codegen, wasm backend, fmt, lsp, debugger
+                      codegen, wasm backend, ARM64 Android
+                      backend + APK packager/signer
+                      (android.born, apk.born), fmt, lsp, debugger
                       (debug.born + debug-runtime.born prompt,
                       embedded via generated debug-data.born),
                       main; DESIGN.md explains it)
+android-shell/        the minimal Java Android host shell
+                      (com.born.BornActivity; prebuilt dex
+                      embedded in src-born/apk.born, regen.sh
+                      rebuilds it with javac + d8)
 editors/vscode/       VS Code extension (grammar, snippets,
                       zero-dependency born lsp client)
 src/born.cpp          the C++ bootstrap compiler (same language;
                       builds src-born/ the first time)
 runtime-born/         the Born runtime, written in Born (core,
                       fs-os, json, net, gui, thread, server,
-                      platform-linux/windows/wasm)
+                      platform-linux/windows/wasm/android)
 src/runtime_blobs.h   generated runtime machine code (do not edit)
 tools/gen_debug_data.py  regenerates src-born/debug-data.born from
                       src-born/debug-runtime.born (--check verifies)
@@ -253,9 +269,12 @@ always be valid JSON. Run it after parser/checker/codegen changes.
 ## Release procedure
 
 1. Bump the version in `src/born.cpp` (`kVersion`) and in
-   `src-born/main.born` (`BORN_VERSION`), and sync
-   README.md, TUTORIAL.md, LIMITATIONS.md, ROADMAP.md, and
-   CHANGELOG.md in the same change. Claims must match reality:
+   `src-born/main.born` (`BORN_VERSION`), and sync all docs in
+   the same change: README.md, SPEC.md, TUTORIAL.md,
+   LIMITATIONS.md, ROADMAP.md, CHANGELOG.md, CONTRIBUTING.md,
+   SECURITY.md, STABILITY.md, `android-shell/README.md`, and
+   the website copy in `website/build.py`. Docs are English
+   only. Claims must match reality:
    CI runs on GitHub Actions (Linux + Windows, every push;
    first green run 2027-01-02), but do not say a GitHub
    Release exists until one is published.
@@ -279,7 +298,13 @@ always be valid JSON. Run it after parser/checker/codegen changes.
    compiler: `born-born2 build src-born/main.born --target
    windows -o born.exe`) and sample (`main.exe`), verify under
    Wine or on a physical Windows PC: `--version`, compile and
-   run `examples/main.born` (`hello Xay` / `45` / `55`).
+   run `examples/main.born` (`hello Xay` / `45` / `55`). Build
+   the Android diagnostic and Born Notes APKs with the
+   Born-written compiler and verify them structurally
+   (`apksigner` v2, `aapt2` badging, `dexdump` natives, `.so`
+   JNI exports). Born Notes is device-tested on an OPPO A18
+   (UI and keyboard working, no crash); never claim device
+   verification for other devices from structural checks alone.
 6. Package `born-X.Y.Z.zip` from a clean tree (source, docs,
    examples, tests, benchmarks, tools, assets, `.github/`,
    `editors/`, `website/` including `website/born.wasm`, `born.exe`,
