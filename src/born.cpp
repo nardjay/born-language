@@ -32,7 +32,15 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 2.7.0";
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+static const char* kVersion = "Born 2.8.0";
 // The raw module (raw memory / syscall / OS-call intrinsics) exists
 // only so the Born-written runtime (runtime-born/) can be compiled.
 // It is enabled solely by `born emit-runtime`; normal programs that
@@ -112,6 +120,37 @@ static int editDistance(const std::string& a, const std::string& b) {
   return prev[m];
 }
 
+// FNV-1a hashes. The 32-bit form names namespace instances
+// (alias$<hex8>$member, see the Loader); the 64-bit form names
+// package cache directories (see the package manager in the CLI).
+static uint32_t fnv1a32(const std::string& s) {
+  uint32_t h = 2166136261u;
+  for (unsigned char c : s) h = (h ^ c) * 16777619u;
+  return h;
+}
+static uint64_t fnv1a64(const std::string& s) {
+  uint64_t h = 14695981039346656037ull;
+  for (unsigned char c : s) h = (h ^ c) * 1099511628211ull;
+  return h;
+}
+static std::string hexPadded(uint64_t v, int width) {
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%0*llx", width, (unsigned long long)v);
+  return buf;
+}
+// Display form of a declaration name: a namespaced member's
+// internal name mathx$abcd1234$Point reads as mathx.Point in
+// diagnostics and type strings. Ordinary names (which cannot
+// contain '$') pass through unchanged.
+static std::string prettyName(const std::string& name) {
+  size_t first = name.find('$');
+  if (first == std::string::npos || first == 0) return name;
+  if (name.size() < first + 10 || name[first + 9] != '$') return name;
+  for (size_t i = first + 1; i < first + 9; i++)
+    if (!std::isxdigit((unsigned char)name[i])) return name;
+  return name.substr(0, first) + "." + name.substr(first + 10);
+}
+
 // ------------------------------------------------------------------ types
 
 enum class TypeKind { Int, Float, Bool, Str, List, Map, Record, Void, Unknown };
@@ -140,7 +179,7 @@ struct Type {
       case TypeKind::Void: return "nothing";
       case TypeKind::List: return "list " + (elem ? elem->str() : std::string("?"));
       case TypeKind::Map: return "map str " + (elem ? elem->str() : std::string("?"));
-      case TypeKind::Record: return record;
+      case TypeKind::Record: return prettyName(record);
       default: return "?";
     }
   }
@@ -451,6 +490,7 @@ struct Param { std::string name; Type type; int line, col; std::string file; };
 
 struct FuncDecl {
   std::string name;
+  bool isPub = false;  // exported through a namespace alias
   std::vector<Param> params;
   Type returnType = Type::simple(TypeKind::Void);
   std::vector<StmtPtr> body;
@@ -462,6 +502,7 @@ struct FuncDecl {
 
 struct RecordDecl {
   std::string name;
+  bool isPub = false;
   std::vector<std::pair<std::string, Type>> fields;
   int line = 1, col = 1;
   std::string file;
@@ -476,6 +517,7 @@ struct GlobalDecl {
   std::string name;
   Type declaredType;
   bool isFix = false;
+  bool isPub = false;
   ExprPtr init;
   int line = 1, col = 1;
   std::string file;
@@ -486,6 +528,13 @@ struct FileImport {
   std::string path;  // as written in the import string
   int line = 1, col = 1;
   std::string file;  // importing file
+  // Namespaced imports: import "mathx.born" as mathx, or a package
+  // import import "mathx" [as mx] (path is then the package name
+  // and alias defaults to it). Plain file imports have no alias.
+  std::string alias;
+  int aliasLine = 1, aliasCol = 1;
+  bool namespaced = false;
+  bool package = false;
 };
 
 struct Program {
@@ -516,6 +565,7 @@ struct Parser {
   std::vector<Token> toks;
   size_t pos = 0;
   int depth = 0;  // current recursive nesting (see kMaxNesting)
+  std::set<std::string> importAliases;  // namespace aliases in this file
 
   Parser(std::string f, Lexer& lx, std::vector<Token> t)
       : file(std::move(f)), lexer(lx), toks(std::move(t)) {}
@@ -608,13 +658,25 @@ struct Parser {
     if (name == "float") return Type::simple(TypeKind::Float);
     if (name == "bool") return Type::simple(TypeKind::Bool);
     if (name == "str") return Type::simple(TypeKind::Str);
+    // Namespaced record type: alias.Point. The dotted name is
+    // rewritten to the module instance's internal name by the
+    // loader, which checks the alias and the pub marker.
+    if (cur().kind == Tok::Dot && peekAt(1).kind == Tok::Ident &&
+        !kKeywords.count(peekAt(1).text)) {
+      take();  // dot
+      name += "." + take().text;
+    }
     return Type::recordOf(name);
   }
   bool startsType() const {
     if (cur().kind != Tok::Ident) return false;
     const std::string& s = cur().text;
-    return s == "int" || s == "float" || s == "bool" || s == "str" ||
-           s == "list" || s == "map" || (!s.empty() && std::isupper((unsigned char)s[0]));
+    if (s == "int" || s == "float" || s == "bool" || s == "str" ||
+        s == "list" || s == "map" ||
+        (!s.empty() && std::isupper((unsigned char)s[0])))
+      return true;
+    // alias.Point annotation (the alias starts lowercase).
+    return peekAt(1).kind == Tok::Dot && peekAt(2).kind == Tok::Ident;
   }
 
   // isMain: this is the program's main file (the only file that may
@@ -641,9 +703,68 @@ struct Parser {
               error(t, "import path must be a plain string, like: import \"helper.born\"");
             path += part.text;
           }
-          if (path.size() < 6 || path.substr(path.size() - 5) != ".born")
-            error(t, "imported file must be a .born file: import \"" + path + "\"");
-          prog.fileImports.push_back({path, t.line, t.col, file});
+          bool isBornFile = path.size() >= 6 &&
+                            path.substr(path.size() - 5) == ".born";
+          FileImport imp;
+          imp.path = path;
+          imp.line = t.line; imp.col = t.col; imp.file = file;
+          imp.aliasLine = t.line; imp.aliasCol = t.col;
+          if (!isBornFile) {
+            // Not a file: a package import, import "mathx". A path
+            // with a slash or a dot was meant as a file.
+            bool packageName = !path.empty() &&
+                std::islower((unsigned char)path[0]);
+            for (char c : path)
+              if (!std::islower((unsigned char)c) &&
+                  !std::isdigit((unsigned char)c) && c != '_')
+                packageName = false;
+            if (!packageName) {
+              if (path.find_first_of("/\\.") != std::string::npos)
+                error(t, "imported file must be a .born file: import \"" + path + "\"");
+              error(t, "invalid package name '" + path +
+                           "' (package names are lowercase letters, "
+                           "digits, and underscores, starting with a "
+                           "letter)");
+            }
+            imp.package = true;
+            imp.namespaced = true;
+            imp.alias = path;
+          }
+          if (isKw("as")) {
+            take();
+            Token at = cur();
+            if (at.kind != Tok::Ident)
+              error(at, "expected an import alias after 'as', like: "
+                        "import \"mathx.born\" as mathx");
+            if (kKeywords.count(at.text))
+              error(at, "import alias '" + at.text +
+                            "' is a keyword; pick another alias");
+            take();
+            static const std::set<std::string> stdModules = {
+                "fs", "net", "json", "math", "time", "str", "os",
+                "bit", "gc", "gui", "thread", "server", "raw"};
+            if (stdModules.count(at.text))
+              error(at, "import alias '" + at.text +
+                            "' is a standard library module name; "
+                            "pick another alias");
+            imp.alias = at.text;
+            imp.aliasLine = at.line; imp.aliasCol = at.col;
+            imp.namespaced = true;
+          }
+          if (imp.namespaced) {
+            static const std::set<std::string> stdModules = {
+                "fs", "net", "json", "math", "time", "str", "os",
+                "bit", "gc", "gui", "thread", "server", "raw"};
+            if (stdModules.count(imp.alias))
+              error(t, "import alias '" + imp.alias +
+                           "' is a standard library module name; "
+                           "import it with another alias, like: "
+                           "import \"" + path + "\" as " + path + "x");
+            if (!importAliases.insert(imp.alias).second)
+              error(t, "import alias '" + imp.alias +
+                           "' is already used in this file");
+          }
+          prog.fileImports.push_back(imp);
           endOfLine();
           skipNewlines();
           continue;
@@ -664,6 +785,16 @@ struct Parser {
           prog.importOrder.push_back(mod);
         prog.importsByFile[file].insert(mod);
         endOfLine();
+      } else if (isKw("pub") &&
+                 (peekAt(1).text == "type" || peekAt(1).text == "fun" ||
+                  peekAt(1).text == "var" || peekAt(1).text == "fix") &&
+                 peekAt(1).kind == Tok::Ident) {
+        // pub is contextual (not a keyword): it exports the
+        // declaration after it through a namespace alias.
+        take();  // pub
+        if (isKw("type")) parseRecord(prog, true);
+        else if (isKw("fun")) parseFunction(prog, true);
+        else parseGlobal(prog, true);
       } else if (isKw("type")) {
         parseRecord(prog);
       } else if (isKw("fun")) {
@@ -692,16 +823,17 @@ struct Parser {
     return prog;
   }
 
-  void parseRecord(Program& prog) {
+  void parseRecord(Program& prog, bool isPub = false) {
     Token t = take();  // type
     RecordDecl rec;
+    rec.isPub = isPub;
     rec.line = t.line; rec.col = t.col; rec.file = file;
     rec.name = expectName("type");
-    if (prog.records.count(rec.name)) error(t, "type '" + rec.name + "' is already defined");
+    if (prog.records.count(rec.name)) error(t, "type '" + prettyName(rec.name) + "' is already defined");
     endOfLine();
     skipNewlines();
     while (!isKw("end")) {
-      if (cur().kind == Tok::End) error(cur(), "type '" + rec.name + "' is missing its end");
+      if (cur().kind == Tok::End) error(cur(), "type '" + prettyName(rec.name) + "' is missing its end");
       Token ft = cur();
       std::string fname = expectName("field");
       Type ftype = parseType();
@@ -717,9 +849,10 @@ struct Parser {
     prog.records[rec.name] = rec;
   }
 
-  void parseGlobal(Program& prog) {
+  void parseGlobal(Program& prog, bool isPub = false) {
     Token t = cur();
     GlobalDecl g;
+    g.isPub = isPub;
     g.line = t.line; g.col = t.col; g.file = file;
     g.isFix = isKw("fix");
     take();
@@ -734,12 +867,13 @@ struct Parser {
     prog.globals.push_back(g);
   }
 
-  void parseFunction(Program& prog) {
+  void parseFunction(Program& prog, bool isPub = false) {
     Token t = take();  // fun
     FuncDecl fn;
+    fn.isPub = isPub;
     fn.line = t.line; fn.col = t.col; fn.file = file;
     fn.name = expectName("function");
-    if (prog.functions.count(fn.name)) error(t, "function '" + fn.name + "' is already defined");
+    if (prog.functions.count(fn.name)) error(t, "function '" + prettyName(fn.name) + "' is already defined");
     expect(Tok::LParen, "'(' after function name");
     skipNewlines();
     if (cur().kind != Tok::RParen) {
@@ -1169,6 +1303,24 @@ struct Parser {
         e->text = name; e->text2 = member;
         return e;
       }
+      // Namespaced call or record literal: mathx.describe(21),
+      // mathx.Vec { x: 1, y: 2 }. The dotted name is rewritten by
+      // the loader (which knows this file's import aliases); a
+      // plain mathx.counter stays a Field node for the loader to
+      // resolve or leave as a local's field.
+      if (cur().kind == Tok::Dot && peekAt(1).kind == Tok::Ident &&
+          !kKeywords.count(peekAt(1).text) &&
+          (peekAt(2).kind == Tok::LParen ||
+           peekAt(2).kind == Tok::LBrace)) {
+        take();  // dot
+        name += "." + take().text;
+        if (cur().kind == Tok::LParen) {
+          auto e = makeExpr(Expr::Call, t);
+          e->text = name;
+          e->args = parseCallArgs();
+          return finish(e);
+        }
+      }
       // Record literal: Player { name: "Xay", hp: 100 }
       if (cur().kind == Tok::LBrace) {
         take(); skipNewlines();
@@ -1263,7 +1415,7 @@ struct Checker {
   void validateType(const Type& t, int line, int col,
                     const std::string& f = "") {
     if (t.kind == TypeKind::Record && !prog.records.count(t.record))
-      errorIn(f, line, col, "unknown type '" + t.record + "'");
+      errorIn(f, line, col, "unknown type '" + prettyName(t.record) + "'");
     if ((t.kind == TypeKind::List || t.kind == TypeKind::Map) && t.elem) validateType(*t.elem, line, col, f);
   }
 
@@ -1285,6 +1437,9 @@ struct Checker {
       // keeps huge names out of the edit-distance DP entirely.
       if (name.size() > cand.size() + 2 || cand.size() > name.size() + 2)
         return;
+      // Namespaced members have internal $-names; never suggest
+      // one for an unqualified typo.
+      if (cand.find('$') != std::string::npos) return;
       int d = editDistance(name, cand);
       if (d < bestDist) { bestDist = d; best = cand; }
     };
@@ -1315,10 +1470,10 @@ struct Checker {
     int gidx = 0;
     for (auto& g : prog.globals) {
       if (globals.count(g.name))
-        errorIn(g.file, g.line, g.col, "'" + g.name + "' is already declared");
+        errorIn(g.file, g.line, g.col, "'" + prettyName(g.name) + "' is already declared");
       if (prog.functions.count(g.name) || prog.records.count(g.name))
         errorIn(g.file, g.line, g.col,
-                "'" + g.name + "' is already used by a function or type");
+                "'" + prettyName(g.name) + "' is already used by a function or type");
       auto sym = std::make_shared<Symbol>();
       sym->name = g.name; sym->fix = g.isFix;
       sym->kind = Symbol::Global; sym->index = gidx++;
@@ -1331,10 +1486,10 @@ struct Checker {
       Type initType = checkExpr(g.init, g.declaredType);
       if (g.declaredType.kind == TypeKind::Unknown) {
         if (initType.kind == TypeKind::Unknown)
-          errorIn(g.file, g.line, g.col, "cannot tell the type of '" + g.name + "'; write it like: var " + g.name + " list int = []");
+          errorIn(g.file, g.line, g.col, "cannot tell the type of '" + prettyName(g.name) + "'; write it like: var " + g.name + " list int = []");
         g.symbol->type = initType;
       } else if (!assignable(g.declaredType, initType)) {
-        errorIn(g.file, g.line, g.col, "'" + g.name + "' is " + g.declaredType.str() +
+        errorIn(g.file, g.line, g.col, "'" + prettyName(g.name) + "' is " + g.declaredType.str() +
               " but the value is " + initType.str());
       }
     }
@@ -1343,7 +1498,7 @@ struct Checker {
       FuncDecl& fn = prog.functions[name];
       if (fn.params.size() > 8)
         errorIn(fn.file, fn.line, fn.col,
-                "function '" + fn.name + "' has more than 8 parameters");
+                "function '" + prettyName(fn.name) + "' has more than 8 parameters");
       for (auto& p : fn.params) validateType(p.type, p.line, p.col, p.file);
       validateType(fn.returnType, fn.line, fn.col, fn.file);
       currentFunc = &fn;
@@ -1363,7 +1518,7 @@ struct Checker {
       }
       checkBlock(fn.body);
       if (fn.returnType.kind != TypeKind::Void && !blockReturns(fn.body))
-        errorIn(fn.file, fn.line, fn.col, "function '" + fn.name + "' must ret a " +
+        errorIn(fn.file, fn.line, fn.col, "function '" + prettyName(fn.name) + "' must ret a " +
               fn.returnType.str() + " on every path");
       scopes.clear();
     }
@@ -1575,12 +1730,12 @@ struct Checker {
         } else {
           Type want = currentFunc->returnType;
           if (want.kind == TypeKind::Void) {
-            if (s->expr) errorAt(*s, "function '" + currentFunc->name + "' returns nothing, so ret cannot have a value");
+            if (s->expr) errorAt(*s, "function '" + prettyName(currentFunc->name) + "' returns nothing, so ret cannot have a value");
           } else {
-            if (!s->expr) errorAt(*s, "function '" + currentFunc->name + "' must ret a " + want.str());
+            if (!s->expr) errorAt(*s, "function '" + prettyName(currentFunc->name) + "' must ret a " + want.str());
             Type t = checkExpr(s->expr, want);
             if (!assignable(want, t))
-              errorAt(*s, "function '" + currentFunc->name + "' must ret " + want.str() + ", got " + t.str());
+              errorAt(*s, "function '" + prettyName(currentFunc->name) + "' must ret " + want.str() + ", got " + t.str());
           }
         }
         break;
@@ -1593,7 +1748,7 @@ struct Checker {
     if (e->kind == Expr::Ident) {
       auto sym = lookup(e->text);
       if (!sym) unknownName(*e);
-      if (sym->fix) errorAt(*e, "'" + e->text + "' is fix and cannot be changed");
+      if (sym->fix) errorAt(*e, "'" + prettyName(e->text) + "' is fix and cannot be changed");
       e->symbol = sym;
       e->type = sym->type;
       return sym->type;
@@ -1616,7 +1771,7 @@ struct Checker {
           const RecordDecl& rec = prog.records[obj.record];
           int idx = rec.fieldIndex(node->text);
           if (idx < 0)
-            errorAt(*node, "type " + obj.record + " has no field '" + node->text + "'");
+            errorAt(*node, "type " + prettyName(obj.record) + " has no field '" + node->text + "'");
           obj = rec.fields[idx].second;
         } else {
           Type idx = checkExpr(node->args[1], Type());
@@ -1734,6 +1889,8 @@ struct Checker {
       sigs["os.name"] = {{}, T(TypeKind::Str)};
       sigs["os.err"] = {{T(TypeKind::Str)}, T(TypeKind::Void)};
       sigs["os.cwd"] = {{}, T(TypeKind::Str)};
+      sigs["os.run"] = {{listStr}, T(TypeKind::Int)};
+      sigs["os.capture"] = {{listStr}, T(TypeKind::Str)};
       for (const char* f : {"and", "or", "xor", "shl", "shr", "ushr"})
         sigs[std::string("bit.") + f] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
       sigs["bit.not"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
@@ -1946,7 +2103,7 @@ struct Checker {
       case Expr::RecordLit: {
         auto it = prog.records.find(e->text);
         if (it == prog.records.end())
-          errorAt(*e, "unknown type '" + e->text + "'");
+          errorAt(*e, "unknown type '" + prettyName(e->text) + "'");
         const RecordDecl& rec = it->second;
         std::set<std::string> seen;
         for (auto& f : e->fields) {
@@ -1962,7 +2119,7 @@ struct Checker {
         }
         for (auto& f : rec.fields)
           if (!seen.count(f.first))
-            errorAt(*e, "missing field '" + f.first + "' for type " + rec.name);
+            errorAt(*e, "missing field '" + f.first + "' for type " + prettyName(rec.name));
         result = Type::recordOf(rec.name);
         break;
       }
@@ -1984,7 +2141,7 @@ struct Checker {
             const RecordDecl& rec = prog.records[obj.record];
             int idx = rec.fieldIndex(node->text);
             if (idx < 0)
-              errorAt(*node, "type " + obj.record + " has no field '" + node->text + "'");
+              errorAt(*node, "type " + prettyName(obj.record) + " has no field '" + node->text + "'");
             obj = rec.fields[idx].second;
           } else {
             Type idx = checkExpr(node->args[1], Type());
@@ -2237,7 +2394,7 @@ struct Checker {
     }
     FuncDecl& fn = it->second;
     if (e->args.size() != fn.params.size())
-      errorAt(*e, "function '" + name + "' takes " +
+      errorAt(*e, "function '" + prettyName(name) + "' takes " +
               std::to_string(fn.params.size()) + " argument(s), got " +
               std::to_string(e->args.size()));
     for (size_t i = 0; i < e->args.size(); i++) {
@@ -2639,11 +2796,17 @@ struct Asm {
 // ------------------------------------------------------------------ loader
 //
 // Multi-file programs: import "helper.born" brings that file's
-// functions, types, and globals into the program. Names live in one
-// program-wide namespace (a duplicate name in two files is a compile
-// error naming both files). Only the main file may contain start.
-// Imported files may import further files; a file imported more than
-// once is included once; circular imports are an error. Paths are
+// functions, types, and globals into the program-wide namespace (a
+// duplicate name in two plainly-imported files is a compile error
+// naming both files). import "mathx.born" as mathx (or a package
+// import import "mathx") is a separate namespace instance: the
+// entry file plus the files it plain-imports, with declarations
+// renamed alias$<hash>$name and only pub declarations reachable
+// through the alias. Renaming is scope-aware and happens here, so
+// the checker, optimizer, and code generators see ordinary names.
+// Only the main file may contain start. Imported files may import
+// further files; a file imported more than once into one instance
+// is included once; circular imports are an error. Paths are
 // relative to the importing file. Built-in module imports (fs, net,
 // ...) stay per file: each file imports what it uses.
 
@@ -2721,7 +2884,7 @@ static void mergeProgram(Program& dst, Program& src) {
     if (dst.records.count(name)) {
       const RecordDecl& other = dst.records[name];
       fail(rec.file, rec.line, rec.col,
-           "type '" + name + "' is already defined in " + other.file +
+           "type '" + prettyName(name) + "' is already defined in " + other.file +
                ":" + std::to_string(other.line),
            sourceLineOf(rec.file, rec.line));
     }
@@ -2733,7 +2896,7 @@ static void mergeProgram(Program& dst, Program& src) {
     if (dst.functions.count(name)) {
       const FuncDecl& other = dst.functions[name];
       fail(fn.file, fn.line, fn.col,
-           "function '" + name + "' is already defined in " + other.file +
+           "function '" + prettyName(name) + "' is already defined in " + other.file +
                ":" + std::to_string(other.line),
            sourceLineOf(fn.file, fn.line));
     }
@@ -2749,69 +2912,629 @@ static void mergeProgram(Program& dst, Program& src) {
 
 struct Loader {
   bool requireStart = true;  // false only for emit-runtime
-  std::set<std::string> done;          // canonical paths already merged
-  std::vector<std::string> stackCanon; // import chain (cycle detection)
-  std::vector<std::string> stackDisplay;
+  // Package imports: name -> entry file display path, filled by
+  // the CLI package resolution before loading. Empty when there is
+  // no manifest context (a package import is then an error).
+  std::map<std::string, std::string> packages;
+
+  struct Instance;
+  struct FileNode;
+  using InstancePtr = std::shared_ptr<Instance>;
+
+  enum class DeclKind { Fun, Record, Global };
+  struct DeclInfo {
+    bool hasFun = false, hasRecord = false, hasGlobal = false;
+    bool funPub = false, recordPub = false, globalPub = false;
+    bool globalFix = false;
+    std::string funFile, recordFile, globalFile;
+    int funLine = 0, recordLine = 0, globalLine = 0;
+    int funCol = 0, recordCol = 0, globalCol = 0;
+    bool has(DeclKind k) const {
+      return k == DeclKind::Fun ? hasFun
+             : k == DeclKind::Record ? hasRecord : hasGlobal;
+    }
+    bool pub(DeclKind k) const {
+      return k == DeclKind::Fun ? funPub
+             : k == DeclKind::Record ? recordPub : globalPub;
+    }
+    bool anyPub() const {
+      return (hasFun && funPub) || (hasRecord && recordPub) ||
+             (hasGlobal && globalPub);
+    }
+  };
+  // One namespace instance: the program-wide plain namespace
+  // (prefix ""), or a namespaced module (entry file plus the files
+  // it plain-imports, transitively) whose declarations are renamed
+  // with prefix alias$<fnv1a32 of the entry canonical path>$.
+  struct Instance {
+    std::string prefix;
+    std::string firstAlias;  // alias of the first import (display)
+    std::string entryCanon;
+    bool loading = false;
+    std::set<std::string> fileCanons;
+    std::map<std::string, DeclInfo> decls;  // original name -> decl
+    std::vector<FileNode*> files;
+  };
+  struct FileNode {
+    InstancePtr inst;
+    std::string canon, display;
+    Program own;
+    std::map<std::string, InstancePtr> aliases;
+    std::map<std::string, FileImport> aliasSites;
+    int completion = -1;
+  };
+
+  std::vector<std::unique_ptr<FileNode>> nodes;
+  std::vector<FileNode*> completionOrder;  // imports before importer
+  std::vector<FileNode*> stack;            // import chain (cycles)
+  std::vector<InstancePtr> instances;
+  std::map<std::string, InstancePtr> nsInstances;  // entry canon -> inst
+  InstancePtr globalInst;
+
+  static std::string canonPath(const std::string& displayPath) {
+    std::error_code ec;
+    return std::filesystem::weakly_canonical(
+               std::filesystem::absolute(displayPath, ec), ec)
+        .string();
+  }
+  [[noreturn]] static void failAt(const std::string& file, int line,
+                                  int col, const std::string& msg) {
+    fail(file, line, col, msg, sourceLineOf(file, line));
+  }
+  [[noreturn]] static void failExpr(const Expr& e,
+                                    const std::string& msg) {
+    failAt(e.file, e.line, e.col, msg);
+  }
 
   Program load(const std::string& displayPath, bool isMain,
                const FileImport* site) {
-    std::error_code ec;
-    std::string canon =
-        std::filesystem::weakly_canonical(
-            std::filesystem::absolute(displayPath, ec), ec)
-            .string();
-    for (size_t i = 0; i < stackCanon.size(); i++) {
-      if (stackCanon[i] == canon && site) {
-        std::string chain;
-        for (size_t j = i; j < stackDisplay.size(); j++)
-          chain += stackDisplay[j] + " -> ";
-        chain += displayPath;
-        fail(site->file, site->line, site->col,
-             "circular import: " + chain,
-             sourceLineOf(site->file, site->line));
-      }
+    globalInst = std::make_shared<Instance>();
+    instances.push_back(globalInst);
+    traverse(globalInst, displayPath, isMain, site);
+    collectDecls();
+    validateAliases();
+    for (FileNode* node : completionOrder) renameFile(node);
+    Program result;
+    for (FileNode* node : completionOrder)
+      mergeProgram(result, node->own);
+    return result;
+  }
+
+  [[noreturn]] void circular(const FileImport& site, size_t from,
+                             const std::string& targetDisplay) {
+    std::string chain;
+    for (size_t j = from; j < stack.size(); j++)
+      chain += stack[j]->display + " -> ";
+    chain += targetDisplay;
+    failAt(site.file, site.line, site.col, "circular import: " + chain);
+  }
+
+  FileNode* traverse(InstancePtr inst, const std::string& displayPath,
+                     bool isMain, const FileImport* site) {
+    std::string canon = canonPath(displayPath);
+    if (inst->fileCanons.count(canon)) {
+      for (size_t i = 0; i < stack.size(); i++)
+        if (stack[i]->inst == inst && stack[i]->canon == canon && site)
+          circular(*site, i, displayPath);
+      for (FileNode* f : inst->files)
+        if (f->canon == canon) return f;
+      return nullptr;  // unreachable: fileCanons and files agree
     }
-    if (done.count(canon)) return Program();
-    // stackCanon holds the main file plus the imports above this
-    // one, so this allows kMaxImportDepth imported files in a chain.
-    if ((int)stackCanon.size() > kMaxImportDepth) {
+    // stack holds the main file plus the imports above this one,
+    // so this allows kMaxImportDepth imported files in a chain.
+    if ((int)stack.size() > kMaxImportDepth) {
       if (site)
-        fail(site->file, site->line, site->col,
-             "import chain is too deep (limit " +
-                 std::to_string(kMaxImportDepth) + " files)",
-             sourceLineOf(site->file, site->line));
+        failAt(site->file, site->line, site->col,
+               "import chain is too deep (limit " +
+                   std::to_string(kMaxImportDepth) + " files)");
       fail(displayPath, 0, 0, "import chain is too deep", "");
     }
     std::string source, readErr;
     if (!readFileText(displayPath, source, readErr)) {
+      if (site && site->package)
+        failAt(site->file, site->line, site->col,
+               "cannot open package '" + site->path + "' entry file " +
+                   displayPath + ": " + readErr);
       if (site)
-        fail(site->file, site->line, site->col,
-             "cannot open imported file '" + site->path + "' (looked for " +
-                 displayPath + "): " + readErr,
-             sourceLineOf(site->file, site->line));
+        failAt(site->file, site->line, site->col,
+               "cannot open imported file '" + site->path +
+                   "' (looked for " + displayPath + "): " + readErr);
       fail(displayPath, 0, 0, readErr, "");
     }
     Lexer lexer(displayPath, source);
     Parser parser(displayPath, lexer, lexer.run());
-    Program own = parser.parseProgram(isMain, isMain && requireStart);
-    done.insert(canon);
-    stackCanon.push_back(canon);
-    stackDisplay.push_back(displayPath);
-    Program result;
-    std::filesystem::path dir = std::filesystem::path(displayPath).parent_path();
-    for (auto& imp : own.fileImports) {
-      std::filesystem::path child = std::filesystem::path(imp.path);
-      if (child.is_relative()) child = dir / child;
-      std::string childDisplay = child.lexically_normal().string();
-      Program childProg = load(childDisplay, false, &imp);
-      mergeProgram(result, childProg);
+    auto owner = std::make_unique<FileNode>();
+    FileNode* node = owner.get();
+    node->inst = inst;
+    node->canon = canon;
+    node->display = displayPath;
+    node->own = parser.parseProgram(isMain, isMain && requireStart);
+    nodes.push_back(std::move(owner));
+    inst->files.push_back(node);
+    inst->fileCanons.insert(canon);
+    stack.push_back(node);
+    std::filesystem::path dir =
+        std::filesystem::path(displayPath).parent_path();
+    for (size_t idx = 0; idx < node->own.fileImports.size(); idx++) {
+      FileImport imp = node->own.fileImports[idx];
+      if (!imp.namespaced) {
+        std::filesystem::path child = std::filesystem::path(imp.path);
+        if (child.is_relative()) child = dir / child;
+        traverse(inst, child.lexically_normal().string(), false, &imp);
+        continue;
+      }
+      std::string targetDisplay;
+      if (imp.package) {
+        auto it = packages.find(imp.path);
+        if (it == packages.end())
+          failAt(imp.file, imp.line, imp.col,
+                 "unknown package '" + imp.path +
+                     "' (add it to born.toml dependencies and run: "
+                     "born install)");
+        targetDisplay = it->second;
+      } else {
+        std::filesystem::path child = std::filesystem::path(imp.path);
+        if (child.is_relative()) child = dir / child;
+        targetDisplay = child.lexically_normal().string();
+      }
+      std::string targetCanon = canonPath(targetDisplay);
+      InstancePtr target;
+      auto it = nsInstances.find(targetCanon);
+      if (it != nsInstances.end()) {
+        target = it->second;
+        if (target->loading) {
+          size_t from = 0;
+          for (size_t i = 0; i < stack.size(); i++)
+            if (stack[i]->inst == target &&
+                stack[i]->canon == targetCanon) {
+              from = i;
+              break;
+            }
+          circular(imp, from, targetDisplay);
+        }
+      } else {
+        target = std::make_shared<Instance>();
+        target->firstAlias = imp.alias;
+        target->entryCanon = targetCanon;
+        std::string canonSlash = targetCanon;
+        for (char& c : canonSlash)
+          if (c == '\\') c = '/';
+        target->prefix = imp.alias + "$" +
+                         hexPadded(fnv1a32(canonSlash), 8) + "$";
+        nsInstances[targetCanon] = target;
+        instances.push_back(target);
+        target->loading = true;
+        traverse(target, targetDisplay, false, &imp);
+        target->loading = false;
+      }
+      node->aliases[imp.alias] = target;
+      node->aliasSites[imp.alias] = imp;
     }
-    stackCanon.pop_back();
-    stackDisplay.pop_back();
-    mergeProgram(result, own);
-    return result;
+    stack.pop_back();
+    node->completion = (int)completionOrder.size();
+    completionOrder.push_back(node);
+    return node;
+  }
+
+  static std::string displayDecl(const InstancePtr& inst,
+                                 const std::string& name) {
+    return inst->prefix.empty() ? name
+                                : inst->firstAlias + "." + name;
+  }
+
+  void addDecl(const InstancePtr& inst, DeclKind kind,
+               const std::string& name, bool isPub, bool isFix,
+               const std::string& file, int line, int col) {
+    DeclInfo& d = inst->decls[name];
+    std::string shown = displayDecl(inst, name);
+    if (d.has(kind)) {
+      if (kind == DeclKind::Fun)
+        failAt(file, line, col,
+               "function '" + shown + "' is already defined in " +
+                   d.funFile + ":" + std::to_string(d.funLine));
+      if (kind == DeclKind::Record)
+        failAt(file, line, col,
+               "type '" + shown + "' is already defined in " +
+                   d.recordFile + ":" + std::to_string(d.recordLine));
+      failAt(file, line, col, "'" + shown + "' is already declared");
+    }
+    // A global cannot share a name with a function or type (the
+    // checker rule, applied here so namespace members stay
+    // unambiguous). A function and a type may share a name: calls
+    // and constructions tell them apart.
+    if (kind == DeclKind::Global && (d.hasFun || d.hasRecord))
+      failAt(file, line, col,
+             "'" + shown + "' is already used by a function or type");
+    if (kind != DeclKind::Global && d.hasGlobal)
+      failAt(d.globalFile, d.globalLine, d.globalCol,
+             "'" + shown + "' is already used by a function or type");
+    switch (kind) {
+      case DeclKind::Fun:
+        d.hasFun = true; d.funPub = isPub;
+        d.funFile = file; d.funLine = line; d.funCol = col;
+        break;
+      case DeclKind::Record:
+        d.hasRecord = true; d.recordPub = isPub;
+        d.recordFile = file; d.recordLine = line; d.recordCol = col;
+        break;
+      case DeclKind::Global:
+        d.hasGlobal = true; d.globalPub = isPub; d.globalFix = isFix;
+        d.globalFile = file; d.globalLine = line; d.globalCol = col;
+        break;
+    }
+  }
+
+  void collectDecls() {
+    for (auto& inst : instances) {
+      std::vector<FileNode*> files = inst->files;
+      std::sort(files.begin(), files.end(),
+                [](FileNode* a, FileNode* b) {
+                  return a->completion < b->completion;
+                });
+      for (FileNode* node : files) {
+        Program& prog = node->own;
+        for (auto& name : prog.recordOrder) {
+          RecordDecl& rec = prog.records[name];
+          addDecl(inst, DeclKind::Record, name, rec.isPub, false,
+                  rec.file, rec.line, rec.col);
+        }
+        for (auto& name : prog.functionOrder) {
+          FuncDecl& fn = prog.functions[name];
+          addDecl(inst, DeclKind::Fun, name, fn.isPub, false, fn.file,
+                  fn.line, fn.col);
+        }
+        for (auto& g : prog.globals)
+          addDecl(inst, DeclKind::Global, g.name, g.isPub, g.isFix,
+                  g.file, g.line, g.col);
+      }
+    }
+  }
+
+  void validateAliases() {
+    for (auto& owner : nodes) {
+      FileNode* node = owner.get();
+      for (auto& kv : node->aliasSites) {
+        const std::string& alias = kv.first;
+        bool clash = node->own.records.count(alias) ||
+                     node->own.functions.count(alias);
+        for (auto& g : node->own.globals)
+          if (g.name == alias) clash = true;
+        if (clash)
+          failAt(kv.second.file, kv.second.aliasLine,
+                 kv.second.aliasCol,
+                 "import alias '" + alias +
+                     "' conflicts with a top-level name in this file; "
+                     "pick another alias");
+      }
+    }
+  }
+
+  // Resolve alias.member for one wanted kind, checking that the
+  // member exists and is pub. Returns the internal (mangled) name.
+  std::string resolveMember(FileNode* node, const std::string& alias,
+                            const std::string& member, DeclKind want,
+                            const std::string& file, int line, int col,
+                            const std::string& wrongKind) {
+    InstancePtr target = node->aliases[alias];
+    auto it = target->decls.find(member);
+    if (it == target->decls.end())
+      failAt(file, line, col,
+             "module '" + alias + "' has no '" + member + "'");
+    const DeclInfo& d = it->second;
+    if (d.has(want)) {
+      if (!d.pub(want))
+        failAt(file, line, col,
+               "'" + member + "' is private in module '" + alias +
+                   "' (mark it pub to export it)");
+      return target->prefix + member;
+    }
+    if (!d.anyPub())
+      failAt(file, line, col,
+             "'" + member + "' is private in module '" + alias +
+                 "' (mark it pub to export it)");
+    failAt(file, line, col, wrongKind);
+  }
+  std::string resolveMemberExpr(FileNode* node,
+                                const std::string& alias,
+                                const std::string& member,
+                                DeclKind want, const Expr& e,
+                                const std::string& wrongKind) {
+    return resolveMember(node, alias, member, want, e.file, e.line,
+                         e.col, wrongKind);
+  }
+
+  [[noreturn]] void notModule(FileNode* node, const std::string& alias,
+                              const Expr& e, bool isLocal) {
+    if (isLocal || node->inst->decls.count(alias))
+      failExpr(e, "'" + alias +
+                      "' is not a module; only an imported namespace "
+                      "alias can be used like " +
+                      alias + ".name");
+    failExpr(e, "unknown module alias '" + alias +
+                    "' (import it first, like: import \"" + alias +
+                    ".born\" as " + alias + ")");
+  }
+
+  void rewriteType(FileNode* node, Type& t, const std::string& file,
+                   int line, int col) {
+    if ((t.kind == TypeKind::List || t.kind == TypeKind::Map) && t.elem) {
+      rewriteType(node, *t.elem, file, line, col);
+      return;
+    }
+    if (t.kind != TypeKind::Record) return;
+    size_t dot = t.record.find('.');
+    if (dot != std::string::npos) {
+      std::string alias = t.record.substr(0, dot);
+      std::string member = t.record.substr(dot + 1);
+      if (!node->aliases.count(alias))
+        failAt(file, line, col, "unknown type '" + t.record + "'");
+      t.record = resolveMember(
+          node, alias, member, DeclKind::Record, file, line, col,
+          "'" + alias + "." + member + "' is not a type in module '" +
+              alias + "'");
+      return;
+    }
+    auto it = node->inst->decls.find(t.record);
+    if (it != node->inst->decls.end() && it->second.hasRecord)
+      t.record = node->inst->prefix + t.record;
+    // Otherwise leave it: the checker reports the unknown type.
+  }
+
+  using Scope = std::vector<std::set<std::string>>;
+  static bool isLocal(const Scope& scopes, const std::string& name) {
+    for (auto& sc : scopes)
+      if (sc.count(name)) return true;
+    return false;
+  }
+
+  // Scope-aware renaming of one expression tree. Iterative: a flat
+  // operator chain is thousands of nodes deep. Locals/params shadow
+  // globals and (for field access) aliases; a dotted call is
+  // always a namespace call.
+  void renameExpr(FileNode* node, const ExprPtr& root,
+                  const Scope& scopes) {
+    if (!root) return;
+    const std::string& prefix = node->inst->prefix;
+    std::vector<ExprPtr> work = {root};
+    auto pushKids = [&](const ExprPtr& e) {
+      for (size_t i = e->fields.size(); i-- > 0;)
+        work.push_back(e->fields[i].second);
+      for (size_t i = e->args.size(); i-- > 0;)
+        work.push_back(e->args[i]);
+    };
+    while (!work.empty()) {
+      ExprPtr e = work.back();
+      work.pop_back();
+      switch (e->kind) {
+        case Expr::Ident: {
+          if (!isLocal(scopes, e->text)) {
+            auto it = node->inst->decls.find(e->text);
+            if (it != node->inst->decls.end() && it->second.hasGlobal)
+              e->text = prefix + e->text;
+          }
+          break;
+        }
+        case Expr::Call: {
+          size_t dot = e->text.find('.');
+          if (dot != std::string::npos) {
+            std::string alias = e->text.substr(0, dot);
+            std::string member = e->text.substr(dot + 1);
+            if (!node->aliases.count(alias))
+              notModule(node, alias, *e, isLocal(scopes, alias));
+            e->text = resolveMemberExpr(
+                node, alias, member, DeclKind::Fun, *e,
+                "'" + alias + "." + member +
+                    "' is not a function in module '" + alias +
+                    "'; it cannot be called");
+          } else if (!isLocal(scopes, e->text)) {
+            auto it = node->inst->decls.find(e->text);
+            if (it != node->inst->decls.end() && it->second.hasFun)
+              e->text = prefix + e->text;
+          }
+          pushKids(e);
+          break;
+        }
+        case Expr::RecordLit: {
+          size_t dot = e->text.find('.');
+          if (dot != std::string::npos) {
+            std::string alias = e->text.substr(0, dot);
+            std::string member = e->text.substr(dot + 1);
+            if (!node->aliases.count(alias))
+              notModule(node, alias, *e, isLocal(scopes, alias));
+            e->text = resolveMemberExpr(
+                node, alias, member, DeclKind::Record, *e,
+                "'" + alias + "." + member +
+                    "' is not a type in module '" + alias +
+                    "'; it cannot be constructed");
+          } else {
+            auto it = node->inst->decls.find(e->text);
+            if (it != node->inst->decls.end() && it->second.hasRecord)
+              e->text = prefix + e->text;
+          }
+          pushKids(e);
+          break;
+        }
+        case Expr::Field: {
+          ExprPtr base = e->args[0];
+          if (base->kind == Expr::Ident &&
+              node->aliases.count(base->text) &&
+              !isLocal(scopes, base->text)) {
+            std::string alias = base->text;
+            std::string member = e->text;
+            const DeclInfo& d =
+                node->aliases[alias]->decls.count(member)
+                    ? node->aliases[alias]->decls[member]
+                    : DeclInfo();
+            std::string what = d.hasFun && d.hasRecord
+                                   ? "a function and a type"
+                               : d.hasFun ? "a function"
+                                          : "a type";
+            std::string mangled = resolveMemberExpr(
+                node, alias, member, DeclKind::Global, *e,
+                "'" + alias + "." + member + "' is " + what +
+                    " in module '" + alias + "', not a value");
+            e->kind = Expr::Ident;
+            e->text = mangled;
+            e->text2.clear();
+            e->args.clear();
+          } else {
+            work.push_back(base);
+          }
+          break;
+        }
+        case Expr::ModuleCall: {
+          if (e->text == "thread" && e->text2 == "spawn" &&
+              !e->args.empty()) {
+            ExprPtr w = e->args[0];
+            if (w->kind == Expr::Field && !w->args.empty() &&
+                w->args[0]->kind == Expr::Ident &&
+                node->aliases.count(w->args[0]->text) &&
+                !isLocal(scopes, w->args[0]->text)) {
+              std::string alias = w->args[0]->text;
+              std::string member = w->text;
+              std::string mangled = resolveMemberExpr(
+                  node, alias, member, DeclKind::Fun, *w,
+                  "'" + alias + "." + member +
+                      "' is not a function in module '" + alias +
+                      "'; thread.spawn needs a function");
+              w->kind = Expr::Ident;
+              w->text = mangled;
+              w->text2.clear();
+              w->args.clear();
+            } else if (w->kind == Expr::Ident &&
+                       !isLocal(scopes, w->text)) {
+              auto it = node->inst->decls.find(w->text);
+              if (it != node->inst->decls.end() && it->second.hasFun)
+                w->text = prefix + w->text;
+            }
+            for (size_t i = e->args.size(); i-- > 1;)
+              work.push_back(e->args[i]);
+          } else {
+            pushKids(e);
+          }
+          break;
+        }
+        default:
+          pushKids(e);
+          break;
+      }
+    }
+  }
+
+  void renameBlock(FileNode* node, std::vector<StmtPtr>& body,
+                   Scope& scopes) {
+    for (auto& s : body) renameStmt(node, s, scopes);
+  }
+  void renameScopedBlock(FileNode* node, std::vector<StmtPtr>& body,
+                         Scope& scopes) {
+    scopes.push_back({});
+    renameBlock(node, body, scopes);
+    scopes.pop_back();
+  }
+  void renameStmt(FileNode* node, StmtPtr s, Scope& scopes) {
+    switch (s->kind) {
+      case Stmt::VarDecl:
+        rewriteType(node, s->declaredType, s->file, s->line, s->col);
+        if (s->expr) renameExpr(node, s->expr, scopes);
+        scopes.back().insert(s->name);
+        break;
+      case Stmt::Assign:
+      case Stmt::CompoundAssign:
+        renameExpr(node, s->target, scopes);
+        renameExpr(node, s->expr, scopes);
+        break;
+      case Stmt::Out:
+      case Stmt::ExprStmt:
+      case Stmt::Fail:
+      case Stmt::Ret:
+        if (s->expr) renameExpr(node, s->expr, scopes);
+        break;
+      case Stmt::If:
+        renameExpr(node, s->expr, scopes);
+        renameScopedBlock(node, s->body, scopes);
+        for (auto& ei : s->elseIfs) {
+          renameExpr(node, ei.first, scopes);
+          renameScopedBlock(node, ei.second, scopes);
+        }
+        if (s->hasElse) renameScopedBlock(node, s->elseBody, scopes);
+        break;
+      case Stmt::While:
+        renameExpr(node, s->expr, scopes);
+        renameScopedBlock(node, s->body, scopes);
+        break;
+      case Stmt::ForRange:
+        renameExpr(node, s->expr, scopes);
+        renameExpr(node, s->expr2, scopes);
+        scopes.push_back({s->name});
+        renameBlock(node, s->body, scopes);
+        scopes.pop_back();
+        break;
+      case Stmt::ForList:
+        renameExpr(node, s->expr, scopes);
+        scopes.push_back({s->name});
+        renameBlock(node, s->body, scopes);
+        scopes.pop_back();
+        break;
+      case Stmt::Try:
+        renameScopedBlock(node, s->body, scopes);
+        scopes.push_back({s->name});
+        renameBlock(node, s->elseBody, scopes);
+        scopes.pop_back();
+        break;
+      case Stmt::Break:
+      case Stmt::Continue:
+        break;
+    }
+  }
+
+  void renameFile(FileNode* node) {
+    Program& prog = node->own;
+    const std::string& prefix = node->inst->prefix;
+    {
+      std::map<std::string, RecordDecl> records;
+      std::vector<std::string> order;
+      for (auto& name : prog.recordOrder) {
+        RecordDecl rec = prog.records[name];
+        for (auto& f : rec.fields)
+          rewriteType(node, f.second, rec.file, rec.line, rec.col);
+        rec.name = prefix + name;
+        order.push_back(rec.name);
+        records[rec.name] = rec;
+      }
+      prog.records = records;
+      prog.recordOrder = order;
+    }
+    {
+      std::map<std::string, FuncDecl> functions;
+      std::vector<std::string> order;
+      for (auto& name : prog.functionOrder) {
+        FuncDecl fn = prog.functions[name];
+        for (auto& p : fn.params)
+          rewriteType(node, p.type, p.file, p.line, p.col);
+        rewriteType(node, fn.returnType, fn.file, fn.line, fn.col);
+        Scope scopes = {{}};
+        for (auto& p : fn.params) scopes.back().insert(p.name);
+        renameBlock(node, fn.body, scopes);
+        fn.name = prefix + name;
+        order.push_back(fn.name);
+        functions[fn.name] = fn;
+      }
+      prog.functions = functions;
+      prog.functionOrder = order;
+    }
+    for (auto& g : prog.globals) {
+      rewriteType(node, g.declaredType, g.file, g.line, g.col);
+      Scope scopes;
+      renameExpr(node, g.init, scopes);
+      g.name = prefix + g.name;
+    }
+    if (prog.hasStart) {
+      Scope scopes = {{}};
+      renameBlock(node, prog.startBody, scopes);
+    }
   }
 };
+
 
 // ------------------------------------------------------------------ optimizer
 //
@@ -6727,6 +7450,8 @@ struct CodeGen {
         {"os.name", "rt_os_name", {}, S},
         {"os.err", "rt_os_err", {S}, Type::simple(TypeKind::Void)},
         {"os.cwd", "rt_os_cwd", {}, S},
+        {"os.run", "rt_os_run", {Type::listOf(S)}, I},
+        {"os.capture", "rt_os_capture", {Type::listOf(S)}, S},
         {"bit.and", "rt_bit_and", {I, I}, I},
         {"bit.or", "rt_bit_or", {I, I}, I},
         {"bit.xor", "rt_bit_xor", {I, I}, I},
@@ -9871,6 +10596,8 @@ struct WaGen {
         {"os.name", "rt_os_name||i"},
         {"os.err", "rt_os_err|i|v"},
         {"os.cwd", "rt_os_cwd||i"},
+        {"os.run", "rt_os_run|i|i"},
+        {"os.capture", "rt_os_capture|i|i"},
         {"bit.and", "rt_bit_and|ii|i"},
         {"bit.or", "rt_bit_or|ii|i"},
         {"bit.xor", "rt_bit_xor|ii|i"},
@@ -12211,7 +12938,10 @@ static std::string formatSource(const std::string& source) {
     bool wasInBrackets = bracketDepth > 0;
     bracketDepth = std::max(0, bracketDepth + net);
     if (!wasInBrackets && bracketDepth == 0 && !firstIsComment) {
-      if (openers.count(first)) indent++;
+      // pub fun / pub type open a block like fun / type.
+      bool pubOpener = first == "pub" && toks.size() > 1 &&
+                       (toks[1].text == "fun" || toks[1].text == "type");
+      if (openers.count(first) || pubOpener) indent++;
       else if (first == "end") indent = std::max(0, indent - 1);
       // "else" / "else if": dedented for its own line, body re-indents.
     }
@@ -12335,15 +13065,25 @@ static void printJsonErrorMessage(const std::string& msg) {
 static void printUsage() {
   printf("%s\n\n", kVersion);
   printf("Usage:\n");
-  printf("  born build <file.born> [-o <output>] [--target windows|linux|wasm] [--json]\n");
-  printf("  born check <file.born> [--json]\n");
+  printf("  born build [file.born] [-o <output>] [--target windows|linux|wasm] [--offline] [--json]\n");
+  printf("  born check [file.born] [--offline] [--json]\n");
   printf("  born fmt <file.born> [--check] [--json]\n");
+  printf("  born init [name] [--json]\n");
+  printf("  born add <git-url>[@ref] [--offline] [--json]\n");
+  printf("  born add --path <dir> [--offline] [--json]\n");
+  printf("  born install [--offline] [--json]\n");
   printf("  born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]\n");
   printf("  born --version\n\n");
   printf("build compiles a Born program directly to a native executable:\n");
   printf("a Windows .exe with --target windows, a Linux ELF with --target linux,\n");
   printf("or a WebAssembly module with --target wasm (plus a host .html page).\n");
   printf("The default target is the operating system the compiler runs on.\n");
+  printf("With no file, build and check use the born.toml package in the\n");
+  printf("current folder (or above it) and build names the executable after\n");
+  printf("the package. Dependencies in born.toml are resolved and verified\n");
+  printf("against born.lock before compiling; --offline never fetches.\n");
+  printf("init creates a package, add adds a dependency and installs it, and\n");
+  printf("install fetches dependencies into the cache and writes born.lock.\n");
   printf("check reports compile errors without building. fmt rewrites a\n");
   printf("file in the canonical style (--check only reports). --json prints\n");
   printf("machine-readable diagnostics for tools and AI.\n");
@@ -12481,6 +13221,1589 @@ static std::string wasmHtmlPath(const std::string& outputPath) {
   return outputPath + ".html";
 }
 
+// ------------------------------------------------------------------ packages
+//
+// born.toml manifests, born.lock, and the package cache. A package
+// is a folder with a born.toml; dependencies are git URLs (fetched
+// with the system git into $BORN_CACHE or ~/.born/cache) or local
+// paths. Installing never runs package code: the only external
+// program run here is git, always through an argv array (fork/exec
+// on Linux, CreateProcess on Windows), never a shell. Every
+// package is hashed with SHA-256 (implemented below) into
+// born.lock and verified before build/check compiles anything.
+
+struct Sha256 {
+  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  uint64_t total = 0;
+  uint8_t block[64];
+  size_t blockLen = 0;
+  static uint32_t rotr(uint32_t x, int n) {
+    return (x >> n) | (x << (32 - n));
+  }
+  void compress(const uint8_t* p) {
+    static const uint32_t k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b,
+        0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+        0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7,
+        0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+        0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152,
+        0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+        0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+        0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++)
+      w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+             ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    for (int i = 16; i < 64; i++) {
+      uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^
+                    (w[i - 15] >> 3);
+      uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^
+                    (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4],
+             f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; i++) {
+      uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      uint32_t ch = (e & f) ^ (~e & g);
+      uint32_t t1 = hh + s1 + ch + k[i] + w[i];
+      uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = s0 + maj;
+      hh = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+  }
+  void update(const void* data, size_t len) {
+    const uint8_t* p = (const uint8_t*)data;
+    total += len;
+    while (len > 0) {
+      size_t take = std::min(len, sizeof(block) - blockLen);
+      memcpy(block + blockLen, p, take);
+      blockLen += take;
+      p += take;
+      len -= take;
+      if (blockLen == sizeof(block)) {
+        compress(block);
+        blockLen = 0;
+      }
+    }
+  }
+  void update(const std::string& s) { update(s.data(), s.size()); }
+  std::string hexDigest() {
+    uint64_t bits = total * 8;
+    uint8_t pad = 0x80;
+    update(&pad, 1);
+    uint8_t zero = 0;
+    while (blockLen != 56) update(&zero, 1);
+    uint8_t lenBytes[8];
+    for (int i = 0; i < 8; i++) lenBytes[i] = (uint8_t)(bits >> (56 - 8 * i));
+    // Feed the length without counting it in total again: update()
+    // only uses total for the bit count captured above.
+    update(lenBytes, 8);
+    std::string out;
+    for (int i = 0; i < 8; i++) out += hexPadded(h[i], 8);
+    return out;
+  }
+};
+
+// Run a program directly (no shell) with an argv array. When
+// captureOut is set, stdout is collected; stderr is inherited so
+// git's own diagnostics reach the user.
+struct ProcessResult {
+  bool started = false;
+  int exitCode = 1;
+  std::string out;
+};
+
+#ifdef _WIN32
+// Minimal Win32 declarations (including windows.h would collide
+// with names in this file). Layouts are the documented x86-64 ones.
+#if defined(_MSC_VER) || defined(__MINGW32__)
+#define BORN_DLLIMPORT __declspec(dllimport)
+#define BORN_STDCALL __stdcall
+#else
+#define BORN_DLLIMPORT
+#define BORN_STDCALL
+#endif
+extern "C" {
+typedef void* BornHandle;
+typedef uint32_t BornDword;
+typedef int BornBool;
+struct BornSecurityAttributes {
+  BornDword length;
+  void* descriptor;
+  BornBool inherit;
+};
+struct BornStartupInfoA {
+  BornDword cb;
+  char* reserved;
+  char* desktop;
+  char* title;
+  BornDword x, y, xSize, ySize, xCountChars, yCountChars, fillAttribute,
+      flags;
+  uint16_t showWindow, reserved2Count;
+  uint8_t* reserved2;
+  BornHandle stdInput, stdOutput, stdError;
+};
+struct BornProcessInformation {
+  BornHandle process, thread;
+  BornDword processId, threadId;
+};
+static_assert(sizeof(BornStartupInfoA) == 104, "STARTUPINFOA layout");
+static_assert(sizeof(BornProcessInformation) == 24,
+              "PROCESS_INFORMATION layout");
+static_assert(sizeof(BornSecurityAttributes) == 24,
+              "SECURITY_ATTRIBUTES layout");
+BORN_DLLIMPORT BornBool BORN_STDCALL CreatePipe(BornHandle* readPipe,
+                                                    BornHandle* writePipe,
+                                                    BornSecurityAttributes* attrs,
+                                                    BornDword size);
+BORN_DLLIMPORT BornBool BORN_STDCALL SetHandleInformation(BornHandle h,
+                                                              BornDword mask,
+                                                              BornDword flags);
+BORN_DLLIMPORT BornBool BORN_STDCALL CreateProcessA(
+    const char* app, char* cmdLine, BornSecurityAttributes* procAttrs,
+    BornSecurityAttributes* threadAttrs, BornBool inheritHandles,
+    BornDword flags, void* env, const char* cwd, BornStartupInfoA* startup,
+    BornProcessInformation* info);
+BORN_DLLIMPORT BornDword BORN_STDCALL WaitForSingleObject(BornHandle h,
+                                                              BornDword ms);
+BORN_DLLIMPORT BornBool BORN_STDCALL GetExitCodeProcess(BornHandle h,
+                                                            BornDword* code);
+BORN_DLLIMPORT BornBool BORN_STDCALL CloseHandle(BornHandle h);
+BORN_DLLIMPORT BornBool BORN_STDCALL ReadFile(BornHandle h, void* buf,
+                                                  BornDword toRead,
+                                                  BornDword* got,
+                                                  void* overlapped);
+BORN_DLLIMPORT BornHandle BORN_STDCALL GetStdHandle(BornDword which);
+}
+static std::string winQuoteArg(const std::string& arg) {
+  if (!arg.empty() &&
+      arg.find_first_of(" \t\"") == std::string::npos)
+    return arg;
+  std::string out = "\"";
+  size_t backslashes = 0;
+  for (char c : arg) {
+    if (c == '\\') {
+      backslashes++;
+      continue;
+    }
+    if (c == '"') {
+      out.append(backslashes * 2 + 1, '\\');
+      out += '"';
+    } else {
+      out.append(backslashes, '\\');
+      out += c;
+    }
+    backslashes = 0;
+  }
+  out.append(backslashes * 2, '\\');
+  out += '"';
+  return out;
+}
+static ProcessResult runProcess(const std::vector<std::string>& argv,
+                                bool captureOut) {
+  ProcessResult result;
+  if (argv.empty()) return result;
+  std::string cmdLine;
+  for (size_t i = 0; i < argv.size(); i++) {
+    if (i) cmdLine += ' ';
+    cmdLine += winQuoteArg(argv[i]);
+  }
+  BornHandle readPipe = nullptr, writePipe = nullptr;
+  BornStartupInfoA startup{};
+  startup.cb = sizeof(startup);
+  if (captureOut) {
+    BornSecurityAttributes attrs{};
+    attrs.length = sizeof(attrs);
+    attrs.inherit = 1;
+    if (!CreatePipe(&readPipe, &writePipe, &attrs, 0)) return result;
+    SetHandleInformation(readPipe, 1 /*HANDLE_FLAG_INHERIT*/, 0);
+    startup.flags = 0x100;  // STARTF_USESTDHANDLES
+    startup.stdInput = GetStdHandle((BornDword)-10);
+    startup.stdOutput = writePipe;
+    startup.stdError = GetStdHandle((BornDword)-12);
+  }
+  BornProcessInformation info{};
+  std::vector<char> mutableCmd(cmdLine.begin(), cmdLine.end());
+  mutableCmd.push_back('\0');
+  BornBool ok = CreateProcessA(nullptr, mutableCmd.data(), nullptr,
+                               nullptr, captureOut ? 1 : 0, 0, nullptr,
+                               nullptr, &startup, &info);
+  if (writePipe) CloseHandle(writePipe);
+  if (!ok) {
+    if (readPipe) CloseHandle(readPipe);
+    return result;
+  }
+  result.started = true;
+  if (captureOut) {
+    char buf[8192];
+    for (;;) {
+      BornDword got = 0;
+      if (!ReadFile(readPipe, buf, sizeof(buf), &got, nullptr) ||
+          got == 0)
+        break;
+      result.out.append(buf, got);
+    }
+    CloseHandle(readPipe);
+  }
+  WaitForSingleObject(info.process, 0xFFFFFFFFu);
+  BornDword code = 1;
+  GetExitCodeProcess(info.process, &code);
+  result.exitCode = (int)code;
+  CloseHandle(info.thread);
+  CloseHandle(info.process);
+  return result;
+}
+#else
+static ProcessResult runProcess(const std::vector<std::string>& argv,
+                                bool captureOut) {
+  ProcessResult result;
+  if (argv.empty()) return result;
+  int outPipe[2] = {-1, -1};
+  int errPipe[2] = {-1, -1};
+  if (captureOut && pipe(outPipe) != 0) return result;
+  // The child reports an exec failure (errno) through this pipe;
+  // a successful exec closes it (CLOEXEC) and the parent reads EOF.
+  if (pipe(errPipe) != 0) {
+    if (outPipe[0] >= 0) { close(outPipe[0]); close(outPipe[1]); }
+    return result;
+  }
+  fcntl(errPipe[1], F_SETFD, FD_CLOEXEC);
+  pid_t pid = fork();
+  if (pid < 0) {
+    if (outPipe[0] >= 0) { close(outPipe[0]); close(outPipe[1]); }
+    close(errPipe[0]); close(errPipe[1]);
+    return result;
+  }
+  if (pid == 0) {
+    close(errPipe[0]);
+    if (captureOut) {
+      dup2(outPipe[1], 1);
+      close(outPipe[0]);
+      close(outPipe[1]);
+    }
+    std::vector<char*> cargv;
+    for (auto& a : argv) cargv.push_back((char*)a.c_str());
+    cargv.push_back(nullptr);
+    execvp(cargv[0], cargv.data());
+    int e = errno;
+    (void)!write(errPipe[1], &e, sizeof(e));
+    _exit(127);
+  }
+  close(errPipe[1]);
+  if (captureOut) close(outPipe[1]);
+  int execErr = 0;
+  {
+    char* dst = (char*)&execErr;
+    size_t got = 0;
+    while (got < sizeof(execErr)) {
+      ssize_t n = read(errPipe[0], dst + got, sizeof(execErr) - got);
+      if (n <= 0) break;
+      got += (size_t)n;
+    }
+    if (got < sizeof(execErr)) execErr = 0;
+  }
+  close(errPipe[0]);
+  if (captureOut) {
+    char buf[8192];
+    for (;;) {
+      ssize_t n = read(outPipe[0], buf, sizeof(buf));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      result.out.append(buf, (size_t)n);
+    }
+    close(outPipe[0]);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  result.started = execErr == 0;
+  if (WIFEXITED(status)) result.exitCode = WEXITSTATUS(status);
+  else if (WIFSIGNALED(status)) result.exitCode = 128 + WTERMSIG(status);
+  else result.exitCode = 1;
+  return result;
+}
+#endif
+
+static bool isPackageName(const std::string& name) {
+  if (name.empty() || !std::islower((unsigned char)name[0])) return false;
+  for (char c : name)
+    if (!std::islower((unsigned char)c) &&
+        !std::isdigit((unsigned char)c) && c != '_')
+      return false;
+  return true;
+}
+// Sanitize a folder/URL basename into a package name: lowercase,
+// '-' and other separators become '_', other characters drop.
+static std::string sanitizePackageName(const std::string& raw) {
+  std::string out;
+  for (char c : raw) {
+    if (std::isupper((unsigned char)c))
+      out += (char)std::tolower((unsigned char)c);
+    else if (std::islower((unsigned char)c) ||
+             std::isdigit((unsigned char)c) || c == '_')
+      out += c;
+    else if (c == '-' || c == '.' || c == ' ')
+      out += '_';
+  }
+  while (!out.empty() && out.front() == '_') out.erase(out.begin());
+  return out;
+}
+static bool validGitUrl(const std::string& url) {
+  if (url.empty() || url[0] == '-') return false;
+  for (unsigned char c : url)
+    if (c <= ' ' || c == 0x7f) return false;
+  return url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0 ||
+         url.rfind("git@", 0) == 0 || url.rfind("ssh://", 0) == 0 ||
+         url.rfind("file://", 0) == 0;
+}
+static bool validGitRef(const std::string& ref) {
+  if (ref.empty() || ref[0] == '-' || ref[0] == '.') return false;
+  if (ref.find("..") != std::string::npos) return false;
+  for (char c : ref)
+    if (!std::isalnum((unsigned char)c) && c != '.' && c != '_' &&
+        c != '/' && c != '-')
+      return false;
+  return true;
+}
+static std::string trimWs(const std::string& s) {
+  size_t a = 0, b = s.size();
+  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) a++;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' ||
+                   s[b - 1] == '\r' || s[b - 1] == '\n'))
+    b--;
+  return s.substr(a, b - a);
+}
+
+struct DepSpec {
+  std::string name;
+  std::string git;      // git URL, or empty for a path dependency
+  std::string ref;      // tag/branch/rev value, may be empty
+  std::string refKind;  // "tag", "branch", "rev", or empty
+  std::string path;     // local path as written, or empty
+  int line = 0;
+};
+struct Manifest {
+  std::string file;  // born.toml path as opened
+  std::string dir;   // package folder
+  std::string name;
+  std::string version;
+  std::string main;  // [package] main, may be empty
+  std::vector<DepSpec> deps;
+};
+struct LockEntry {
+  std::string name, source, ref, commit, sha256;
+};
+
+// A small TOML subset reader for born.toml / born.lock: sections,
+// string values, and inline tables of strings. Anything outside
+// the subset is an error naming file and line.
+struct TomlReader {
+  std::string file;
+  std::vector<std::string> lines;
+  TomlReader(std::string f, const std::string& text) : file(std::move(f)) {
+    std::istringstream in(text);
+    std::string l;
+    while (std::getline(in, l)) lines.push_back(l);
+    g_sourceLines[file] = lines;
+  }
+  [[noreturn]] void error(int line, const std::string& msg) const {
+    fail(file, line, 1, msg, line >= 1 && line <= (int)lines.size()
+                                ? lines[line - 1]
+                                : "");
+  }
+  // Strip a trailing # comment that is outside any string.
+  static std::string stripComment(const std::string& s) {
+    bool inStr = false;
+    for (size_t i = 0; i < s.size(); i++) {
+      if (inStr) {
+        if (s[i] == '\\') i++;
+        else if (s[i] == '"') inStr = false;
+      } else if (s[i] == '"') inStr = true;
+      else if (s[i] == '#') return s.substr(0, i);
+    }
+    return s;
+  }
+  // Parse a double-quoted basic string starting at pos (which must
+  // point at the opening quote); advances pos past the close.
+  std::string parseString(const std::string& s, size_t& pos,
+                          int line) const {
+    if (pos >= s.size() || s[pos] != '"')
+      error(line, "expected a quoted string in " + file);
+    pos++;
+    std::string out;
+    for (;;) {
+      if (pos >= s.size())
+        error(line, "string is not closed with a quote in " + file);
+      char c = s[pos++];
+      if (c == '"') break;
+      if ((unsigned char)c < 0x20)
+        error(line, "control character in string in " + file);
+      if (c != '\\') {
+        out += c;
+        continue;
+      }
+      if (pos >= s.size())
+        error(line, "string is not closed with a quote in " + file);
+      char e = s[pos++];
+      switch (e) {
+        case '"': out += '"'; break;
+        case '\\': out += '\\'; break;
+        case 'n': out += '\n'; break;
+        case 't': out += '\t'; break;
+        case 'r': out += '\r'; break;
+        case 'b': out += '\b'; break;
+        case 'f': out += '\f'; break;
+        case 'u':
+        case 'U': {
+          int digits = e == 'u' ? 4 : 8;
+          if (pos + digits > s.size())
+            error(line, "bad unicode escape in " + file);
+          uint32_t cp = 0;
+          for (int i = 0; i < digits; i++) {
+            char hch = s[pos++];
+            cp <<= 4;
+            if (hch >= '0' && hch <= '9') cp += hch - '0';
+            else if (hch >= 'a' && hch <= 'f') cp += hch - 'a' + 10;
+            else if (hch >= 'A' && hch <= 'F') cp += hch - 'A' + 10;
+            else error(line, "bad unicode escape in " + file);
+          }
+          if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            error(line, "bad unicode escape in " + file);
+          if (cp < 0x80) out += (char)cp;
+          else if (cp < 0x800) {
+            out += (char)(0xC0 | (cp >> 6));
+            out += (char)(0x80 | (cp & 0x3F));
+          } else if (cp < 0x10000) {
+            out += (char)(0xE0 | (cp >> 12));
+            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
+          } else {
+            out += (char)(0xF0 | (cp >> 18));
+            out += (char)(0x80 | ((cp >> 12) & 0x3F));
+            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
+          }
+          break;
+        }
+        default:
+          error(line, std::string("unknown escape '\\") + e +
+                          "' in string in " + file);
+      }
+    }
+    return out;
+  }
+  static void skipWs(const std::string& s, size_t& pos) {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) pos++;
+  }
+  // One "key = value" line. Value is a string or an inline table
+  // of strings; returns the string, or fills table.
+  void parseKeyValue(const std::string& raw, int line, std::string& key,
+                     std::string& value,
+                     std::map<std::string, std::string>* table) const {
+    std::string s = stripComment(raw);
+    size_t pos = 0;
+    skipWs(s, pos);
+    size_t keyStart = pos;
+    while (pos < s.size() &&
+           (std::isalnum((unsigned char)s[pos]) || s[pos] == '_' ||
+            s[pos] == '-'))
+      pos++;
+    key = s.substr(keyStart, pos - keyStart);
+    if (key.empty())
+      error(line, "expected a key in " + file + ", like: name = \"app\"");
+    skipWs(s, pos);
+    if (pos >= s.size() || s[pos] != '=')
+      error(line, "expected '=' after key '" + key + "' in " + file);
+    pos++;
+    skipWs(s, pos);
+    if (pos < s.size() && s[pos] == '{') {
+      if (!table)
+        error(line, "key '" + key + "' must be a string in " + file);
+      pos++;
+      skipWs(s, pos);
+      if (pos < s.size() && s[pos] == '}') {
+        pos++;
+      } else {
+        for (;;) {
+          skipWs(s, pos);
+          size_t ks = pos;
+          while (pos < s.size() &&
+                 (std::isalnum((unsigned char)s[pos]) ||
+                  s[pos] == '_' || s[pos] == '-'))
+            pos++;
+          std::string k = s.substr(ks, pos - ks);
+          if (k.empty())
+            error(line, "expected a key inside { ... } in " + file);
+          skipWs(s, pos);
+          if (pos >= s.size() || s[pos] != '=')
+            error(line, "expected '=' after key '" + k + "' in " + file);
+          pos++;
+          skipWs(s, pos);
+          std::string v = parseString(s, pos, line);
+          if (!table->emplace(k, v).second)
+            error(line, "key '" + k + "' is given twice in " + file);
+          skipWs(s, pos);
+          if (pos < s.size() && s[pos] == ',') {
+            pos++;
+            continue;
+          }
+          if (pos < s.size() && s[pos] == '}') {
+            pos++;
+            break;
+          }
+          error(line, "expected ',' or '}' inside { ... } in " + file);
+        }
+      }
+    } else {
+      value = parseString(s, pos, line);
+    }
+    skipWs(s, pos);
+    if (pos != s.size())
+      error(line, "unexpected text after the value in " + file);
+  }
+};
+
+static Manifest parseManifest(const std::string& manifestPath) {
+  std::string text, readErr;
+  if (!readFileText(manifestPath, text, readErr))
+    fail(manifestPath, 0, 0, readErr, "");
+  TomlReader toml(manifestPath, text);
+  Manifest m;
+  m.file = manifestPath;
+  std::filesystem::path dir = std::filesystem::path(manifestPath).parent_path();
+  m.dir = dir.empty() ? "." : dir.string();
+  std::string section;
+  std::set<std::string> seenSections, seenKeys, seenDeps;
+  for (size_t i = 0; i < toml.lines.size(); i++) {
+    int line = (int)i + 1;
+    std::string s = trimWs(TomlReader::stripComment(toml.lines[i]));
+    if (s.empty()) continue;
+    if (s.front() == '[') {
+      if (s.size() < 3 || s.back() != ']')
+        toml.error(line, "bad section header in " + manifestPath +
+                             ", like: [package]");
+      section = trimWs(s.substr(1, s.size() - 2));
+      if (section != "package" && section != "dependencies")
+        toml.error(line, "unknown section [" + section + "] in " +
+                             manifestPath +
+                             " (sections are [package] and "
+                             "[dependencies])");
+      if (!seenSections.insert(section).second)
+        toml.error(line, "section [" + section + "] is given twice in " +
+                             manifestPath);
+      continue;
+    }
+    if (section.empty())
+      toml.error(line, "key outside any section in " + manifestPath +
+                           "; put it under [package] or "
+                           "[dependencies]");
+    std::string key, value;
+    std::map<std::string, std::string> table;
+    bool isTable = false;
+    {
+      // Peek: an inline table value is only for dependencies.
+      size_t eq = TomlReader::stripComment(toml.lines[i]).find('=');
+      std::string after = eq == std::string::npos
+                              ? ""
+                              : trimWs(TomlReader::stripComment(
+                                            toml.lines[i])
+                                            .substr(eq + 1));
+      isTable = !after.empty() && after.front() == '{';
+    }
+    toml.parseKeyValue(toml.lines[i], line, key, value,
+                       section == "dependencies" ? &table : nullptr);
+    if (section == "package") {
+      if (key != "name" && key != "version" && key != "main")
+        toml.error(line, "unknown key '" + key + "' in [package] in " +
+                             manifestPath +
+                             " (keys are name, version, main)");
+      if (!seenKeys.insert(key).second)
+        toml.error(line, "key '" + key + "' is given twice in " +
+                             manifestPath);
+      if (value.empty())
+        toml.error(line, "key '" + key + "' must not be empty in " +
+                             manifestPath);
+      if (key == "name") m.name = value;
+      else if (key == "version") m.version = value;
+      else m.main = value;
+      continue;
+    }
+    // [dependencies]
+    if (!isPackageName(key))
+      toml.error(line, "invalid dependency name '" + key + "' in " +
+                           manifestPath +
+                           " (package names are lowercase letters, "
+                           "digits, and underscores, starting with a "
+                           "letter)");
+    if (!seenDeps.insert(key).second)
+      toml.error(line, "dependency '" + key + "' is given twice in " +
+                           manifestPath);
+    DepSpec dep;
+    dep.name = key;
+    dep.line = line;
+    if (!isTable) {
+      dep.git = value;  // plain string = git URL, no ref
+    } else {
+      for (auto& kv : table) {
+        if (kv.first == "git") dep.git = kv.second;
+        else if (kv.first == "path") dep.path = kv.second;
+        else if (kv.first == "tag" || kv.first == "branch" ||
+                 kv.first == "rev") {
+          if (!dep.refKind.empty())
+            toml.error(line, "dependency '" + key +
+                                 "' has more than one of tag, branch, "
+                                 "rev in " +
+                                 manifestPath);
+          dep.refKind = kv.first;
+          dep.ref = kv.second;
+        } else {
+          toml.error(line, "unknown key '" + kv.first +
+                               "' for dependency '" + key + "' in " +
+                               manifestPath +
+                               " (keys are git, tag, branch, rev, "
+                               "path)");
+        }
+      }
+    }
+    if (!dep.path.empty() && (!dep.git.empty() || !dep.refKind.empty()))
+      toml.error(line, "dependency '" + key +
+                           "' cannot combine path with git/tag/branch/"
+                           "rev in " +
+                           manifestPath);
+    if (dep.path.empty() && dep.git.empty())
+      toml.error(line, "dependency '" + key +
+                           "' needs a git URL or a path in " +
+                           manifestPath);
+    if (!dep.git.empty() && !validGitUrl(dep.git))
+      toml.error(line, "dependency '" + key +
+                           "' has an invalid git URL in " +
+                           manifestPath +
+                           " (URLs start with https://, http://, "
+                           "git@, ssh://, or file://)");
+    if (!dep.ref.empty() && !validGitRef(dep.ref))
+      toml.error(line, "dependency '" + key + "' has an invalid " +
+                           dep.refKind + " ref '" + dep.ref + "' in " +
+                           manifestPath);
+    if (!dep.path.empty()) {
+      for (unsigned char c : dep.path)
+        if (c < 0x20 || c == 0x7f)
+          toml.error(line, "dependency '" + key +
+                               "' has an invalid path in " +
+                               manifestPath);
+    }
+    m.deps.push_back(dep);
+  }
+  if (m.name.empty())
+    fail(manifestPath, 0, 0,
+         manifestPath + " has no [package] name; add: name = \"app\"",
+         "");
+  if (!isPackageName(m.name))
+    fail(manifestPath, 0, 0,
+         "invalid package name '" + m.name + "' in " + manifestPath +
+             " (package names are lowercase letters, digits, and "
+             "underscores, starting with a letter)",
+         "");
+  if (!m.main.empty()) {
+    // The entry must be a .born file inside the package folder.
+    // (Existence is checked when the entry is actually used, so
+    // born add can install before main.born is written.)
+    bool bad = m.main.size() < 6 ||
+               m.main.substr(m.main.size() - 5) != ".born" ||
+               m.main[0] == '/' || m.main[0] == '\\' ||
+               std::filesystem::path(m.main).is_absolute();
+    int depth = 0;
+    std::string part;
+    auto flush = [&]() {
+      if (part == "..") {
+        depth--;
+        if (depth < 0) bad = true;
+      } else if (!part.empty() && part != ".") depth++;
+      part.clear();
+    };
+    for (char c : m.main) {
+      if (c == '/' || c == '\\') flush();
+      else part += c;
+    }
+    flush();
+    if (bad || depth == 0)
+      fail(manifestPath, 0, 0,
+           "[package] main '" + m.main + "' in " + manifestPath +
+               " must be a .born file inside the package folder",
+           "");
+  }
+  return m;
+}
+
+static std::vector<LockEntry> parseLock(const std::string& lockPath) {
+  std::string text, readErr;
+  if (!readFileText(lockPath, text, readErr))
+    fail(lockPath, 0, 0, readErr, "");
+  TomlReader toml(lockPath, text);
+  std::vector<LockEntry> entries;
+  std::set<std::string> seen;
+  LockEntry* cur = nullptr;
+  std::set<std::string> curKeys;
+  for (size_t i = 0; i < toml.lines.size(); i++) {
+    int line = (int)i + 1;
+    std::string s = trimWs(TomlReader::stripComment(toml.lines[i]));
+    if (s.empty()) continue;
+    if (s == "[[package]]") {
+      entries.push_back(LockEntry());
+      cur = &entries.back();
+      curKeys.clear();
+      continue;
+    }
+    if (s.front() == '[')
+      toml.error(line, "unknown section in " + lockPath +
+                           " (born.lock is generated; run: born "
+                           "install)");
+    if (!cur)
+      toml.error(line, "key outside [[package]] in " + lockPath +
+                           " (born.lock is generated; run: born "
+                           "install)");
+    std::string key, value;
+    toml.parseKeyValue(toml.lines[i], line, key, value, nullptr);
+    if (!curKeys.insert(key).second)
+      toml.error(line, "key '" + key + "' is given twice in " + lockPath);
+    if (key == "name") cur->name = value;
+    else if (key == "source") cur->source = value;
+    else if (key == "ref") cur->ref = value;
+    else if (key == "commit") cur->commit = value;
+    else if (key == "sha256") cur->sha256 = value;
+    else
+      toml.error(line, "unknown key '" + key + "' in " + lockPath +
+                           " (born.lock is generated; run: born "
+                           "install)");
+  }
+  for (auto& e : entries) {
+    if (e.name.empty() || e.source.empty() || e.sha256.empty())
+      fail(lockPath, 0, 0,
+           lockPath +
+               " is incomplete (born.lock is generated; run: born "
+               "install)",
+           "");
+    if (!seen.insert(e.name).second)
+      fail(lockPath, 0, 0,
+           "package '" + e.name + "' is given twice in " + lockPath,
+           "");
+  }
+  return entries;
+}
+
+static std::string tomlQuote(const std::string& s) {
+  std::string out = "\"";
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20 || c == 0x7f) {
+          char buf[8];
+          snprintf(buf, sizeof(buf), "\\u%04x", c);
+          out += buf;
+        } else out += (char)c;
+    }
+  }
+  out += '"';
+  return out;
+}
+
+static std::string packageCacheRoot() {
+  const char* env = getenv("BORN_CACHE");
+  std::string root;
+  if (env && *env) {
+    root = env;
+  } else {
+#ifdef _WIN32
+    const char* home = getenv("USERPROFILE");
+#else
+    const char* home = getenv("HOME");
+#endif
+    if (!home || !*home)
+      fail("born.toml", 0, 0,
+           "cannot find the package cache (set BORN_CACHE or HOME)",
+           "");
+    root = (std::filesystem::path(home) / ".born" / "cache").string();
+  }
+  std::error_code ec;
+  return std::filesystem::weakly_canonical(
+             std::filesystem::absolute(root, ec), ec)
+      .string();
+}
+
+// SHA-256 over every file under dir, sorted by relative path
+// (forward slashes), excluding .git/ and .born/: for each file,
+// relpath bytes + "\n" + file bytes + "\n".
+static std::string hashPackageDir(const std::string& dir,
+                                  const std::string& name) {
+  std::vector<std::pair<std::string, std::string>> files;
+  std::error_code ec;
+  std::filesystem::recursive_directory_iterator it(
+      dir, std::filesystem::directory_options::skip_permission_denied,
+      ec);
+  if (ec)
+    fail(dir, 0, 0, "cannot read package '" + name + "' folder " + dir,
+         "");
+  for (auto& entry : it) {
+    std::filesystem::path rel =
+        std::filesystem::relative(entry.path(), dir, ec);
+    if (ec) continue;
+    bool excluded = false;
+    for (auto& part : rel)
+      if (part == ".git" || part == ".born") excluded = true;
+    if (excluded) {
+      if (entry.is_directory(ec)) it.disable_recursion_pending();
+      continue;
+    }
+    std::error_code ec2;
+    if (entry.is_regular_file(ec2))
+      files.push_back({rel.generic_string(), entry.path().string()});
+  }
+  std::sort(files.begin(), files.end());
+  Sha256 sha;
+  for (auto& f : files) {
+    sha.update(f.first);
+    sha.update("\n", 1);
+    std::ifstream in(f.second, std::ios::binary);
+    if (!in)
+      fail(f.second, 0, 0, "cannot read " + f.second, "");
+    char buf[65536];
+    while (in) {
+      in.read(buf, sizeof(buf));
+      std::streamsize got = in.gcount();
+      if (got > 0) sha.update(buf, (size_t)got);
+    }
+    if (in.bad()) fail(f.second, 0, 0, "cannot read " + f.second, "");
+    sha.update("\n", 1);
+  }
+  return sha.hexDigest();
+}
+
+// The entry file of a package folder: [package] main if set, else
+// main.born, else <name>.born, else src/main.born.
+static std::string packageEntry(const Manifest& m) {
+  auto inside = [&](const std::string& rel) {
+    // Reject absolute paths and .. escapes: the entry must stay
+    // inside the package folder.
+    std::filesystem::path p(rel);
+    if (p.is_absolute() || rel.empty() || rel[0] == '/' ||
+        rel[0] == '\\')
+      fail(m.file, 0, 0,
+           "[package] main '" + rel + "' in " + m.file +
+               " must be a relative path inside the package folder",
+           "");
+    std::vector<std::string> parts;
+    std::string cur;
+    auto flush = [&]() {
+      if (cur.empty() || cur == ".") {
+        cur.clear();
+        return;
+      }
+      if (cur == "..") {
+        if (parts.empty())
+          fail(m.file, 0, 0,
+               "[package] main '" + rel + "' in " + m.file +
+                   " escapes the package folder",
+               "");
+        parts.pop_back();
+      } else parts.push_back(cur);
+      cur.clear();
+    };
+    for (char c : rel) {
+      if (c == '/' || c == '\\') flush();
+      else cur += c;
+    }
+    flush();
+    if (parts.empty())
+      fail(m.file, 0, 0,
+           "[package] main '" + rel + "' in " + m.file +
+               " must name a .born file inside the package folder",
+           "");
+    std::filesystem::path out = m.dir;
+    for (auto& part : parts) out /= part;
+    return out.lexically_normal().string();
+  };
+  auto checkInside = [&](const std::string& entry) {
+    // A symlinked entry must not escape the package folder either.
+    std::error_code ec;
+    std::string canonEntry =
+        std::filesystem::canonical(entry, ec).generic_string();
+    if (ec) return entry;
+    std::string canonDir =
+        std::filesystem::canonical(m.dir, ec).generic_string();
+    if (ec) return entry;
+    if (canonEntry != canonDir &&
+        canonEntry.rfind(canonDir + "/", 0) != 0)
+      fail(m.file, 0, 0,
+           "package '" + m.name + "' entry file " + entry +
+               " escapes the package folder " + m.dir,
+           "");
+    return entry;
+  };
+  if (!m.main.empty()) {
+    if (m.main.size() < 6 ||
+        m.main.substr(m.main.size() - 5) != ".born")
+      fail(m.file, 0, 0,
+           "[package] main '" + m.main + "' in " + m.file +
+               " must be a .born file",
+           "");
+    std::string entry = inside(m.main);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(entry, ec))
+      fail(m.file, 0, 0,
+           "package '" + m.name + "' main file " + entry +
+               " does not exist (from [package] main in " + m.file +
+               ")",
+           "");
+    return checkInside(entry);
+  }
+  for (const std::string& rel : std::vector<std::string>{
+           "main.born", m.name + ".born", "src/main.born"}) {
+    std::string entry = inside(rel);
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(entry, ec))
+      return checkInside(entry);
+  }
+  fail(m.file, 0, 0,
+       "package '" + m.name + "' in " + m.dir +
+           " has no entry file (looked for main.born, " + m.name +
+           ".born, src/main.born; or set [package] main in " + m.file +
+           ")",
+       "");
+}
+
+struct ResolvedPackage {
+  DepSpec spec;
+  std::string dir;
+  std::string entry;
+  std::string source;  // lock source: "git <url>" or "path <as written>"
+  std::string commit;  // git only
+  std::string sha256;
+  Manifest manifest;
+};
+struct PackageResolution {
+  Manifest root;
+  std::vector<ResolvedPackage> packages;  // sorted by name
+  std::map<std::string, std::string> entryByName;
+};
+
+static ProcessResult gitRun(const std::vector<std::string>& args,
+                            bool captureOut) {
+  std::vector<std::string> argv = {"git"};
+  argv.insert(argv.end(), args.begin(), args.end());
+  return runProcess(argv, captureOut);
+}
+static std::string gitCapture(const std::vector<std::string>& args,
+                              const std::string& what,
+                              const std::string& pkgName) {
+  ProcessResult r = gitRun(args, true);
+  if (!r.started)
+    fail("born.toml", 0, 0,
+         "cannot run git for package '" + pkgName +
+             "' (is git installed and on PATH?)",
+         "");
+  if (r.exitCode != 0)
+    fail("born.toml", 0, 0,
+         "git " + what + " failed for package '" + pkgName + "'", "");
+  return trimWs(r.out);
+}
+static void gitMust(const std::vector<std::string>& args,
+                    const std::string& what,
+                    const std::string& pkgName) {
+  ProcessResult r = gitRun(args, true);
+  if (!r.started)
+    fail("born.toml", 0, 0,
+         "cannot run git for package '" + pkgName +
+             "' (is git installed and on PATH?)",
+         "");
+  if (r.exitCode != 0)
+    fail("born.toml", 0, 0,
+         "git " + what + " failed for package '" + pkgName + "'", "");
+}
+static std::string gitHead(const std::string& dir,
+                           const std::string& pkgName) {
+  std::string head =
+      gitCapture({"-C", dir, "rev-parse", "HEAD"}, "rev-parse", pkgName);
+  bool ok = head.size() == 40 || head.size() == 64;
+  for (char c : head)
+    if (!std::isxdigit((unsigned char)c) || std::isupper((unsigned char)c))
+      ok = false;
+  if (!ok)
+    fail(dir, 0, 0,
+         "package cache folder " + dir +
+             " is not a usable git checkout; remove it and run: "
+             "born install",
+         "");
+  return head;
+}
+
+// Make sure a git dependency is present in the cache at the right
+// commit. lockEntry is the matching born.lock entry (same source
+// and ref) or nullptr. Returns the HEAD commit.
+static std::string ensureGitPackage(const DepSpec& spec,
+                                    const std::string& cacheDir,
+                                    bool offline, bool installMode,
+                                    const LockEntry* lockEntry,
+                                    bool lockExists) {
+  std::error_code ec;
+  bool exists = std::filesystem::is_directory(cacheDir, ec);
+  bool hasGit = exists &&
+                std::filesystem::exists(
+                    std::filesystem::path(cacheDir) / ".git", ec);
+  auto lockMismatch = [&]() -> std::string {
+    fail("born.lock", 0, 0,
+         "package '" + spec.name +
+             "' does not match born.lock (run: born install)",
+         "");
+  };
+  auto checkoutRef = [&](bool online) {
+    if (spec.ref.empty()) {
+      if (online) gitMust({"-C", cacheDir, "checkout", "--quiet",
+                           "origin/HEAD"},
+                          "checkout", spec.name);
+      return;
+    }
+    if (online && spec.refKind == "branch") {
+      gitMust({"-C", cacheDir, "checkout", "--quiet", "-B", spec.ref,
+               "origin/" + spec.ref},
+              "checkout", spec.name);
+    } else {
+      gitMust({"-C", cacheDir, "checkout", "--quiet", spec.ref},
+              "checkout", spec.name);
+    }
+  };
+  if (exists && !hasGit)
+    fail(cacheDir, 0, 0,
+         "package cache folder " + cacheDir +
+             " exists but is not a git checkout; remove it and run: "
+             "born install",
+         "");
+  if (!exists) {
+    if (offline) {
+      if (lockExists) return lockMismatch();
+      fail("born.toml", 0, 0,
+           "package '" + spec.name +
+               "' is not in the package cache and --offline was "
+               "given (run: born install)",
+           "");
+    }
+    std::filesystem::create_directories(
+        std::filesystem::path(cacheDir).parent_path(), ec);
+    ProcessResult clone = gitRun(
+        {"clone", "--quiet", "--", spec.git, cacheDir}, true);
+    if (!clone.started || clone.exitCode != 0) {
+      std::error_code ec2;
+      std::filesystem::remove_all(cacheDir, ec2);
+      if (!clone.started)
+        fail("born.toml", 0, 0,
+             "cannot run git for package '" + spec.name +
+                 "' (is git installed and on PATH?)",
+             "");
+      fail("born.toml", 0, 0,
+           "git clone failed for package '" + spec.name + "'", "");
+    }
+    checkoutRef(false);
+    std::string head = gitHead(cacheDir, spec.name);
+    if (lockEntry && head != lockEntry->commit) {
+      // A branch (or the default branch) moved since the lock was
+      // written: go to the locked commit, which the clone has.
+      gitMust({"-C", cacheDir, "checkout", "--quiet",
+               lockEntry->commit},
+              "checkout", spec.name);
+      head = gitHead(cacheDir, spec.name);
+      if (head != lockEntry->commit) return lockMismatch();
+    }
+    return head;
+  }
+  // Cache checkout already present. Its origin must be the
+  // dependency URL; anything else means the cache was tampered
+  // with or reused for a different source.
+  {
+    ProcessResult origin =
+        gitRun({"-C", cacheDir, "remote", "get-url", "origin"}, true);
+    if (origin.started && origin.exitCode == 0 &&
+        trimWs(origin.out) != spec.git)
+      fail(cacheDir, 0, 0,
+           "package cache folder " + cacheDir +
+               " has a different git origin than born.toml; remove "
+               "it and run: born install",
+           "");
+  }
+  std::string head = gitHead(cacheDir, spec.name);
+  if (lockEntry && head == lockEntry->commit)
+    return head;  // reuse offline, no fetch
+  if (offline) {
+    if (lockEntry) return lockMismatch();
+    if (!spec.ref.empty()) {
+      // Satisfy the ref from what is already fetched, if possible.
+      ProcessResult target = gitRun(
+          {"-C", cacheDir, "rev-parse", "--verify", "--quiet",
+           spec.ref + "^{commit}"},
+          true);
+      if (!target.started || target.exitCode != 0)
+        fail("born.toml", 0, 0,
+             "package '" + spec.name + "' ref '" + spec.ref +
+                 "' is not in the package cache and --offline was "
+                 "given (run: born install)",
+             "");
+      if (trimWs(target.out) != head) {
+        gitMust({"-C", cacheDir, "checkout", "--quiet", spec.ref},
+                "checkout", spec.name);
+        head = gitHead(cacheDir, spec.name);
+      }
+    }
+    return head;
+  }
+  gitMust({"-C", cacheDir, "fetch", "--quiet", "--tags", "origin"},
+          "fetch", spec.name);
+  if (lockEntry) {
+    gitMust({"-C", cacheDir, "checkout", "--quiet", lockEntry->commit},
+            "checkout", spec.name);
+    head = gitHead(cacheDir, spec.name);
+    if (head != lockEntry->commit) return lockMismatch();
+    return head;
+  }
+  (void)installMode;
+  checkoutRef(true);
+  return gitHead(cacheDir, spec.name);
+}
+
+enum class ResolveMode { Install, BuildCheck };
+
+// Resolve the root manifest's dependencies (transitively, flat),
+// fetching/verifying as the mode requires, and write born.lock
+// when installing or when build/check had to install because the
+// lock was missing.
+static PackageResolution resolvePackages(const std::string& manifestPath,
+                                         bool offline,
+                                         ResolveMode mode) {
+  PackageResolution result;
+  result.root = parseManifest(manifestPath);
+  std::string lockPath =
+      (std::filesystem::path(result.root.dir) / "born.lock").string();
+  std::error_code ec;
+  bool lockExists = std::filesystem::is_regular_file(lockPath, ec);
+  std::vector<LockEntry> lock;
+  std::map<std::string, LockEntry> lockByName;
+  if (lockExists) {
+    lock = parseLock(lockPath);
+    for (auto& e : lock) lockByName[e.name] = e;
+  }
+  struct Request {
+    DepSpec spec;
+    std::string declaringDir;
+    std::string declaringManifest;
+  };
+  std::vector<Request> queue;
+  for (auto& dep : result.root.deps)
+    queue.push_back({dep, result.root.dir, manifestPath});
+  std::map<std::string, ResolvedPackage> resolved;
+  std::map<std::string, std::string> identity;  // name -> source key
+  for (size_t qi = 0; qi < queue.size(); qi++) {
+    Request req = queue[qi];
+    const DepSpec& spec = req.spec;
+    if (spec.name == result.root.name)
+      fail(req.declaringManifest, spec.line, 1,
+           "package '" + spec.name +
+               "' cannot depend on itself (the root package has "
+               "the same name)",
+           sourceLineOf(req.declaringManifest, spec.line));
+    std::string dir, source, key;
+    if (!spec.path.empty()) {
+      std::filesystem::path p(spec.path);
+      if (p.is_relative()) p = std::filesystem::path(req.declaringDir) / p;
+      dir = std::filesystem::weakly_canonical(
+                std::filesystem::absolute(p, ec), ec)
+                .string();
+      source = "path " + spec.path;
+      key = "path " + dir;
+    } else {
+      std::string cacheDir =
+          (std::filesystem::path(packageCacheRoot()) /
+           (spec.name + "-" +
+            hexPadded(fnv1a64(spec.git + "@" + spec.ref), 16)))
+              .string();
+      dir = cacheDir;
+      source = "git " + spec.git;
+      key = "git " + spec.git + "@" + spec.refKind + ":" + spec.ref;
+    }
+    auto existing = identity.find(spec.name);
+    if (existing != identity.end()) {
+      if (existing->second != key)
+        fail(req.declaringManifest, spec.line, 1,
+             "package '" + spec.name +
+                 "' is requested with conflicting sources; "
+                 "transitive dependencies are resolved flat, so "
+                 "every package must ask for the same source and ref",
+             sourceLineOf(req.declaringManifest, spec.line));
+      continue;
+    }
+    identity[spec.name] = key;
+    const LockEntry* lockEntry = nullptr;
+    auto lockIt = lockByName.find(spec.name);
+    if (lockIt != lockByName.end() && lockIt->second.source == source &&
+        lockIt->second.ref == spec.ref)
+      lockEntry = &lockIt->second;
+    if (mode == ResolveMode::BuildCheck && lockExists &&
+        !lockEntry)
+      fail(lockPath, 0, 0,
+           "package '" + spec.name +
+               "' does not match born.lock (run: born install)",
+           "");
+    ResolvedPackage pkg;
+    pkg.spec = spec;
+    pkg.dir = dir;
+    pkg.source = source;
+    if (!spec.path.empty()) {
+      if (!std::filesystem::is_directory(dir, ec))
+        fail(req.declaringManifest, spec.line, 1,
+             "package '" + spec.name + "' path '" + spec.path +
+                 "' does not exist (looked for " + dir + ")",
+             sourceLineOf(req.declaringManifest, spec.line));
+    } else {
+      pkg.commit = ensureGitPackage(spec, dir, offline,
+                                    mode == ResolveMode::Install,
+                                    lockEntry, lockExists);
+    }
+    std::string depManifestPath =
+        (std::filesystem::path(dir) / "born.toml").string();
+    if (!std::filesystem::is_regular_file(depManifestPath, ec))
+      fail(depManifestPath, 0, 0,
+           "package '" + spec.name + "' in " + dir +
+               " has no born.toml manifest",
+           "");
+    pkg.manifest = parseManifest(depManifestPath);
+    if (pkg.manifest.name != spec.name)
+      fail(depManifestPath, 0, 0,
+           "package in " + dir + " is named '" + pkg.manifest.name +
+               "' in its born.toml, but the dependency asks for '" +
+               spec.name + "'",
+           "");
+    pkg.entry = packageEntry(pkg.manifest);
+    for (auto& dep : pkg.manifest.deps)
+      queue.push_back({dep, dir, pkg.manifest.file});
+    resolved[spec.name] = pkg;
+  }
+  for (auto& kv : resolved) result.packages.push_back(kv.second);
+  std::sort(result.packages.begin(), result.packages.end(),
+            [](const ResolvedPackage& a, const ResolvedPackage& b) {
+              return a.spec.name < b.spec.name;
+            });
+  for (auto& pkg : result.packages) {
+    pkg.sha256 = hashPackageDir(pkg.dir, pkg.spec.name);
+    if (mode == ResolveMode::Install && !pkg.spec.git.empty()) {
+      // A tampered cache checkout whose HEAD still matches the
+      // lock: restore tracked files, then re-hash. Untracked
+      // leftovers still fail the check below.
+      auto lockIt = lockByName.find(pkg.spec.name);
+      if (lockIt != lockByName.end() &&
+          lockIt->second.source == pkg.source &&
+          lockIt->second.ref == pkg.spec.ref &&
+          lockIt->second.commit == pkg.commit &&
+          lockIt->second.sha256 != pkg.sha256) {
+        gitMust({"-C", pkg.dir, "checkout", "--quiet", "-f",
+                 pkg.commit},
+                "checkout", pkg.spec.name);
+        pkg.sha256 = hashPackageDir(pkg.dir, pkg.spec.name);
+        if (pkg.sha256 != lockIt->second.sha256)
+          fail(lockPath, 0, 0,
+               "package '" + pkg.spec.name +
+                   "' cache folder " + pkg.dir +
+                   " does not match born.lock; remove it and run: "
+                   "born install",
+               "");
+      }
+    }
+    result.entryByName[pkg.spec.name] = pkg.entry;
+  }
+  if (mode == ResolveMode::BuildCheck && lockExists) {
+    for (auto& pkg : result.packages) {
+      const LockEntry& e = lockByName[pkg.spec.name];
+      if (e.source != pkg.source || e.ref != pkg.spec.ref ||
+          e.commit != pkg.commit || e.sha256 != pkg.sha256)
+        fail(lockPath, 0, 0,
+             "package '" + pkg.spec.name +
+                 "' does not match born.lock (run: born install)",
+             "");
+    }
+    for (auto& e : lock)
+      if (!resolved.count(e.name))
+        fail(lockPath, 0, 0,
+             "package '" + e.name +
+                 "' does not match born.lock (run: born install)",
+             "");
+    return result;
+  }
+  bool writeLock = mode == ResolveMode::Install ||
+                   !result.packages.empty();
+  if (writeLock) {
+    std::string text = "# Generated by born install. Do not edit.\n";
+    for (auto& pkg : result.packages) {
+      text += "\n[[package]]\n";
+      text += "name = " + tomlQuote(pkg.spec.name) + "\n";
+      text += "source = " + tomlQuote(pkg.source) + "\n";
+      text += "ref = " + tomlQuote(pkg.spec.ref) + "\n";
+      text += "commit = " + tomlQuote(pkg.commit) + "\n";
+      text += "sha256 = " + tomlQuote(pkg.sha256) + "\n";
+    }
+    std::string writeErr;
+    if (!writeFileAtomic(lockPath, text, writeErr))
+      fail(lockPath, 0, 0, writeErr, "");
+  }
+  return result;
+}
+
+// Find born.toml at or above startDir (absolute), or "".
+static std::string findManifestUpward(const std::string& startDir) {
+  std::error_code ec;
+  std::filesystem::path dir = std::filesystem::weakly_canonical(
+      std::filesystem::absolute(startDir, ec), ec);
+  for (;;) {
+    std::filesystem::path candidate = dir / "born.toml";
+    if (std::filesystem::is_regular_file(candidate, ec))
+      return candidate.string();
+    if (!dir.has_parent_path() || dir.parent_path() == dir) return "";
+    dir = dir.parent_path();
+  }
+}
+
+static std::string cwdBasename() {
+  std::error_code ec;
+  std::filesystem::path cwd = std::filesystem::current_path(ec);
+  std::string name = cwd.filename().string();
+  if (name.empty()) name = cwd.parent_path().filename().string();
+  return name;
+}
+static void writeNewManifest(const std::string& name) {
+  std::string text = "[package]\nname = " + tomlQuote(name) +
+                     "\nversion = \"0.1.0\"\nmain = \"main.born\"\n";
+  std::string writeErr;
+  if (!writeFileAtomic("born.toml", text, writeErr))
+    fail("born.toml", 0, 0, writeErr, "");
+}
+
+static int pkgInit(const std::string& givenName, bool json) {
+  std::error_code ec;
+  if (std::filesystem::exists("born.toml", ec))
+    fail("born.toml", 0, 0,
+         "born.toml already exists in this folder", "");
+  std::string name = givenName;
+  if (name.empty()) name = sanitizePackageName(cwdBasename());
+  if (!isPackageName(name))
+    fail("born.toml", 0, 0,
+         "invalid package name '" + name +
+             "' (package names are lowercase letters, digits, and "
+             "underscores, starting with a letter); try: born init "
+             "<name>",
+         "");
+  writeNewManifest(name);
+  bool madeMain = false;
+  if (!std::filesystem::exists("main.born", ec)) {
+    std::string hello = "start\n  out \"hello from " + name + "\"\nend\n";
+    std::string writeErr;
+    if (!writeFileAtomic("main.born", hello, writeErr))
+      fail("main.born", 0, 0, writeErr, "");
+    madeMain = true;
+  }
+  if (json) printJsonOk();
+  else {
+    printf("created born.toml for package '%s'\n", name.c_str());
+    if (madeMain) printf("created main.born\n");
+  }
+  return 0;
+}
+
+static std::string depLine(const DepSpec& dep) {
+  if (!dep.path.empty())
+    return dep.name + " = { path = " + tomlQuote(dep.path) + " }";
+  if (dep.ref.empty())
+    return dep.name + " = { git = " + tomlQuote(dep.git) + " }";
+  return dep.name + " = { git = " + tomlQuote(dep.git) + ", " +
+         dep.refKind + " = " + tomlQuote(dep.ref) + " }";
+}
+
+// Add or replace one dependency line in a born.toml, preserving
+// the rest of the file.
+static void upsertDependency(const std::string& manifestPath,
+                             const DepSpec& dep) {
+  // Validate the existing manifest before editing it.
+  parseManifest(manifestPath);
+  std::string text, readErr;
+  if (!readFileText(manifestPath, text, readErr))
+    fail(manifestPath, 0, 0, readErr, "");
+  std::vector<std::string> lines;
+  {
+    std::istringstream in(text);
+    std::string l;
+    while (std::getline(in, l)) lines.push_back(l);
+  }
+  std::string section;
+  int depSectionLine = -1, lastDepLine = -1, existingLine = -1;
+  for (size_t i = 0; i < lines.size(); i++) {
+    std::string s = trimWs(TomlReader::stripComment(lines[i]));
+    if (s.empty()) continue;
+    if (s.front() == '[' && s.back() == ']') {
+      section = trimWs(s.substr(1, s.size() - 2));
+      if (section == "dependencies") depSectionLine = (int)i;
+      continue;
+    }
+    if (section != "dependencies") continue;
+    lastDepLine = (int)i;
+    size_t eq = s.find('=');
+    if (eq != std::string::npos && trimWs(s.substr(0, eq)) == dep.name)
+      existingLine = (int)i;
+  }
+  std::string line = depLine(dep);
+  if (existingLine >= 0) {
+    lines[existingLine] = line;
+  } else if (depSectionLine >= 0) {
+    int at = lastDepLine >= 0 ? lastDepLine + 1 : depSectionLine + 1;
+    lines.insert(lines.begin() + at, line);
+  } else {
+    if (!lines.empty() && !trimWs(lines.back()).empty())
+      lines.push_back("");
+    lines.push_back("[dependencies]");
+    lines.push_back(line);
+  }
+  std::string out;
+  for (auto& l : lines) out += l + "\n";
+  std::string writeErr;
+  if (!writeFileAtomic(manifestPath, out, writeErr))
+    fail(manifestPath, 0, 0, writeErr, "");
+}
+
+static int pkgInstall(bool offline, bool json) {
+  std::string manifestPath = findManifestUpward(".");
+  if (manifestPath.empty())
+    fail("born.toml", 0, 0,
+         "no born.toml found in this folder or above it; run: "
+         "born init",
+         "");
+  PackageResolution res =
+      resolvePackages(manifestPath, offline, ResolveMode::Install);
+  if (json) printJsonOk();
+  else
+    printf("ok: %zu package(s) installed\n", res.packages.size());
+  return 0;
+}
+
+// born add <git-url>[@ref] | born add --path <dir>
+static int pkgAdd(const std::string& arg, bool isPath, bool offline,
+                  bool json) {
+  DepSpec dep;
+  if (isPath) {
+    std::filesystem::path dir(arg);
+    std::string manifestPath = (dir / "born.toml").string();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(manifestPath, ec))
+      fail(manifestPath, 0, 0,
+           "no born.toml in " + arg +
+               "; a path dependency must be a package folder",
+           "");
+    Manifest m = parseManifest(manifestPath);
+    dep.name = m.name;
+    dep.path = arg;
+    while (dep.path.size() > 1 && dep.path.back() == '/')
+      dep.path.pop_back();
+  } else {
+    // Split url@ref: the '@' whose left side is a valid git URL
+    // with a path and whose right side is a valid ref. This keeps
+    // git@host:user/repo and https://user@host/repo intact.
+    std::string url = arg, ref;
+    for (size_t i = 0; i < arg.size(); i++) {
+      if (arg[i] != '@') continue;
+      std::string left = arg.substr(0, i);
+      std::string right = arg.substr(i + 1);
+      if (!validGitUrl(left) || !validGitRef(right)) continue;
+      size_t schemeEnd = left.find("://");
+      size_t pathStart = schemeEnd == std::string::npos
+                             ? left.find(':')
+                             : left.find('/', schemeEnd + 3);
+      if (pathStart == std::string::npos ||
+          pathStart + 1 >= left.size())
+        continue;
+      url = left;
+      ref = right;
+      break;
+    }
+    if (!validGitUrl(url))
+      fail("born.toml", 0, 0,
+           "invalid git URL '" + arg +
+               "' (URLs start with https://, http://, git@, ssh://, "
+               "or file://; add a ref like: born add <url>@v1.0.0)",
+           "");
+    std::string base = url;
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    size_t slash = base.find_last_of("/:");
+    if (slash != std::string::npos) base = base.substr(slash + 1);
+    if (base.size() > 4 &&
+        base.substr(base.size() - 4) == ".git")
+      base = base.substr(0, base.size() - 4);
+    dep.name = sanitizePackageName(base);
+    if (!isPackageName(dep.name))
+      fail("born.toml", 0, 0,
+           "cannot tell a package name from the URL '" + url +
+               "'; the repository name must become a valid package "
+               "name (lowercase letters, digits, underscores)",
+           "");
+    dep.git = url;
+    dep.ref = ref;
+    dep.refKind = ref.empty() ? "" : "tag";
+  }
+  // Edit the nearest manifest at or above the current folder;
+  // create one here if there is none.
+  std::string manifestPath = findManifestUpward(".");
+  if (manifestPath.empty()) {
+    std::string name = sanitizePackageName(cwdBasename());
+    if (!isPackageName(name))
+      fail("born.toml", 0, 0,
+           "cannot tell a package name from this folder; run: "
+           "born init <name> first",
+           "");
+    writeNewManifest(name);
+    manifestPath = "born.toml";
+  } else if (isPath) {
+    // The --path argument is relative to the current folder; the
+    // manifest stores it relative to the manifest folder.
+    std::error_code ec;
+    std::filesystem::path manifestDir =
+        std::filesystem::path(manifestPath).parent_path();
+    std::filesystem::path cwd =
+        std::filesystem::weakly_canonical(
+            std::filesystem::absolute(".", ec), ec);
+    if (manifestDir != cwd) {
+      std::filesystem::path absArg = std::filesystem::weakly_canonical(
+          std::filesystem::absolute(arg, ec), ec);
+      std::filesystem::path rel =
+          std::filesystem::relative(absArg, manifestDir, ec);
+      if (!ec && !rel.empty()) dep.path = rel.generic_string();
+    }
+  }
+  upsertDependency(manifestPath, dep);
+  PackageResolution res =
+      resolvePackages(manifestPath, offline, ResolveMode::Install);
+  if (json) printJsonOk();
+  else {
+    printf("added %s\n", dep.name.c_str());
+    printf("ok: %zu package(s) installed\n", res.packages.size());
+  }
+  return 0;
+}
+
 static int runMain(int argc, char** argv, bool json) {
   auto cliFail = [&](const std::string& msg, bool usage = false) {
     // CLI-level errors honor --json too: one JSON object on stdout.
@@ -12506,11 +14829,14 @@ static int runMain(int argc, char** argv, bool json) {
   }
   if (cmd == "--help" || cmd == "help" || cmd == "-h") { printUsage(); return 0; }
   if (cmd != "build" && cmd != "check" && cmd != "fmt" &&
-      cmd != "emit-runtime")
+      cmd != "emit-runtime" && cmd != "init" && cmd != "add" &&
+      cmd != "install")
     return cliFail("unknown command '" + cmd + "'", true);
-  std::string sourcePath;
+  std::string positional;  // source file, package name, or git URL
   std::string outputPath;
+  std::string addPath;
   bool fmtCheck = false;
+  bool offline = false;
 #ifdef _WIN32
   Target target = Target::Windows;
 #else
@@ -12532,17 +14858,48 @@ static int runMain(int argc, char** argv, bool json) {
       else if (t == "linux") target = Target::Linux;
       else if (t == "wasm") target = Target::Wasm;
       else return cliFail("unknown target '" + t + "' (use windows, linux or wasm)");
+    } else if (arg == "--path") {
+      if (cmd != "add")
+        return cliFail("unknown option '--path' for born " + cmd);
+      if (i + 1 >= argc) return cliFail("--path needs a folder");
+      if (!addPath.empty() || !positional.empty())
+        return cliFail("born add takes one dependency", true);
+      addPath = argv[++i];
+    } else if (arg == "--offline") {
+      if (cmd != "build" && cmd != "check" && cmd != "install" &&
+          cmd != "add")
+        return cliFail("unknown option '--offline' for born " + cmd);
+      offline = true;
     } else if (arg == "--json") {
       json = true;
     } else if (arg == "--check" && cmd == "fmt") {
       fmtCheck = true;
-    } else if (!arg.empty() && arg[0] != '-' && sourcePath.empty()) {
-      sourcePath = arg;
+    } else if (!arg.empty() && arg[0] != '-' && positional.empty() &&
+               addPath.empty()) {
+      positional = arg;
     } else {
       return cliFail("unknown option '" + arg + "'");
     }
   }
-  if (sourcePath.empty()) return cliFail("missing source file", true);
+
+  if (cmd == "init") return pkgInit(positional, json);
+  if (cmd == "install") {
+    if (!positional.empty())
+      return cliFail("unknown option '" + positional +
+                     "' for born install");
+    return pkgInstall(offline, json);
+  }
+  if (cmd == "add") {
+    if (addPath.empty() && positional.empty())
+      return cliFail(
+          "born add needs a git URL or --path <dir>", true);
+    return pkgAdd(addPath.empty() ? positional : addPath,
+                  !addPath.empty(), offline, json);
+  }
+
+  std::string sourcePath = positional;
+  if ((cmd == "fmt" || cmd == "emit-runtime") && sourcePath.empty())
+    return cliFail("missing source file", true);
 
   if (cmd == "fmt") {
     std::string source, readErr;
@@ -12580,14 +14937,55 @@ static int runMain(int argc, char** argv, bool json) {
     return 0;
   }
 
+  // Package resolution for build/check: with no file, the package
+  // at or above the current folder; with a file, the nearest
+  // born.toml at or above the file, then the current folder.
+  std::map<std::string, std::string> packages;
+  std::string packageName;
+  bool fromManifest = false;
+  if (cmd == "build" || cmd == "check") {
+    std::string manifestPath;
+    if (sourcePath.empty()) {
+      manifestPath = findManifestUpward(".");
+      if (manifestPath.empty())
+        fail("born.toml", 0, 0,
+             "no born.toml found in this folder or above it; run: "
+             "born init, or build a file: born build <file.born>",
+             "");
+    } else {
+      std::error_code ec;
+      std::filesystem::path srcDir =
+          std::filesystem::absolute(sourcePath, ec).parent_path();
+      manifestPath = findManifestUpward(srcDir.string());
+      if (manifestPath.empty()) manifestPath = findManifestUpward(".");
+    }
+    if (!manifestPath.empty()) {
+      PackageResolution res = resolvePackages(
+          manifestPath, offline, ResolveMode::BuildCheck);
+      packages = res.entryByName;
+      if (sourcePath.empty()) {
+        sourcePath = packageEntry(res.root);
+        packageName = res.root.name;
+        fromManifest = true;
+      }
+    }
+  }
+
   if (cmd == "build") {
     if (outputPath.empty()) {
-      std::filesystem::path p(sourcePath);
-      std::string stem = p.stem().string();
-      std::filesystem::path out = p.parent_path() / stem;
-      if (target == Target::Windows) out += ".exe";
-      else if (target == Target::Wasm) out += ".wasm";
-      outputPath = out.string();
+      if (fromManifest) {
+        // Named after the package, in the current folder.
+        outputPath = packageName;
+        if (target == Target::Windows) outputPath += ".exe";
+        else if (target == Target::Wasm) outputPath += ".wasm";
+      } else {
+        std::filesystem::path p(sourcePath);
+        std::string stem = p.stem().string();
+        std::filesystem::path out = p.parent_path() / stem;
+        if (target == Target::Windows) out += ".exe";
+        else if (target == Target::Wasm) out += ".wasm";
+        outputPath = out.string();
+      }
     }
     // Never destroy the source: an extensionless source's default
     // output, or an explicit -o naming the source, is an error.
@@ -12605,6 +15003,7 @@ static int runMain(int argc, char** argv, bool json) {
   if (cmd == "emit-runtime") gAllowRaw = true;
   Loader loader;
   loader.requireStart = cmd != "emit-runtime";
+  loader.packages = packages;
   Program prog = loader.load(sourcePath, true, nullptr);
   if (cmd == "build") {
     // The output must not overwrite an imported file either.
@@ -12674,6 +15073,7 @@ static int runMain(int argc, char** argv, bool json) {
   return 0;
 }
 
+
 int main(int argc, char** argv) {
   // Pre-scan for --json so even CLI-level errors (unknown flag or
   // target, missing file) emit one JSON object on stdout. Values of
@@ -12681,7 +15081,7 @@ int main(int argc, char** argv) {
   bool json = false;
   for (int i = 1; i < argc; i++) {
     std::string arg = argv[i];
-    if (arg == "-o" || arg == "--target") { i++; continue; }
+    if (arg == "-o" || arg == "--target" || arg == "--path") { i++; continue; }
     if (arg == "--json") json = true;
   }
   try {
