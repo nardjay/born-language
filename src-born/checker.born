@@ -477,6 +477,119 @@ fun chkInitModuleSigs()
   chkModuleSigs["server.respond"] = "int,int,str,str>void"
   chkModuleSigs["server.closeClient"] = "int>void"
   chkModuleSigs["server.close"] = "int>void"
+  // Library pack (3.2.0): crypto, db, regex, zip, csv, audio,
+  // notify, game. Runtime in runtime-born/libs.born.
+  chkModuleSigs["crypto.sha256"] = "str>str"
+  chkModuleSigs["crypto.sha256Bytes"] = "list int>list int"
+  chkModuleSigs["crypto.hmac"] = "str,str>str"
+  chkModuleSigs["crypto.randomBytes"] = "int>list int"
+  chkModuleSigs["crypto.hexEncode"] = "list int>str"
+  chkModuleSigs["crypto.hexDecode"] = "str>list int"
+  chkModuleSigs["crypto.base64Encode"] = "str>str"
+  chkModuleSigs["crypto.base64Decode"] = "str>str"
+  chkModuleSigs["crypto.base64EncodeBytes"] = "list int>str"
+  chkModuleSigs["crypto.base64DecodeBytes"] = "str>list int"
+  chkModuleSigs["db.open"] = "str>int"
+  chkModuleSigs["db.put"] = "int,str,str,str>bool"
+  chkModuleSigs["db.get"] = "int,str,str>str"
+  chkModuleSigs["db.has"] = "int,str,str>bool"
+  chkModuleSigs["db.delete"] = "int,str,str>bool"
+  chkModuleSigs["db.keys"] = "int,str>list str"
+  chkModuleSigs["db.count"] = "int,str>int"
+  chkModuleSigs["db.tables"] = "int>list str"
+  chkModuleSigs["db.close"] = "int>void"
+  chkModuleSigs["regex.match"] = "str,str>bool"
+  chkModuleSigs["regex.find"] = "str,str>str"
+  chkModuleSigs["regex.findAll"] = "str,str>list str"
+  chkModuleSigs["regex.replace"] = "str,str,str>str"
+  chkModuleSigs["regex.split"] = "str,str>list str"
+  chkModuleSigs["zip.write"] = "str,list str,list str>bool"
+  chkModuleSigs["zip.list"] = "str>list str"
+  chkModuleSigs["zip.read"] = "str,str>str"
+  chkModuleSigs["zip.has"] = "str,str>bool"
+  chkModuleSigs["csv.parse"] = "str>list list str"
+  chkModuleSigs["csv.write"] = "list list str>str"
+  chkModuleSigs["csv.parseLine"] = "str>list str"
+  chkModuleSigs["csv.writeLine"] = "list str>str"
+  chkModuleSigs["audio.beep"] = "int,int>bool"
+  chkModuleSigs["audio.playWav"] = "str>bool"
+  chkModuleSigs["notify.show"] = "str,str>bool"
+  chkModuleSigs["game.clamp"] = "float,float,float>float"
+  chkModuleSigs["game.lerp"] = "float,float,float>float"
+  chkModuleSigs["game.distance"] = "float,float,float,float>float"
+  chkModuleSigs["game.rectHit"] = "float,float,float,float,float,float,float,float>bool"
+  chkModuleSigs["game.circleHit"] = "float,float,float,float,float,float>bool"
+  chkModuleSigs["ffi.load"] = "str>int"
+  chkModuleSigs["ffi.close"] = "int>bool"
+  chkModuleSigs["ffi.has"] = "int,str>bool"
+  chkModuleSigs["ffi.callInt"] = "int,str,list int>int"
+  chkModuleSigs["ffi.callVoid"] = "int,str,list int>bool"
+  chkModuleSigs["ffi.callStr"] = "int,str,list int>str"
+  chkModuleSigs["ffi.callFloat"] = "int,str,list float>float"
+  chkModuleSigs["ffi.cstr"] = "str>int"
+  chkModuleSigs["ffi.freeCstr"] = "int>bool"
+  chkModuleSigs["ffi.readCstr"] = "int>str"
+  chkModuleSigs["gc.unpin"] = "int>bool"
+  // Raw sockets and buffered streams (3.3.0). gc.pin is checked
+  // specially below (its argument is any heap value). Runtime:
+  // runtime-born/socket.born and the stream section of fs-os.born.
+  chkModuleSigs["socket.connect"] = "str,int>int"
+  chkModuleSigs["socket.listen"] = "int>int"
+  chkModuleSigs["socket.accept"] = "int>int"
+  chkModuleSigs["socket.send"] = "int,str>int"
+  chkModuleSigs["socket.recv"] = "int,int>str"
+  chkModuleSigs["socket.udpBind"] = "int>int"
+  chkModuleSigs["socket.sendTo"] = "int,str,int,str>int"
+  chkModuleSigs["socket.recvFrom"] = "int,int>str"
+  chkModuleSigs["socket.fromHost"] = "int>str"
+  chkModuleSigs["socket.fromPort"] = "int>int"
+  chkModuleSigs["socket.localPort"] = "int>int"
+  chkModuleSigs["socket.setTimeout"] = "int,int>bool"
+  chkModuleSigs["socket.close"] = "int>bool"
+  chkModuleSigs["stream.openRead"] = "str>int"
+  chkModuleSigs["stream.openWrite"] = "str>int"
+  chkModuleSigs["stream.openAppend"] = "str>int"
+  chkModuleSigs["stream.readLine"] = "int>str"
+  chkModuleSigs["stream.readBytes"] = "int,int>list int"
+  chkModuleSigs["stream.write"] = "int,str>bool"
+  chkModuleSigs["stream.writeBytes"] = "int,list int>bool"
+  chkModuleSigs["stream.writeLine"] = "int,str>bool"
+  chkModuleSigs["stream.flush"] = "int>bool"
+  chkModuleSigs["stream.eof"] = "int>bool"
+  chkModuleSigs["stream.close"] = "int>bool"
+  // Exact big integers, decimals, statistics, formatting,
+  // padding, and grapheme clusters (3.3.0); runtime in libs.born.
+  chkModuleSigs["big.fromInt"] = "int>str"
+  chkModuleSigs["big.add"] = "str,str>str"
+  chkModuleSigs["big.sub"] = "str,str>str"
+  chkModuleSigs["big.mul"] = "str,str>str"
+  chkModuleSigs["big.div"] = "str,str>str"
+  chkModuleSigs["big.mod"] = "str,str>str"
+  chkModuleSigs["big.cmp"] = "str,str>int"
+  chkModuleSigs["big.pow"] = "str,int>str"
+  chkModuleSigs["dec.add"] = "str,str>str"
+  chkModuleSigs["dec.sub"] = "str,str>str"
+  chkModuleSigs["dec.mul"] = "str,str>str"
+  chkModuleSigs["dec.div"] = "str,str,int>str"
+  chkModuleSigs["dec.round"] = "str,int>str"
+  chkModuleSigs["dec.cmp"] = "str,str>int"
+  chkModuleSigs["math.gcd"] = "int,int>int"
+  chkModuleSigs["math.lcm"] = "int,int>int"
+  chkModuleSigs["math.sum"] = "list float>float"
+  chkModuleSigs["math.mean"] = "list float>float"
+  chkModuleSigs["math.median"] = "list float>float"
+  chkModuleSigs["math.variance"] = "list float>float"
+  chkModuleSigs["math.stddev"] = "list float>float"
+  chkModuleSigs["math.minOf"] = "list float>float"
+  chkModuleSigs["math.maxOf"] = "list float>float"
+  chkModuleSigs["math.fixed"] = "float,int>str"
+  chkModuleSigs["math.grouped"] = "int>str"
+  chkModuleSigs["str.padLeft"] = "str,int,str>str"
+  chkModuleSigs["str.padRight"] = "str,int,str>str"
+  chkModuleSigs["str.center"] = "str,int,str>str"
+  chkModuleSigs["str.graphemes"] = "str>list str"
+  chkModuleSigs["str.graphemeLen"] = "str>int"
+  chkModuleSigs["str.graphemeSlice"] = "str,int,int>str"
   // Runtime-only raw intrinsics (see gAllowRaw). raw.call and
   // raw.addr are variadic / generic and checked specially below.
   chkModuleSigs["raw.load8"] = "int>int"
@@ -1205,6 +1318,21 @@ fun chkCheckExprInner(node Node, expected str) str
       end
       ret result
     end
+    if key == "gc.pin"
+      // gc.pin(value): pin a heap value (str, list, map, or
+      // record) against collection and return its data address
+      // as an int for ffi calls (UNSAFE, like ffi itself). The
+      // kind word for the runtime is derived from the type by
+      // each backend.
+      if len(node.kids) != 1
+        chkErrorAt(node, "gc.pin takes 1 argument(s), got " + str(len(node.kids)))
+      end
+      var pinType = chkCheckExpr(node.kids[0], "unknown")
+      if pinType != "str" and not isListType(pinType) and not isMapType(pinType) and not isRecordType(pinType)
+        chkErrorAt(node.kids[0], "gc.pin needs a heap value (str, list, map, or record), got " + typeStr(pinType))
+      end
+      ret "int"
+    end
     if key == "thread.spawn"
       // thread.spawn(worker, arg): worker is the bare name of a
       // fun(int) int function, not a value (Born has no function
@@ -1243,7 +1371,7 @@ fun chkCheckExprInner(node Node, expected str) str
       end
       ret "int"
     end
-    if key == "raw.call" or key == "raw.callF" or key == "raw.addr" or key == "raw.funcAddr"
+    if key == "raw.call" or key == "raw.callF" or key == "raw.callAddr" or key == "raw.callAddrF" or key == "raw.addr" or key == "raw.funcAddr"
       if key == "raw.addr"
         if len(node.kids) != 1
           chkErrorAt(node, "raw.addr takes 1 argument")
@@ -1254,6 +1382,34 @@ fun chkCheckExprInner(node Node, expected str) str
       if key == "raw.funcAddr"
         if len(node.kids) != 1 or node.kids[0].kind != "StrLit"
           chkErrorAt(node, "raw.funcAddr needs one plain string literal, like raw.funcAddr(\"rt_segv_handler\")")
+        end
+        ret "int"
+      end
+      if key == "raw.callAddr" or key == "raw.callAddrF"
+        // raw.callAddr(fnPtr, intArgs...) / raw.callAddrF(fnPtr,
+        // floatArgs...): call a C function by address (ffi).
+        if len(node.kids) < 1 or len(node.kids) > 9
+          chkErrorAt(node, "raw.callAddr needs a function pointer plus up to 8 arguments")
+        end
+        var fnGot = chkCheckExpr(node.kids[0], "int")
+        if fnGot != "int"
+          chkErrorAt(node.kids[0], "raw.callAddr function pointer must be int")
+        end
+        for i in 1..len(node.kids)
+          if key == "raw.callAddrF"
+            var gotF = chkCheckExpr(node.kids[i], "float")
+            if gotF != "float" and gotF != "int"
+              chkErrorAt(node.kids[i], "raw.callAddrF arguments must be float")
+            end
+          else
+            var gotI = chkCheckExpr(node.kids[i], "int")
+            if gotI != "int" and gotI != "bool"
+              chkErrorAt(node.kids[i], "raw.callAddr arguments must be int")
+            end
+          end
+        end
+        if key == "raw.callAddrF"
+          ret "float"
         end
         ret "int"
       end
