@@ -575,10 +575,12 @@ error); the rest run in the browser playground.</p>
 <p class="sub" style="margin:28px 0 0">See it in use:
 <a href="examples.html">examples, a sample API client, a GUI counter app, a concurrent API server and two packages with an app</a>, or
 start with the <a href="tutorial.html">tutorial</a>.</p>
-<div class="note"><strong>Where Born stands:</strong> Windows output
-is verified under Wine; a run on a physical Windows PC is still to
-do. There is no GitHub Release or CI yet, memory is garbage-collected
-with a 512 MiB heap cap, and strings are bytes. The full list is in
+<div class="note"><strong>Where Born stands:</strong> CI runs on
+GitHub Actions (Linux and Windows) on every push and is green.
+Windows output is verified under Wine and in CI; a run on a physical
+Windows PC is still to do, and there is no GitHub Release yet. Memory
+is garbage-collected with a 512 MiB heap cap, and strings are bytes.
+The full list is in
 <a href="limitations.html">Limitations</a>.</div>
 </div></section>"""
     return page("Born — readable code, native speed",
