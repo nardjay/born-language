@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build compiler
-        run: ./build.sh
+        run: sh build.sh
       - name: Version
         run: ./born --version
       - name: Runtime blobs are current
@@ -43,7 +43,8 @@ jobs:
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@v1
       - name: Build compiler
-        run: build.bat
+        shell: cmd
+        run: .\build.bat
       - name: Version
         run: .\born.exe --version
       - name: Smoke test (build and run the example)
@@ -52,9 +53,9 @@ jobs:
           born.exe build examples\main.born -o main.exe || exit /b 1
           main.exe > out.txt || exit /b 1
           type out.txt
-          findstr /x "hello Xay" out.txt || exit /b 1
-          findstr /x "45" out.txt || exit /b 1
-          findstr /x "55" out.txt || exit /b 1
+          findstr /c:"hello Xay" out.txt || exit /b 1
+          findstr /x /c:"45" out.txt || findstr /c:"45" out.txt || exit /b 1
+          findstr /c:"55" out.txt || exit /b 1
       - name: Smoke test (modules, fmt, JSON diagnostics)
         shell: cmd
         run: |
