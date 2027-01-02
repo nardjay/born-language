@@ -1,0 +1,1772 @@
+// apk.born -- Android APK packaging + signing, written in Born
+// (Born 3.1.0). No Android SDK needed to build an APK: binary
+// AndroidManifest.xml (AXML), stored ZIP entries with the .so
+// 16 KiB aligned, JAR/v1 signing (MANIFEST.MF/CERT.SF/CERT.RSA
+// PKCS#7) and APK Signing Block v2, RSA-2048/SHA-256. The app
+// itself is Born (libborn.so); the only Java is the tiny host
+// shell com.born.BornActivity, precompiled to classes.dex and
+// embedded as base64 below (source + regen: android-shell/).
+// The pure-native NativeActivity packaging stays available via
+// apkBuildEx(..., javaShell=false) but is not the default: it
+// crashed on the OPPO A18 before any Born code ran.
+// The signing key is generated once
+// (Miller-Rabin + Montgomery bignum below) and persisted at
+// ~/.born/android.key.pem so rebuilds keep the same signer and
+// the app stays updatable in place. Delete that file and the
+// next build is a different signer (uninstall first on device).
+
+import fs
+import os
+import str
+import bit
+import time
+
+// ------------------------------------------------------------ bignum
+// Little-endian limbs, base 2^26. Products fit in int64 with room
+// for carry accumulation.
+
+fix APK_LIMB = 67108864
+
+fun apkBigNorm(a list int) list int
+  var n = len(a)
+  while n > 1 and a[n - 1] == 0
+    n -= 1
+  end
+  var outBuf list int = []
+  for i in 0..n
+    push(outBuf, a[i])
+  end
+  if len(outBuf) == 0
+    push(outBuf, 0)
+  end
+  ret outBuf
+end
+
+fun apkBigFromBytes(bytes list int) list int
+  var outBuf list int = [0]
+  for b in bytes
+    // outBuf = out * 256 + b
+    var carry = b
+    for i in 0..len(outBuf)
+      var v = outBuf[i] * 256 + carry
+      outBuf[i] = v % APK_LIMB
+      carry = v / APK_LIMB
+    end
+    while carry > 0
+      push(outBuf, carry % APK_LIMB)
+      carry = carry / APK_LIMB
+    end
+  end
+  ret apkBigNorm(outBuf)
+end
+
+fun apkBigToBytes(a list int, size int) list int
+  var tmp list int = []
+  for v in a
+    push(tmp, v)
+  end
+  var rev list int = []
+  while len(rev) < size
+    var rem = 0
+    var i = len(tmp) - 1
+    while i >= 0
+      var cur = rem * APK_LIMB + tmp[i]
+      tmp[i] = cur / 256
+      rem = cur % 256
+      i -= 1
+    end
+    push(rev, rem)
+    tmp = apkBigNorm(tmp)
+  end
+  var outBuf list int = []
+  var j = size - 1
+  while j >= 0
+    push(outBuf, rev[j])
+    j -= 1
+  end
+  ret outBuf
+end
+
+fun apkBigCmp(a list int, b list int) int
+  var aa = apkBigNorm(a)
+  var bb = apkBigNorm(b)
+  if len(aa) != len(bb)
+    if len(aa) > len(bb)
+      ret 1
+    end
+    ret -1
+  end
+  var i = len(aa) - 1
+  while i >= 0
+    if aa[i] != bb[i]
+      if aa[i] > bb[i]
+        ret 1
+      end
+      ret -1
+    end
+    i -= 1
+  end
+  ret 0
+end
+
+fun apkBigAdd(a list int, b list int) list int
+  var n = len(a)
+  if len(b) > n
+    n = len(b)
+  end
+  var outBuf list int = []
+  var carry = 0
+  for i in 0..n
+    var v = carry
+    if i < len(a)
+      v += a[i]
+    end
+    if i < len(b)
+      v += b[i]
+    end
+    push(outBuf, v % APK_LIMB)
+    carry = v / APK_LIMB
+  end
+  if carry > 0
+    push(outBuf, carry)
+  end
+  ret apkBigNorm(outBuf)
+end
+
+fun apkBigSub(a list int, b list int) list int
+  // requires a >= b
+  var outBuf list int = []
+  var borrow = 0
+  for i in 0..len(a)
+    var v = a[i] - borrow
+    if i < len(b)
+      v -= b[i]
+    end
+    if v < 0
+      v += APK_LIMB
+      borrow = 1
+    else
+      borrow = 0
+    end
+    push(outBuf, v)
+  end
+  ret apkBigNorm(outBuf)
+end
+
+fun apkBigMul(a list int, b list int) list int
+  var outBuf list int = []
+  for i in 0..len(a) + len(b)
+    push(outBuf, 0)
+  end
+  for i in 0..len(a)
+    var carry = 0
+    for j in 0..len(b)
+      var v = outBuf[i + j] + a[i] * b[j] + carry
+      outBuf[i + j] = v % APK_LIMB
+      carry = v / APK_LIMB
+    end
+    var k = i + len(b)
+    while carry > 0
+      var v2 = outBuf[k] + carry
+      outBuf[k] = v2 % APK_LIMB
+      carry = v2 / APK_LIMB
+      k += 1
+    end
+  end
+  ret apkBigNorm(outBuf)
+end
+
+fun apkBigModSmall(a list int, m int) int
+  var rem = 0
+  var i = len(a) - 1
+  while i >= 0
+    rem = (rem * APK_LIMB + a[i]) % m
+    i -= 1
+  end
+  ret rem
+end
+
+fun apkBigIsEven(a list int) bool
+  ret a[0] % 2 == 0
+end
+
+fun apkBigShr1(a list int) list int
+  var outBuf list int = []
+  for i in 0..len(a)
+    push(outBuf, 0)
+  end
+  var carry = 0
+  var i = len(a) - 1
+  while i >= 0
+    var cur = carry * APK_LIMB + a[i]
+    outBuf[i] = cur / 2
+    carry = cur % 2
+    i -= 1
+  end
+  ret apkBigNorm(outBuf)
+end
+
+fun apkBigBitLen(a list int) int
+  var aa = apkBigNorm(a)
+  var top = aa[len(aa) - 1]
+  var bits = (len(aa) - 1) * 26
+  while top > 0
+    bits += 1
+    top = top / 2
+  end
+  ret bits
+end
+
+fun apkBigBit(a list int, i int) int
+  var limb = i / 26
+  if limb >= len(a)
+    ret 0
+  end
+  ret bit.and (bit.ushr(a[limb], i % 26), 1)
+end
+
+// Montgomery multiplication modulo odd n with L limbs.
+type ApkMont
+  n list int
+  limbs int
+  nprime int
+  r2 list int
+end
+
+fun apkMontNew(n list int) ApkMont
+  var limbs = len(apkBigNorm(n))
+  // nprime = -n^-1 mod 2^26 (Newton iteration)
+  var inv = 1
+  for i in 0..5
+    inv = bit.and (inv * (2 - bit.and (n[0] * inv, APK_LIMB - 1)), APK_LIMB - 1)
+  end
+  var nprime = bit.and (0 - inv, APK_LIMB - 1)
+  // r2 = R^2 mod n, R = 2^(26*limbs): double-and-add from 1.
+  var r list int = [1]
+  for i in 0..52 * limbs
+    r = apkBigAdd(r, r)
+    if apkBigCmp(r, n) >= 0
+      r = apkBigSub(r, n)
+    end
+  end
+  ret ApkMont { n: apkBigNorm(n), limbs: limbs, nprime: nprime, r2: r }
+end
+
+fun apkMontMul(m ApkMont, a list int, b list int) list int
+  var limbs = m.limbs
+  var t list int = []
+  for i in 0..2 * limbs + 2
+    push(t, 0)
+  end
+  for i in 0..limbs
+    var av = 0
+    if i < len(a)
+      av = a[i]
+    end
+    var carry = 0
+    for j in 0..limbs
+      var bv = 0
+      if j < len(b)
+        bv = b[j]
+      end
+      var v = t[i + j] + av * bv + carry
+      t[i + j] = v % APK_LIMB
+      carry = v / APK_LIMB
+    end
+    var k = i + limbs
+    while carry > 0
+      var v2 = t[k] + carry
+      t[k] = v2 % APK_LIMB
+      carry = v2 / APK_LIMB
+      k += 1
+    end
+  end
+  for i in 0..limbs
+    var mm = bit.and (t[i] * m.nprime, APK_LIMB - 1)
+    var carry2 = 0
+    for j in 0..limbs
+      var v3 = t[i + j] + mm * m.n[j] + carry2
+      t[i + j] = v3 % APK_LIMB
+      carry2 = v3 / APK_LIMB
+    end
+    var k2 = i + limbs
+    while carry2 > 0
+      var v4 = t[k2] + carry2
+      t[k2] = v4 % APK_LIMB
+      carry2 = v4 / APK_LIMB
+      k2 += 1
+    end
+  end
+  var outBuf list int = []
+  for i in 0..limbs + 1
+    push(outBuf, t[limbs + i])
+  end
+  outBuf = apkBigNorm(outBuf)
+  if apkBigCmp(outBuf, m.n) >= 0
+    outBuf = apkBigSub(outBuf, m.n)
+  end
+  ret outBuf
+end
+
+fun apkMontPow(m ApkMont, base list int, exp list int) list int
+  var result = apkMontMul(m, [1], m.r2)
+  var b = apkMontMul(m, base, m.r2)
+  var bits = apkBigBitLen(exp)
+  var i = bits - 1
+  while i >= 0
+    result = apkMontMul(m, result, result)
+    if apkBigBit(exp, i) == 1
+      result = apkMontMul(m, result, b)
+    end
+    i -= 1
+  end
+  ret apkMontMul(m, result, [1])
+end
+
+fun apkModPow(base list int, exp list int, n list int) list int
+  ret apkMontPow(apkMontNew(n), base, exp)
+end
+
+// Modular inverse via extended Euclid with signed coefficients.
+// (Binary extended GCD needs an odd modulus; phi is even, so it
+// cannot invert e modulo phi.)
+type ApkSigned
+  neg bool
+  mag list int
+end
+
+fun apkSignedNorm(v ApkSigned) ApkSigned
+  var mag = apkBigNorm(v.mag)
+  if len(mag) == 1 and mag[0] == 0
+    ret ApkSigned { neg: false, mag: mag }
+  end
+  ret ApkSigned { neg: v.neg, mag: mag }
+end
+
+fun apkSignedSub(a ApkSigned, b ApkSigned) ApkSigned
+  if a.neg == b.neg
+    if apkBigCmp(a.mag, b.mag) >= 0
+      ret apkSignedNorm(ApkSigned { neg: a.neg, mag: apkBigSub(a.mag, b.mag) })
+    end
+    ret apkSignedNorm(ApkSigned { neg: not a.neg, mag: apkBigSub(b.mag, a.mag) })
+  end
+  ret apkSignedNorm(ApkSigned { neg: a.neg, mag: apkBigAdd(a.mag, b.mag) })
+end
+
+fun apkSignedMulBig(a ApkSigned, b list int) ApkSigned
+  ret apkSignedNorm(ApkSigned { neg: a.neg, mag: apkBigMul(a.mag, b) })
+end
+
+fun apkModInv(a list int, n list int) list int
+  var oldR = apkBigNorm(a)
+  var r = apkBigNorm(n)
+  var oldS = ApkSigned { neg: false, mag: [1] }
+  var s = ApkSigned { neg: false, mag: [0] }
+  while not (len(r) == 1 and r[0] == 0)
+    var q = apkBigDiv(oldR, r)
+    var nextR = apkBigSub(oldR, apkBigMul(q, r))
+    oldR = r
+    r = nextR
+    var nextS = apkSignedSub(oldS, apkSignedMulBig(s, q))
+    oldS = s
+    s = nextS
+  end
+  var result = oldS
+  if result.neg
+    var rem = apkBigSub(result.mag, apkBigMul(apkBigDiv(result.mag, n), n))
+    if len(rem) == 1 and rem[0] == 0
+      ret [0]
+    end
+    ret apkBigSub(n, rem)
+  end
+  ret apkBigSub(result.mag, apkBigMul(apkBigDiv(result.mag, n), n))
+end
+
+fun apkRandomBytes(count int) list int
+  // fs.readBytes reads a whole file, so /dev/urandom would never
+  // end; read exactly count bytes through head instead (Linux /
+  // Android shell). Windows falls through to the xorshift below.
+  var outBuf list int = []
+  if os.name() != "windows"
+    try
+      var data = os.capture(["head", "-c", str(count), "/dev/urandom"])
+      if len(data) >= count
+        for i in 0..count
+          push(outBuf, str.byte(data, i))
+        end
+        ret outBuf
+      end
+    else err
+      outBuf = []
+    end
+  end
+  // Fallback (Windows): time-seeded xorshift. Key generation on
+  // Windows should prefer a key made on Linux/Android; documented.
+  var seed = time.millis() * 2654435761 + 12345
+  for i in 0..count
+    seed = bit.xor(seed, bit.shl(seed, 13))
+    seed = bit.xor(seed, bit.ushr(seed, 17))
+    seed = bit.xor(seed, bit.shl(seed, 5))
+    push(outBuf, bit.and (bit.ushr(seed, 24), 255))
+  end
+  ret outBuf
+end
+
+fun apkSmallPrimes() list int
+  var sieve list bool = []
+  for i in 0..1000
+    push(sieve, true)
+  end
+  var outBuf list int = []
+  for i in 2..1000
+    if sieve[i]
+      push(outBuf, i)
+      var j = i * i
+      while j < 1000
+        sieve[j] = false
+        j += i
+      end
+    end
+  end
+  ret outBuf
+end
+
+fun apkIsPrime(n list int) bool
+  var primes = apkSmallPrimes()
+  for p in primes
+    if apkBigModSmall(n, p) == 0
+      ret apkBigCmp(n, apkBigFromBytes([p / 256, p % 256])) == 0
+    end
+  end
+  var nm1 = apkBigSub(n, [1])
+  var d = nm1
+  var r = 0
+  while apkBigIsEven(d)
+    d = apkBigShr1(d)
+    r += 1
+  end
+  var mont = apkMontNew(n)
+  var bases list int = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37]
+  for a in bases
+    var x = apkMontPow(mont, [a], d)
+    if apkBigCmp(x, [1]) == 0 or apkBigCmp(x, nm1) == 0
+      continue
+    end
+    var composite = true
+    for i in 0..r - 1
+      x = apkMontMul(mont, apkMontMul(mont, x, mont.r2), apkMontMul(mont, x, mont.r2))
+      x = apkMontMul(mont, x, [1])
+      if apkBigCmp(x, nm1) == 0
+        composite = false
+        break
+      end
+    end
+    if composite
+      ret false
+    end
+  end
+  ret true
+end
+
+fun apkGenPrime(bits int) list int
+  var byteCount = bits / 8
+  while true
+    var bytes = apkRandomBytes(byteCount)
+    bytes[0] = bit.or (bytes[0], 192)
+    bytes[byteCount - 1] = bit.or (bytes[byteCount - 1], 1)
+    var cand = apkBigFromBytes(bytes)
+    if apkBigModSmall(cand, 65537) == 1
+      continue
+    end
+    if apkIsPrime(cand)
+      ret cand
+    end
+  end
+  ret [0]
+end
+
+type ApkKey
+  n list int
+  e int
+  d list int
+  p list int
+  q list int
+  dp list int
+  dq list int
+  qinv list int
+end
+
+fun apkKeyGenerate() ApkKey
+  var p = apkGenPrime(1024)
+  var q = apkGenPrime(1024)
+  while apkBigCmp(p, q) == 0
+    q = apkGenPrime(1024)
+  end
+  if apkBigCmp(p, q) < 0
+    var tmp = p
+    p = q
+    q = tmp
+  end
+  var pm1 = apkBigSub(p, [1])
+  var qm1 = apkBigSub(q, [1])
+  var phi = apkBigMul(pm1, qm1)
+  var d = apkModInv([65537], phi)
+  var dp = apkBigSub(d, apkBigMul(apkBigDiv(d, pm1), pm1))
+  var dq = apkBigSub(d, apkBigMul(apkBigDiv(d, qm1), qm1))
+  var qinv = apkModInv(q, p)
+  ret ApkKey { n: apkBigMul(p, q), e: 65537, d: d, p: p, q: q, dp: dp, dq: dq, qinv: qinv }
+end
+
+fun apkBigDiv(a list int, b list int) list int
+  // Long division by bit shifting; used once per keygen.
+  if apkBigCmp(a, b) < 0
+    ret [0]
+  end
+  var shift = apkBigBitLen(a) - apkBigBitLen(b)
+  var divisor = apkBigShl(b, shift)
+  var rem = apkBigNorm(a)
+  var quot list int = [0]
+  var i = shift
+  while i >= 0
+    if apkBigCmp(rem, divisor) >= 0
+      rem = apkBigSub(rem, divisor)
+      quot = apkBigAdd(quot, apkBigShl([1], i))
+    end
+    divisor = apkBigShr1(divisor)
+    i -= 1
+  end
+  ret quot
+end
+
+fun apkBigShl(a list int, bits int) list int
+  var outBuf = apkBigNorm(a)
+  for i in 0..bits
+    outBuf = apkBigAdd(outBuf, outBuf)
+  end
+  ret outBuf
+end
+
+fun apkSha256(data list int) list int
+  // Reuse the package SHA-256 (pkgSha* in package.born).
+  pkgShaReset()
+  pkgShaBytes(data)
+  var hex = pkgShaHex()
+  var outBuf list int = []
+  for i in 0..32
+    var hi = str.byte(hex, i * 2)
+    var lo = str.byte(hex, i * 2 + 1)
+    if hi > 57
+      hi -= 39
+    end
+    if lo > 57
+      lo -= 39
+    end
+    push(outBuf, (hi - 48) * 16 + lo - 48)
+  end
+  ret outBuf
+end
+
+fun apkSignSha256(key ApkKey, msg list int) list int
+  var prefix list int = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
+  var digest = apkSha256(msg)
+  var em list int = [0, 1]
+  var padLen = 256 - len(prefix) - 32 - 3
+  for i in 0..padLen
+    push(em, 255)
+  end
+  push(em, 0)
+  for b in prefix
+    push(em, b)
+  end
+  for b in digest
+    push(em, b)
+  end
+  var m = apkBigFromBytes(em)
+  var m1 = apkModPow(apkBigSub(m, apkBigMul(apkBigDiv(m, key.p), key.p)), key.dp, key.p)
+  var m2 = apkModPow(apkBigSub(m, apkBigMul(apkBigDiv(m, key.q), key.q)), key.dq, key.q)
+  var diff list int = []
+  if apkBigCmp(m1, m2) >= 0
+    diff = apkBigSub(m1, m2)
+  else
+    diff = apkBigSub(apkBigAdd(m1, key.p), m2)
+  end
+  var h = apkBigMul(key.qinv, diff)
+  h = apkBigSub(h, apkBigMul(apkBigDiv(h, key.p), key.p))
+  var sig = apkBigAdd(m2, apkBigMul(h, key.q))
+  ret apkBigToBytes(sig, 256)
+end
+
+// ------------------------------------------------------------ DER / cert
+
+fun apkDerLen(n int) list int
+  if n < 128
+    ret [n]
+  end
+  var bytes list int = []
+  var v = n
+  while v > 0
+    push(bytes, v % 256)
+    v = v / 256
+  end
+  var outBuf list int = [128 + len(bytes)]
+  var i = len(bytes) - 1
+  while i >= 0
+    push(outBuf, bytes[i])
+    i -= 1
+  end
+  ret outBuf
+end
+
+fun apkTlv(tag int, content list int) list int
+  var outBuf list int = [tag]
+  for b in apkDerLen(len(content))
+    push(outBuf, b)
+  end
+  for b in content
+    push(outBuf, b)
+  end
+  ret outBuf
+end
+
+fun apkCat(parts list list int) list int
+  var outBuf list int = []
+  for part in parts
+    for b in part
+      push(outBuf, b)
+    end
+  end
+  ret outBuf
+end
+
+fun apkSeq(parts list list int) list int
+  ret apkTlv(48, apkCat(parts))
+end
+
+fun apkSet(parts list list int) list int
+  // DER SET OF: sort by encoded bytes (lexicographic).
+  var sorted = parts
+  for i in 0..len(sorted)
+    for j in i + 1..len(sorted)
+      if apkBytesCmp(sorted[j], sorted[i]) < 0
+        var tmp = sorted[i]
+        sorted[i] = sorted[j]
+        sorted[j] = tmp
+      end
+    end
+  end
+  ret apkTlv(49, apkCat(sorted))
+end
+
+fun apkBytesCmp(a list int, b list int) int
+  var n = len(a)
+  if len(b) < n
+    n = len(b)
+  end
+  for i in 0..n
+    if a[i] != b[i]
+      if a[i] < b[i]
+        ret -1
+      end
+      ret 1
+    end
+  end
+  if len(a) == len(b)
+    ret 0
+  end
+  if len(a) < len(b)
+    ret -1
+  end
+  ret 1
+end
+
+fun apkDerIntBig(a list int) list int
+  var size = (apkBigBitLen(a) + 7) / 8
+  if size < 1
+    size = 1
+  end
+  var bytes = apkBigToBytes(a, size)
+  if bytes[0] >= 128
+    var withZero list int = [0]
+    for b in bytes
+      push(withZero, b)
+    end
+    bytes = withZero
+  end
+  ret apkTlv(2, bytes)
+end
+
+fun apkDerInt(v int) list int
+  ret apkDerIntBig(apkBigFromBytes([v / 16777216 % 256, v / 65536 % 256, v / 256 % 256, v % 256]))
+end
+
+fun apkOid(bytes list int) list int
+  ret apkTlv(6, bytes)
+end
+
+fun apkAlgRsa() list int
+  ret apkSeq([apkOid([42, 134, 72, 134, 247, 13, 1, 1, 1]), [5, 0]])
+end
+
+fun apkAlgSha256Rsa() list int
+  ret apkSeq([apkOid([42, 134, 72, 134, 247, 13, 1, 1, 11]), [5, 0]])
+end
+
+fun apkAlgSha256() list int
+  ret apkSeq([apkOid([96, 134, 72, 1, 101, 3, 4, 2, 1]), [5, 0]])
+end
+
+fun apkSpki(key ApkKey) list int
+  var pub = apkSeq([apkDerIntBig(key.n), apkDerInt(key.e)])
+  var bitStr list int = [0]
+  for b in pub
+    push(bitStr, b)
+  end
+  ret apkSeq([apkAlgRsa(), apkTlv(3, bitStr)])
+end
+
+fun apkCertName() list int
+  var cn list int = []
+  var name = "Born Dev"
+  for i in 0..len(name)
+    push(cn, str.byte(name, i))
+  end
+  ret apkSeq([apkSet([apkSeq([apkOid([85, 4, 3]), apkTlv(12, cn)])])])
+end
+
+fun apkBuildCert(key ApkKey) list int
+  var name = apkCertName()
+  var ext = apkSeq([apkSeq([apkOid([85, 29, 19]), apkTlv(1, [255]), apkTlv(4, apkSeq([]))])])
+  // Deterministic serial from the public key: same signing key must
+  // produce the same certificate every build, or Android refuses
+  // in-place updates as a different signer.
+  var serialHash = apkSha256(apkSpki(key))
+  var serialBytes list int = []
+  for i in 0..8
+    push(serialBytes, serialHash[i])
+  end
+  serialBytes[0] = bit.and (serialBytes[0], 63)
+  serialBytes[0] = bit.or (serialBytes[0], 64)
+  var tbs = apkSeq([
+    apkTlv(160, apkDerInt(2)),
+    apkDerIntBig(apkBigFromBytes(serialBytes)),
+    apkAlgSha256Rsa(),
+    name,
+    apkSeq([apkTlv(23, apkAscii("250101000000Z")), apkTlv(23, apkAscii("491231235959Z"))]),
+    name,
+    apkSpki(key),
+    apkTlv(163, ext)
+  ])
+  var sig list int = [0]
+  for b in apkSignSha256(key, tbs)
+    push(sig, b)
+  end
+  ret apkSeq([tbs, apkAlgSha256Rsa(), apkTlv(3, sig)])
+end
+
+fun apkAscii(s str) list int
+  var outBuf list int = []
+  for i in 0..len(s)
+    push(outBuf, str.byte(s, i))
+  end
+  ret outBuf
+end
+
+// Parse issuer + serial back out of our own cert for PKCS#7.
+// Returns [issuerBytes, serialBigAsBytes] via globals.
+var apkCertIssuer list int = []
+var apkCertSerial list int = []
+
+fun apkDerReadLen(data list int, pos int) list int
+  // returns [length, nextPos]
+  var first = data[pos]
+  if first < 128
+    ret [first, pos + 1]
+  end
+  var count = first - 128
+  var length = 0
+  for i in 0..count
+    length = length * 256 + data[pos + 1 + i]
+  end
+  ret [length, pos + 1 + count]
+end
+
+fun apkCertParse(cert list int)
+  // cert SEQ -> tbs SEQ -> [0] version, serial, alg, issuer, ...
+  var pos = 0
+  var r = apkDerReadLen(cert, pos + 1)
+  pos = r[1]
+  var tbsStart = pos
+  r = apkDerReadLen(cert, pos + 1)
+  pos = r[1]
+  // version [0]
+  r = apkDerReadLen(cert, pos + 1)
+  pos = r[1] + r[0]
+  // serial INTEGER
+  var serialStart = pos
+  r = apkDerReadLen(cert, pos + 1)
+  apkCertSerial = []
+  for i in 0..r[0]
+    push(apkCertSerial, cert[r[1] + i])
+  end
+  pos = r[1] + r[0]
+  // alg SEQ
+  r = apkDerReadLen(cert, pos + 1)
+  pos = r[1] + r[0]
+  // issuer SEQ (keep raw)
+  var issuerStart = pos
+  r = apkDerReadLen(cert, pos + 1)
+  var issuerEnd = r[1] + r[0]
+  apkCertIssuer = []
+  for i in issuerStart..issuerEnd
+    push(apkCertIssuer, cert[i])
+  end
+end
+
+// ------------------------------------------------------------ base64 / crc
+
+fun apkBase64(data list int) str
+  var table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  var parts list str = []
+  var i = 0
+  while i < len(data)
+    var b0 = data[i]
+    var b1 = 0
+    var b2 = 0
+    if i + 1 < len(data)
+      b1 = data[i + 1]
+    end
+    if i + 2 < len(data)
+      b2 = data[i + 2]
+    end
+    push(parts, str.slice(table, b0 / 4, b0 / 4 + 1))
+    var v1 = bit.or (bit.shl(bit.and (b0, 3), 4), b1 / 16)
+    push(parts, str.slice(table, v1, v1 + 1))
+    if i + 1 < len(data)
+      var v2 = bit.or (bit.shl(bit.and (b1, 15), 2), b2 / 64)
+      push(parts, str.slice(table, v2, v2 + 1))
+    else
+      push(parts, "=")
+    end
+    if i + 2 < len(data)
+      push(parts, str.slice(table, bit.and (b2, 63), bit.and (b2, 63) + 1))
+    else
+      push(parts, "=")
+    end
+    i += 3
+  end
+  ret str.join(parts, "")
+end
+
+fun apkBase64Decode(text str) list int
+  // Strip PEM armor lines (their letters are base64-valid).
+  var cleanParts list str = []
+  for line in str.split(text, "\n")
+    if not str.startsWith(line, "-")
+      push(cleanParts, line)
+    end
+  end
+  text = str.join(cleanParts, "")
+  var outBuf list int = []
+  var vals list int = []
+  for i in 0..len(text)
+    var c = str.byte(text, i)
+    var v = -1
+    if c >= 65 and c <= 90
+      v = c - 65
+    else if c >= 97 and c <= 122
+      v = c - 97 + 26
+    else if c >= 48 and c <= 57
+      v = c - 48 + 52
+    else if c == 43
+      v = 62
+    else if c == 47
+      v = 63
+    end
+    if v >= 0
+      push(vals, v)
+    end
+  end
+  var i = 0
+  while i < len(vals)
+    if i + 1 < len(vals)
+      push(outBuf, bit.or (bit.shl(vals[i], 2), bit.ushr(vals[i + 1], 4)))
+    end
+    if i + 2 < len(vals)
+      push(outBuf, bit.and (bit.or (bit.shl(vals[i + 1], 4), bit.ushr(vals[i + 2], 2)), 255))
+    end
+    if i + 3 < len(vals)
+      push(outBuf, bit.and (bit.or (bit.shl(vals[i + 2], 6), vals[i + 3]), 255))
+    end
+    i += 4
+  end
+  ret outBuf
+end
+
+var apkCrcTable list int = []
+
+fun apkCrc32(data list int) int
+  if len(apkCrcTable) == 0
+    for n in 0..256
+      var c = n
+      for k in 0..8
+        if bit.and (c, 1) != 0
+          c = bit.xor(bit.ushr(c, 1), 3988292384)
+        else
+          c = bit.ushr(c, 1)
+        end
+      end
+      push(apkCrcTable, c)
+    end
+  end
+  var crc = 4294967295
+  for b in data
+    crc = bit.xor(bit.ushr(crc, 8), apkCrcTable[bit.and (bit.xor(crc, b), 255)])
+  end
+  ret bit.xor(crc, 4294967295)
+end
+
+// ------------------------------------------------------------ key file
+
+fun apkKeyToPem(key ApkKey) str
+  var der = apkSeq([
+    apkDerInt(0),
+    apkDerIntBig(key.n),
+    apkDerInt(key.e),
+    apkDerIntBig(key.d),
+    apkDerIntBig(key.p),
+    apkDerIntBig(key.q),
+    apkDerIntBig(key.dp),
+    apkDerIntBig(key.dq),
+    apkDerIntBig(key.qinv)
+  ])
+  var b64 = apkBase64(der)
+  var parts list str = ["-----BEGIN RSA PRIVATE KEY-----\n"]
+  var i = 0
+  while i < len(b64)
+    var endPos = i + 64
+    if endPos > len(b64)
+      endPos = len(b64)
+    end
+    push(parts, str.slice(b64, i, endPos) + "\n")
+    i = endPos
+  end
+  push(parts, "-----END RSA PRIVATE KEY-----\n")
+  ret str.join(parts, "")
+end
+
+fun apkKeyFromPem(text str) ApkKey
+  var der = apkBase64Decode(text)
+  var pos = 0
+  var r = apkDerReadLen(der, pos + 1)
+  pos = r[1]
+  var vals list list int = []
+  for k in 0..9
+    r = apkDerReadLen(der, pos + 1)
+    var bytes list int = []
+    for i in 0..r[0]
+      push(bytes, der[r[1] + i])
+    end
+    push(vals, bytes)
+    pos = r[1] + r[0]
+  end
+  var eBytes = vals[2]
+  var e = 0
+  for b in eBytes
+    e = e * 256 + b
+  end
+  ret ApkKey {
+    n: apkBigFromBytes(vals[1]), e: e, d: apkBigFromBytes(vals[3]),
+    p: apkBigFromBytes(vals[4]), q: apkBigFromBytes(vals[5]),
+    dp: apkBigFromBytes(vals[6]), dq: apkBigFromBytes(vals[7]),
+    qinv: apkBigFromBytes(vals[8])
+  }
+end
+
+fun apkKeyPath() str
+  var env = os.env("BORN_ANDROID_KEY")
+  if env != ""
+    ret env
+  end
+  var home = os.env("HOME")
+  if home == ""
+    home = os.env("USERPROFILE")
+  end
+  if home == ""
+    ret ".born-android.key.pem"
+  end
+  ret home + "/.born/android.key.pem"
+end
+
+fun apkLoadOrCreateKey() ApkKey
+  var path = apkKeyPath()
+  if fs.exists(path)
+    ret apkKeyFromPem(fs.read(path))
+  end
+  var key = apkKeyGenerate()
+  var dir = fs.dirname(path)
+  if dir != "" and dir != "."
+    fs.mkdir(dir)
+  end
+  fs.write(path, apkKeyToPem(key))
+  ret key
+end
+
+// ------------------------------------------------------------ AXML
+
+type ApkAttr
+  name str
+  kind int
+  sval str
+  ival int
+  inNs bool
+end
+
+type ApkElem
+  name str
+  attrs list ApkAttr
+  children list ApkElem
+end
+
+fun apkAttrStr(name str, value str) ApkAttr
+  ret ApkAttr { name: name, kind: 3, sval: value, ival: 0, inNs: true }
+end
+
+fun apkAttrInt(name str, value int) ApkAttr
+  ret ApkAttr { name: name, kind: 16, sval: "", ival: value, inNs: true }
+end
+
+fun apkAttrRef(name str, value int) ApkAttr
+  // Typed value kind 1: reference to an android resource id
+  // (e.g. theme = @android:style/Theme.Black.NoTitleBar.Fullscreen).
+  ret ApkAttr { name: name, kind: 1, sval: "", ival: value, inNs: true }
+end
+
+fun apkAttrBool(name str, value bool) ApkAttr
+  var v = 0
+  if value
+    v = 1
+  end
+  ret ApkAttr { name: name, kind: 18, sval: "", ival: v, inNs: true }
+end
+
+var apkStrings list str = []
+var apkStringIndex map str int = map()
+
+fun apkSid(s str) int
+  if has(apkStringIndex, s)
+    ret apkStringIndex[s]
+  end
+  var idx = len(apkStrings)
+  push(apkStrings, s)
+  apkStringIndex[s] = idx
+  ret idx
+end
+
+fun apkCollectStrings(elem ApkElem)
+  apkSid(elem.name)
+  for attr in elem.attrs
+    apkSid(attr.name)
+    if attr.kind == 3
+      apkSid(attr.sval)
+    end
+  end
+  for child in elem.children
+    apkCollectStrings(child)
+  end
+end
+
+fun apkPut16(buf list int, v int)
+  push(buf, bit.and (v, 255))
+  push(buf, bit.and (bit.ushr(v, 8), 255))
+end
+
+fun apkPut32(buf list int, v int)
+  for i in 0..4
+    push(buf, bit.and (bit.ushr(v, i * 8), 255))
+  end
+end
+
+fun apkPut64(buf list int, v int)
+  for i in 0..8
+    push(buf, bit.and (bit.ushr(v, i * 8), 255))
+  end
+end
+
+fun apkAttrId(name str) int
+  if name == "theme"
+    ret 16842752
+  else if name == "label"
+    ret 16842753
+  else if name == "icon"
+    ret 16842754
+  else if name == "name"
+    ret 16842755
+  else if name == "hasCode"
+    ret 16842764
+  else if name == "exported"
+    ret 16842768
+  else if name == "configChanges"
+    ret 16842783
+  else if name == "value"
+    ret 16842788
+  else if name == "minSdkVersion"
+    ret 16843276
+  else if name == "versionCode"
+    ret 16843291
+  else if name == "versionName"
+    ret 16843292
+  else if name == "windowSoftInputMode"
+    ret 16843307
+  else if name == "targetSdkVersion"
+    ret 16843376
+  else if name == "extractNativeLibs"
+    ret 16844010
+  end
+  ret 0
+end
+
+fun apkChunk(typ int, body list int) list int
+  var outBuf list int = []
+  apkPut16(outBuf, typ)
+  apkPut16(outBuf, 16)
+  apkPut32(outBuf, 8 + len(body))
+  for b in body
+    push(outBuf, b)
+  end
+  ret outBuf
+end
+
+fun apkEmitElem(elem ApkElem, outBuf list int)
+  var nsUri = apkSid("http://schemas.android.com/apk/res/android")
+  var body list int = []
+  apkPut32(body, 1)
+  apkPut32(body, 4294967295)
+  apkPut32(body, 4294967295)
+  apkPut32(body, apkSid(elem.name))
+  apkPut16(body, 20)
+  apkPut16(body, 20)
+  apkPut16(body, len(elem.attrs))
+  apkPut16(body, 0)
+  apkPut16(body, 0)
+  apkPut16(body, 0)
+  for attr in elem.attrs
+    if attr.inNs
+      apkPut32(body, nsUri)
+    else
+      apkPut32(body, 4294967295)
+    end
+    apkPut32(body, apkSid(attr.name))
+    if attr.kind == 3
+      apkPut32(body, apkSid(attr.sval))
+    else
+      apkPut32(body, 4294967295)
+    end
+    apkPut16(body, 8)
+    push(body, 0)
+    push(body, attr.kind)
+    if attr.kind == 3
+      apkPut32(body, apkSid(attr.sval))
+    else if attr.kind == 18 and attr.ival != 0
+      apkPut32(body, 4294967295)
+    else
+      apkPut32(body, attr.ival)
+    end
+  end
+  for b in apkChunk(258, body)
+    push(outBuf, b)
+  end
+  for child in elem.children
+    apkEmitElem(child, outBuf)
+  end
+  var endBody list int = []
+  apkPut32(endBody, 1)
+  apkPut32(endBody, 4294967295)
+  apkPut32(endBody, 4294967295)
+  apkPut32(endBody, apkSid(elem.name))
+  for b in apkChunk(259, endBody)
+    push(outBuf, b)
+  end
+end
+
+fun apkBuildAxml(package str, label str, javaShell bool) list int
+  // javaShell=true (default): com.born.BornActivity from the
+  // embedded classes.dex hosts libborn.so over JNI.
+  // javaShell=false: legacy pure-native NativeActivity, no dex.
+  var activityName = "android.app.NativeActivity"
+  if javaShell
+    activityName = "com.born.BornActivity"
+  end
+  var appAttrs list ApkAttr = [
+    apkAttrStr("label", label),
+    apkAttrBool("hasCode", javaShell),
+    apkAttrBool("extractNativeLibs", true)
+  ]
+  if javaShell
+    // @android:style/Theme.Black.NoTitleBar.Fullscreen: dark,
+    // no title bar, no light flash before the surface appears.
+    push(appAttrs, apkAttrRef("theme", 16973834))
+  end
+  // configChanges handled by the activity (no recreate on
+  // rotate/resize/keyboard): orientation 128 | keyboard 16 |
+  // keyboardHidden 32 | screenSize 1024 | smallestScreenSize
+  // 2048 | screenLayout 256 | density 4096 | uiMode 512 |
+  // layoutDirection 8192 = 16304.
+  var activityAttrs list ApkAttr = [
+    apkAttrStr("name", activityName),
+    apkAttrBool("exported", true),
+    apkAttrInt("configChanges", 16304)
+  ]
+  if javaShell
+    // stateHidden 2 | adjustResize 16: keyboard starts hidden
+    // (KB button shows it) and the surface resizes around it.
+    push(activityAttrs, apkAttrInt("windowSoftInputMode", 18))
+  end
+  var activityChildren list ApkElem = []
+  if not javaShell
+    push(activityChildren, ApkElem { name: "meta-data", attrs: [apkAttrStr("name", "android.app.lib_name"), apkAttrStr("value", "born")], children: [] })
+  end
+  push(activityChildren, ApkElem {
+    name: "intent-filter",
+    attrs: [],
+    children: [
+      ApkElem { name: "action", attrs: [apkAttrStr("name", "android.intent.action.MAIN")], children: [] },
+      ApkElem { name: "category", attrs: [apkAttrStr("name", "android.intent.category.LAUNCHER")], children: [] }
+    ]
+  })
+  var manifest = ApkElem {
+    name: "manifest",
+    attrs: [
+      ApkAttr { name: "package", kind: 3, sval: package, ival: 0, inNs: false },
+      apkAttrInt("versionCode", 1),
+      apkAttrStr("versionName", "1.0")
+    ],
+    children: [
+      ApkElem { name: "uses-sdk", attrs: [apkAttrInt("minSdkVersion", 24), apkAttrInt("targetSdkVersion", 34)], children: [] },
+      ApkElem { name: "uses-permission", attrs: [apkAttrStr("name", "android.permission.INTERNET")], children: [] },
+      ApkElem {
+        name: "application",
+        attrs: appAttrs,
+        children: [
+          ApkElem { name: "activity", attrs: activityAttrs, children: activityChildren }
+        ]
+      }
+    ]
+  }
+  apkStrings = []
+  apkStringIndex = map()
+  apkSid("android")
+  apkSid("http://schemas.android.com/apk/res/android")
+  apkCollectStrings(manifest)
+  // string pool UTF-16LE
+  var poolData list int = []
+  var offsets list int = []
+  for s in apkStrings
+    push(offsets, len(poolData))
+    apkPut16(poolData, len(s))
+    for i in 0..len(s)
+      apkPut16(poolData, str.byte(s, i))
+    end
+    apkPut16(poolData, 0)
+  end
+  while len(poolData) % 4 != 0
+    push(poolData, 0)
+  end
+  var stringsStart = 28 + 4 * len(apkStrings)
+  var pool list int = []
+  apkPut16(pool, 1)
+  apkPut16(pool, 28)
+  apkPut32(pool, stringsStart + len(poolData))
+  apkPut32(pool, len(apkStrings))
+  apkPut32(pool, 0)
+  apkPut32(pool, 0)
+  apkPut32(pool, stringsStart)
+  apkPut32(pool, 0)
+  for o in offsets
+    apkPut32(pool, o)
+  end
+  for b in poolData
+    push(pool, b)
+  end
+  var rmap list int = []
+  apkPut16(rmap, 384)
+  apkPut16(rmap, 8)
+  apkPut32(rmap, 8 + 4 * len(apkStrings))
+  for s in apkStrings
+    apkPut32(rmap, apkAttrId(s))
+  end
+  var body list int = []
+  for b in pool
+    push(body, b)
+  end
+  for b in rmap
+    push(body, b)
+  end
+  var nsBody list int = []
+  apkPut32(nsBody, 1)
+  apkPut32(nsBody, 4294967295)
+  apkPut32(nsBody, apkSid("android"))
+  apkPut32(nsBody, apkSid("http://schemas.android.com/apk/res/android"))
+  for b in apkChunk(256, nsBody)
+    push(body, b)
+  end
+  apkEmitElem(manifest, body)
+  var nsEnd list int = []
+  apkPut32(nsEnd, 1)
+  apkPut32(nsEnd, 4294967295)
+  apkPut32(nsEnd, apkSid("android"))
+  apkPut32(nsEnd, apkSid("http://schemas.android.com/apk/res/android"))
+  for b in apkChunk(257, nsEnd)
+    push(body, b)
+  end
+  var outBuf list int = []
+  apkPut16(outBuf, 3)
+  apkPut16(outBuf, 8)
+  apkPut32(outBuf, 8 + len(body))
+  for b in body
+    push(outBuf, b)
+  end
+  ret outBuf
+end
+
+// ------------------------------------------------------------ ZIP + v1/v2
+
+type ApkEntry
+  name str
+  data list int
+  align int
+end
+
+fun apkMfWrap(lines list str) list int
+  var outBuf list int = []
+  for line in lines
+    var raw = line
+    while len(raw) > 70
+      for b in apkAscii(str.slice(raw, 0, 70) + "\r\n")
+        push(outBuf, b)
+      end
+      raw = " " + str.slice(raw, 70, len(raw))
+    end
+    for b in apkAscii(raw + "\r\n")
+      push(outBuf, b)
+    end
+  end
+  for b in apkAscii("\r\n")
+    push(outBuf, b)
+  end
+  ret outBuf
+end
+
+fun apkV1Files(entries list ApkEntry, key ApkKey, cert list int) list ApkEntry
+  var sections list list int = []
+  for entry in entries
+    push(sections, apkMfWrap(["Name: " + entry.name, "SHA-256-Digest: " + apkBase64(apkSha256(entry.data))]))
+  end
+  var manifest = apkMfWrap(["Manifest-Version: 1.0", "Created-By: Born"])
+  for section in sections
+    for b in section
+      push(manifest, b)
+    end
+  end
+  var sf = apkMfWrap([
+    "Signature-Version: 1.0",
+    "Created-By: Born",
+    "X-Android-APK-Signed: 2",
+    "SHA-256-Digest-Manifest: " + apkBase64(apkSha256(manifest))
+  ])
+  for i in 0..len(entries)
+    var section = apkMfWrap(["Name: " + entries[i].name, "SHA-256-Digest: " + apkBase64(apkSha256(sections[i]))])
+    for b in section
+      push(sf, b)
+    end
+  end
+  apkCertParse(cert)
+  var attrs list list int = [
+    apkSeq([apkOid([42, 134, 72, 134, 247, 13, 1, 9, 3]), apkSet([apkOid([42, 134, 72, 134, 247, 13, 1, 7, 1])])]),
+    apkSeq([apkOid([42, 134, 72, 134, 247, 13, 1, 9, 4]), apkSet([apkTlv(4, apkSha256(sf))])])
+  ]
+  var signerInfo = apkSeq([
+    apkDerInt(1),
+    apkSeq([apkCertIssuer, apkTlv(2, apkCertSerial)]),
+    apkAlgSha256(),
+    apkTlv(160, apkCat(apkSortedParts(attrs))),
+    apkAlgRsa(),
+    apkTlv(4, apkSignSha256(key, apkSet(attrs)))
+  ])
+  var signedData = apkSeq([
+    apkDerInt(1),
+    apkSet([apkAlgSha256()]),
+    apkSeq([apkOid([42, 134, 72, 134, 247, 13, 1, 7, 1])]),
+    apkTlv(160, cert),
+    apkSet([signerInfo])
+  ])
+  var pkcs7 = apkSeq([
+    apkOid([42, 134, 72, 134, 247, 13, 1, 7, 2]),
+    apkTlv(160, signedData)
+  ])
+  ret [
+    ApkEntry { name: "META-INF/MANIFEST.MF", data: manifest, align: 4 },
+    ApkEntry { name: "META-INF/CERT.SF", data: sf, align: 4 },
+    ApkEntry { name: "META-INF/CERT.RSA", data: pkcs7, align: 4 }
+  ]
+end
+
+fun apkSortedParts(parts list list int) list list int
+  var sorted = parts
+  for i in 0..len(sorted)
+    for j in i + 1..len(sorted)
+      if apkBytesCmp(sorted[j], sorted[i]) < 0
+        var tmp = sorted[i]
+        sorted[i] = sorted[j]
+        sorted[j] = tmp
+      end
+    end
+  end
+  ret sorted
+end
+
+fun apkZipSection(entries list ApkEntry) list int
+  // Returns section bytes; local offsets in apkZipLocalOffs.
+  apkZipLocalOffs = []
+  apkZipExtras = []
+  var outBuf list int = []
+  for entry in entries
+    var nameBytes = apkAscii(entry.name)
+    var extra list int = []
+    if entry.align >= 4
+      var base = len(outBuf) + 30 + len(nameBytes) + 4 + 2
+      var pad = (entry.align - base % entry.align) % entry.align
+      apkPut16(extra, 55605)
+      apkPut16(extra, 2 + pad)
+      apkPut16(extra, entry.align)
+      for i in 0..pad
+        push(extra, 0)
+      end
+    end
+    push(apkZipLocalOffs, len(outBuf))
+    push(apkZipExtras, extra)
+    var crc = apkCrc32(entry.data)
+    apkPut32(outBuf, 67324752)
+    apkPut16(outBuf, 20)
+    apkPut16(outBuf, 2048)
+    apkPut16(outBuf, 0)
+    apkPut16(outBuf, 0)
+    apkPut16(outBuf, 24194)
+    apkPut32(outBuf, crc)
+    apkPut32(outBuf, len(entry.data))
+    apkPut32(outBuf, len(entry.data))
+    apkPut16(outBuf, len(nameBytes))
+    apkPut16(outBuf, len(extra))
+    for b in nameBytes
+      push(outBuf, b)
+    end
+    for b in extra
+      push(outBuf, b)
+    end
+    for b in entry.data
+      push(outBuf, b)
+    end
+  end
+  ret outBuf
+end
+
+var apkZipLocalOffs list int = []
+var apkZipExtras list list int = []
+
+fun apkZipCentral(entries list ApkEntry) list int
+  var outBuf list int = []
+  for i in 0..len(entries)
+    var entry = entries[i]
+    var nameBytes = apkAscii(entry.name)
+    apkPut32(outBuf, 33639248)
+    apkPut16(outBuf, 20)
+    apkPut16(outBuf, 20)
+    apkPut16(outBuf, 2048)
+    apkPut16(outBuf, 0)
+    apkPut16(outBuf, 0)
+    apkPut16(outBuf, 24194)
+    apkPut32(outBuf, apkCrc32(entry.data))
+    apkPut32(outBuf, len(entry.data))
+    apkPut32(outBuf, len(entry.data))
+    apkPut16(outBuf, len(nameBytes))
+    apkPut16(outBuf, len(apkZipExtras[i]))
+    apkPut16(outBuf, 0)
+    apkPut16(outBuf, 0)
+    apkPut16(outBuf, 0)
+    apkPut32(outBuf, 0)
+    apkPut32(outBuf, apkZipLocalOffs[i])
+    for b in nameBytes
+      push(outBuf, b)
+    end
+    for b in apkZipExtras[i]
+      push(outBuf, b)
+    end
+  end
+  ret outBuf
+end
+
+fun apkZipEocd(count int, cdSize int, cdOffset int) list int
+  var outBuf list int = []
+  apkPut32(outBuf, 101010256)
+  apkPut16(outBuf, 0)
+  apkPut16(outBuf, 0)
+  apkPut16(outBuf, count)
+  apkPut16(outBuf, count)
+  apkPut32(outBuf, cdSize)
+  apkPut32(outBuf, cdOffset)
+  apkPut16(outBuf, 0)
+  ret outBuf
+end
+
+fun apkLp(data list int) list int
+  var outBuf list int = []
+  apkPut32(outBuf, len(data))
+  for b in data
+    push(outBuf, b)
+  end
+  ret outBuf
+end
+
+fun apkV2Digest(section1 list int, cd list int, eocd list int) list int
+  var chunkDigests list int = []
+  var chunkCount = 0
+  var sections list list int = [section1, cd, eocd]
+  for section in sections
+    var i = 0
+    while i < len(section)
+      var endPos = i + 1048576
+      if endPos > len(section)
+        endPos = len(section)
+      end
+      var chunk list int = [165]
+      apkPut32(chunk, endPos - i)
+      for j in i..endPos
+        push(chunk, section[j])
+      end
+      for b in apkSha256(chunk)
+        push(chunkDigests, b)
+      end
+      chunkCount += 1
+      i = endPos
+    end
+  end
+  var top list int = [90]
+  apkPut32(top, chunkCount)
+  for b in chunkDigests
+    push(top, b)
+  end
+  ret apkSha256(top)
+end
+
+fun apkV2Block(digest list int, key ApkKey, cert list int) list int
+  var digestEntry list int = []
+  apkPut32(digestEntry, 259)
+  for b in apkLp(digest)
+    push(digestEntry, b)
+  end
+  var signedData = apkCat([
+    apkLp(apkLp(digestEntry)),
+    apkLp(apkLp(cert)),
+    apkLp([])
+  ])
+  var sigEntry list int = []
+  apkPut32(sigEntry, 259)
+  for b in apkLp(apkSignSha256(key, signedData))
+    push(sigEntry, b)
+  end
+  var signer = apkCat([
+    apkLp(signedData),
+    apkLp(apkLp(sigEntry)),
+    apkLp(apkSpki(key))
+  ])
+  // Signer block is itself length-prefixed inside the length-prefixed
+  // signer sequence entry (double wrapper; apksigner rejects single).
+  var value = apkLp(apkLp(signer))
+  var pair list int = []
+  apkPut64(pair, 4 + len(value))
+  apkPut32(pair, 1896449818)
+  for b in value
+    push(pair, b)
+  end
+  var size = len(pair) + 8 + 16
+  var outBuf list int = []
+  apkPut64(outBuf, size)
+  for b in pair
+    push(outBuf, b)
+  end
+  apkPut64(outBuf, size)
+  for b in apkAscii("APK Sig Block 42")
+    push(outBuf, b)
+  end
+  ret outBuf
+end
+
+// ------------------------------------------------------------ Java shell dex
+// com.born.BornActivity (android-shell/com/born/BornActivity.java)
+// compiled with javac + d8 --min-api 24. Regenerate with
+// android-shell/regen.sh; never edit the base64 by hand.
+
+// BEGIN GENERATED SHELL DEX (android-shell/regen.sh)
+// classes.dex for com.born.BornActivity: 8456 bytes, sha256 ab3050e6b7553477e00a8c1ec77386d85ba2eb8c52e644c625527d4eb5425682
+var apkShellDexB64 list str = [
+  "ZGV4CjAzNwAsyEvFJzuh8bk+shmMGh9zs1qP/DBkFpEIIQAAcAAAAHhWNBIAAAAAAAAAADggAACrAAAAcAAAACgAAAAcAwAA",
+  "NQAAALwDAAATAAAAOAYAAGUAAADQBgAABAAAAPgJAACQFgAAeAoAAMAUAADCFAAAxRQAAM8UAADXFAAA6hQAAO0UAADxFAAA",
+  "+xQAAAgVAAAXFQAAGhUAAB4VAAAhFQAAJRUAACoVAAAuFQAAMRUAADYVAAA8FQAAQBUAAFgVAABzFQAAjxUAAKQVAAC6FQAA",
+  "0xUAAO8VAAAIFgAAJBYAADwWAABjFgAAgRYAAJ0WAADCFgAA5xYAAPwWAAAjFwAAOhcAAGkXAACCFwAAnRcAAMgXAADmFwAA",
+  "ARgAABwYAAA3GAAAUBgAAHUYAACVGAAApRgAAL8YAADWGAAA6hgAAP4YAAASGQAAGxkAACEZAAAkGQAAKBkAACwZAAAxGQAA",
+  "NxkAAD4ZAABCGQAASBkAAE8ZAABUGQAAWhkAAF4ZAABhGQAAZRkAAGkZAABuGQAAcxkAAHgZAACEGQAAkBkAAJwZAACoGQAA",
+  "tBkAAMAZAADNGQAA2hkAAOQZAAD8GQAABRoAABcaAAAoGgAAOxoAAEEaAABJGgAAVBoAAGEaAABzGgAAgRoAAJIaAACdGgAA",
+  "rRoAAL4aAADNGgAA2xoAAPAaAAD9GgAACBsAABQbAAAgGwAAMhsAAEIbAABNGwAAXRsAAGMbAABpGwAAchsAAH8bAACYGwAA",
+  "phsAALAbAAC/GwAAzRsAANsbAADjGwAA8BsAAPYbAAADHAAADhwAABscAAAqHAAAORwAAEYcAABPHAAAWRwAAGQcAABzHAAA",
+  "fBwAAIocAACgHAAAqRwAALccAADNHAAA3RwAAOocAADzHAAABx0AABcdAAApHQAARB0AAE8dAABeHQAAbB0AAHodAACHHQAA",
+  "mx0AAK8dAAC7HQAAyR0AANgdAADvHQAA+B0AAAYeAAATHgAAIh4AAC8eAAA/HgAATx4AAGEeAABuHgAAdh4AAIYeAACRHgAA",
+  "mB4AAAUAAAAKAAAADAAAABQAAAAVAAAAFgAAABcAAAAYAAAAGQAAABoAAAAbAAAAHAAAAB0AAAAeAAAAHwAAACAAAAAhAAAA",
+  "IgAAACMAAAAkAAAAJQAAACYAAAAnAAAAKAAAACkAAAAqAAAAKwAAACwAAAAtAAAALgAAAC8AAAAwAAAAMQAAADIAAAAzAAAA",
+  "NAAAADUAAAA2AAAAOQAAAEUAAAAGAAAAAAAAALwTAAALAAAAAQAAALwTAAAMAAAAAgAAAAAAAAANAAAAAgAAALwTAAAOAAAA",
+  "AgAAAMQTAAAQAAAABwAAAAAAAAASAAAACAAAAMwTAAAQAAAADAAAAAAAAAAQAAAADgAAAAAAAAAQAAAAEgAAAAAAAAAQAAAA",
+  "FAAAAAAAAAATAAAAFwAAANgTAAAQAAAAIAAAAAAAAAATAAAAIAAAAOATAAARAAAAIQAAAOgTAAATAAAAIwAAAOATAAAQAAAA",
+  "JAAAAAAAAAA5AAAAJgAAAAAAAAA6AAAAJgAAAPATAAA7AAAAJgAAALwTAAA8AAAAJgAAAOgTAAA9AAAAJgAAAPgTAAA+AAAA",
+  "JgAAAAQUAAA/AAAAJgAAABAUAAA/AAAAJgAAABgUAAA/AAAAJgAAACAUAAA/AAAAJgAAAKQTAAA/AAAAJgAAACgUAAA/AAAA",
+  "JgAAADAUAABDAAAAJgAAADgUAAA/AAAAJgAAALQTAAA/AAAAJgAAAEQUAABBAAAAJgAAAEwUAAA/AAAAJgAAAKwTAAA/AAAA",
+  "JgAAAJwTAAA/AAAAJgAAAFgUAABCAAAAJgAAAGAUAAA/AAAAJgAAANgTAABAAAAAJgAAAGgUAABCAAAAJgAAAHQUAAA/AAAA",
+  "JgAAAHwUAABBAAAAJgAAAIQUAAA/AAAAJgAAAOATAABEAAAAJgAAAJAUAABFAAAAJwAAAAAAAABGAAAAJwAAALwTAABIAAAA",
+  "JwAAAJgUAABHAAAAJwAAAKAUAABHAAAAJwAAACgUAABIAAAAJwAAAKgUAABJAAAAJwAAALAUAABHAAAAJwAAANgTAABKAAAA",
+  "JwAAALgUAAAFAAIANwAAABgAAgBwAAAAGAACAIwAAAAYAAIAqAAAABoAHQCmAAAAGwAdAKYAAAAcAB0ApgAAAB0AAgAHAAAA",
+  "HQACAAgAAAAdAAIACQAAAB0AJAA4AAAAHQAXAHEAAAAdABYAdAAAAB0AJwB1AAAAHQACAHYAAAAdAAIAdwAAAB0AJwB+AAAA",
+  "HQAnAIsAAAAdAA8ApQAAAAMAEQADAAAAAwAvAF0AAAADABgAggAAAAMAEQCDAAAAAwArAIcAAAAIAAAAWgAAAAgAAgB4AAAA",
+  "CAAGAIgAAAAKAAIAYAAAAAoAEABjAAAACgACAGgAAAAKAAIAawAAAAsAAgBhAAAACwACAGIAAAALAAEAbgAAAAsAAQBvAAAA",
+  "DgAeAFIAAAAOAAcAaQAAAA4AEwCSAAAADwAXAAMAAAAPAAgAZwAAAA8AEwCOAAAADwAiAJgAAAASABMAnAAAABQAEwBTAAAA",
+  "FAAJAGQAAAAUACsAkQAAABUALgByAAAAFQAxAKAAAAAWABcAAwAAABYAEwCOAAAAFgATAJUAAAAWABMAlgAAABYAIQCXAAAA",
+  "FgAWAJkAAAAWACgAnQAAABYAEwCeAAAAFgASAJ8AAAAXABcAAwAAABcAGgBUAAAAFwAFAG0AAAAXACwAiQAAABcAEwCOAAAA",
+  "FwArAJAAAAAXABMAkwAAABcAEwCUAAAAFwATAJoAAAAXACsAmwAAABcAKACdAAAAFwATAJ4AAAAYABQAAwAAABkAFwADAAAA",
+  "GQAkAFUAAAAZABMAjgAAABoAJQADAAAAGgAyAIUAAAAbACUAAwAAABsAGQBWAAAAGwApAFgAAAAbACkAhAAAABwAJQADAAAA",
+  "HAAjAIEAAAAdABEAAgAAAB0AEQADAAAAHQAnAEsAAAAdADMATAAAAB0ANABNAAAAHQAmAE4AAAAdAAsATwAAAB0AJQBQAAAA",
+  "HQARAFcAAAAdAC8AXQAAAB0AGwBeAAAAHQANAGUAAAAdAAwAZgAAAB0ADwBqAAAAHQAKAGwAAAAdABEAewAAAB0AFQB8AAAA",
+  "HQAdAH0AAAAdABwAfwAAAB0AFQCAAAAAHQAYAIIAAAAdABEAgwAAAB0AMACGAAAAHQArAIcAAAAdAC0AigAAAB0AFACNAAAA",
+  "HQAjAI8AAAAdACAAogAAAB0AHwCjAAAAHQAfAKQAAAAdABEApwAAACAAEABfAAAAIQACAHgAAAAhAA4AoQAAACIAAwBbAAAA",
+  "IgAEAFwAAAAjABEAAwAAACQAAgB4AAAAJQAqAHkAAAAaAAAAAAAAACMAAACcEwAABAAAACggAABGHwAAAAAAABsAAAAAAAAA",
+  "IwAAAKQTAAAEAAAAKCAAAFcfAAAAAAAAHAAAAAAAAAAjAAAArBMAAAQAAAAoIAAAcB8AAAAAAAAdAAAAAQAAAAMAAAC0EwAA",
+  "BAAAAAAAAACBHwAACyAAAAMAAwACAAAAZhIAAAcAAABUAQQAcSBAACEAEhEPAQAAAgACAAEAAABtEgAABgAAAFsBBABwEGIA",
+  "AAAOAAIAAgABAAAAchIAAAYAAABbAQUAcBBiAAAADgAGAAIABAAAAHgSAAA+AAAAVEAFAHEQQQAAAAoAOAADAA4AchAGAAUA",
+  "CgAaAQEAbhBjAAEACgISAzMgCgByIAUANQAKABMCIAAyICEAVEAFABIScSBCACAAchAGAAUACgByQAcANRBURQUAcRBEAAUA",
+  "DAVuEGMAAQAKAG4gLgAFAFRFBQBxIEIANQAOAAUABQAAAAAAhxIAAAEAAAAOAAAACQAFAAMAAACQEgAAUQAAAFRABQBxEEEA",
+  "AAAKADgAAwAOAAAAEgA5Bg0AGgEBAG4QYwABAAoBMxcFAD0IAwABBwEBNXEMAFRCBQATA0MAcTBDADIA2AEBASj1sGhyMF8A",
+  "ZQgMBQEGchBeAAUACgc1diEAcSBhAGUACgcAABMICgAzhwUAEwhCACgJEwgJADOHBQATCD0AKAIBCFRBBQBxMEMAgQdxEGAA",
+  "BwAKB7B2KNwOAAAAAgACAAEAAACuEgAABgAAAFsBBgBwEGIAAAAOAAIAAgABAAAAtBIAAAYAAABUAQYAcRBFAAEADgABAAEA",
+  "AAAAALsSAAADAAAAVAALABEAAAABAAEAAAAAALsSAAADAAAAVQARAA8AAAACAAIAAAAAAMASAAADAAAAXAERAA8BAAAHAAIA",
+  "BAAAAMYSAABJAAAAbhAKAAYACgATARgAMhA+ABMBGQAyEDoAEwGkADMQAwAoNG4QCAAGAAoBEiISAxIUMyEdAG4QCQAGAAwG",
+  "OAYWAAAAbhBjAAYACgE1Ew8AcSBhADYACgFwMFcABQFxEGAAAQAKAbATKO4PBG4QCAAGAAoBM0EDAAFDbhALAAYACgZuQE4A",
+  "NWAPBG8gAQBlAAoGDwYAAAIAAgACAAAA3RIAAAUAAABwIEgAEAASEQ8BAAABAAAAAQAAAOQSAAAGAAAAGgBZAHEQZAAAAA4A",
+  "AQABAAEAAADpEgAABAAAAHAQAAAAAA4AAgACAAIAAADAEgAABAAAAHAgSAAQAA4AAwADAAMAAADtEgAABAAAAHAwVwAQAg4A",
+  "AQABAAEAAAC7EgAABAAAAHAQXAAAAA4AAwABAAIAAAD0EgAADgAAAG4QTAACAAwAbhAZAAAADAATAQYXbiAXABAADgAFAAIA",
+  "BAAAAPoSAABCAAAAbhANAAQACgASERICKwAqAAAADgAAACgWAAASISgTbhAMAAQACgA4AAMADgAAACgKbhAMAAQACgA4AAMA",
+  "DgAAAAEhbiAOACQACgCHAG4gDwAkAAoEh0RuQFEAE0AOAAAAAAEHAAAAAAASAAAACQAAAAYAAAAEAAAAAwAAABIAAAAJAAAA",
+  "BwACAAUAAAAXEwAABgEAAG8gAgBlABIWbiBWAGUAbhBMAAUADAATAYAAbiAYABAAYAAAABMBHgASAjQQCQBuEEwABQAMAG4g",
+  "GgAgAHAQRgAFACIAGQBwIDMAUAAUARQOC/9uIDUAEAAiAw8AcCATAFMAW1MSAG4gFQATAFRREgBuEBQAAQAMAXIgEgBhAFRR",
+  "EgBuEBQAAQAMAXIgEABRAFRREgAiAxoAcCA2AFMAbiAWADEAVFESACIDGAAS9HAwMgBDBG4wNAAQAyIBFwBwICYAUQBbUQsA",
+  "GgMBAG4gMAAxAFRRCwBuEGMAAwAKA24gLgAxAFRRCwBuIDEAIQBUUQsAbiAqACEAVFELAG4gKwAhAFRRCwBuIC8AYQBUUQsA",
+  "FAMBAAgAbiAtADEAVFELABUDABJuICwAMQBUUQsAIgMbAHAgOABTAG4gJwAxACIBGABwMDIAYQYTBjMAWRYBAFRWCwBuMDQA",
+  "YAEiBhYAcCAdAFYAW1YMABoBDwBuICMAFgBUVgwAFAHo3tf/biAkABYAVFYMABUBQEFuICUAFgBUVgwAFAEwIRqzbiAeABYA",
+  "VFYMABMBGAATAwgAblMiABYTVFYMAG4gIAAmAFRWDABuIB8AJgBUVgwAIgEcAHAgPABRAG4gIQAWACIGGAAS4XAwMgAWARMB",
+  "NQBZYQEAEwEQAFlhAwBZYQIAVFEMAG4wNAAQBm4gWAAFAA4AAQABAAEAAABIEwAABwAAAG4QTQAAAG8QAwAAAA4AAAACAAIA",
+  "AgAAAE8TAAAJAAAAbyAEABAAOAEFAHAQRgAAAA4AAAAEAAMABAAAAFgTAAAJAAAAEgBuQE4AATISEG5ATgABMg4AAAAFAAUA",
+  "BAAAAGETAABGAAAAPQNFADwEAwAoQVUCEAA5AigAEhJcAhAAWQMPAFkEDgBuEEoAAAAMAm4QXQACAAwCAAASA24gSQAwAAwD",
+  "OAMHAG4QXQADAAwDKAMaAwAAchARAAEADAFuQE8AEDIoClICDwAzIwgAUgIOADIkAwAoAigMWQMPAFkEDgByEBEAAQAMAW4g",
+  "UAAQAA4ADgACAAIAAAAAAH0TAAABAAAADgAAAAIAAgACAAAAgxMAAA4AAAASAVkBDwBZAQ4AVQEQADgBBgASAW4gUAAQAA4A",
+  "BAABAAMAAACNEwAAKwAAAAAAGgBzAG4gSwADAAwAHwAVADkAAwAOAFUxDQA4AQ8AVDELAG4QKAABAAwBEgJuMBsAEAJcMg0A",
+  "KA5UMQsAbhApAAEAVDELABISbjAcABACXDINAA4AdwIAAA5aAHQBAA4AjAEBAA4AsQEBAA6HIQEVD2l40lsAjwEEAAAAAA4A",
+  "kwEEAAAAAA6HIh7SHzx2PloeaUseSzxLOiBaWh4AygEBAA4AzQEBAA5aAEMBAA4AQwIAAA4A2QIBAA5S1pZLLR5pSzxaHx94",
+  "eAJwHQDTAgEADjwARgAOWgBDAA4AQwMAAAAOAPEBAA7YALMCAQAOAhaVGh4CdR0eL2kfHgJyHWkfHgISHdIAZAEADjxLlnh5",
+  "PVpqeD2Wlqu3eFqWWlpaXIh5AjKkWktbeFqHeIeWWlqqa0tLLVs8APkCAA48PAD8AQEADjwtPQDcAQIAAA5LSwCRAgQAAAAA",
+  "DlxLPC0thx5aLVgvh6UtLXkCbh0AjQIBAA4AqAIBAA48LUtMAOEBAA4ehy0fS6U9WmkuAAEAAAARAAAAAQAAAAkAAAABAAAA",
+  "EAAAAAEAAAANAAAAAQAAAAIAAAACAAAAIQACAAMAAAACAAIAIQAAAAEAAAAdAAAAAQAAACQAAAACAAAAAgACAAEAAAABAAAA",
+  "AwAAAAIAAgACAAAABAAAAAIAAgACAAIAAQAAAAQAAAABAAAABgAAAAEAAAAIAAAAAQAAAAsAAAABAAAADAAAAAMAAAAMACQA",
+  "JAAAAAEAAAAOAAAABAAAAA4AAgACAAIAAQAAABIAAAACAAAAEgATAAMAAAAdAAIAAgAAAAIAAAAdAAsAAQAAACEAAAAEAAAA",
+  "IQACAAIAAgABAAAAJwAAAAIAAAAHAAIAAQAAAAoAAAACAAAAEgACAAIAAAASAAsAAgAAAB0AJwAAAAEgAAg8Y2xpbml0PgAG",
+  "PGluaXQ+ABFCb3JuQWN0aXZpdHkuamF2YQABQwACQ0kACENPTE9SX0JHAAtDT0xPUl9LQl9CRwANQ09MT1JfS0JfVEVYVAAB",
+  "RgACRkkAAUkAAklJAANJTEkAAktCAAFMAANMSUkABExJSUwAAkxMABZMYW5kcm9pZC9hcHAvQWN0aXZpdHk7ABlMYW5kcm9p",
+  "ZC9jb250ZW50L0NvbnRleHQ7ABpMYW5kcm9pZC9vcy9CdWlsZCRWRVJTSU9OOwATTGFuZHJvaWQvb3MvQnVuZGxlOwAUTGFu",
+  "ZHJvaWQvb3MvSUJpbmRlcjsAF0xhbmRyb2lkL3RleHQvRWRpdGFibGU7ABpMYW5kcm9pZC90ZXh0L1RleHRXYXRjaGVyOwAX",
+  "TGFuZHJvaWQvdmlldy9LZXlFdmVudDsAGkxhbmRyb2lkL3ZpZXcvTW90aW9uRXZlbnQ7ABZMYW5kcm9pZC92aWV3L1N1cmZh",
+  "Y2U7ACVMYW5kcm9pZC92aWV3L1N1cmZhY2VIb2xkZXIkQ2FsbGJhY2s7ABxMYW5kcm9pZC92aWV3L1N1cmZhY2VIb2xkZXI7",
+  "ABpMYW5kcm9pZC92aWV3L1N1cmZhY2VWaWV3OwAjTGFuZHJvaWQvdmlldy9WaWV3JE9uQ2xpY2tMaXN0ZW5lcjsAI0xhbmRy",
+  "b2lkL3ZpZXcvVmlldyRPblRvdWNoTGlzdGVuZXI7ABNMYW5kcm9pZC92aWV3L1ZpZXc7ACVMYW5kcm9pZC92aWV3L1ZpZXdH",
+  "cm91cCRMYXlvdXRQYXJhbXM7ABVMYW5kcm9pZC92aWV3L1dpbmRvdzsALUxhbmRyb2lkL3ZpZXcvaW5wdXRtZXRob2QvSW5w",
+  "dXRNZXRob2RNYW5hZ2VyOwAXTGFuZHJvaWQvd2lkZ2V0L0J1dHRvbjsAGUxhbmRyb2lkL3dpZGdldC9FZGl0VGV4dDsAKUxh",
+  "bmRyb2lkL3dpZGdldC9GcmFtZUxheW91dCRMYXlvdXRQYXJhbXM7ABxMYW5kcm9pZC93aWRnZXQvRnJhbWVMYXlvdXQ7ABlM",
+  "Y29tL2Jvcm4vQm9ybkFjdGl2aXR5JDE7ABlMY29tL2Jvcm4vQm9ybkFjdGl2aXR5JDI7ABlMY29tL2Jvcm4vQm9ybkFjdGl2",
+  "aXR5JDM7ABdMY29tL2Jvcm4vQm9ybkFjdGl2aXR5OwAjTGRhbHZpay9hbm5vdGF0aW9uL0VuY2xvc2luZ01ldGhvZDsAHkxk",
+  "YWx2aWsvYW5ub3RhdGlvbi9Jbm5lckNsYXNzOwAOTGphdmEvaW8vRmlsZTsAGExqYXZhL2xhbmcvQ2hhclNlcXVlbmNlOwAV",
+  "TGphdmEvbGFuZy9DaGFyYWN0ZXI7ABJMamF2YS9sYW5nL09iamVjdDsAEkxqYXZhL2xhbmcvU3RyaW5nOwASTGphdmEvbGFu",
+  "Zy9TeXN0ZW07AAdTREtfSU5UAARTRUVEAAFWAAJWRgACVkkAA1ZJSQAEVklJSQAFVklJSUkAAlZMAARWTElJAAVWTElJSQAD",
+  "VkxMAARWTExMAAJWWgABWgACWkkAAlpMAANaTEkAA1pMTAADWkxaAAphY2Nlc3MkMDAwAAphY2Nlc3MkMTAwAAphY2Nlc3Mk",
+  "MTAyAAphY2Nlc3MkMjAwAAphY2Nlc3MkMzAwAAphY2Nlc3MkNDAwAAthY2Nlc3NGbGFncwALYWRkQ2FsbGJhY2sACGFkZEZs",
+  "YWdzABZhZGRUZXh0Q2hhbmdlZExpc3RlbmVyAAdhZGRWaWV3ABBhZnRlclRleHRDaGFuZ2VkAA9hcHBseUZ1bGxzY3JlZW4A",
+  "EWJlZm9yZVRleHRDaGFuZ2VkAARib3JuAAZjaGFyQXQACWNoYXJDb3VudAALY29kZVBvaW50QXQAEGRpc3BhdGNoS2V5RXZl",
+  "bnQADGZvcndhcmRUb3VjaAAPZ2V0QWJzb2x1dGVQYXRoAAlnZXRBY3Rpb24ADmdldEFjdGlvbkluZGV4AA9nZXRBY3Rpb25N",
+  "YXNrZWQADWdldENoYXJhY3RlcnMADGdldERlY29yVmlldwATZ2V0RXh0ZXJuYWxGaWxlc0RpcgALZ2V0RmlsZXNEaXIACWdl",
+  "dEhvbGRlcgAKZ2V0S2V5Q29kZQAKZ2V0U3VyZmFjZQAQZ2V0U3lzdGVtU2VydmljZQAOZ2V0VW5pY29kZUNoYXIACWdldFdp",
+  "bmRvdwAOZ2V0V2luZG93VG9rZW4ABGdldFgABGdldFkAB2dyYXZpdHkAC2hpZGRlbklucHV0ABdoaWRlU29mdElucHV0RnJv",
+  "bVdpbmRvdwAMaW5wdXRfbWV0aG9kAAhrYkJ1dHRvbgANa2V5Ym9hcmRTaG93bgAMbGFzdFN1cmZhY2VIAAxsYXN0U3VyZmFj",
+  "ZVcABmxlbmd0aAALbG9hZExpYnJhcnkABG5hbWUAC25hdGl2ZUNsb3NlAAluYXRpdmVLZXkAC25hdGl2ZVN0YXJ0AA1uYXRp",
+  "dmVTdGFydGVkAA1uYXRpdmVTdXJmYWNlAAtuYXRpdmVUb3VjaAAHb25DbGljawAIb25DcmVhdGUACW9uRGVzdHJveQANb25U",
+  "ZXh0Q2hhbmdlZAAHb25Ub3VjaAAMb25Ub3VjaEV2ZW50ABRvbldpbmRvd0ZvY3VzQ2hhbmdlZAAHcmVwbGFjZQAMcmVxdWVz",
+  "dEZvY3VzABRyZXF1ZXN0V2luZG93RmVhdHVyZQAOcmVzZXR0aW5nSW5wdXQAC3JpZ2h0TWFyZ2luAAdzZW5kS2V5ABJzZXRC",
+  "YWNrZ3JvdW5kQ29sb3IADnNldENvbnRlbnRWaWV3ABBzZXRDdXJzb3JWaXNpYmxlABlzZXREZWNvckZpdHNTeXN0ZW1XaW5k",
+  "b3dzAAlzZXRGb3JtYXQADXNldEltZU9wdGlvbnMADHNldElucHV0VHlwZQAMc2V0TWluSGVpZ2h0AAtzZXRNaW5XaWR0aAAS",
+  "c2V0T25DbGlja0xpc3RlbmVyABJzZXRPblRvdWNoTGlzdGVuZXIACnNldFBhZGRpbmcADHNldFNlbGVjdGlvbgANc2V0U2lu",
+  "Z2xlTGluZQAVc2V0U3lzdGVtVWlWaXNpYmlsaXR5AAdzZXRUZXh0AAxzZXRUZXh0Q29sb3IAC3NldFRleHRTaXplAA1zaG93",
+  "U29mdElucHV0AAtzdWJTZXF1ZW5jZQAOc3VyZmFjZUNoYW5nZWQADnN1cmZhY2VDcmVhdGVkABBzdXJmYWNlRGVzdHJveWVk",
+  "AAtzdXJmYWNlVmlldwAGdGhpcyQwAA50b2dnbGVLZXlib2FyZAAJdG9wTWFyZ2luAAV2YWx1ZQCcAX5+RDh7ImJhY2tlbmQi",
+  "OiJkZXgiLCJjb21waWxhdGlvbi1tb2RlIjoiZGVidWciLCJoYXMtY2hlY2tzdW1zIjpmYWxzZSwibWluLWFwaSI6MjQsInNo",
+  "YS0xIjoiZmFjZWRmNDFiYmQyOGI1NjNkMWU5ZTA5YzVmNzJkN2M1Y2E1OThkNSIsInZlcnNpb24iOiI4LjIuMi1kZXYifQAC",
+  "HgGpARpSAh8CUQQAeh4AAQEBBJAgNoCABJgVNwH4FAABAQMFkCA4gIAEtBU5AdAVAQHcFgEB8BYAAQEBBpAgPICABKQYPQHA",
+  "GAQIDA0HGgEaARoBGgsCAQIBAgECAQIBAgECAQI+iIAE5BoBgYAEgBsBiCCYGwGIIPQYAYggjBkBiCCwGwGIINwYAYggyBsB",
+  "AuAbAgKMHA8CgCIFAoAkRwGkGQaAAgABgAIAAYACAAGAAgABgAIAAQSgHQEEvCEBAcgaAQHcIQQBpCIBAcAjAQHUIwRkFA4L",
+  "/2QwIRqzROje1xcBAgAAADcfAAA+HwAAHCAAAAAAAAAAAAAAAAAAABEAAAAAAAAAAQAAAAAAAAABAAAAqwAAAHAAAAACAAAA",
+  "KAAAABwDAAADAAAANQAAALwDAAAEAAAAEwAAADgGAAAFAAAAZQAAANAGAAAGAAAABAAAAPgJAAABIAAAHAAAAHgKAAADIAAA",
+  "GQAAAGYSAAABEAAAIQAAAJwTAAACIAAAqwAAAMAUAAAEIAAAAgAAADcfAAAAIAAABAAAAEYfAAAFIAAAAQAAAAsgAAADEAAA",
+  "AQAAABwgAAAGIAAAAQAAACggAAAAEAAAAQAAADggAAA="
+]
+// END GENERATED SHELL DEX
+
+fun apkShellDex() list int
+  ret apkBase64Decode(str.join(apkShellDexB64, ""))
+end
+
+fun apkBuild(soData list int, package str, label str) list int
+  ret apkBuildEx(soData, package, label, true)
+end
+
+fun apkBuildEx(soData list int, package str, label str, javaShell bool) list int
+  var key = apkLoadOrCreateKey()
+  var cert = apkBuildCert(key)
+  var content list ApkEntry = [
+    ApkEntry { name: "AndroidManifest.xml", data: apkBuildAxml(package, label, javaShell), align: 4 }
+  ]
+  if javaShell
+    push(content, ApkEntry { name: "classes.dex", data: apkShellDex(), align: 4 })
+  end
+  push(content, ApkEntry { name: "lib/arm64-v8a/libborn.so", data: soData, align: 16384 })
+  var entries = content
+  for entry in apkV1Files(content, key, cert)
+    push(entries, entry)
+  end
+  var section1 = apkZipSection(entries)
+  var cd = apkZipCentral(entries)
+  var digest = apkV2Digest(section1, cd, apkZipEocd(len(entries), len(cd), len(section1)))
+  var block = apkV2Block(digest, key, cert)
+  var outBuf list int = []
+  for b in section1
+    push(outBuf, b)
+  end
+  for b in block
+    push(outBuf, b)
+  end
+  for b in cd
+    push(outBuf, b)
+  end
+  for b in apkZipEocd(len(entries), len(cd), len(section1) + len(block))
+    push(outBuf, b)
+  end
+  ret outBuf
+end

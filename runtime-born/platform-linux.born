@@ -12,6 +12,9 @@ fun platInit()
   gPid = sys6(39, 0, 0, 0, 0, 0, 0)
 end
 
+fun platStage(n int)
+end
+
 fun platWrite(fd int, buf int, len int)
   var p int = buf
   var left int = len
@@ -1558,6 +1561,15 @@ var gPlatGuiEventBuf int = 0
 var gPlatGuiKeyBuf int = 0
 var gPlatGuiImageBuf int = 0
 var gPlatGuiPollBuf int = 0
+
+// Desktop windows use the requested logical size as-is.
+fun platGuiLogicalW() int
+  ret 0
+end
+
+fun platGuiLogicalH() int
+  ret 0
+end
 
 fun platGuiOpen(title int, w int, h int) int
   var dpy int = raw.call("libX11.so.6", "XOpenDisplay", 0)

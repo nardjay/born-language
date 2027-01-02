@@ -1,0 +1,4329 @@
+// android.born -- ARM64 (AArch64) backend + Android packaging
+// (Born 3.1.0), written in Born.
+//
+// Direct ARM64 machine code, no transpiler layer: user code and
+// the Born-written runtime (runtime-born/main-android.born) are
+// compiled by this backend into chunks, dead chunks are dropped,
+// and the result is linked as either
+//   --target android          an installable APK (NativeActivity,
+//                             lib/arm64-v8a/libborn.so, binary
+//                             AndroidManifest.xml, ZIP stored,
+//                             v1+v2 signed, RSA-2048/SHA-256, all
+//                             generated here -- no SDK, no Java)
+//   --target android-console  an ARM64 ELF (PIE) for a shell /
+//                             qemu-aarch64 / /data/local/tmp
+//
+// ABI (internal, Born functions and runtime rt_* alike): every
+// value is one 64-bit word in x0..x7 (floats as IEEE bits, like
+// the x86-64 backend keeps them in rax), result in x0. Frames are
+// real stack frames: stp x29,x30 / mov x29,sp, locals and
+// expression temps in 8-byte slots at [x29, 16+slot*8], zeroed in
+// the prologue so the conservative GC stack scan sees only real
+// values. Only caller-saved registers are used, so try/fail
+// unwinding only has to restore x19-x28/x29/x30/sp (raw.tryEnter
+// captures them, raw.throw restores and returns 1 from
+// rt_try_enter). External calls (raw.call to libc.so /
+// libandroid.so / liblog.so / libm.so) go through PLT stubs with
+// AAPCS64 argument registers; float arguments to libm sin/cos/pow
+// are moved to d0/d1 by the raw.sinX87/cosX87/powX87 intrinsics.
+//
+// Addressing is position independent (adrp+add for data and
+// function addresses, bl for calls), so the same code links as a
+// PIE executable and as an APK shared library with no text
+// relocations. Dynamic symbols are only the raw.call imports the
+// reachable runtime chunks actually use, plus the APK library
+// exports: ANativeActivity_onCreate (legacy NativeActivity
+// path) and the five Java/JNI shell entry points
+// Java_com_born_BornActivity_nativeStart / nativeSurface /
+// nativeTouch / nativeKey / nativeClose (see the JNI stubs
+// near anStubChunk). Both paths share $anstate and $apk_main.
+//
+// Entry points:
+//   anGenerateApk(prog, appName)    -> list int APK bytes
+//   anGenerateElf(prog)             -> list int ELF bytes
+//   anEmitRuntimeJson(prog)         -> str runtime chunk JSON
+// Runtime chunks come from runtime-data.born (rtbLoad("android")),
+// the same chunk/reloc tables the other backends link. Reloc
+// kinds in the tables for this target: 0 = BL (rel26),
+// 1 = ADRP+ADD data pair, 2 = ADRP+ADD function pair,
+// 3 = import PLT BL (importName "lib.so!symbol").
+
+import bit
+import str
+import os
+import "common.born"
+import "checker.born"
+import "runtime-data.born"
+
+type AnReloc
+  patchOff int
+  kind int
+  targetName str
+  importName str
+end
+
+type AnChunk
+  name str
+  sec int
+  bytes list int
+  align int
+  relocs list AnReloc
+  addr int
+end
+
+var anProg Program = Program { funcs: [], records: [], globals: [], startBody: [], imports: [], fileImports: map(), hasStart: false }
+var anEmitRuntime bool = false
+var anFuncIndex map str int = map()
+var anRecordIndex map str int = map()
+var anGlobalBySym map str int = map()
+var anGlobalByName map str int = map()
+var anDataParts list list int = []
+var anDataLen int = 0
+var anDataLabels map str int = map()
+var anDataLabelNames list str = []
+var anStrLits map str str = map()
+var anCstrs map str str = map()
+var anCode list int = []
+var anCurRelocs list AnReloc = []
+var anLabels map str int = map()
+var anFixups list AnReloc = []
+var anLabelCtr int = 0
+var anTryDepth int = 0
+var anLoopBreak list str = []
+var anLoopCont list str = []
+var anLoopTry list int = []
+var anReturnType str = "void"
+var anInEntry bool = false
+var anFuncName str = ""
+var anFrameSize int = 0
+var anSlotCount int = 0
+var anTempBase int = 0
+var anTempCount int = 0
+var anTempDepth int = 0
+var anTryFrameBase int = 0
+var anTryCount int = 0
+var anParamCount int = 0
+var anGenDepth int = 0
+var anLoopOrdinal int = 0
+var anPseudoCtr int = 0
+var anLocalSyms list int = []
+var anLocalNames list str = []
+var anLocalIndex map str int = map()
+var anLocalByName map str int = map()
+var anReturnLabel str = ""
+
+fun anInternal(msg str)
+  compileError("<compiler>", 0, 0, "internal error: " + msg)
+  fail "internal error: " + msg
+end
+
+fun anStartsWith(s str, pre str) bool
+  ret str.slice(s, 0, len(pre)) == pre
+end
+
+fun anIsListType(t str) bool
+  ret anStartsWith(t, "list ")
+end
+
+fun anIsMapType(t str) bool
+  ret anStartsWith(t, "map str ")
+end
+
+fun anElemType(t str) str
+  if anIsListType(t)
+    ret str.slice(t, 5, len(t))
+  end
+  if anIsMapType(t)
+    ret str.slice(t, 8, len(t))
+  end
+  ret ""
+end
+
+fun anIsScalarType(t str) bool
+  ret t == "int" or t == "float" or t == "bool"
+end
+
+fun anIsComparison(op str) bool
+  ret op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">="
+end
+
+fun anNormOp(op str) str
+  if op == "+="
+    ret "+"
+  end
+  if op == "-="
+    ret "-"
+  end
+  if op == "*="
+    ret "*"
+  end
+  if op == "/="
+    ret "/"
+  end
+  ret op
+end
+
+fun anFuncParamCount(fn Node) int
+  if fn.a > 0 and fn.a <= len(fn.kids)
+    ret fn.a
+  end
+  var n = 0
+  while n < len(fn.kids) and fn.kids[n].kind == "Param"
+    n += 1
+  end
+  ret n
+end
+
+fun anFuncBody(fn Node) list Node
+  var body list Node = []
+  var i = anFuncParamCount(fn)
+  while i < len(fn.kids)
+    push(body, fn.kids[i])
+    i += 1
+  end
+  ret body
+end
+
+fun anBodyFrom(s Node, startIdx int) list Node
+  var body list Node = []
+  var i = startIdx
+  while i < len(s.kids)
+    push(body, s.kids[i])
+    i += 1
+  end
+  ret body
+end
+
+// IEEE-754 bits of a float (same algorithm as waFloatBits).
+fun anFloatBits(f float) int
+  if f != f
+    ret 9221120237041090560
+  end
+  var sign = 0
+  var a = f
+  if f < 0.0
+    sign = 1
+    a = 0.0 - f
+  end
+  if a == 0.0
+    ret bit.shl(sign, 63)
+  end
+  if a + a == a
+    ret bit.or (bit.shl(sign, 63), 9218868437227405312)
+  end
+  var e = 0
+  while a >= 2.0
+    a = a / 2.0
+    e += 1
+  end
+  while a < 1.0
+    a = a * 2.0
+    e -= 1
+  end
+  if e >= -1022
+    var mant = int((a - 1.0) * 4503599627370496.0)
+    if mant >= 4503599627370496
+      mant = 0
+      e += 1
+    end
+    ret bit.or (bit.shl(sign, 63), bit.or (bit.shl(e + 1023, 52), mant))
+  end
+  var v = a
+  var s = e + 1074
+  while s > 0
+    v = v * 2.0
+    s -= 1
+  end
+  while s < 0
+    v = v / 2.0
+    s += 1
+  end
+  ret bit.or (bit.shl(sign, 63), int(v))
+end
+
+// ------------------------------------------------------------ A64 emit
+// One instruction = one 32-bit word, little-endian in anCode.
+// Encodings verified against clang --target=aarch64-linux-gnu.
+
+fun anWord(w int)
+  push(anCode, bit.and (w, 255))
+  push(anCode, bit.and (bit.ushr(w, 8), 255))
+  push(anCode, bit.and (bit.ushr(w, 16), 255))
+  push(anCode, bit.and (bit.ushr(w, 24), 255))
+end
+
+fun anHere() int
+  ret len(anCode)
+end
+
+fun anNewLabel(hint str) str
+  var name = hint + str(anLabelCtr)
+  anLabelCtr += 1
+  ret name
+end
+
+fun anLabel(name str)
+  anLabels[name] = anHere()
+end
+
+// Branch fixups ride in anFixups with kind 10 (b), 11 (b.cond,
+// cond in importName as a digit string) or 12 (cbz/cbnz, reg and
+// sense in importName "reg,sense").
+fun anBranch(kind int, label str, extra str)
+  var r = AnReloc { patchOff: anHere(), kind: kind, targetName: label, importName: extra }
+  push(anFixups, r)
+  anWord(0)
+end
+
+fun anB(label str)
+  anBranch(10, label, "")
+end
+
+// cond: 0 eq, 1 ne, 10 ge, 11 lt, 12 gt, 13 le, 2 hs, 3 lo
+fun anBCond(cond int, label str)
+  anBranch(11, label, str(cond))
+end
+
+fun anCbz(reg int, label str, sense int)
+  anBranch(12, label, str(reg) + "," + str(sense))
+end
+
+fun anResolveBranches()
+  for r in anFixups
+    var target = anLabels[r.targetName]
+    var off = (target - r.patchOff) / 4
+    var w = 0
+    if r.kind == 10
+      w = bit.or (335544320, bit.and (off, 67108863))
+    else if r.kind == 11
+      w = bit.or (1409286144, bit.or (bit.shl(bit.and (off, 524287), 5), int(r.importName)))
+    else
+      var comma = str.indexOf(r.importName, ",")
+      var reg = int(str.slice(r.importName, 0, comma))
+      var sense = int(str.slice(r.importName, comma + 1, len(r.importName)))
+      w = bit.or (bit.shl(180 + sense, 24), bit.or (bit.shl(bit.and (off, 524287), 5), reg))
+    end
+    anCode[r.patchOff] = bit.and (w, 255)
+    anCode[r.patchOff + 1] = bit.and (bit.ushr(w, 8), 255)
+    anCode[r.patchOff + 2] = bit.and (bit.ushr(w, 16), 255)
+    anCode[r.patchOff + 3] = bit.and (bit.ushr(w, 24), 255)
+  end
+  anFixups = []
+  anLabels = map()
+end
+
+fun anMovImm(reg int, v int)
+  // movz/movk sequence, skipping zero halfwords; movn for -1-ish.
+  if v == 0
+    anWord(bit.or (3531603968, reg))
+    ret
+  end
+  if v == -1
+    anWord(bit.or (2457862144, reg))
+    ret
+  end
+  var started = false
+  for i in 0..4
+    var half = bit.and (bit.ushr(v, i * 16), 65535)
+    if half != 0 or not started
+      var base = 3531603968
+      if started
+        base = 4068474880
+      end
+      anWord(bit.or (base, bit.or (bit.shl(i, 21), bit.or (bit.shl(half, 5), reg))))
+      started = true
+    end
+  end
+end
+
+fun anMovReg(dst int, src int)
+  if dst != src
+    anWord(bit.or (2852126720, bit.or (bit.shl(src, 16), bit.or (bit.shl(31, 5), dst))))
+  end
+end
+
+fun anAddImm(dst int, src int, imm int)
+  if imm >= 0 and imm < 4096
+    anWord(bit.or (2432696320, bit.or (bit.shl(imm, 10), bit.or (bit.shl(src, 5), dst))))
+  else if imm < 0 and imm >= -4096
+    anWord(bit.or (3506438144, bit.or (bit.shl(0 - imm, 10), bit.or (bit.shl(src, 5), dst))))
+  else
+    anMovImm(16, imm)
+    anWord(bit.or (2332033024, bit.or (bit.shl(16, 16), bit.or (bit.shl(src, 5), dst))))
+  end
+end
+
+fun anSubImm(dst int, src int, imm int)
+  anAddImm(dst, src, 0 - imm)
+end
+
+// reg-reg ALU: op 0 add, 1 sub, 2 and, 3 orr, 4 eor, 5 ands
+fun anAluReg(op int, dst int, a int, b int)
+  var bases list int = [2332033024, 3405774848, 2315255808, 2852126720, 3388997632, 3925868544]
+  anWord(bit.or (bases[op], bit.or (bit.shl(b, 16), bit.or (bit.shl(a, 5), dst))))
+end
+
+fun anMul(dst int, a int, b int)
+  anWord(bit.or (2600500224, bit.or (bit.shl(b, 16), bit.or (bit.shl(31, 10), bit.or (bit.shl(a, 5), dst)))))
+end
+
+// op 0 sdiv, 1 udiv, 2 lslv, 3 lsrv, 4 asrv
+fun anDivShift(op int, dst int, a int, b int)
+  var codes list int = [3072, 2048, 8192, 9216, 10240]
+  anWord(bit.or (2596274176, bit.or (bit.shl(b, 16), bit.or (codes[op], bit.or (bit.shl(a, 5), dst)))))
+end
+
+fun anCmpReg(a int, b int)
+  anAluReg(5, 31, a, b)
+  // ands xzr is tst; cmp is subs xzr:
+  anCode[len(anCode) - 4] = bit.and (bit.or (3942645760, bit.or (bit.shl(b, 16), bit.or (bit.shl(a, 5), 31))), 255)
+  var w = bit.or (3942645760, bit.or (bit.shl(b, 16), bit.or (bit.shl(a, 5), 31)))
+  anCode[len(anCode) - 4] = bit.and (w, 255)
+  anCode[len(anCode) - 3] = bit.and (bit.ushr(w, 8), 255)
+  anCode[len(anCode) - 2] = bit.and (bit.ushr(w, 16), 255)
+  anCode[len(anCode) - 1] = bit.and (bit.ushr(w, 24), 255)
+end
+
+fun anCmpImm(a int, imm int)
+  if imm >= 0 and imm < 4096
+    anWord(bit.or (4043309056, bit.or (bit.shl(imm, 10), bit.or (bit.shl(a, 5), 31))))
+  else
+    anMovImm(16, imm)
+    anCmpReg(a, 16)
+  end
+end
+
+fun anCset(dst int, cond int)
+  var inv = bit.xor(cond, 1)
+  anWord(bit.or (2592080896, bit.or (bit.shl(31, 16), bit.or (bit.shl(inv, 12), bit.or (bit.shl(31, 5), dst)))))
+end
+
+fun anCsel(dst int, a int, b int, cond int)
+  anWord(bit.or (2592079872, bit.or (bit.shl(b, 16), bit.or (bit.shl(cond, 12), bit.or (bit.shl(a, 5), dst)))))
+end
+
+// ldr/str unsigned offset; size 0 byte, 1 half, 2 word, 3 double
+fun anLoadMem(size int, reg int, base int, off int)
+  var bases list int = [960495616, 2034237440, 3107979264, 4181721088]
+  var scaled = off
+  if size == 1
+    scaled = off / 2
+  else if size == 2
+    scaled = off / 4
+  else if size == 3
+    scaled = off / 8
+  end
+  if off < 0 or scaled >= 4096
+    anMovImm(16, off)
+    anAluReg(0, 16, base, 16)
+    anWord(bit.or (bases[size], bit.or (bit.shl(16, 5), reg)))
+    ret
+  end
+  anWord(bit.or (bases[size], bit.or (bit.shl(scaled, 10), bit.or (bit.shl(base, 5), reg))))
+end
+
+fun anStoreMem(size int, reg int, base int, off int)
+  var bases list int = [956301312, 2030043136, 3103784960, 4177526784]
+  var scaled = off
+  if size == 1
+    scaled = off / 2
+  else if size == 2
+    scaled = off / 4
+  else if size == 3
+    scaled = off / 8
+  end
+  if off < 0 or scaled >= 4096
+    anMovImm(17, off)
+    anAluReg(0, 17, base, 17)
+    anWord(bit.or (bases[size], bit.or (bit.shl(17, 5), reg)))
+    ret
+  end
+  anWord(bit.or (bases[size], bit.or (bit.shl(scaled, 10), bit.or (bit.shl(base, 5), reg))))
+end
+
+fun anSlotOff(slot int) int
+  ret 16 + slot * 8
+end
+
+fun anLoadSlot(reg int, slot int)
+  anLoadMem(3, reg, 29, anSlotOff(slot))
+end
+
+fun anStoreSlot(reg int, slot int)
+  anStoreMem(3, reg, 29, anSlotOff(slot))
+end
+
+fun anLoadTemp(tempIdx int)
+  if tempIdx < 0 or tempIdx >= anTempCount
+    anInternal("expression temp overflow in " + anFuncName)
+  end
+  anLoadSlot(0, anTempBase + tempIdx)
+end
+
+fun anStoreTemp(tempIdx int)
+  if tempIdx < 0 or tempIdx >= anTempCount
+    anInternal("expression temp overflow in " + anFuncName)
+  end
+  anStoreSlot(0, anTempBase + tempIdx)
+end
+
+fun anAcquireTemp() int
+  var idx = anTempDepth
+  if idx >= anTempCount
+    anInternal("expression temp overflow in " + anFuncName)
+  end
+  anTempDepth += 1
+  ret idx
+end
+
+// adrp+add pair, patched at link time (kind 1 data, 2 function).
+fun anAddrOf(reg int, kind int, targetName str, addend int)
+  var r = AnReloc { patchOff: anHere(), kind: kind, targetName: targetName, importName: str(addend) }
+  push(anCurRelocs, r)
+  anWord(bit.or (2415919104, reg))
+  anWord(bit.or (2432696320, bit.or (bit.shl(reg, 5), reg)))
+end
+
+fun anCallReloc(kind int, targetName str, importName str)
+  var r = AnReloc { patchOff: anHere(), kind: kind, targetName: targetName, importName: importName }
+  push(anCurRelocs, r)
+  anWord(2483027968)
+end
+
+fun anRet()
+  anWord(3596551104)
+end
+
+// ------------------------------------------------------------ data area
+
+fun anAddData(bytes list int) str
+  var pad = anDataLen % 8
+  if pad != 0
+    pad = 8 - pad
+    var prev = anDataParts[len(anDataParts) - 1]
+    for i in 0..pad
+      push(prev, 0)
+    end
+    anDataLen += pad
+  end
+  var name = "data" + str(len(anDataLabelNames))
+  anDataLabels[name] = anDataLen
+  push(anDataLabelNames, name)
+  push(anDataParts, bytes)
+  anDataLen += len(bytes)
+  ret name
+end
+
+fun anStringLiteral(s str) str
+  if has(anStrLits, s)
+    ret anStrLits[s]
+  end
+  var obj list int = []
+  var n = len(s)
+  for i in 0..8
+    push(obj, bit.and (bit.ushr(n, i * 8), 255))
+  end
+  for i in 0..n
+    push(obj, str.byte(s, i))
+  end
+  push(obj, 0)
+  var name = anAddData(obj)
+  anStrLits[s] = name
+  ret name
+end
+
+fun anCstrData(s str) str
+  if has(anCstrs, s)
+    ret anCstrs[s]
+  end
+  var obj list int = []
+  for i in 0..len(s)
+    push(obj, str.byte(s, i))
+  end
+  push(obj, 0)
+  var name = anAddData(obj)
+  anCstrs[s] = name
+  ret name
+end
+
+fun anRecordNoscanFlag(rec Node) int
+  for f in rec.kids
+    if not anIsScalarType(f.decl)
+      ret 0
+    end
+  end
+  ret 8
+end
+
+fun anFieldIndex(recordType str, field str) int
+  if not has(anRecordIndex, recordType)
+    anInternal("unknown record " + recordType)
+    ret 0
+  end
+  var rec = anProg.records[anRecordIndex[recordType]]
+  for i in 0..len(rec.kids)
+    if rec.kids[i].name == field
+      ret i
+    end
+  end
+  anInternal("unknown field " + field)
+  ret 0
+end
+
+fun anLocalIdxOf(sym int, name str) int
+  if has(anLocalIndex, str(sym))
+    ret anLocalIndex[str(sym)]
+  end
+  if name != "" and has(anLocalByName, name)
+    ret anLocalByName[name]
+  end
+  ret -1
+end
+
+fun anGlobalIdxOf(sym int, name str) int
+  if sym >= 0 and has(anGlobalBySym, str(sym))
+    ret anGlobalBySym[str(sym)]
+  end
+  if name != "" and has(anGlobalByName, name)
+    ret anGlobalByName[name]
+  end
+  ret -1
+end
+
+fun anIsGlobalSym(sym int, name str) bool
+  if sym >= 0 and symKindOf(sym) == "global"
+    ret true
+  end
+  ret anLocalIdxOf(sym, name) < 0 and anGlobalIdxOf(sym, name) >= 0
+end
+
+fun anAddLocal(sym int, name str) int
+  if has(anLocalIndex, str(sym))
+    ret anLocalIndex[str(sym)]
+  end
+  var idx = len(anLocalSyms)
+  push(anLocalSyms, sym)
+  push(anLocalNames, name)
+  anLocalIndex[str(sym)] = idx
+  if name != "" and not has(anLocalByName, name)
+    anLocalByName[name] = idx
+  end
+  ret idx
+end
+
+fun anPseudoSym() int
+  anPseudoCtr -= 1
+  ret anPseudoCtr
+end
+
+fun anLoopHidden(s Node, hiddenName str) int
+  var prefix = hiddenName + ":"
+  for entry in s.strs
+    if anStartsWith(entry, prefix)
+      ret int(str.slice(entry, len(prefix), len(entry)))
+    end
+  end
+  var sym = 0 - 100000 - anLoopOrdinal * 8
+  anLoopOrdinal += 1
+  push(s.strs, prefix + str(sym))
+  ret sym
+end
+
+fun anIsStmtKind(kind str) bool
+  ret kind == "VarDecl" or kind == "Assign" or kind == "CompoundAssign" or kind == "Out" or kind == "ExprStmt" or kind == "If" or kind == "While" or kind == "ForRange" or kind == "ForList" or kind == "Break" or kind == "Continue" or kind == "Ret" or kind == "Try" or kind == "Fail" or kind == "Else" or kind == "ElseIf"
+end
+
+fun anScanExprUses(e Node)
+  var stack list Node = [e]
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Ident" and cur.sym >= 0 and symKindOf(cur.sym) != "global"
+      anAddLocal(cur.sym, cur.name)
+    end
+    for kid in cur.kids
+      if not anIsStmtKind(kid.kind)
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+    end
+  end
+end
+
+fun anScanStmt(s Node)
+  if s.kind == "VarDecl"
+    var sym = s.sym
+    if sym < 0
+      sym = anPseudoSym()
+      s.sym = sym
+    end
+    anAddLocal(sym, s.name)
+    for kid in s.kids
+      anScanExprUses(kid)
+    end
+    ret
+  end
+  if s.kind == "ForRange"
+    var lsym = s.sym
+    if lsym < 0
+      lsym = anPseudoSym()
+      s.sym = lsym
+    end
+    anAddLocal(lsym, s.name)
+    anAddLocal(anLoopHidden(s, "$end"), "$end")
+    if len(s.kids) > 0
+      anScanExprUses(s.kids[0])
+    end
+    if len(s.kids) > 1
+      anScanExprUses(s.kids[1])
+    end
+    for stmt in anBodyFrom(s, 2)
+      anScanStmt(stmt)
+    end
+    ret
+  end
+  if s.kind == "ForList"
+    var lsym2 = s.sym
+    if lsym2 < 0
+      lsym2 = anPseudoSym()
+      s.sym = lsym2
+    end
+    anAddLocal(lsym2, s.name)
+    anAddLocal(anLoopHidden(s, "$index"), "$index")
+    anAddLocal(anLoopHidden(s, "$list"), "$list")
+    anAddLocal(anLoopHidden(s, "$len"), "$len")
+    anAddLocal(anLoopHidden(s, "$elems"), "$elems")
+    if len(s.kids) > 0
+      anScanExprUses(s.kids[0])
+    end
+    for stmt in anBodyFrom(s, 1)
+      anScanStmt(stmt)
+    end
+    ret
+  end
+  if s.kind == "Try"
+    s.b = anTryCount
+    anTryCount += 1
+    for kid in s.kids
+      if kid.kind == "Else"
+        var esym = s.sym
+        if esym < 0
+          esym = anPseudoSym()
+          s.sym = esym
+        end
+        anAddLocal(esym, s.name)
+        for ek in kid.kids
+          anScanStmt(ek)
+        end
+      else
+        anScanStmt(kid)
+      end
+    end
+    ret
+  end
+  for kid in s.kids
+    if anIsStmtKind(kid.kind)
+      anScanStmt(kid)
+    else
+      anScanExprUses(kid)
+    end
+  end
+end
+
+fun anArgsTemps(args list Node) int
+  var need = len(args)
+  for i in 0..len(args)
+    var n = i + 1 + anExprTemps(args[i])
+    if n > need
+      need = n
+    end
+  end
+  ret need
+end
+
+fun anIsConstList(e Node) bool
+  for item in e.kids
+    if item.kind != "IntLit" and item.kind != "BoolLit" and item.kind != "FloatLit"
+      ret false
+    end
+  end
+  ret true
+end
+
+fun anExprTemps(e Node) int
+  if e.kind == "IntLit" or e.kind == "FloatLit" or e.kind == "BoolLit"
+    ret 0
+  end
+  if e.kind == "StrLit" or e.kind == "Ident" or e.kind == "ModuleConst"
+    ret 0
+  end
+  if e.kind == "Unary" or e.kind == "Ask"
+    if len(e.kids) > 0
+      ret anExprTemps(e.kids[0]) + 1
+    end
+    ret 1
+  end
+  if e.kind == "Binary"
+    if e.name == "and" or e.name == "or"
+      ret maxInt(anExprTemps(e.kids[0]), anExprTemps(e.kids[1])) + 1
+    end
+    var need = 2
+    var cur = e
+    while cur.kind == "Binary" and cur.name != "and" and cur.name != "or"
+      need = maxInt(need, 2 + anExprTemps(cur.kids[1]))
+      cur = cur.kids[0]
+    end
+    ret maxInt(need, 1 + anExprTemps(cur))
+  end
+  if e.kind == "Cond"
+    var need2 = 0
+    for kid in e.kids
+      need2 = maxInt(need2, anExprTemps(kid))
+    end
+    ret need2 + 1
+  end
+  if e.kind == "Interp"
+    var need3 = 2
+    for kid in e.kids
+      need3 = maxInt(need3, 2 + anExprTemps(kid))
+    end
+    ret need3
+  end
+  if e.kind == "ListLit"
+    if len(e.kids) >= 4 and anIsConstList(e)
+      ret 4
+    end
+    var need4 = 2
+    for kid in e.kids
+      need4 = maxInt(need4, 2 + anExprTemps(kid))
+    end
+    ret need4
+  end
+  if e.kind == "RecordLit"
+    var need5 = 3
+    for kid in e.kids
+      need5 = maxInt(need5, 2 + anExprTemps(kid))
+    end
+    ret need5
+  end
+  if e.kind == "Field" or e.kind == "Index"
+    var need6 = 2
+    var cur2 = e
+    while cur2.kind == "Field" or cur2.kind == "Index"
+      if cur2.kind == "Index"
+        need6 = maxInt(need6, 2 + anExprTemps(cur2.kids[1]))
+      end
+      cur2 = cur2.kids[0]
+    end
+    ret maxInt(need6, 1 + anExprTemps(cur2))
+  end
+  if e.kind == "Call" or e.kind == "ModuleCall"
+    ret anArgsTemps(e.kids) + 4
+  end
+  var need7 = 1
+  for kid in e.kids
+    if not anIsStmtKind(kid.kind)
+      need7 = maxInt(need7, 1 + anExprTemps(kid))
+    end
+  end
+  ret need7
+end
+
+fun anStmtTemps(s Node) int
+  var need = 2
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    need = 4
+    for i in 0..len(s.kids)
+      need = maxInt(need, i + 2 + anExprTemps(s.kids[i]))
+    end
+    ret need
+  end
+  for kid in s.kids
+    if anIsStmtKind(kid.kind)
+      need = maxInt(need, anStmtTemps(kid))
+    else
+      need = maxInt(need, 1 + anExprTemps(kid))
+    end
+  end
+  ret need
+end
+
+fun anBodyTemps(body list Node) int
+  var need = 8
+  for s in body
+    need = maxInt(need, anStmtTemps(s))
+  end
+  ret need + 4
+end
+
+fun anLoadSym(sym int, name str)
+  var gi = anGlobalIdxOf(sym, name)
+  var li = anLocalIdxOf(sym, name)
+  if li >= 0 and (sym < 0 or gi < 0 or symKindOf(sym) != "global")
+    anLoadSlot(0, li)
+    ret
+  end
+  if gi >= 0
+    anAddrOf(0, 1, "globals", gi * 8)
+    anLoadMem(3, 0, 0, 0)
+    ret
+  end
+  anInternal("unknown symbol " + name)
+end
+
+fun anStoreSym(sym int, name str)
+  var gi = anGlobalIdxOf(sym, name)
+  var li = anLocalIdxOf(sym, name)
+  if li >= 0 and (sym < 0 or gi < 0 or symKindOf(sym) != "global")
+    anStoreSlot(0, li)
+    ret
+  end
+  if gi >= 0
+    anAddrOf(16, 1, "globals", gi * 8)
+    anStoreMem(3, 0, 16, 0)
+    ret
+  end
+  anInternal("unknown symbol " + name)
+end
+
+fun anConvert(fromType str, toType str)
+  if fromType == "int" and toType == "float"
+    // scvtf d0, x0 ; fmov x0, d0
+    anWord(2657222656)
+    anWord(2657484800)
+  end
+end
+
+// ------------------------------------------------------------ calls
+// Args in consecutive temp slots; load into x0..x7 (extra args on
+// the stack for raw.call, AAPCS style). Result in x0.
+
+fun anCallAt(kind int, targetName str, importName str, baseTemp int, argc int)
+  var stackArgs = 0
+  if argc > 8
+    stackArgs = argc - 8
+  end
+  var pad = 0
+  if stackArgs % 2 != 0
+    pad = 1
+  end
+  if stackArgs + pad > 0
+    anSubImm(31, 31, (stackArgs + pad) * 8)
+    for i in 8..argc
+      anLoadSlot(16, anTempBase + baseTemp + i)
+      anStoreMem(3, 16, 31, (i - 8) * 8)
+    end
+  end
+  var regArgs = argc
+  if regArgs > 8
+    regArgs = 8
+  end
+  for i in 0..regArgs
+    anLoadSlot(i, anTempBase + baseTemp + i)
+  end
+  anCallReloc(kind, targetName, importName)
+  if stackArgs + pad > 0
+    anAddImm(31, 31, (stackArgs + pad) * 8)
+  end
+end
+
+fun anEvalArgs(args list Node, types list str) int
+  var base = anTempDepth
+  for i in 0..len(args)
+    anTempDepth = base + i + 1
+    anGenExpr(args[i])
+    if i < len(types)
+      anConvert(args[i].typ, types[i])
+    end
+    anStoreTemp(base + i)
+  end
+  anTempDepth = base + len(args)
+  ret base
+end
+
+fun anTypesFromCode(paramCode str) list str
+  var types list str = []
+  for i in 0..len(paramCode)
+    if str.slice(paramCode, i, i + 1) == "f"
+      push(types, "float")
+    else
+      push(types, "int")
+    end
+  end
+  ret types
+end
+
+fun anRtCallExpr(name str, args list Node, paramCode str)
+  var base = anEvalArgs(args, anTypesFromCode(paramCode))
+  anCallAt(0, "r:" + name, "", base, len(paramCode))
+  anTempDepth = base
+end
+
+fun anRuntimeError(msg str)
+  var base = anAcquireTemp()
+  anAddrOf(0, 1, anCstrData(msg), 0)
+  anStoreTemp(base)
+  anTempDepth = base + 1
+  anCallAt(0, "r:rt_error", "", base, 1)
+  anTempDepth = base
+end
+
+// ------------------------------------------------------------ expressions
+// Result always in x0 (float as bits).
+
+fun anGenStrValue(e Node)
+  anGenExpr(e)
+  if e.typ == "str"
+    ret
+  end
+  var base = anAcquireTemp()
+  anStoreTemp(base)
+  anTempDepth = base + 1
+  if e.typ == "int"
+    anCallAt(0, "r:rt_int_str", "", base, 1)
+  else if e.typ == "float"
+    anCallAt(0, "r:rt_float_str", "", base, 1)
+  else if e.typ == "bool"
+    anCallAt(0, "r:rt_bool_str", "", base, 1)
+  else
+    anInternal("string value of non-scalar type " + e.typ)
+  end
+  anTempDepth = base
+end
+
+fun anGenInterp(e Node)
+  var acc = anAcquireTemp()
+  var first = true
+  if len(e.strs) == 0
+    if len(e.kids) == 0
+      anAddrOf(0, 1, anStringLiteral(""), 0)
+      anTempDepth = acc
+      ret
+    end
+    for kid in e.kids
+      anTempDepth = acc + 1
+      if kid.kind == "StrLit"
+        anAddrOf(0, 1, anStringLiteral(kid.sval), 0)
+      else
+        anGenStrValue(kid)
+      end
+      if first
+        anStoreTemp(acc)
+        first = false
+      else
+        anStoreTemp(acc + 1)
+        anTempDepth = acc + 2
+        anCallAt(0, "r:rt_str_concat", "", acc, 2)
+        anStoreTemp(acc)
+      end
+    end
+  else
+    var aligned = len(e.kids) == len(e.strs)
+    var exprIdx = 0
+    for j in 0..len(e.strs)
+      var part = e.strs[j]
+      anTempDepth = acc + 1
+      if anStartsWith(part, "t:")
+        var text = str.slice(part, 2, len(part))
+        if not first and text == ""
+          continue
+        end
+        anAddrOf(0, 1, anStringLiteral(text), 0)
+      else
+        var sub = e.kids[exprIdx]
+        if aligned
+          sub = e.kids[j]
+        end
+        exprIdx += 1
+        anGenStrValue(sub)
+      end
+      if first
+        anStoreTemp(acc)
+        first = false
+      else
+        anStoreTemp(acc + 1)
+        anTempDepth = acc + 2
+        anCallAt(0, "r:rt_str_concat", "", acc, 2)
+        anStoreTemp(acc)
+      end
+    end
+    if first
+      anAddrOf(0, 1, anStringLiteral(""), 0)
+      anStoreTemp(acc)
+    end
+  end
+  anLoadTemp(acc)
+  anTempDepth = acc
+end
+
+fun anGenConstListLit(e Node)
+  var elem = anElemType(e.typ)
+  var blob list int = []
+  for item in e.kids
+    var v = item.ival
+    if item.kind == "FloatLit"
+      v = anFloatBits(item.fval)
+    else if elem == "float"
+      v = anFloatBits(float(item.ival))
+    end
+    for i in 0..8
+      push(blob, bit.and (bit.ushr(v, i * 8), 255))
+    end
+  end
+  var blobLabel = anAddData(blob)
+  var cap = len(e.kids)
+  if cap < 4
+    cap = 4
+  end
+  var base = anTempDepth
+  anTempDepth = base + 4
+  anMovImm(0, cap)
+  anStoreTemp(base + 1)
+  anCallAt(0, "r:rt_list_new_noscan", "", base + 1, 1)
+  anStoreTemp(base)
+  anLoadTemp(base)
+  anMovImm(16, len(e.kids))
+  anStoreMem(3, 16, 0, 0)
+  anLoadTemp(base)
+  anLoadMem(3, 0, 0, 16)
+  anStoreTemp(base + 1)
+  anAddrOf(0, 1, blobLabel, 0)
+  anStoreTemp(base + 2)
+  anMovImm(0, 0)
+  anStoreTemp(base + 3)
+  var loopLabel = anNewLabel("cl")
+  var doneLabel = anNewLabel("cd")
+  anLabel(loopLabel)
+  anLoadTemp(base + 3)
+  anCmpImm(0, len(e.kids))
+  anBCond(10, doneLabel)
+  anLoadTemp(base + 2)
+  anLoadSlot(16, anTempBase + base + 3)
+  anMovImm(17, 3)
+  anDivShift(2, 16, 16, 17)
+  anAluReg(0, 16, 0, 16)
+  anLoadMem(3, 16, 16, 0)
+  anLoadTemp(base + 1)
+  anLoadSlot(17, anTempBase + base + 3)
+  anMovImm(9, 3)
+  anDivShift(2, 17, 17, 9)
+  anAluReg(0, 17, 0, 17)
+  anStoreMem(3, 16, 17, 0)
+  anLoadTemp(base + 3)
+  anAddImm(0, 0, 1)
+  anStoreTemp(base + 3)
+  anB(loopLabel)
+  anLabel(doneLabel)
+  anLoadTemp(base)
+  anTempDepth = base
+end
+
+fun anGenListLit(e Node)
+  if len(e.kids) >= 4 and anIsConstList(e)
+    anGenConstListLit(e)
+    ret
+  end
+  var cap = len(e.kids)
+  if cap < 4
+    cap = 4
+  end
+  var elem = anElemType(e.typ)
+  if elem == ""
+    elem = "int"
+  end
+  var base = anAcquireTemp()
+  anMovImm(0, cap)
+  anStoreTemp(base + 1)
+  anTempDepth = base + 2
+  if anIsScalarType(elem)
+    anCallAt(0, "r:rt_list_new_noscan", "", base + 1, 1)
+  else
+    anCallAt(0, "r:rt_list_new", "", base + 1, 1)
+  end
+  anStoreTemp(base)
+  for item in e.kids
+    anTempDepth = base + 2
+    anGenExpr(item)
+    anConvert(item.typ, elem)
+    anStoreTemp(base + 1)
+    anTempDepth = base + 2
+    anCallAt(0, "r:rt_list_push", "", base, 2)
+  end
+  anLoadTemp(base)
+  anTempDepth = base
+end
+
+fun anGenRecordLit(e Node)
+  if not has(anRecordIndex, e.name)
+    anInternal("unknown record " + e.name)
+  end
+  var rec = anProg.records[anRecordIndex[e.name]]
+  var base = anAcquireTemp()
+  anMovImm(0, len(rec.kids) * 8)
+  anStoreTemp(base + 1)
+  anMovImm(0, anRecordNoscanFlag(rec))
+  anStoreTemp(base + 2)
+  anTempDepth = base + 3
+  anCallAt(0, "r:rt_alloc2", "", base + 1, 2)
+  anStoreTemp(base)
+  for i in 0..len(rec.kids)
+    anLoadTemp(base)
+    anStoreMem(3, 31, 0, i * 8)
+  end
+  for j in 0..len(e.kids)
+    var fname = ""
+    if j < len(e.strs)
+      fname = e.strs[j]
+    end
+    var idx = anFieldIndex(e.name, fname)
+    anTempDepth = base + 1
+    anGenExpr(e.kids[j])
+    anConvert(e.kids[j].typ, rec.kids[idx].decl)
+    anMovReg(16, 0)
+    anLoadTemp(base)
+    anStoreMem(3, 16, 0, idx * 8)
+  end
+  anLoadTemp(base)
+  anTempDepth = base
+end
+
+fun anGenDefaultValue(t str)
+  if t == "str"
+    anAddrOf(0, 1, anStringLiteral(""), 0)
+  else if anIsListType(t)
+    var base = anAcquireTemp()
+    anMovImm(0, 4)
+    anStoreTemp(base)
+    anTempDepth = base + 1
+    if anIsScalarType(anElemType(t))
+      anCallAt(0, "r:rt_list_new_noscan", "", base, 1)
+    else
+      anCallAt(0, "r:rt_list_new", "", base, 1)
+    end
+    anTempDepth = base
+  else if anIsMapType(t)
+    var base2 = anTempDepth
+    anCallAt(0, "r:rt_map_new", "", base2, 0)
+  else if has(anRecordIndex, t)
+    var rec = anProg.records[anRecordIndex[t]]
+    var base3 = anAcquireTemp()
+    anMovImm(0, len(rec.kids) * 8)
+    anStoreTemp(base3 + 1)
+    anMovImm(0, anRecordNoscanFlag(rec))
+    anStoreTemp(base3 + 2)
+    anTempDepth = base3 + 3
+    anCallAt(0, "r:rt_alloc2", "", base3 + 1, 2)
+    anStoreTemp(base3)
+    for i in 0..len(rec.kids)
+      anLoadTemp(base3)
+      anStoreMem(3, 31, 0, i * 8)
+    end
+    anLoadTemp(base3)
+    anTempDepth = base3
+  else
+    anMovImm(0, 0)
+  end
+end
+
+fun anCondCodeFloat(op str) int
+  // fcmp NaN flags: N=0 Z=0 C=1 V=1. LO/LS are false for NaN,
+  // GE/GT (signed) are also false for NaN; ordered results match.
+  if op == "=="
+    ret 0
+  else if op == "!="
+    ret 1
+  else if op == ">="
+    ret 10
+  else if op == "<"
+    ret 3
+  else if op == ">"
+    ret 12
+  end
+  ret 9
+end
+
+fun anCondCode(op str) int
+  if op == "=="
+    ret 0
+  else if op == "!="
+    ret 1
+  else if op == ">="
+    ret 10
+  else if op == "<"
+    ret 11
+  else if op == ">"
+    ret 12
+  end
+  ret 13
+end
+
+// Combine acc (left temp) with acc+1 (right); result stored to acc.
+fun anGenBinaryCombine(e Node, acc int)
+  var op = e.name
+  var lt = e.kids[0].typ
+  var rt = e.kids[1].typ
+  if lt == "str" and rt == "str"
+    anTempDepth = acc + 2
+    if op == "+"
+      anCallAt(0, "r:rt_str_concat", "", acc, 2)
+    else
+      anCallAt(0, "r:rt_str_cmp", "", acc, 2)
+      anCmpImm(0, 0)
+      anCset(0, anCondCode(op))
+    end
+    anStoreTemp(acc)
+    ret
+  end
+  var floatOp = lt == "float" or rt == "float"
+  if floatOp
+    if lt == "int"
+      anLoadTemp(acc)
+      anConvert("int", "float")
+      anStoreTemp(acc)
+    end
+    if rt == "int"
+      anLoadTemp(acc + 1)
+      anConvert("int", "float")
+      anStoreTemp(acc + 1)
+    end
+    anLoadTemp(acc)
+    anWord(2657550336)
+    anLoadSlot(0, anTempBase + acc + 1)
+    anWord(bit.or (2657550336, 1))
+    if anIsComparison(op)
+      anWord(bit.or (509616128, bit.shl(1, 16)))
+      anCset(0, anCondCodeFloat(op))
+      anStoreTemp(acc)
+      ret
+    end
+    if op == "/"
+      // Division by zero (either sign) is a runtime error.
+      anLoadTemp(acc + 1)
+      anMovImm(16, 1)
+      anMovImm(17, 63)
+      anDivShift(2, 16, 16, 17)
+      // mvn x16, x16: mask off the sign bit
+      anWord(bit.or (2854224864, bit.or (bit.shl(16, 16), 16)))
+      anAluReg(2, 0, 0, 16)
+      var okLabel = anNewLabel("dz")
+      anCbz(0, okLabel, 1)
+      anRuntimeError("division by zero")
+      anLabel(okLabel)
+      anLoadTemp(acc)
+      anWord(2657550336)
+      anLoadSlot(0, anTempBase + acc + 1)
+      anWord(bit.or (2657550336, 1))
+    end
+    var fbases list int = [509618176, 509622272, 509609984, 509614080]
+    var fop = 0
+    if op == "-"
+      fop = 1
+    else if op == "*"
+      fop = 2
+    else if op == "/"
+      fop = 3
+    end
+    anWord(bit.or (fbases[fop], bit.shl(1, 16)))
+    anWord(2657484800)
+    anStoreTemp(acc)
+    ret
+  end
+  anLoadTemp(acc)
+  anLoadSlot(16, anTempBase + acc + 1)
+  if anIsComparison(op)
+    anCmpReg(0, 16)
+    anCset(0, anCondCode(op))
+    anStoreTemp(acc)
+    ret
+  end
+  if op == "/" or op == "%"
+    var okLabel2 = anNewLabel("dz")
+    anCbz(16, okLabel2, 1)
+    anRuntimeError("division by zero")
+    anLabel(okLabel2)
+    if op == "/"
+      anDivShift(0, 0, 0, 16)
+    else
+      anDivShift(0, 17, 0, 16)
+      anMul(17, 17, 16)
+      anAluReg(1, 0, 0, 17)
+    end
+    anStoreTemp(acc)
+    ret
+  end
+  if op == "+"
+    anAluReg(0, 0, 0, 16)
+  else if op == "-"
+    anAluReg(1, 0, 0, 16)
+  else if op == "*"
+    anMul(0, 0, 16)
+  else
+    anInternal("unknown binary operator " + op)
+  end
+  anStoreTemp(acc)
+end
+
+fun anGenBinary(e Node)
+  var spine list Node = []
+  var cur = e
+  while cur.kind == "Binary"
+    push(spine, cur)
+    cur = cur.kids[0]
+  end
+  var acc = anAcquireTemp()
+  anTempDepth = acc + 1
+  anGenExpr(cur)
+  anStoreTemp(acc)
+  var i = len(spine) - 1
+  while i >= 0
+    var node = spine[i]
+    if node.name == "and" or node.name == "or"
+      var doneLabel = anNewLabel("lg")
+      var falseLabel = anNewLabel("lf")
+      anLoadTemp(acc)
+      if node.name == "and"
+        anCbz(0, falseLabel, 0)
+        anTempDepth = acc + 1
+        anGenExpr(node.kids[1])
+        anCmpImm(0, 0)
+        anCset(0, 1)
+        anB(doneLabel)
+        anLabel(falseLabel)
+        anMovImm(0, 0)
+      else
+        anCbz(0, falseLabel, 0)
+        anMovImm(0, 1)
+        anB(doneLabel)
+        anLabel(falseLabel)
+        anTempDepth = acc + 1
+        anGenExpr(node.kids[1])
+        anCmpImm(0, 0)
+        anCset(0, 1)
+      end
+      anLabel(doneLabel)
+      anStoreTemp(acc)
+    else
+      anTempDepth = acc + 2
+      anGenExpr(node.kids[1])
+      anStoreTemp(acc + 1)
+      anGenBinaryCombine(node, acc)
+    end
+    i -= 1
+  end
+  anLoadTemp(acc)
+  anTempDepth = acc
+end
+
+fun anGenFieldIndex(e Node)
+  var spine list Node = []
+  var cur = e
+  while cur.kind == "Field" or cur.kind == "Index"
+    push(spine, cur)
+    cur = cur.kids[0]
+  end
+  var acc = anAcquireTemp()
+  anTempDepth = acc + 1
+  anGenExpr(cur)
+  anStoreTemp(acc)
+  var i = len(spine) - 1
+  while i >= 0
+    var node = spine[i]
+    if node.kind == "Field"
+      anLoadTemp(acc)
+      anLoadMem(3, 0, 0, anFieldIndex(node.kids[0].typ, node.name) * 8)
+      anStoreTemp(acc)
+    else
+      anTempDepth = acc + 2
+      anGenExpr(node.kids[1])
+      anStoreTemp(acc + 1)
+      if node.kids[0].typ == "str"
+        anTempDepth = acc + 2
+        anCallAt(0, "r:rt_str_index", "", acc, 2)
+        anStoreTemp(acc)
+      else if anIsMapType(node.kids[0].typ)
+        anTempDepth = acc + 2
+        anCallAt(0, "r:rt_map_get", "", acc, 2)
+        anStoreTemp(acc)
+      else
+        anLoadTemp(acc + 1)
+        anLoadSlot(16, anTempBase + acc)
+        anLoadMem(3, 16, 16, 0)
+        anCmpReg(0, 16)
+        var okLabel = anNewLabel("ix")
+        anBCond(3, okLabel)
+        anRuntimeError("list index out of bounds")
+        anLabel(okLabel)
+        anLoadTemp(acc)
+        anLoadMem(3, 0, 0, 16)
+        anLoadSlot(16, anTempBase + acc + 1)
+        anMovImm(17, 3)
+        anDivShift(2, 16, 16, 17)
+        anAluReg(0, 0, 0, 16)
+        anLoadMem(3, 0, 0, 0)
+        anStoreTemp(acc)
+      end
+    end
+    i -= 1
+  end
+  anLoadTemp(acc)
+  anTempDepth = acc
+end
+
+// Module call -> "rtName|paramCode", extracted from the
+// native backend table (cgGenModuleCall) so Android matches.
+fun anModuleRt(key str) str
+  if key == "fs.read"
+    ret "rt_fs_read|i"
+  else if key == "fs.write"
+    ret "rt_fs_write|ii"
+  else if key == "fs.append"
+    ret "rt_fs_append|ii"
+  else if key == "fs.exists"
+    ret "rt_fs_exists|i"
+  else if key == "fs.remove"
+    ret "rt_fs_remove|i"
+  else if key == "fs.list"
+    ret "rt_fs_list|i"
+  else if key == "math.pow"
+    ret "rt_pow|ff"
+  else if key == "math.sin"
+    ret "rt_sin|f"
+  else if key == "math.cos"
+    ret "rt_cos|f"
+  else if key == "time.now"
+    ret "rt_time_now|"
+  else if key == "time.millis"
+    ret "rt_time_millis|"
+  else if key == "time.sleep"
+    ret "rt_time_sleep|i"
+  else if key == "time.date"
+    ret "rt_time_date|"
+  else if key == "json.valid"
+    ret "rt_json_valid|i"
+  else if key == "json.get"
+    ret "rt_json_get|ii"
+  else if key == "json.getInt"
+    ret "rt_json_get_int|ii"
+  else if key == "json.getFloat"
+    ret "rt_json_get_float|ii"
+  else if key == "json.getBool"
+    ret "rt_json_get_bool|ii"
+  else if key == "json.escape"
+    ret "rt_json_escape|i"
+  else if key == "json.quote"
+    ret "rt_json_quote|i"
+  else if key == "net.get"
+    ret "rt_net_get|i"
+  else if key == "net.post"
+    ret "rt_net_post|ii"
+  else if key == "net.getH"
+    ret "rt_net_get_headers|ii"
+  else if key == "net.postH"
+    ret "rt_net_post_headers|iii"
+  else if key == "net.status"
+    ret "rt_net_status|"
+  else if key == "net.header"
+    ret "rt_net_header|i"
+  else if key == "str.split"
+    ret "rt_str_split|ii"
+  else if key == "str.trim"
+    ret "rt_str_trim|i"
+  else if key == "str.contains"
+    ret "rt_str_contains|ii"
+  else if key == "str.replace"
+    ret "rt_str_replace|iii"
+  else if key == "str.upper"
+    ret "rt_str_upper|i"
+  else if key == "str.lower"
+    ret "rt_str_lower|i"
+  else if key == "str.startsWith"
+    ret "rt_str_starts_with|ii"
+  else if key == "str.endsWith"
+    ret "rt_str_ends_with|ii"
+  else if key == "str.join"
+    ret "rt_str_join|ii"
+  else if key == "str.byte"
+    ret "rt_str_byte|ii"
+  else if key == "str.char"
+    ret "rt_str_char|i"
+  else if key == "str.slice"
+    ret "rt_str_slice|iii"
+  else if key == "str.indexOf"
+    ret "rt_str_index_of|ii"
+  else if key == "str.repeat"
+    ret "rt_str_repeat|ii"
+  else if key == "str.charLen"
+    ret "rt_str_char_len|i"
+  else if key == "str.charAt"
+    ret "rt_str_char_at|ii"
+  else if key == "str.codePointAt"
+    ret "rt_str_code_point_at|ii"
+  else if key == "str.charSlice"
+    ret "rt_str_char_slice|iii"
+  else if key == "str.fromCodePoint"
+    ret "rt_str_from_code_point|i"
+  else if key == "str.validUtf8"
+    ret "rt_str_valid_utf8|i"
+  else if key == "str.reverse"
+    ret "rt_str_reverse|i"
+  else if key == "str.chars"
+    ret "rt_str_chars|i"
+  else if key == "str.indexOfChar"
+    ret "rt_str_index_of_char|ii"
+  else if key == "fs.readBytes"
+    ret "rt_fs_read_bytes|i"
+  else if key == "fs.writeBytes"
+    ret "rt_fs_write_bytes|ii"
+  else if key == "fs.appendBytes"
+    ret "rt_fs_append_bytes|ii"
+  else if key == "fs.size"
+    ret "rt_fs_size|i"
+  else if key == "fs.isDir"
+    ret "rt_fs_is_dir|i"
+  else if key == "fs.mkdir"
+    ret "rt_fs_mkdir|i"
+  else if key == "fs.join"
+    ret "rt_fs_join|ii"
+  else if key == "fs.dirname"
+    ret "rt_fs_dirname|i"
+  else if key == "fs.basename"
+    ret "rt_fs_basename|i"
+  else if key == "fs.chmod"
+    ret "rt_fs_chmod|ii"
+  else if key == "os.args"
+    ret "rt_os_args|"
+  else if key == "os.exit"
+    ret "rt_os_exit|i"
+  else if key == "os.env"
+    ret "rt_os_env|i"
+  else if key == "os.name"
+    ret "rt_os_name|"
+  else if key == "os.err"
+    ret "rt_os_err|i"
+  else if key == "os.cwd"
+    ret "rt_os_cwd|"
+  else if key == "os.writeStdout"
+    ret "rt_os_write_stdout|i"
+  else if key == "os.readStdin"
+    ret "rt_os_read_stdin|i"
+  else if key == "os.run"
+    ret "rt_os_run|i"
+  else if key == "os.capture"
+    ret "rt_os_capture|i"
+  else if key == "bit.and"
+    ret "rt_bit_and|ii"
+  else if key == "bit.or"
+    ret "rt_bit_or|ii"
+  else if key == "bit.xor"
+    ret "rt_bit_xor|ii"
+  else if key == "bit.not"
+    ret "rt_bit_not|i"
+  else if key == "bit.shl"
+    ret "rt_bit_shl|ii"
+  else if key == "bit.shr"
+    ret "rt_bit_shr|ii"
+  else if key == "bit.ushr"
+    ret "rt_bit_ushr|ii"
+  else if key == "gc.collect"
+    ret "rt_gc_collect|"
+  else if key == "gc.liveBytes"
+    ret "rt_gc_live_bytes|"
+  else if key == "gc.heapUsed"
+    ret "rt_gc_heap_used|"
+  else if key == "gc.collections"
+    ret "rt_gc_collections|"
+  else if key == "gc.allocations"
+    ret "rt_gc_allocations|"
+  else if key == "gui.window"
+    ret "rt_gui_window|iii"
+  else if key == "gui.label"
+    ret "rt_gui_label|iiiii"
+  else if key == "gui.button"
+    ret "rt_gui_button|iiiii"
+  else if key == "gui.input"
+    ret "rt_gui_input|iiiii"
+  else if key == "gui.checkbox"
+    ret "rt_gui_checkbox|iiiii"
+  else if key == "gui.list"
+    ret "rt_gui_list|iiii"
+  else if key == "gui.listAdd"
+    ret "rt_gui_list_add|ii"
+  else if key == "gui.listClear"
+    ret "rt_gui_list_clear|i"
+  else if key == "gui.selected"
+    ret "rt_gui_selected|i"
+  else if key == "gui.setText"
+    ret "rt_gui_set_text|ii"
+  else if key == "gui.text"
+    ret "rt_gui_text|i"
+  else if key == "gui.setChecked"
+    ret "rt_gui_set_checked|ii"
+  else if key == "gui.checked"
+    ret "rt_gui_checked|i"
+  else if key == "gui.poll"
+    ret "rt_gui_poll|"
+  else if key == "gui.clicked"
+    ret "rt_gui_clicked|i"
+  else if key == "gui.changed"
+    ret "rt_gui_changed|i"
+  else if key == "gui.close"
+    ret "rt_gui_close|"
+  else if key == "gui.width"
+    ret "rt_gui_width|"
+  else if key == "gui.height"
+    ret "rt_gui_height|"
+  else if key == "gui.row"
+    ret "rt_gui_row|iiii"
+  else if key == "gui.col"
+    ret "rt_gui_col|iiii"
+  else if key == "gui.add"
+    ret "rt_gui_add|ii"
+  else if key == "gui.x"
+    ret "rt_gui_x|i"
+  else if key == "gui.y"
+    ret "rt_gui_y|i"
+  else if key == "gui.w"
+    ret "rt_gui_w|i"
+  else if key == "gui.h"
+    ret "rt_gui_h|i"
+  else if key == "gui.setPos"
+    ret "rt_gui_set_pos|iii"
+  else if key == "gui.redraw"
+    ret "rt_gui_redraw|"
+  else if key == "gui.loadImage"
+    ret "rt_gui_load_image|i"
+  else if key == "gui.image"
+    ret "rt_gui_image|iiiii"
+  else if key == "gui.imageWidth"
+    ret "rt_gui_image_width|i"
+  else if key == "gui.imageHeight"
+    ret "rt_gui_image_height|i"
+  else if key == "gui.setImage"
+    ret "rt_gui_set_image|ii"
+  else if key == "gui.menu"
+    ret "rt_gui_menu|i"
+  else if key == "gui.menuItem"
+    ret "rt_gui_menu_item|ii"
+  else if key == "gui.menuSeparator"
+    ret "rt_gui_menu_separator|i"
+  else if key == "gui.menuClicked"
+    ret "rt_gui_menu_clicked|i"
+  else if key == "gui.timer"
+    ret "rt_gui_timer|i"
+  else if key == "gui.stopTimer"
+    ret "rt_gui_stop_timer|i"
+  else if key == "gui.timerFired"
+    ret "rt_gui_timer_fired|i"
+  else if key == "gui.canvas"
+    ret "rt_gui_canvas|iiii"
+  else if key == "gui.canvasClear"
+    ret "rt_gui_canvas_clear|ii"
+  else if key == "gui.canvasCircle"
+    ret "rt_gui_canvas_circle|iiiii"
+  else if key == "gui.canvasPixel"
+    ret "rt_gui_canvas_pixel|iiii"
+  else if key == "gui.canvasPixelAt"
+    ret "rt_gui_canvas_pixel_at|iii"
+  else if key == "gui.canvasText"
+    ret "rt_gui_canvas_text|iiiii"
+  else if key == "gui.mouseX"
+    ret "rt_gui_mouse_x|"
+  else if key == "gui.mouseY"
+    ret "rt_gui_mouse_y|"
+  else if key == "gui.mouseDown"
+    ret "rt_gui_mouse_down|"
+  else if key == "gui.key"
+    ret "rt_gui_key|"
+  else if key == "gui.keyPressed"
+    ret "rt_gui_key_pressed|"
+  else if key == "gui.keyHeld"
+    ret "rt_gui_key_held|i"
+  else if key == "gui.imagePixelAt"
+    ret "rt_gui_image_pixel_at|iii"
+  else if key == "thread.join"
+    ret "rt_thread_join|i"
+  else if key == "thread.detach"
+    ret "rt_thread_detach|i"
+  else if key == "thread.sleep"
+    ret "rt_thread_sleep|i"
+  else if key == "thread.yield"
+    ret "rt_thread_yield|"
+  else if key == "thread.id"
+    ret "rt_thread_id|"
+  else if key == "thread.mutex"
+    ret "rt_thread_mutex|"
+  else if key == "thread.lock"
+    ret "rt_thread_lock|i"
+  else if key == "thread.unlock"
+    ret "rt_thread_unlock|i"
+  else if key == "thread.channel"
+    ret "rt_thread_channel|i"
+  else if key == "thread.send"
+    ret "rt_thread_send|ii"
+  else if key == "thread.recv"
+    ret "rt_thread_recv|i"
+  else if key == "thread.close"
+    ret "rt_thread_close|i"
+  else if key == "server.listen"
+    ret "rt_server_listen|i"
+  else if key == "server.listen6"
+    ret "rt_server_listen6|i"
+  else if key == "server.listenTls"
+    ret "rt_server_listen_tls|iii"
+  else if key == "server.listenTls6"
+    ret "rt_server_listen_tls6|iii"
+  else if key == "server.accept"
+    ret "rt_server_accept|i"
+  else if key == "server.next"
+    ret "rt_server_next|i"
+  else if key == "server.method"
+    ret "rt_server_method|i"
+  else if key == "server.path"
+    ret "rt_server_path|i"
+  else if key == "server.body"
+    ret "rt_server_body|i"
+  else if key == "server.header"
+    ret "rt_server_header|ii"
+  else if key == "server.respond"
+    ret "rt_server_respond|iiii"
+  else if key == "server.closeClient"
+    ret "rt_server_close_client|i"
+  else if key == "server.close"
+    ret "rt_server_close|i"
+  end
+  ret ""
+end
+
+fun anModuleKey(e Node) str
+  if e.sval != ""
+    ret e.name + "." + e.sval
+  end
+  ret e.name
+end
+
+fun anModuleConstName(e Node) str
+  if e.sval != ""
+    ret e.sval
+  end
+  var dot = str.indexOf(e.name, ".")
+  if dot >= 0
+    ret str.slice(e.name, dot + 1, len(e.name))
+  end
+  ret e.name
+end
+
+fun anGenFloatToInt()
+  // fcvtzs saturates; native cvttsd2si gives INT64_MIN for NaN
+  // and overflow. Mirror the wasm backend check.
+  var base = anAcquireTemp()
+  anStoreTemp(base)
+  anWord(2657550336)
+  anWord(2658664448)
+  anStoreTemp(base + 1)
+  anLoadTemp(base)
+  anWord(2657550336)
+  anWord(bit.or (2657550336, 1))
+  anWord(bit.or (509616128, bit.shl(1, 16)))
+  var badLabel = anNewLabel("fi")
+  var doneLabel = anNewLabel("fd")
+  anBCond(1, badLabel)
+  anLoadTemp(base)
+  anWord(2657550336)
+  anMovImm(0, 4890909195324358656)
+  anWord(bit.or (2657550336, 1))
+  anWord(bit.or (509616128, bit.shl(1, 16)))
+  anBCond(10, badLabel)
+  anLoadTemp(base + 1)
+  anB(doneLabel)
+  anLabel(badLabel)
+  anMovImm(0, 0 - 9223372036854775807 - 1)
+  anLabel(doneLabel)
+  anTempDepth = base
+end
+
+fun anGenCall(e Node)
+  var name = e.name
+  if name == "len"
+    anGenExpr(e.kids[0])
+    anLoadMem(3, 0, 0, 0)
+    ret
+  end
+  if name == "lastError"
+    var base0 = anTempDepth
+    anCallAt(0, "r:rt_last_error", "", base0, 0)
+    ret
+  end
+  if name == "map"
+    var base1 = anTempDepth
+    anCallAt(0, "r:rt_map_new", "", base1, 0)
+    ret
+  end
+  if name == "has" or name == "erase"
+    if name == "has"
+      anRtCallExpr("rt_map_has", e.kids, "ii")
+    else
+      anRtCallExpr("rt_map_erase", e.kids, "ii")
+    end
+    ret
+  end
+  if name == "keys"
+    anRtCallExpr("rt_map_keys", e.kids, "i")
+    ret
+  end
+  if name == "sort"
+    var base2 = anAcquireTemp()
+    anTempDepth = base2 + 2
+    anGenExpr(e.kids[0])
+    anStoreTemp(base2)
+    var ek = anElemType(e.kids[0].typ)
+    var kind = 0
+    if ek == "float"
+      kind = 1
+    else if ek == "str"
+      kind = 2
+    end
+    anMovImm(0, kind)
+    anStoreTemp(base2 + 1)
+    anTempDepth = base2 + 2
+    anCallAt(0, "r:rt_list_sort", "", base2, 2)
+    anTempDepth = base2
+    ret
+  end
+  if name == "push"
+    var types list str = [e.kids[0].typ, anElemType(e.kids[0].typ)]
+    var base3 = anEvalArgs(e.kids, types)
+    anCallAt(0, "r:rt_list_push", "", base3, 2)
+    anTempDepth = base3
+    ret
+  end
+  if name == "int" or name == "float" or name == "str"
+    var from = e.kids[0].typ
+    if name == "int" and from == "str"
+      anRtCallExpr("rt_parse_int", e.kids, "i")
+      ret
+    end
+    if name == "float" and from == "str"
+      anRtCallExpr("rt_parse_float", e.kids, "i")
+      ret
+    end
+    if name == "str" and from != "str"
+      anGenStrValue(e.kids[0])
+      ret
+    end
+    anGenExpr(e.kids[0])
+    if name == "int" and from == "float"
+      anGenFloatToInt()
+    else if name == "float" and from == "int"
+      anConvert("int", "float")
+    end
+    ret
+  end
+  if not has(anFuncIndex, name)
+    anInternal("unknown function " + name)
+  end
+  var fn = anProg.funcs[anFuncIndex[name]]
+  var paramCount = anFuncParamCount(fn)
+  var types2 list str = []
+  for i in 0..paramCount
+    push(types2, fn.kids[i].decl)
+  end
+  var base4 = anEvalArgs(e.kids, types2)
+  anCallAt(0, "f:" + name, "", base4, paramCount)
+  anTempDepth = base4
+end
+
+fun anGenModuleCall(e Node)
+  var key = anModuleKey(e)
+  if e.name == "raw" or anStartsWith(e.name, "raw.")
+    anGenRawCall(e)
+    ret
+  end
+  if key == "thread.spawn"
+    var base = anAcquireTemp()
+    anAddrOf(0, 2, "f:" + e.kids[0].name, 0)
+    anStoreTemp(base)
+    anTempDepth = base + 2
+    anGenExpr(e.kids[1])
+    anStoreTemp(base + 1)
+    anTempDepth = base + 2
+    anCallAt(0, "r:rt_thread_spawn", "", base, 2)
+    anTempDepth = base
+    ret
+  end
+  if key == "math.sqrt"
+    anGenExpr(e.kids[0])
+    anConvert(e.kids[0].typ, "float")
+    anWord(2657550336)
+    anWord(509722624)
+    anWord(2657484800)
+    ret
+  end
+  if key == "math.abs"
+    anGenExpr(e.kids[0])
+    if e.typ == "float"
+      anMovImm(16, 9223372036854775807)
+      anAluReg(2, 0, 0, 16)
+    else
+      var doneLabel = anNewLabel("abs")
+      anCmpImm(0, 0)
+      anBCond(10, doneLabel)
+      anAluReg(1, 0, 31, 0)
+      anLabel(doneLabel)
+    end
+    ret
+  end
+  if key == "math.min" or key == "math.max"
+    var base2 = anEvalArgs(e.kids, [e.typ, e.typ])
+    anLoadTemp(base2)
+    anLoadSlot(16, anTempBase + base2 + 1)
+    if e.typ == "float"
+      anWord(2657550336)
+      anMovReg(0, 16)
+      anWord(bit.or (2657550336, 1))
+      anWord(bit.or (509616128, bit.shl(1, 16)))
+      var cond = 11
+      if key == "math.max"
+        cond = 12
+      end
+      anLoadTemp(base2)
+      anLoadSlot(16, anTempBase + base2 + 1)
+      anCsel(0, 0, 16, cond)
+    else
+      anCmpReg(0, 16)
+      var cond2 = 13
+      if key == "math.max"
+        cond2 = 10
+      end
+      anCsel(0, 0, 16, cond2)
+    end
+    anTempDepth = base2
+    ret
+  end
+  if key == "math.floor" or key == "math.ceil" or key == "math.round"
+    anGenExpr(e.kids[0])
+    anConvert(e.kids[0].typ, "float")
+    anWord(2657550336)
+    if key == "math.floor"
+      anWord(509952000)
+    else if key == "math.ceil"
+      anWord(509919232)
+    else
+      anWord(509886464)
+    end
+    anWord(2657484800)
+    anGenFloatToInt()
+    ret
+  end
+  var info = anModuleRt(key)
+  if info == ""
+    anInternal("unmapped module call " + key)
+  end
+  var bar = str.indexOf(info, "|")
+  anRtCallExpr(str.slice(info, 0, bar), e.kids, str.slice(info, bar + 1, len(info)))
+end
+
+// ------------------------------------------------------------ raw calls
+
+fun anGenRawCall(e Node)
+  var fn = e.sval
+  if fn == "" and anStartsWith(e.name, "raw.")
+    fn = str.slice(e.name, 4, len(e.name))
+  end
+  if fn == "load8" or fn == "load16" or fn == "load32" or fn == "load64"
+    anGenExpr(e.kids[0])
+    var size = 3
+    if fn == "load8"
+      size = 0
+    else if fn == "load16"
+      size = 1
+    else if fn == "load32"
+      size = 2
+    end
+    anLoadMem(size, 0, 0, 0)
+    ret
+  end
+  if fn == "store8" or fn == "store16" or fn == "store32" or fn == "store64"
+    var base = anAcquireTemp()
+    anTempDepth = base + 1
+    anGenExpr(e.kids[0])
+    anStoreTemp(base)
+    anTempDepth = base + 1
+    anGenExpr(e.kids[1])
+    anMovReg(16, 0)
+    anLoadTemp(base)
+    var size2 = 3
+    if fn == "store8"
+      size2 = 0
+    else if fn == "store16"
+      size2 = 1
+    else if fn == "store32"
+      size2 = 2
+    end
+    anStoreMem(size2, 16, 0, 0)
+    anMovImm(0, 0)
+    anTempDepth = base
+    ret
+  end
+  if fn == "band" or fn == "bor" or fn == "bxor" or fn == "shl" or fn == "shr" or fn == "ushr"
+    var base2 = anEvalArgs(e.kids, ["int", "int"])
+    anLoadTemp(base2)
+    anLoadSlot(16, anTempBase + base2 + 1)
+    if fn == "band"
+      anAluReg(2, 0, 0, 16)
+    else if fn == "bor"
+      anAluReg(3, 0, 0, 16)
+    else if fn == "bxor"
+      anAluReg(4, 0, 0, 16)
+    else if fn == "shl"
+      anDivShift(2, 0, 0, 16)
+    else if fn == "shr"
+      anDivShift(4, 0, 0, 16)
+    else
+      anDivShift(3, 0, 0, 16)
+    end
+    anTempDepth = base2
+    ret
+  end
+  if fn == "bnot"
+    anGenExpr(e.kids[0])
+    anWord(2854224864)
+    ret
+  end
+  if fn == "addr"
+    var a0 = e.kids[0]
+    if a0.kind == "Ident" and anIsGlobalSym(a0.sym, a0.name)
+      anAddrOf(0, 1, "globals", anGlobalIdxOf(a0.sym, a0.name) * 8)
+    else
+      anGenExpr(a0)
+    end
+    ret
+  end
+  if fn == "toStr" or fn == "bitsFloat"
+    anGenExpr(e.kids[0])
+    ret
+  end
+  if fn == "floatBits"
+    anGenExpr(e.kids[0])
+    if e.kids[0].typ == "int"
+      anConvert("int", "float")
+    end
+    ret
+  end
+  if fn == "sp"
+    anWord(bit.or (2432696320, bit.or (bit.shl(31, 5), 0)))
+    ret
+  end
+  if fn == "tryEnter"
+    // Capture this frame: sp, x29, x30, x19-x28 into frame+8..
+    // raw.throw restores them and returns 1 from rt_try_enter.
+    anGenExpr(e.kids[0])
+    // x29 here is rt_try_enter's frame base: [x29] = caller x29,
+    // [x29+8] = return address. Capture caller state so raw.throw
+    // returns into the caller with its frame pointer intact.
+    anStoreMem(3, 29, 0, 8)
+    anLoadMem(3, 16, 29, 0)
+    anStoreMem(3, 16, 0, 16)
+    anLoadMem(3, 16, 29, 8)
+    anStoreMem(3, 16, 0, 24)
+    for i in 0..10
+      anStoreMem(3, 19 + i, 0, 32 + i * 8)
+    end
+    anMovImm(0, 0)
+    ret
+  end
+  if fn == "throw"
+    anGenExpr(e.kids[0])
+    for i in 0..10
+      anLoadMem(3, 19 + i, 0, 32 + i * 8)
+    end
+    anLoadMem(3, 30, 0, 24)
+    anLoadMem(3, 29, 0, 16)
+    anLoadMem(3, 16, 0, 8)
+    anWord(bit.or (2432696320, bit.or (bit.shl(16, 5), 31)))
+    anMovImm(0, 1)
+    anRet()
+    ret
+  end
+  if fn == "gcCollect"
+    // Push caller-saved registers so the conservative scan sees
+    // every live pointer, then gcCollectFrom(sp, rtGlobals, n).
+    // In emit-runtime mode the globals are this program's; in a
+    // user program raw.gcCollect never appears (runtime chunks
+    // carry their own), but keep the same shape.
+    anSubImm(31, 31, 256)
+    for i in 0..16
+      anStoreMem(3, i, 31, i * 8)
+    end
+    for i in 0..10
+      anStoreMem(3, 19 + i, 31, 128 + i * 8)
+    end
+    anStoreMem(3, 29, 31, 208)
+    anStoreMem(3, 30, 31, 216)
+    var base3 = anTempDepth
+    anTempDepth = base3 + 3
+    anWord(bit.or (2432696320, bit.or (bit.shl(31, 5), 0)))
+    anStoreTemp(base3)
+    anAddrOf(0, 1, "globals", 0)
+    anStoreTemp(base3 + 1)
+    anMovImm(0, len(anProg.globals))
+    anStoreTemp(base3 + 2)
+    anTempDepth = base3 + 3
+    anCallAt(0, "f:gcCollectFrom", "", base3, 3)
+    anAddImm(31, 31, 256)
+    anMovImm(0, 0)
+    anTempDepth = base3
+    ret
+  end
+  if fn == "tid"
+    // gettid = 178
+    anMovImm(8, 178)
+    anWord(3556769793)
+    ret
+  end
+  if fn == "cas"
+    var base4 = anEvalArgs(e.kids, ["int", "int", "int"])
+    anLoadSlot(16, anTempBase + base4)
+    anLoadSlot(17, anTempBase + base4 + 1)
+    anLoadSlot(9, anTempBase + base4 + 2)
+    var loopLabel = anNewLabel("cas")
+    var doneLabel = anNewLabel("cad")
+    anLabel(loopLabel)
+    anWord(bit.or (3361733632, bit.or (bit.shl(16, 5), 0)))
+    anCmpReg(0, 17)
+    anBCond(1, doneLabel)
+    anWord(bit.or (3355507712, bit.or (bit.shl(10, 16), bit.or (bit.shl(16, 5), 9))))
+    anCbz(10, loopLabel, 1)
+    anLabel(doneLabel)
+    anTempDepth = base4
+    ret
+  end
+  if fn == "atomicAdd"
+    var base5 = anEvalArgs(e.kids, ["int", "int"])
+    anLoadSlot(16, anTempBase + base5)
+    anLoadSlot(17, anTempBase + base5 + 1)
+    var loopLabel2 = anNewLabel("aa")
+    anLabel(loopLabel2)
+    anWord(bit.or (3361733632, bit.or (bit.shl(16, 5), 0)))
+    anAluReg(0, 9, 0, 17)
+    anWord(bit.or (3355507712, bit.or (bit.shl(10, 16), bit.or (bit.shl(16, 5), 9))))
+    anCbz(10, loopLabel2, 1)
+    anTempDepth = base5
+    ret
+  end
+  if fn == "fence"
+    anWord(3573758911)
+    anMovImm(0, 0)
+    ret
+  end
+  if fn == "pause"
+    anWord(3573751871)
+    anMovImm(0, 0)
+    ret
+  end
+  if fn == "syscall"
+    var base6 = anEvalArgs(e.kids, ["int", "int", "int", "int", "int", "int", "int"])
+    for i in 0..6
+      anLoadSlot(i, anTempBase + base6 + 1 + i)
+    end
+    anLoadSlot(8, anTempBase + base6)
+    anWord(3556769793)
+    anTempDepth = base6
+    ret
+  end
+  if fn == "call" or fn == "callF"
+    // raw.call("lib.so", "symbol", args...) via PLT.
+    var lib = e.kids[0].sval
+    var sym = e.kids[1].sval
+    var argNodes list Node = []
+    var argTypes list str = []
+    for i in 2..len(e.kids)
+      push(argNodes, e.kids[i])
+      push(argTypes, "int")
+    end
+    var base7 = anEvalArgs(argNodes, argTypes)
+    anCallAt(3, "", lib + "!" + sym, base7, len(argNodes))
+    if fn == "callF"
+      // float return arrives in s0; widen to double bits in x0:
+      // fcvt d0, s0 ; fmov x0, d0
+      anWord(505593856)
+      anWord(2657484800)
+    end
+    anTempDepth = base7
+    ret
+  end
+  if fn == "callPtr"
+    var base8 = anEvalArgs(e.kids, ["int", "int"])
+    anLoadSlot(16, anTempBase + base8)
+    anLoadSlot(0, anTempBase + base8 + 1)
+    anWord(bit.or (3594452992, bit.shl(16, 5)))
+    anTempDepth = base8
+    ret
+  end
+  if fn == "funcAddr"
+    anAddrOf(0, 2, "f:" + e.kids[0].sval, 0)
+    ret
+  end
+  if fn == "sigRestorer"
+    anAddrOf(0, 2, "stub:sigRestorerStub", 0)
+    ret
+  end
+  if fn == "sinX87" or fn == "cosX87" or fn == "powX87"
+    var sym2 = "sin"
+    if fn == "cosX87"
+      sym2 = "cos"
+    else if fn == "powX87"
+      sym2 = "pow"
+    end
+    var argNodes2 list Node = []
+    var argTypes2 list str = []
+    for kid in e.kids
+      push(argNodes2, kid)
+      push(argTypes2, "float")
+    end
+    var base9 = anEvalArgs(argNodes2, argTypes2)
+    for i in 0..len(argNodes2)
+      anLoadSlot(0, anTempBase + base9 + i)
+      anWord(bit.or (2657550336, bit.or (bit.shl(0, 5), i)))
+    end
+    anCallReloc(3, "", "libm.so!" + sym2)
+    anWord(2657484800)
+    anTempDepth = base9
+    ret
+  end
+  if fn == "vehHandler" or fn == "winThreadEntry" or fn == "cloneCall"
+    anMovImm(0, 0)
+    ret
+  end
+  anInternal("unmapped raw intrinsic " + fn)
+end
+
+fun anGenExpr(e Node)
+  anGenDepth += 1
+  if anGenDepth > 4000
+    anInternal("expression too deep")
+  end
+  if e.kind == "IntLit"
+    anMovImm(0, e.ival)
+  else if e.kind == "FloatLit"
+    anMovImm(0, anFloatBits(e.fval))
+  else if e.kind == "BoolLit"
+    if e.ival != 0
+      anMovImm(0, 1)
+    else
+      anMovImm(0, 0)
+    end
+  else if e.kind == "StrLit"
+    anAddrOf(0, 1, anStringLiteral(e.sval), 0)
+  else if e.kind == "Interp"
+    anGenInterp(e)
+  else if e.kind == "Ident"
+    if has(anFuncIndex, e.name) and anLocalIdxOf(e.sym, e.name) < 0 and anGlobalIdxOf(e.sym, e.name) < 0
+      anAddrOf(0, 2, "f:" + e.name, 0)
+    else
+      anLoadSym(e.sym, e.name)
+    end
+  else if e.kind == "ListLit"
+    anGenListLit(e)
+  else if e.kind == "RecordLit"
+    anGenRecordLit(e)
+  else if e.kind == "Call"
+    anGenCall(e)
+  else if e.kind == "ModuleCall"
+    anGenModuleCall(e)
+  else if e.kind == "ModuleConst"
+    var cname = anModuleConstName(e)
+    if cname == "PI" or cname == "pi"
+      anMovImm(0, anFloatBits(3.141592653589793))
+    else if cname == "E" or cname == "e"
+      anMovImm(0, anFloatBits(2.718281828459045))
+    else
+      anInternal("unknown module constant " + e.name)
+    end
+  else if e.kind == "Field" or e.kind == "Index"
+    anGenFieldIndex(e)
+  else if e.kind == "Unary"
+    anGenExpr(e.kids[0])
+    if e.name == "not"
+      anCmpImm(0, 0)
+      anCset(0, 0)
+    else if e.name == "-"
+      if e.typ == "float"
+        anMovImm(16, 1)
+        anMovImm(17, 63)
+        anDivShift(2, 16, 16, 17)
+        anAluReg(4, 0, 0, 16)
+      else
+        anAluReg(1, 0, 31, 0)
+      end
+    else
+      anInternal("unknown unary operator " + e.name)
+    end
+  else if e.kind == "Binary"
+    anGenBinary(e)
+  else if e.kind == "Ask"
+    var base = anAcquireTemp()
+    anTempDepth = base + 1
+    if len(e.kids) > 0
+      anGenExpr(e.kids[0])
+    else
+      anAddrOf(0, 1, anStringLiteral(""), 0)
+    end
+    anStoreTemp(base)
+    anTempDepth = base + 1
+    anCallAt(0, "r:rt_ask", "", base, 1)
+    anTempDepth = base
+  else if e.kind == "Cond"
+    var elseLabel = anNewLabel("ce")
+    var doneLabel = anNewLabel("cd")
+    anGenExpr(e.kids[0])
+    anCbz(0, elseLabel, 0)
+    anGenExpr(e.kids[1])
+    anConvert(e.kids[1].typ, e.typ)
+    anB(doneLabel)
+    anLabel(elseLabel)
+    anGenExpr(e.kids[2])
+    anConvert(e.kids[2].typ, e.typ)
+    anLabel(doneLabel)
+  else
+    anInternal("unknown expression kind " + e.kind)
+  end
+  anGenDepth -= 1
+end
+
+fun anMkNode(kind str, name str, typ str, kids list Node) Node
+  ret Node { kind: kind, name: name, ival: 0, fval: 0.0, sval: "", typ: typ, decl: "", kids: kids, strs: [], line: 0, col: 0, file: "", a: 0, b: 0, c: 1, sym: -1 }
+end
+
+// ------------------------------------------------------------ statements
+
+fun anGenOut(s Node)
+  if len(s.kids) == 0
+    var base0 = anTempDepth
+    anCallAt(0, "r:rt_out_nl", "", base0, 0)
+    ret
+  end
+  var base = anAcquireTemp()
+  anTempDepth = base + 1
+  anGenExpr(s.kids[0])
+  anStoreTemp(base)
+  anTempDepth = base + 1
+  var t = s.kids[0].typ
+  if t == "int"
+    anCallAt(0, "r:rt_out_int", "", base, 1)
+  else if t == "float"
+    anCallAt(0, "r:rt_out_float", "", base, 1)
+  else if t == "bool"
+    anCallAt(0, "r:rt_out_bool", "", base, 1)
+  else
+    anCallAt(0, "r:rt_out_str", "", base, 1)
+  end
+  anTempDepth = base
+end
+
+fun anGenAssign(s Node, compound bool)
+  var target = s.kids[0]
+  var value = s.kids[1]
+  var base = anAcquireTemp()
+  if target.kind == "Ident"
+    anTempDepth = base + 1
+    if compound
+      var binNode = anMkNode("Binary", anNormOp(s.name), target.typ, [target, value])
+      anGenExpr(binNode)
+    else
+      anGenExpr(value)
+    end
+    if not compound
+      anConvert(value.typ, target.typ)
+    end
+    anStoreSym(target.sym, target.name)
+    anTempDepth = base
+    ret
+  end
+  if target.kind == "Field"
+    anTempDepth = base + 1
+    anGenExpr(target.kids[0])
+    anStoreTemp(base)
+    anTempDepth = base + 1
+    if compound
+      var binNode2 = anMkNode("Binary", anNormOp(s.name), target.typ, [target, value])
+      anGenExpr(binNode2)
+    else
+      anGenExpr(value)
+    end
+    if not compound
+      anConvert(value.typ, target.typ)
+    end
+    anMovReg(16, 0)
+    anLoadTemp(base)
+    anStoreMem(3, 16, 0, anFieldIndex(target.kids[0].typ, target.name) * 8)
+    anTempDepth = base
+    ret
+  end
+  if target.kind == "Index"
+    if anIsMapType(target.kids[0].typ)
+      var args list Node = [target.kids[0], target.kids[1], value]
+      var types list str = [target.kids[0].typ, "str", anElemType(target.kids[0].typ)]
+      if compound
+        var binNode3 = anMkNode("Binary", anNormOp(s.name), target.typ, [target, value])
+        args[2] = binNode3
+      end
+      var base2 = anEvalArgs(args, types)
+      anCallAt(0, "r:rt_map_set", "", base2, 3)
+      anTempDepth = base
+      ret
+    end
+    anTempDepth = base + 2
+    anGenExpr(target.kids[0])
+    anStoreTemp(base)
+    anTempDepth = base + 2
+    anGenExpr(target.kids[1])
+    anStoreTemp(base + 1)
+    anTempDepth = base + 2
+    if compound
+      var binNode4 = anMkNode("Binary", anNormOp(s.name), target.typ, [target, value])
+      anGenExpr(binNode4)
+    else
+      anGenExpr(value)
+    end
+    if not compound
+      anConvert(value.typ, target.typ)
+    end
+    anStoreTemp(base + 2)
+    anLoadTemp(base + 1)
+    anLoadSlot(16, anTempBase + base)
+    anLoadMem(3, 16, 16, 0)
+    anCmpReg(0, 16)
+    var okLabel = anNewLabel("ix")
+    anBCond(3, okLabel)
+    anRuntimeError("list index out of bounds")
+    anLabel(okLabel)
+    anLoadTemp(base)
+    anLoadMem(3, 0, 0, 16)
+    anLoadSlot(16, anTempBase + base + 1)
+    anMovImm(17, 3)
+    anDivShift(2, 16, 16, 17)
+    anAluReg(0, 0, 0, 16)
+    anLoadSlot(16, anTempBase + base + 2)
+    anStoreMem(3, 16, 0, 0)
+    anTempDepth = base
+    ret
+  end
+  anInternal("bad assignment target " + target.kind)
+end
+
+fun anGenTryExit(targetTryDepth int)
+  var n = anTryDepth - targetTryDepth
+  for i in 0..n
+    var base = anTempDepth
+    anCallAt(0, "r:rt_try_pop", "", base, 0)
+  end
+end
+
+fun anGenIfChain(cond Node, thenBody list Node, markers list Node, idx int, doneLabel str)
+  var nextLabel = anNewLabel("in")
+  anGenExpr(cond)
+  anCbz(0, nextLabel, 0)
+  for stmt in thenBody
+    anGenStmt(stmt)
+  end
+  anB(doneLabel)
+  anLabel(nextLabel)
+  if idx < len(markers)
+    var m = markers[idx]
+    if m.kind == "ElseIf"
+      anGenIfChain(m.kids[0], anBodyFrom(m, 1), markers, idx + 1, doneLabel)
+    else
+      for stmt2 in m.kids
+        anGenStmt(stmt2)
+      end
+    end
+  end
+end
+
+fun anGenStmt(s Node)
+  if s.kind == "VarDecl"
+    if len(s.kids) > 0
+      anGenExpr(s.kids[0])
+      anConvert(s.kids[0].typ, s.decl)
+    else
+      anGenDefaultValue(s.decl)
+    end
+    var li = anLocalIdxOf(s.sym, s.name)
+    if li < 0
+      anInternal("undeclared local " + s.name)
+    end
+    anStoreSlot(0, li)
+    ret
+  end
+  if s.kind == "Assign"
+    anGenAssign(s, false)
+    ret
+  end
+  if s.kind == "CompoundAssign"
+    anGenAssign(s, true)
+    ret
+  end
+  if s.kind == "Out"
+    anGenOut(s)
+    ret
+  end
+  if s.kind == "ExprStmt"
+    anGenExpr(s.kids[0])
+    ret
+  end
+  if s.kind == "Fail"
+    var base = anAcquireTemp()
+    anTempDepth = base + 1
+    anGenStrValue(s.kids[0])
+    anStoreTemp(base)
+    anTempDepth = base + 1
+    anCallAt(0, "r:rt_fail", "", base, 1)
+    anTempDepth = base
+    ret
+  end
+  if s.kind == "Ret"
+    // Tail call: ret f(args) with no enclosing try tears the
+    // frame down and branches, so deep tail recursion is O(1)
+    // stack (countdown/isEven style, optimizer accumulator form).
+    if len(s.kids) > 0 and s.kids[0].kind == "Call" and anTryDepth == 0 and not anInEntry and has(anFuncIndex, s.kids[0].name) and len(s.kids[0].kids) <= 8
+      var tailFn = anProg.funcs[anFuncIndex[s.kids[0].name]]
+      var tailParams = anFuncParamCount(tailFn)
+      if tailParams == len(s.kids[0].kids)
+        var tailTypes list str = []
+        for i in 0..tailParams
+          push(tailTypes, tailFn.kids[i].decl)
+        end
+        var tailBase = anEvalArgs(s.kids[0].kids, tailTypes)
+        for i in 0..tailParams
+          anLoadSlot(i, anTempBase + tailBase + i)
+        end
+        anTempDepth = tailBase
+        // Epilogue teardown, then branch (x30 already restored).
+        anWord(bit.or (2432696320, bit.or (bit.shl(29, 5), 31)))
+        anWord(bit.or (2839543808, bit.or (bit.shl(30, 10), bit.or (bit.shl(31, 5), 29))))
+        anAddImm(31, 31, anFrameSize)
+        anCallReloc(4, "f:" + s.kids[0].name, "")
+        ret
+      end
+    end
+    if len(s.kids) > 0
+      anGenExpr(s.kids[0])
+      anConvert(s.kids[0].typ, anReturnType)
+    else
+      anMovImm(0, 0)
+    end
+    if anTryDepth > 0
+      var retBase = anAcquireTemp()
+      anStoreTemp(retBase)
+      anGenTryExit(0)
+      anLoadTemp(retBase)
+      anTempDepth = retBase
+    end
+    if anInEntry
+      // start block: hand the exit code to the runtime.
+      var base2 = anAcquireTemp()
+      anStoreTemp(base2)
+      anTempDepth = base2 + 1
+      anCallAt(0, "r:platExit", "", base2, 1)
+      anTempDepth = base2
+    end
+    anB(anReturnLabel)
+    ret
+  end
+  if s.kind == "If"
+    var thenBody list Node = []
+    var markers list Node = []
+    for i in 1..len(s.kids)
+      if s.kids[i].kind == "ElseIf" or s.kids[i].kind == "Else"
+        push(markers, s.kids[i])
+      else
+        push(thenBody, s.kids[i])
+      end
+    end
+    var doneLabel = anNewLabel("id")
+    anGenIfChain(s.kids[0], thenBody, markers, 0, doneLabel)
+    anLabel(doneLabel)
+    ret
+  end
+  if s.kind == "While"
+    var topLabel = anNewLabel("wt")
+    var doneLabel2 = anNewLabel("wd")
+    push(anLoopBreak, doneLabel2)
+    push(anLoopCont, topLabel)
+    push(anLoopTry, anTryDepth)
+    anLabel(topLabel)
+    anGenExpr(s.kids[0])
+    anCbz(0, doneLabel2, 0)
+    for stmt in anBodyFrom(s, 1)
+      anGenStmt(stmt)
+    end
+    anB(topLabel)
+    anLabel(doneLabel2)
+    anLoopBreak = anPopStr(anLoopBreak)
+    anLoopCont = anPopStr(anLoopCont)
+    anLoopTry = anPopInt(anLoopTry)
+    ret
+  end
+  if s.kind == "ForRange"
+    var varSlot = anLocalIdxOf(s.sym, s.name)
+    var endSlot = anLocalIdxOf(anLoopHidden(s, "$end"), "$end")
+    anGenExpr(s.kids[0])
+    anStoreSlot(0, varSlot)
+    anGenExpr(s.kids[1])
+    anStoreSlot(0, endSlot)
+    var topLabel2 = anNewLabel("ft")
+    var contLabel = anNewLabel("fc")
+    var doneLabel3 = anNewLabel("fd")
+    push(anLoopBreak, doneLabel3)
+    push(anLoopCont, contLabel)
+    push(anLoopTry, anTryDepth)
+    anLabel(topLabel2)
+    anLoadSlot(0, varSlot)
+    anLoadSlot(16, endSlot)
+    anCmpReg(0, 16)
+    if s.a == 1
+      anBCond(12, doneLabel3)
+    else
+      anBCond(10, doneLabel3)
+    end
+    for stmt in anBodyFrom(s, 2)
+      anGenStmt(stmt)
+    end
+    anLabel(contLabel)
+    anLoadSlot(0, varSlot)
+    anLoadSlot(16, endSlot)
+    anCmpReg(0, 16)
+    anBCond(0, doneLabel3)
+    anAddImm(0, 0, 1)
+    anStoreSlot(0, varSlot)
+    anB(topLabel2)
+    anLabel(doneLabel3)
+    anLoopBreak = anPopStr(anLoopBreak)
+    anLoopCont = anPopStr(anLoopCont)
+    anLoopTry = anPopInt(anLoopTry)
+    ret
+  end
+  if s.kind == "ForList"
+    var varSlot2 = anLocalIdxOf(s.sym, s.name)
+    var idxSlot = anLocalIdxOf(anLoopHidden(s, "$index"), "$index")
+    var listSlot = anLocalIdxOf(anLoopHidden(s, "$list"), "$list")
+    var lenSlot = anLocalIdxOf(anLoopHidden(s, "$len"), "$len")
+    var elemsSlot = anLocalIdxOf(anLoopHidden(s, "$elems"), "$elems")
+    anGenExpr(s.kids[0])
+    if anIsMapType(s.kids[0].typ)
+      var mapBase = anAcquireTemp()
+      anStoreTemp(mapBase)
+      anTempDepth = mapBase + 1
+      anCallAt(0, "r:rt_map_keys", "", mapBase, 1)
+      anTempDepth = mapBase
+    end
+    anStoreSlot(0, listSlot)
+    anMovImm(0, 0)
+    anStoreSlot(0, idxSlot)
+    var topLabel3 = anNewLabel("lt")
+    var contLabel2 = anNewLabel("lc")
+    var doneLabel4 = anNewLabel("ld")
+    push(anLoopBreak, doneLabel4)
+    push(anLoopCont, contLabel2)
+    push(anLoopTry, anTryDepth)
+    anLabel(topLabel3)
+    // Reload len/elems each iteration: the body may push, which
+    // can grow (and move) the list; iteration is live.
+    anLoadSlot(0, listSlot)
+    anLoadMem(3, 16, 0, 0)
+    anStoreSlot(16, lenSlot)
+    anLoadMem(3, 16, 0, 16)
+    anStoreSlot(16, elemsSlot)
+    anLoadSlot(0, idxSlot)
+    anLoadSlot(16, lenSlot)
+    anCmpReg(0, 16)
+    anBCond(10, doneLabel4)
+    anLoadSlot(0, elemsSlot)
+    anLoadSlot(16, idxSlot)
+    anMovImm(17, 3)
+    anDivShift(2, 16, 16, 17)
+    anAluReg(0, 0, 0, 16)
+    anLoadMem(3, 0, 0, 0)
+    anStoreSlot(0, varSlot2)
+    for stmt in anBodyFrom(s, 1)
+      anGenStmt(stmt)
+    end
+    anLabel(contLabel2)
+    anLoadSlot(0, idxSlot)
+    anAddImm(0, 0, 1)
+    anStoreSlot(0, idxSlot)
+    anB(topLabel3)
+    anLabel(doneLabel4)
+    anLoopBreak = anPopStr(anLoopBreak)
+    anLoopCont = anPopStr(anLoopCont)
+    anLoopTry = anPopInt(anLoopTry)
+    ret
+  end
+  if s.kind == "Break"
+    anGenTryExit(anLoopTry[len(anLoopTry) - 1])
+    anB(anLoopBreak[len(anLoopBreak) - 1])
+    ret
+  end
+  if s.kind == "Continue"
+    anGenTryExit(anLoopTry[len(anLoopTry) - 1])
+    anB(anLoopCont[len(anLoopCont) - 1])
+    ret
+  end
+  if s.kind == "Try"
+    var frameSlot = anTryFrameBase + s.b * 16
+    var handlerLabel = anNewLabel("th")
+    var doneLabel5 = anNewLabel("td")
+    anAddrOf(16, 1, "globals", 0)
+    anAddImm(0, 29, anSlotOff(frameSlot))
+    var base3 = anAcquireTemp()
+    anStoreTemp(base3)
+    anTempDepth = base3 + 1
+    anCallAt(0, "r:rt_try_enter", "", base3, 1)
+    anTempDepth = base3
+    anCbz(0, handlerLabel, 1)
+    anTryDepth += 1
+    var elseNode = anMkNode("None", "", "", [])
+    var hasElse = false
+    for kid in s.kids
+      if kid.kind == "Else"
+        elseNode = kid
+        hasElse = true
+      else
+        anGenStmt(kid)
+      end
+    end
+    anTryDepth -= 1
+    anGenTryExit(anTryDepth)
+    anB(doneLabel5)
+    anLabel(handlerLabel)
+    if hasElse
+      var base4 = anTempDepth
+      anCallAt(0, "r:rt_last_error", "", base4, 0)
+      var eslot = anLocalIdxOf(s.sym, s.name)
+      if eslot >= 0
+        anStoreSlot(0, eslot)
+      end
+      for stmt2 in elseNode.kids
+        anGenStmt(stmt2)
+      end
+    end
+    anLabel(doneLabel5)
+    ret
+  end
+  anInternal("unknown statement kind " + s.kind)
+end
+
+fun anPopStr(listIn list str) list str
+  var outBuf list str = []
+  for i in 0..len(listIn) - 1
+    push(outBuf, listIn[i])
+  end
+  ret outBuf
+end
+
+fun anPopInt(listIn list int) list int
+  var outBuf list int = []
+  for i in 0..len(listIn) - 1
+    push(outBuf, listIn[i])
+  end
+  ret outBuf
+end
+
+// ------------------------------------------------------------ functions
+
+fun anGenBodyChunk(name str, body list Node, paramSyms list int, paramNames list str, retType str, extraTemps int) AnChunk
+  anCode = []
+  anCurRelocs = []
+  anLabels = map()
+  anFixups = []
+  anLocalSyms = []
+  anLocalNames = []
+  anLocalIndex = map()
+  anLocalByName = map()
+  anTryCount = 0
+  anLoopOrdinal = 0
+  anPseudoCtr = -200000
+  anTryDepth = 0
+  anLoopBreak = []
+  anLoopCont = []
+  anLoopTry = []
+  anReturnType = retType
+  anFuncName = name
+  anParamCount = len(paramSyms)
+  for i in 0..len(paramSyms)
+    anAddLocal(paramSyms[i], paramNames[i])
+  end
+  for stmt in body
+    anScanStmt(stmt)
+  end
+  var localCount = len(anLocalSyms)
+  anTempBase = localCount
+  anTempCount = anBodyTemps(body) + extraTemps
+  anTryFrameBase = anTempBase + anTempCount
+  anSlotCount = anTryFrameBase + anTryCount * 16
+  anFrameSize = 16 + anSlotCount * 8
+  if anFrameSize % 16 != 0
+    anFrameSize += 8
+  end
+  anReturnLabel = anNewLabel("ret")
+  // Prologue: sub sp,sp,frame ; stp x29,x30,[sp] ; mov x29,sp
+  anSubImm(31, 31, anFrameSize)
+  anWord(bit.or (2835349504, bit.or (bit.shl(30, 10), bit.or (bit.shl(31, 5), 29))))
+  anWord(bit.or (2432696320, bit.or (bit.shl(31, 5), 29)))
+  // Zero all slots (GC stack scan safety), then store params.
+  for slot in 0..anSlotCount
+    anStoreSlot(31, slot)
+  end
+  for i in 0..len(paramSyms)
+    anStoreSlot(i, i)
+  end
+  anTempDepth = 0
+  for stmt in body
+    anGenStmt(stmt)
+  end
+  anMovImm(0, 0)
+  anLabel(anReturnLabel)
+  // Epilogue: mov sp,x29 ; ldp x29,x30,[sp] ; add sp,sp,frame ; ret
+  anWord(bit.or (2432696320, bit.or (bit.shl(29, 5), 31)))
+  anWord(bit.or (2839543808, bit.or (bit.shl(30, 10), bit.or (bit.shl(31, 5), 29))))
+  anAddImm(31, 31, anFrameSize)
+  anRet()
+  anResolveBranches()
+  ret AnChunk { name: name, sec: 0, bytes: anCode, align: 4, relocs: anCurRelocs, addr: 0 }
+end
+
+// ------------------------------------------------------------ setup
+
+fun anSetupProgram(prog Program, emitRuntime bool)
+  anProg = prog
+  anEmitRuntime = emitRuntime
+  anFuncIndex = map()
+  for i in 0..len(prog.funcs)
+    anFuncIndex[prog.funcs[i].name] = i
+  end
+  anRecordIndex = map()
+  for i in 0..len(prog.records)
+    anRecordIndex[prog.records[i].name] = i
+  end
+  anGlobalBySym = map()
+  anGlobalByName = map()
+  for i in 0..len(prog.globals)
+    if prog.globals[i].sym >= 0
+      anGlobalBySym[str(prog.globals[i].sym)] = i
+    end
+    anGlobalByName[prog.globals[i].name] = i
+  end
+  anDataParts = []
+  anDataLen = 0
+  anDataLabels = map()
+  anDataLabelNames = []
+  anStrLits = map()
+  anCstrs = map()
+  anDataLabels["globals"] = 0
+  push(anDataLabelNames, "globals")
+  var gcount = len(prog.globals)
+  if gcount < 1
+    gcount = 1
+  end
+  var globalsBytes list int = []
+  for i in 0..gcount * 8
+    push(globalsBytes, 0)
+  end
+  push(anDataParts, globalsBytes)
+  anDataLen = len(globalsBytes)
+  // Android entry state: activity pointer + fake argc/argv/env
+  // block for the APK thread (console entry uses the real stack).
+  // $anstate layout (8192 bytes, zero-initialized):
+  //   +0    activity ptr (real ANativeActivity, or the fake
+  //         struct at +96 in Java/JNI mode)
+  //   +8    generation counter (int32, futex word; bumped on
+  //         window/input changes, runtime polls it)
+  //   +16   fake argc/argv/env block (argc, argv0, 0, 0)
+  //   +48   ANativeWindow ptr
+  //   +56   AInputQueue ptr (NativeActivity path only)
+  //   +64   javaMode (1 when hosted by the Java/JNI shell)
+  //   +72   started (1 once nativeStart spawned the thread)
+  //   +80   JNI event queue head (producer index, UI thread)
+  //   +88   JNI event queue tail (consumer index, Born thread)
+  //   +96   fake activity struct (128B; +32 internal path ptr,
+  //         +40 external path ptr, rest zero)
+  //   +224  internal path buffer (512B)
+  //   +736  external path buffer (512B)
+  //   +1248 JNI event queue ring: 128 entries x 32B
+  //         {type, x, y, code} int64s (ends at +5344)
+  var stateBytes list int = []
+  for i in 0..8192
+    push(stateBytes, 0)
+  end
+  var stateLabel = anAddData(stateBytes)
+  anDataLabels["$anstate"] = anDataLabels[stateLabel]
+end
+
+fun anGenFunction(fn Node) AnChunk
+  var paramSyms list int = []
+  var paramNames list str = []
+  var paramCount = anFuncParamCount(fn)
+  for i in 0..paramCount
+    push(paramSyms, fn.kids[i].sym)
+    push(paramNames, fn.kids[i].name)
+  end
+  anInEntry = false
+  ret anGenBodyChunk(fn.name, anFuncBody(fn), paramSyms, paramNames, fn.decl, 0)
+end
+
+fun anGenInitGlobals() AnChunk
+  var body list Node = []
+  for g in anProg.globals
+    var target = anMkNode("Ident", g.name, g.decl, [])
+    target.sym = g.sym
+    var value = anMkNode("IntLit", "", "int", [])
+    if len(g.kids) > 0
+      value = g.kids[0]
+    else if g.decl == "str"
+      value = anMkNode("StrLit", "", "str", [])
+    else if g.decl == "float"
+      value = anMkNode("FloatLit", "", "float", [])
+    else if g.decl == "bool"
+      value = anMkNode("BoolLit", "", "bool", [])
+    end
+    if len(g.kids) == 0 and (anIsListType(g.decl) or anIsMapType(g.decl) or has(anRecordIndex, g.decl))
+      var decl = anMkNode("VarDecl", "$ginit", g.decl, [])
+      decl.decl = g.decl
+      decl.sym = -300000 - len(body)
+      push(body, decl)
+      var ident = anMkNode("Ident", "$ginit", g.decl, [])
+      ident.sym = decl.sym
+      push(body, anMkNode("Assign", "", "", [target, ident]))
+    else
+      push(body, anMkNode("Assign", "", "", [target, value]))
+    end
+  end
+  anInEntry = false
+  var emptySyms list int = []
+  var emptyNames list str = []
+  ret anGenBodyChunk("$initglobals", body, emptySyms, emptyNames, "void", 8)
+end
+
+fun anGenMain() AnChunk
+  anInEntry = true
+  var emptySyms list int = []
+  var emptyNames list str = []
+  var chunk = anGenBodyChunk("$main", anProg.startBody, emptySyms, emptyNames, "int", 8)
+  anInEntry = false
+  ret chunk
+end
+
+// Startup stage marker from the onCreate/thread stubs, before
+// any Born runtime code runs: appends msg to born-stage.txt in
+// the external files dir (activity+40), falling back to the
+// internal dir (activity+32) when external is NULL/empty or the
+// open fails. Raw syscalls only, no PLT, no allocation, caller
+// registers x9-x15 only. Assumes activity at [sp,#16] and a
+// 512-byte path buffer at sp+160 (frame must be >= 768).
+// stage0 = onCreate entered (linker + symbol lookup worked),
+// stage0b = pthread_create returned, stage0c = thread entered,
+// then platStage writes stage1/stage2 from the runtime. No file
+// at all therefore means the fault is in linker load or before
+// onCreate's first instructions, or neither dir is writable.
+fun anStubStage(msg str)
+  var attempt = anNewLabel("stgattempt")
+  var internalDir = anNewLabel("stginternal")
+  var dirReady = anNewLabel("stgready")
+  var copyLoop = anNewLabel("stgcopy")
+  var copyDone = anNewLabel("stgcopydone")
+  var suffixLoop = anNewLabel("stgsuffix")
+  var suffixDone = anNewLabel("stgsuffixdone")
+  var nextDir = anNewLabel("stgnext")
+  var done = anNewLabel("stgdone")
+  anMovImm(15, 0)
+  anLabel(attempt)
+  anLoadMem(3, 9, 31, 16)
+  anCbz(9, done, 0)
+  anCmpImm(15, 0)
+  anBCond(1, internalDir)
+  anLoadMem(3, 10, 9, 40)
+  anBranch(10, dirReady, "")
+  anLabel(internalDir)
+  anLoadMem(3, 10, 9, 32)
+  anLabel(dirReady)
+  anCbz(10, nextDir, 0)
+  anLoadMem(0, 13, 10, 0)
+  anCbz(13, nextDir, 0)
+  anAddImm(11, 31, 160)
+  anMovImm(12, 0)
+  anLabel(copyLoop)
+  anCmpImm(12, 400)
+  anBCond(10, copyDone)
+  anAluReg(0, 14, 10, 12)
+  anLoadMem(0, 13, 14, 0)
+  anCbz(13, copyDone, 0)
+  anAluReg(0, 14, 11, 12)
+  anStoreMem(0, 13, 14, 0)
+  anAddImm(12, 12, 1)
+  anBranch(10, copyLoop, "")
+  anLabel(copyDone)
+  anAluReg(0, 14, 11, 12)
+  anStoreMem(0, 31, 14, 0)
+  // mkdirat(AT_FDCWD, dir, 0755)
+  anMovImm(0, 0)
+  anSubImm(0, 0, 100)
+  anMovReg(1, 11)
+  anMovImm(2, 493)
+  anMovImm(8, 34)
+  anWord(3556769793)
+  anAddrOf(14, 1, anCstrData("/born-stage.txt"), 0)
+  anMovImm(9, 0)
+  anLabel(suffixLoop)
+  anAluReg(0, 10, 14, 9)
+  anLoadMem(0, 13, 10, 0)
+  anAluReg(0, 10, 11, 12)
+  anStoreMem(0, 13, 10, 0)
+  anCbz(13, suffixDone, 0)
+  anAddImm(12, 12, 1)
+  anAddImm(9, 9, 1)
+  anCmpImm(12, 500)
+  anBCond(11, suffixLoop)
+  anLabel(suffixDone)
+  // openat(AT_FDCWD, path, O_WRONLY|O_CREAT|O_APPEND, 0644)
+  anMovImm(0, 0)
+  anSubImm(0, 0, 100)
+  anMovReg(1, 11)
+  anMovImm(2, 1089)
+  anMovImm(3, 420)
+  anMovImm(8, 56)
+  anWord(3556769793)
+  anCmpImm(0, 0)
+  anBCond(11, nextDir)
+  anMovReg(14, 0)
+  anMovReg(0, 14)
+  anAddrOf(1, 1, anCstrData(msg), 0)
+  anMovImm(2, len(msg))
+  anMovImm(8, 64)
+  anWord(3556769793)
+  anMovReg(0, 14)
+  anMovImm(8, 82)
+  anWord(3556769793)
+  anMovReg(0, 14)
+  anMovImm(8, 57)
+  anWord(3556769793)
+  anBranch(10, done, "")
+  anLabel(nextDir)
+  anAddImm(15, 15, 1)
+  anCmpImm(15, 2)
+  anBCond(11, attempt)
+  anLabel(done)
+end
+
+// ------------------------------------------------------------ JNI shell
+// Java shell hosting: com.born.BornActivity (built separately)
+// loads libborn.so and calls the five exported JNI stubs in
+// anStubChunk ($jni_start/$jni_surface/$jni_touch/$jni_key/
+// $jni_close). nativeStart copies the internal/external path
+// jstrings into $anstate, points a fake activity struct at
+// them, takes the ANativeWindow from the Java Surface, and
+// spawns the same $apk_main Born thread the NativeActivity
+// onCreate spawns; the runtime then sees a nonzero activity
+// with +32/+40 paths and a window at $anstate+48 exactly as
+// before, plus javaMode at +64. Touch/key/close arrive as
+// ring entries in $anstate (head +80 written only by these
+// stubs on the Java UI thread, tail +88 only by the runtime
+// consumer; single producer / single consumer, entries
+// published with a dmb before the head store). Queue pushes
+// deliberately do not bump the generation counter at +8:
+// generation means "window changed, resize/hide", and the
+// runtime polls the queue every poll slice anyway.
+
+fun anBlr(reg int)
+  // blr xN
+  anWord(bit.or (3594452992, bit.shl(reg, 5)))
+end
+
+fun anSxtw(dst int, src int)
+  // sxtw xd, wn (sbfm xd, xn, #0, #31): JNI jint arguments
+  // arrive in w registers with unspecified upper bits.
+  anWord(bit.or (2470476800, bit.or (bit.shl(src, 5), dst)))
+end
+
+// Shared frame for $jni_start/$jni_surface (1024 bytes):
+// x29/x30 at 0, fake activity at 16 (anStubStage contract),
+// env 24, surface 32, internal jstring 40, external jstring
+// 48, GetStringUTFChars result 56, old window 64, new window
+// 72, saved x19 80, stage path buffer 160..672, pthread attr
+// 672..800, tid 800. x19 holds $anstate across calls.
+fun anJniPrologue()
+  anSubImm(31, 31, 1024)
+  anWord(bit.or (2835349504, bit.or (bit.shl(30, 10), bit.or (bit.shl(31, 5), 29))))
+  anWord(bit.or (2432696320, bit.or (bit.shl(31, 5), 29)))
+  anStoreMem(3, 19, 31, 80)
+end
+
+fun anJniEpilogue()
+  anLoadMem(3, 19, 31, 80)
+  anWord(bit.or (2839543808, bit.or (bit.shl(30, 10), bit.or (bit.shl(31, 5), 29))))
+  anAddImm(31, 31, 1024)
+  anRet()
+end
+
+// Copy the jstring at [sp, slotOff] into the $anstate path
+// buffer at bufOff (max 500 chars + NUL; buffer is 512B).
+// Null jstring or null chars leaves an empty path. Assumes
+// env at [sp, 24], x19 = $anstate; clobbers x0-x15.
+// JNIEnv vtable: GetStringUTFChars index 169 (offset 1352),
+// ReleaseStringUTFChars index 170 (offset 1360).
+fun anJniCopyString(slotOff int, bufOff int)
+  var nullStr = anNewLabel("jnistrnull")
+  var copyLoop = anNewLabel("jnistrcopy")
+  var copyDone = anNewLabel("jnistrdone")
+  var done = anNewLabel("jnistrend")
+  anLoadMem(3, 1, 31, slotOff)
+  anCbz(1, nullStr, 0)
+  anLoadMem(3, 0, 31, 24)
+  anLoadMem(3, 9, 0, 0)
+  anLoadMem(3, 9, 9, 1352)
+  anMovImm(2, 0)
+  anBlr(9)
+  anStoreMem(3, 0, 31, 56)
+  anCbz(0, nullStr, 0)
+  anMovReg(10, 0)
+  anAddImm(11, 19, bufOff)
+  anMovImm(12, 0)
+  anLabel(copyLoop)
+  anCmpImm(12, 500)
+  anBCond(10, copyDone)
+  anAluReg(0, 14, 10, 12)
+  anLoadMem(0, 13, 14, 0)
+  anCbz(13, copyDone, 0)
+  anAluReg(0, 14, 11, 12)
+  anStoreMem(0, 13, 14, 0)
+  anAddImm(12, 12, 1)
+  anBranch(10, copyLoop, "")
+  anLabel(copyDone)
+  anAluReg(0, 14, 11, 12)
+  anStoreMem(0, 31, 14, 0)
+  anLoadMem(3, 0, 31, 24)
+  anLoadMem(3, 1, 31, slotOff)
+  anLoadMem(3, 2, 31, 56)
+  anLoadMem(3, 9, 0, 0)
+  anLoadMem(3, 9, 9, 1360)
+  anBlr(9)
+  anBranch(10, done, "")
+  anLabel(nullStr)
+  anStoreMem(0, 31, 19, bufOff)
+  anLabel(done)
+end
+
+// Point $anstate+48 at the window for the Surface at
+// [sp, 32] (null surface clears it), bump the generation so
+// the runtime adopts/resizes/hides, then release the old
+// window if it was nonzero and different. Assumes env at
+// [sp, 24], x19 = $anstate; clobbers x0-x15.
+fun anJniSurfaceUpdate()
+  var noSurface = anNewLabel("jnisurfnull")
+  var haveNew = anNewLabel("jnisurfnew")
+  var done = anNewLabel("jnisurfend")
+  anLoadMem(3, 1, 31, 32)
+  anCbz(1, noSurface, 0)
+  anLoadMem(3, 0, 31, 24)
+  anCallReloc(3, "", "libandroid.so!ANativeWindow_fromSurface")
+  anStoreMem(3, 0, 31, 72)
+  anBranch(10, haveNew, "")
+  anLabel(noSurface)
+  anStoreMem(3, 31, 31, 72)
+  anLabel(haveNew)
+  anLoadMem(3, 9, 19, 48)
+  anStoreMem(3, 9, 31, 64)
+  anLoadMem(3, 10, 31, 72)
+  anStoreMem(3, 10, 19, 48)
+  // generation++ ; futex wake (same pattern as $cb_* stubs)
+  anLoadMem(2, 11, 19, 8)
+  anAddImm(11, 11, 1)
+  anStoreMem(2, 11, 19, 8)
+  anAddImm(0, 19, 8)
+  anMovImm(1, 1)
+  anMovImm(2, 2147483647)
+  anMovImm(8, 98)
+  anWord(3556769793)
+  anLoadMem(3, 0, 31, 64)
+  anCbz(0, done, 0)
+  anLoadMem(3, 9, 31, 72)
+  anCmpReg(0, 9)
+  anBCond(0, done)
+  anCallReloc(3, "", "libandroid.so!ANativeWindow_release")
+  anLabel(done)
+end
+
+// Push one event {x9 type, x10 x, x11 y, x12 code} onto the
+// $anstate ring (128 x 32B at +1248, head +80, tail +88).
+// Drops the event when the ring is full. No calls, no frame,
+// caller-saved registers only (clobbers x13-x17).
+fun anJniPush()
+  var nextOk = anNewLabel("jniqnext")
+  var done = anNewLabel("jniqend")
+  anAddrOf(16, 1, "$anstate", 0)
+  anLoadMem(3, 13, 16, 80)
+  anLoadMem(3, 14, 16, 88)
+  anAddImm(15, 13, 1)
+  anCmpImm(15, 128)
+  anBCond(1, nextOk)
+  anMovImm(15, 0)
+  anLabel(nextOk)
+  anCmpReg(15, 14)
+  anBCond(0, done)
+  anMovImm(17, 32)
+  anMul(13, 13, 17)
+  anAddImm(13, 13, 1248)
+  anAluReg(0, 13, 16, 13)
+  anStoreMem(3, 9, 13, 0)
+  anStoreMem(3, 10, 13, 8)
+  anStoreMem(3, 11, 13, 16)
+  anStoreMem(3, 12, 13, 24)
+  anWord(3573758911)
+  anStoreMem(3, 15, 16, 80)
+  anLabel(done)
+end
+
+// Hand-written entry/stub chunks. Relocs use the same kinds.
+fun anStubChunk(name str, apk bool) AnChunk
+  anCode = []
+  anCurRelocs = []
+  anLabels = map()
+  anFixups = []
+  if name == "sigRestorerStub"
+    // rt_sigreturn = 139
+    anMovImm(8, 139)
+    anWord(3556769793)
+  else if name == "$entry"
+    // x0 = initial stack (argc/argv/env layout)
+    anWord(bit.or (2432696320, bit.or (bit.shl(31, 5), 0)))
+    anAddrOf(1, 1, "globals", 0)
+    anMovImm(2, len(anProg.globals))
+    anCallReloc(0, "r:rt_init", "")
+    anCallReloc(0, "f:$initglobals", "")
+    anCallReloc(0, "f:$main", "")
+    anCallReloc(0, "r:platExit", "")
+    anWord(3556769793)
+  else if name == "$apk_main"
+    // pthread entry: stage0c marker first (activity recovered
+    // from $anstate), then build fake argc/argv/env in
+    // $anstate+16, rt_init(state+16, globals, n), init, main.
+    anSubImm(31, 31, 768)
+    anAddrOf(16, 1, "$anstate", 0)
+    anLoadMem(3, 9, 16, 0)
+    anStoreMem(3, 9, 31, 16)
+    anStubStage("stage0c thread entry\n")
+    anAddImm(31, 31, 768)
+    anAddrOf(16, 1, "$anstate", 0)
+    anMovImm(17, 1)
+    anStoreMem(3, 17, 16, 16)
+    anAddrOf(17, 1, anCstrData("born"), 0)
+    anStoreMem(3, 17, 16, 24)
+    anStoreMem(3, 31, 16, 32)
+    anStoreMem(3, 31, 16, 40)
+    anAddImm(0, 16, 16)
+    anAddrOf(1, 1, "globals", 0)
+    anMovImm(2, len(anProg.globals))
+    anCallReloc(0, "r:rt_init", "")
+    anCallReloc(0, "f:$initglobals", "")
+    anCallReloc(0, "f:$main", "")
+    anCallReloc(0, "r:platExit", "")
+    anMovImm(0, 0)
+    anRet()
+  else if name == "$oncreate"
+    // ANativeActivity_onCreate(activity, savedState, size):
+    // store activity, set callbacks, spawn the Born thread.
+    // Frame 768: saved x29/x30 at 0, activity at 16, tid at
+    // 24, pthread attr at 32, stage-marker path buffer at 160.
+    anSubImm(31, 31, 768)
+    anWord(bit.or (2835349504, bit.or (bit.shl(30, 10), bit.or (bit.shl(31, 5), 29))))
+    anWord(bit.or (2432696320, bit.or (bit.shl(31, 5), 29)))
+    anStoreMem(3, 0, 31, 16)
+    anAddrOf(16, 1, "$anstate", 0)
+    anStoreMem(3, 0, 16, 0)
+    anStubStage("stage0 onCreate\n")
+    // activity->callbacks (offset 0). ANativeActivityCallbacks
+    // layout (native_activity.h): onStart 0, onResume 8,
+    // onSaveInstanceState 16, onPause 24, onStop 32, onDestroy
+    // 40, onWindowFocusChanged 48, onNativeWindowCreated 56,
+    // onNativeWindowResized 64, onNativeWindowRedrawNeeded 72,
+    // onNativeWindowDestroyed 80, onInputQueueCreated 88,
+    // onInputQueueDestroyed 96.
+    anLoadMem(3, 17, 0, 0)
+    anAddrOf(16, 2, "stub:$cb_window_created", 0)
+    anStoreMem(3, 16, 17, 56)
+    anAddrOf(16, 2, "stub:$cb_window_destroyed", 0)
+    anStoreMem(3, 16, 17, 80)
+    anAddrOf(16, 2, "stub:$cb_input_created", 0)
+    anStoreMem(3, 16, 17, 88)
+    anAddrOf(16, 2, "stub:$cb_input_destroyed", 0)
+    anStoreMem(3, 16, 17, 96)
+    anAddrOf(16, 2, "stub:$cb_destroy", 0)
+    anStoreMem(3, 16, 17, 40)
+    // pthread_create(&tid, attr(8 MiB stack), $apk_main, NULL).
+    // Bionic's default thread stack is small (~1 MiB); Born
+    // frames + GC stack scan want the same 8 MiB worker threads
+    // get. attr lives at sp+32 (128 bytes reserved).
+    anAddImm(0, 31, 32)
+    anCallReloc(3, "", "libc.so!pthread_attr_init")
+    anAddImm(0, 31, 32)
+    anMovImm(1, 8388608)
+    anCallReloc(3, "", "libc.so!pthread_attr_setstacksize")
+    anAddImm(0, 31, 24)
+    anAddImm(1, 31, 32)
+    anAddrOf(2, 2, "stub:$apk_main", 0)
+    anMovImm(3, 0)
+    anCallReloc(3, "", "libc.so!pthread_create")
+    anAddImm(0, 31, 32)
+    anCallReloc(3, "", "libc.so!pthread_attr_destroy")
+    anStubStage("stage0b pthread_create returned\n")
+    anLoadMem(3, 29, 31, 0)
+    anLoadMem(3, 30, 31, 8)
+    anAddImm(31, 31, 768)
+    anRet()
+  else if anStartsWith(name, "$cb_")
+    // Callback: store arg1 into $anstate slot, wake waiters via
+    // futex on $anstate+8 (generation counter), return.
+    var slot = 48
+    if name == "$cb_window_destroyed"
+      slot = 48
+    else if name == "$cb_input_created"
+      slot = 56
+    else if name == "$cb_input_destroyed"
+      slot = 56
+    else if name == "$cb_destroy"
+      slot = 0
+    end
+    anAddrOf(16, 1, "$anstate", 0)
+    if name == "$cb_window_destroyed" or name == "$cb_input_destroyed" or name == "$cb_destroy"
+      anStoreMem(3, 31, 16, slot)
+    else
+      anStoreMem(3, 1, 16, slot)
+    end
+    // generation++ ; futex wake
+    anLoadMem(2, 17, 16, 8)
+    anAddImm(17, 17, 1)
+    anStoreMem(2, 17, 16, 8)
+    anAddImm(0, 16, 8)
+    anMovImm(1, 1)
+    anMovImm(2, 2147483647)
+    anMovImm(8, 98)
+    anWord(3556769793)
+    anRet()
+  else if name == "$jni_start"
+    // Java_com_born_BornActivity_nativeStart(env, thiz,
+    // surface, internal, external): first call sets up the
+    // fake activity + paths, takes the window, and spawns
+    // $apk_main; later calls just update the surface.
+    anJniPrologue()
+    anStoreMem(3, 0, 31, 24)
+    anStoreMem(3, 2, 31, 32)
+    anStoreMem(3, 3, 31, 40)
+    anStoreMem(3, 4, 31, 48)
+    anAddrOf(19, 1, "$anstate", 0)
+    var fresh = anNewLabel("jnifresh")
+    var startDone = anNewLabel("jnistartend")
+    anLoadMem(3, 9, 19, 72)
+    anCbz(9, fresh, 0)
+    anJniSurfaceUpdate()
+    anBranch(10, startDone, "")
+    anLabel(fresh)
+    anJniCopyString(40, 224)
+    anJniCopyString(48, 736)
+    // Fake activity at $anstate+96: +32 internal, +40 external.
+    anAddImm(9, 19, 96)
+    anStoreMem(3, 9, 31, 16)
+    anStoreMem(3, 9, 19, 0)
+    anAddImm(10, 19, 224)
+    anStoreMem(3, 10, 9, 32)
+    anAddImm(10, 19, 736)
+    anStoreMem(3, 10, 9, 40)
+    anMovImm(9, 1)
+    anStoreMem(3, 9, 19, 64)
+    anStoreMem(3, 9, 19, 72)
+    anStubStage("stage0 jni start\n")
+    anJniSurfaceUpdate()
+    // pthread_create(&tid, attr(8 MiB stack), $apk_main, NULL),
+    // same as $oncreate; attr at sp+672, tid at sp+800.
+    anAddImm(0, 31, 672)
+    anCallReloc(3, "", "libc.so!pthread_attr_init")
+    anAddImm(0, 31, 672)
+    anMovImm(1, 8388608)
+    anCallReloc(3, "", "libc.so!pthread_attr_setstacksize")
+    anAddImm(0, 31, 800)
+    anAddImm(1, 31, 672)
+    anAddrOf(2, 2, "stub:$apk_main", 0)
+    anMovImm(3, 0)
+    anCallReloc(3, "", "libc.so!pthread_create")
+    anAddImm(0, 31, 672)
+    anCallReloc(3, "", "libc.so!pthread_attr_destroy")
+    anLabel(startDone)
+    anJniEpilogue()
+  else if name == "$jni_surface"
+    // Java_com_born_BornActivity_nativeSurface(env, thiz,
+    // surfaceOrNull)
+    anJniPrologue()
+    anStoreMem(3, 0, 31, 24)
+    anStoreMem(3, 2, 31, 32)
+    anAddrOf(19, 1, "$anstate", 0)
+    anJniSurfaceUpdate()
+    anJniEpilogue()
+  else if name == "$jni_touch"
+    // Java_com_born_BornActivity_nativeTouch(env, thiz,
+    // action, x, y): action 0 down / 1 up / 2 move, raw
+    // surface pixels; ring type 1/2/3.
+    var touchDone = anNewLabel("jnitouchend")
+    anSxtw(9, 2)
+    anCmpImm(9, 0)
+    anBCond(11, touchDone)
+    anCmpImm(9, 2)
+    anBCond(12, touchDone)
+    anAddImm(9, 9, 1)
+    anSxtw(10, 3)
+    anSxtw(11, 4)
+    anMovImm(12, 0)
+    anJniPush()
+    anLabel(touchDone)
+    anRet()
+  else if name == "$jni_key"
+    // Java_com_born_BornActivity_nativeKey(env, thiz, action,
+    // keycode, unicode): action 0 down / 1 up; ring type
+    // 10/11, x = unicode, code = Android keycode.
+    var keyDone = anNewLabel("jnikeyend")
+    anSxtw(9, 2)
+    anCmpImm(9, 0)
+    anBCond(11, keyDone)
+    anCmpImm(9, 1)
+    anBCond(12, keyDone)
+    anAddImm(9, 9, 10)
+    anSxtw(10, 4)
+    anMovImm(11, 0)
+    anSxtw(12, 3)
+    anJniPush()
+    anLabel(keyDone)
+    anRet()
+  else if name == "$jni_close"
+    // Java_com_born_BornActivity_nativeClose(env, thiz):
+    // ring type 7 (close request, same as Back key).
+    anMovImm(9, 7)
+    anMovImm(10, 0)
+    anMovImm(11, 0)
+    anMovImm(12, 0)
+    anJniPush()
+    anRet()
+  end
+  anResolveBranches()
+  ret AnChunk { name: name, sec: 0, bytes: anCode, align: 4, relocs: anCurRelocs, addr: 0 }
+end
+
+fun anDataChunks() list AnChunk
+  var chunks list AnChunk = []
+  for i in 0..len(anDataLabelNames)
+    var label = anDataLabelNames[i]
+    if label == "$anstate"
+      continue
+    end
+    var chunk = AnChunk { name: label, sec: 1, bytes: anDataParts[i], align: 8, relocs: [], addr: 0 }
+    push(chunks, chunk)
+  end
+  ret chunks
+end
+
+fun anHexBytes(bytes list int) str
+  var digits = "0123456789abcdef"
+  var parts list str = []
+  var cur = ""
+  for b in bytes
+    cur += str.slice(digits, bit.ushr(b, 4), bit.ushr(b, 4) + 1)
+    cur += str.slice(digits, bit.and (b, 15), bit.and (b, 15) + 1)
+    if len(cur) >= 8192
+      push(parts, cur)
+      cur = ""
+    end
+  end
+  push(parts, cur)
+  ret str.join(parts, "")
+end
+
+fun anEmitRuntimeJson(prog Program) str
+  anSetupProgram(prog, true)
+  var funcChunks list AnChunk = []
+  for fn in prog.funcs
+    push(funcChunks, anGenFunction(fn))
+  end
+  push(funcChunks, anStubChunk("sigRestorerStub", false))
+  var dataChunks = anDataChunks()
+  var chunkIdx map str int = map()
+  var codeBlob list int = []
+  var chunkOffs list int = []
+  for i in 0..len(funcChunks)
+    chunkIdx[funcChunks[i].name] = i
+    push(chunkOffs, len(codeBlob))
+    for b in funcChunks[i].bytes
+      push(codeBlob, b)
+    end
+  end
+  var dataChunkBase = len(funcChunks)
+  for i in 0..len(dataChunks)
+    chunkIdx[dataChunks[i].name] = dataChunkBase + i
+  end
+  var parts list str = []
+  var dataBlob list int = []
+  for part in anDataParts
+    for b in part
+      push(dataBlob, b)
+    end
+  end
+  push(parts, "\{\"code\":\"" + anHexBytes(codeBlob) + "\",\"data\":\"" + anHexBytes(dataBlob) + "\",\"chunks\":[")
+  var first = true
+  for i in 0..len(funcChunks)
+    if not first
+      push(parts, ",")
+    end
+    first = false
+    push(parts, "[\"" + funcChunks[i].name + "\",0," + str(chunkOffs[i]) + "," + str(len(funcChunks[i].bytes)) + ",16]")
+  end
+  for i in 0..len(dataChunks)
+    if not first
+      push(parts, ",")
+    end
+    first = false
+    push(parts, "[\"" + dataChunks[i].name + "\",1," + str(anDataLabels[dataChunks[i].name]) + "," + str(len(dataChunks[i].bytes)) + ",16]")
+  end
+  push(parts, "],\"symbols\":[")
+  first = true
+  for i in 0..len(funcChunks)
+    if not first
+      push(parts, ",")
+    end
+    first = false
+    push(parts, "[\"" + funcChunks[i].name + "\"," + str(i) + ",0]")
+  end
+  for i in 0..len(prog.globals)
+    if not first
+      push(parts, ",")
+    end
+    first = false
+    push(parts, "[\"" + prog.globals[i].name + "\"," + str(chunkIdx["globals"]) + "," + str(i * 8) + "]")
+  end
+  push(parts, "],\"relocs\":[")
+  first = true
+  for i in 0..len(funcChunks)
+    for r in funcChunks[i].relocs
+      var targetChunk = -1
+      var targetSec = 0
+      var targetOff = 0
+      var addend = 0
+      var importName = ""
+      if r.kind == 3
+        targetSec = 2
+        importName = r.importName
+      else
+        var targetName = r.targetName
+        if anStartsWith(targetName, "f:") or anStartsWith(targetName, "r:") or anStartsWith(targetName, "d:")
+          targetName = str.slice(targetName, 2, len(targetName))
+        else if anStartsWith(targetName, "stub:")
+          targetName = str.slice(targetName, 5, len(targetName))
+        end
+        if has(chunkIdx, targetName)
+          targetChunk = chunkIdx[targetName]
+        end
+        if r.kind == 0 or r.kind == 2
+          targetSec = 0
+        else
+          targetSec = 1
+          addend = int(r.importName)
+          // targetOff stays 0: it is chunk-relative in the blob
+          // format (gen_runtime adds the chunk offset), and the
+          // addend already carries any intra-chunk offset.
+        end
+      end
+      if not first
+        push(parts, ",")
+      end
+      first = false
+      push(parts, "[" + str(i) + ",0," + str(r.patchOff) + "," + str(r.kind) + "," + str(targetSec) + "," + str(targetChunk) + "," + str(targetOff) + "," + str(addend) + ",\"" + importName + "\"]")
+    end
+  end
+  push(parts, "],\"sigs\":[]\}")
+  ret str.join(parts, "") + "\n"
+end
+
+// ------------------------------------------------------------ linker
+
+var anChunks list AnChunk = []
+var anChunkByName map str int = map()
+var anImports list str = []
+var anImportIndex map str int = map()
+
+fun anAddChunk(chunk AnChunk)
+  anChunkByName[chunk.name] = len(anChunks)
+  push(anChunks, chunk)
+end
+
+fun anCollectChunks(prog Program, apk bool)
+  anSetupProgram(prog, false)
+  anChunks = []
+  anChunkByName = map()
+  anImports = []
+  anImportIndex = map()
+  var userChunks list AnChunk = []
+  for fn in prog.funcs
+    push(userChunks, anGenFunction(fn))
+  end
+  push(userChunks, anGenInitGlobals())
+  push(userChunks, anGenMain())
+  if apk
+    push(userChunks, anStubChunk("$apk_main", true))
+    push(userChunks, anStubChunk("$oncreate", true))
+    push(userChunks, anStubChunk("$cb_window_created", true))
+    push(userChunks, anStubChunk("$cb_window_destroyed", true))
+    push(userChunks, anStubChunk("$cb_input_created", true))
+    push(userChunks, anStubChunk("$cb_input_destroyed", true))
+    push(userChunks, anStubChunk("$cb_destroy", true))
+    push(userChunks, anStubChunk("$jni_start", true))
+    push(userChunks, anStubChunk("$jni_surface", true))
+    push(userChunks, anStubChunk("$jni_touch", true))
+    push(userChunks, anStubChunk("$jni_key", true))
+    push(userChunks, anStubChunk("$jni_close", true))
+  else
+    push(userChunks, anStubChunk("$entry", false))
+  end
+  for chunk in anDataChunks()
+    push(userChunks, chunk)
+  end
+  // Runtime chunks from the embedded tables, dead-chunk dropped:
+  // seed rt_init/rt_stack_overflow + user rt references, mark
+  // transitively through relocs.
+  rtbLoad("android")
+  if len(rtbChunkNames) == 0
+    anInternal("android runtime tables are missing (run tools/gen_runtime.py)")
+  end
+  var symChunk map str int = map()
+  for i in 0..len(rtbSymNames)
+    symChunk[rtbSymNames[i]] = rtbSymChunk[i]
+  end
+  var used list bool = []
+  for i in 0..len(rtbChunkNames)
+    push(used, false)
+  end
+  var work list int = []
+  var seeds list str = ["rt_init", "rt_stack_overflow", "sigRestorerStub"]
+  for seed in seeds
+    if has(symChunk, seed)
+      push(work, symChunk[seed])
+    end
+  end
+  for chunk in userChunks
+    for r in chunk.relocs
+      if anStartsWith(r.targetName, "r:")
+        var rtName = str.slice(r.targetName, 2, len(r.targetName))
+        if has(symChunk, rtName)
+          push(work, symChunk[rtName])
+        else
+          anInternal("runtime symbol missing: " + rtName)
+        end
+      end
+    end
+  end
+  var relocsByChunk list list int = []
+  for i in 0..len(rtbChunkNames)
+    var empty list int = []
+    push(relocsByChunk, empty)
+  end
+  for i in 0..len(rtbRelKind)
+    var pc = rtbRelPatchChunk[i]
+    if pc >= 0 and pc < len(relocsByChunk)
+      push(relocsByChunk[pc], i)
+    end
+  end
+  while len(work) > 0
+    var ci = work[len(work) - 1]
+    var rest list int = []
+    for i in 0..len(work) - 1
+      push(rest, work[i])
+    end
+    work = rest
+    if ci < 0 or ci >= len(rtbChunkNames) or used[ci]
+      continue
+    end
+    used[ci] = true
+    for ri in relocsByChunk[ci]
+      var tc = rtbRelTargetChunk[ri]
+      if tc >= 0
+        push(work, tc)
+      end
+    end
+  end
+  for chunk in userChunks
+    anAddChunk(chunk)
+  end
+  for i in 0..len(rtbChunkNames)
+    if not used[i]
+      continue
+    end
+    var bytes list int = []
+    if rtbChunkSec[i] == 0
+      for k in 0..rtbChunkSize[i]
+        push(bytes, rtbCode[rtbChunkOff[i] + k])
+      end
+    else
+      for k in 0..rtbChunkSize[i]
+        push(bytes, rtbData[rtbChunkOff[i] + k])
+      end
+    end
+    var relocs list AnReloc = []
+    for ri in relocsByChunk[i]
+      var kind = rtbRelKind[ri]
+      var targetName = ""
+      var importName = ""
+      if kind == 3
+        importName = rtbRelImport[ri]
+      else
+        var tc = rtbRelTargetChunk[ri]
+        if tc >= 0
+          if kind == 1
+            targetName = "d:" + rtbChunkNames[tc]
+            importName = str(rtbRelAddend[ri] + rtbRelTargetOff[ri] - rtbChunkOff[tc])
+          else
+            targetName = "f:" + rtbChunkNames[tc]
+          end
+        end
+      end
+      push(relocs, AnReloc { patchOff: rtbRelPatchOff[ri] - rtbChunkOff[i], kind: kind, targetName: targetName, importName: importName })
+    end
+    anAddChunk(AnChunk { name: "rt:" + rtbChunkNames[i], sec: rtbChunkSec[i], bytes: bytes, align: 16, relocs: relocs, addr: 0 })
+  end
+  // Imports used by reachable chunks.
+  for chunk in anChunks
+    for r in chunk.relocs
+      if r.kind == 3 and not has(anImportIndex, r.importName)
+        anImportIndex[r.importName] = len(anImports)
+        push(anImports, r.importName)
+      end
+    end
+  end
+end
+
+fun anResolveTarget(r AnReloc) int
+  var name = r.targetName
+  var prefixed = false
+  if anStartsWith(name, "f:") or anStartsWith(name, "r:") or anStartsWith(name, "d:")
+    name = str.slice(name, 2, len(name))
+    prefixed = true
+  else if anStartsWith(name, "stub:")
+    name = str.slice(name, 5, len(name))
+  end
+  // Runtime chunks live under rt: so their dataN/globals names
+  // cannot collide with user data labels of the same name.
+  if prefixed and has(anChunkByName, "rt:" + name)
+    ret anChunks[anChunkByName["rt:" + name]].addr
+  end
+  if has(anChunkByName, name)
+    ret anChunks[anChunkByName[name]].addr
+  end
+  if has(anDataLabels, name)
+    // Data label inside the user data area: find its chunk by
+    // offset (labels are chunk names except $anstate).
+    for chunk in anChunks
+      if chunk.sec == 1 and has(anDataLabels, chunk.name) and anDataLabels[chunk.name] == anDataLabels[name]
+        ret chunk.addr
+      end
+    end
+  end
+  anInternal("unresolved Android symbol " + r.targetName)
+  ret 0
+end
+
+fun anPatchWord(bytes list int, off int, w int)
+  bytes[off] = bit.and (w, 255)
+  bytes[off + 1] = bit.and (bit.ushr(w, 8), 255)
+  bytes[off + 2] = bit.and (bit.ushr(w, 16), 255)
+  bytes[off + 3] = bit.and (bit.ushr(w, 24), 255)
+end
+
+fun anReadWord(bytes list int, off int) int
+  ret bytes[off] + bytes[off + 1] * 256 + bytes[off + 2] * 65536 + bytes[off + 3] * 16777216
+end
+
+// ------------------------------------------------------------ ELF writer
+// ET_DYN, one RX PT_LOAD (headers+dyn+plt+code), one RW PT_LOAD
+// (got+dynamic in a PT_GNU_RELRO page, then data), PT_DYNAMIC,
+// PT_GNU_STACK. Layout mirrors an lld Android library: GNU hash
+// only, DT_JMPREL without DT_RELA, three reserved .got.plt
+// entries before the first JUMP_SLOT GOT slot.
+// Page size 16384 for 16 KiB-page Android devices.
+
+fun anPut16(buf list int, v int)
+  push(buf, bit.and (v, 255))
+  push(buf, bit.and (bit.ushr(v, 8), 255))
+end
+
+fun anPut32(buf list int, v int)
+  for i in 0..4
+    push(buf, bit.and (bit.ushr(v, i * 8), 255))
+  end
+end
+
+fun anPut64(buf list int, v int)
+  for i in 0..8
+    push(buf, bit.and (bit.ushr(v, i * 8), 255))
+  end
+end
+
+fun anSet32(buf list int, off int, v int)
+  for i in 0..4
+    buf[off + i] = bit.and (bit.ushr(v, i * 8), 255)
+  end
+end
+
+fun anSet64(buf list int, off int, v int)
+  for i in 0..8
+    buf[off + i] = bit.and (bit.ushr(v, i * 8), 255)
+  end
+end
+
+fun anAlignUp(v int, a int) int
+  var r = v % a
+  if r == 0
+    ret v
+  end
+  ret v + a - r
+end
+
+fun anGenerateElf(prog Program, apk bool) list int
+  anCollectChunks(prog, apk)
+  // Needed libraries in first-use order.
+  var libs list str = []
+  for imp in anImports
+    var bar = str.indexOf(imp, "!")
+    var lib = str.slice(imp, 0, bar)
+    var seen = false
+    for l in libs
+      if l == lib
+        seen = true
+      end
+    end
+    if not seen
+      push(libs, lib)
+    end
+  end
+  // String table: lib names, import symbols, export names.
+  var strtab list int = [0]
+  var strOff map str int = map()
+  for lib in libs
+    strOff[lib] = len(strtab)
+    for i in 0..len(lib)
+      push(strtab, str.byte(lib, i))
+    end
+    push(strtab, 0)
+  end
+  for imp in anImports
+    var sym = str.slice(imp, str.indexOf(imp, "!") + 1, len(imp))
+    if not has(strOff, sym)
+      strOff[sym] = len(strtab)
+      for i in 0..len(sym)
+        push(strtab, str.byte(sym, i))
+      end
+      push(strtab, 0)
+    end
+  end
+  if apk
+    strOff["libborn.so"] = len(strtab)
+    var soname = "libborn.so"
+    for i in 0..len(soname)
+      push(strtab, str.byte(soname, i))
+    end
+    push(strtab, 0)
+  end
+  // Exported symbols (APK library only): legacy
+  // NativeActivity entry plus the Java/JNI shell entries,
+  // each backed by its stub chunk.
+  var expNames list str = []
+  var expChunks list str = []
+  if apk
+    expNames = ["ANativeActivity_onCreate", "Java_com_born_BornActivity_nativeStart", "Java_com_born_BornActivity_nativeSurface", "Java_com_born_BornActivity_nativeTouch", "Java_com_born_BornActivity_nativeKey", "Java_com_born_BornActivity_nativeClose"]
+    expChunks = ["$oncreate", "$jni_start", "$jni_surface", "$jni_touch", "$jni_key", "$jni_close"]
+  end
+  for exp in expNames
+    if not has(strOff, exp)
+      strOff[exp] = len(strtab)
+      for i in 0..len(exp)
+        push(strtab, str.byte(exp, i))
+      end
+      push(strtab, 0)
+    end
+  end
+  var symCount = 1 + len(anImports) + len(expNames)
+  // Layout: ehdr 64 + phdrs (4*56) at 0; hash, dynsym, dynstr,
+  // rela.plt, dynamic, plt, code in RX; GOT + data in RW page.
+  var phnum = 7
+  var off = 64 + phnum * 56
+  var interpOff = off
+  var interp = "/system/bin/linker64"
+  var noteOff = off
+  if not apk
+    off += len(interp) + 1
+    off = anAlignUp(off, 8)
+  else
+    // .note.android.ident (24 bytes), like every NDK library.
+    off += 24
+    off = anAlignUp(off, 8)
+  end
+  var gnuHashOff = off
+  var gnuHashSize = 16 + 16 + 4 + symCount * 4
+  off += gnuHashSize
+  off = anAlignUp(off, 8)
+  var dynsymOff = off
+  off += symCount * 24
+  var dynstrOff = off
+  off += len(strtab)
+  off = anAlignUp(off, 8)
+  var relaOff = off
+  off += len(anImports) * 24
+  var dynCount = len(libs) + 12
+  if apk
+    dynCount += 1
+  end
+  off = anAlignUp(off, 16)
+  var pltOff = off
+  off += len(anImports) * 16
+  var codeOff = off
+  // Assign code chunk addresses.
+  var cur = codeOff
+  for i in 0..len(anChunks)
+    if anChunks[i].sec == 0
+      cur = anAlignUp(cur, 16)
+      anChunks[i].addr = cur
+      cur += len(anChunks[i].bytes)
+    end
+  end
+  var codeEnd = cur
+  var rwOff = anAlignUp(codeEnd, 16384)
+  var gotOff = rwOff
+  var dynamicOff = gotOff + (3 + len(anImports)) * 8
+  // GOT + dynamic form the GNU_RELRO region; pad to a full page
+  // (lld relro_padding) so the linker mprotecting RELRO read-only
+  // after relocation cannot also freeze writable data.
+  var dataOff = anAlignUp(dynamicOff + dynCount * 16, 16384)
+  cur = dataOff
+  for i in 0..len(anChunks)
+    if anChunks[i].sec == 1
+      cur = anAlignUp(cur, 16)
+      anChunks[i].addr = cur
+      cur += len(anChunks[i].bytes)
+    end
+  end
+  var dataEnd = cur
+  // Section headers + .shstrtab after the loaded image, like
+  // an lld library (the previous headerless image was the one
+  // structural difference left vs the working clang control:
+  // e_shoff/e_shnum were 0 and export st_shndx pointed at a
+  // section that did not exist).
+  var secNames list str = [".note.android.ident", ".gnu.hash", ".dynsym", ".dynstr", ".rela.plt", ".text", ".plt", ".dynamic", ".got.plt", ".data", ".shstrtab"]
+  if not apk
+    secNames[0] = ".interp"
+  end
+  var shstr list int = [0]
+  var shNameOff map str int = map()
+  for secName in secNames
+    shNameOff[secName] = len(shstr)
+    for i in 0..len(secName)
+      push(shstr, str.byte(secName, i))
+    end
+    push(shstr, 0)
+  end
+  var shnum = len(secNames) + 1
+  var shstrOff = dataEnd
+  var shoff = anAlignUp(shstrOff + len(shstr), 8)
+  var imgEnd = shoff + shnum * 64
+  var img list int = []
+  for i in 0..imgEnd
+    push(img, 0)
+  end
+  // ELF header
+  img[0] = 127
+  img[1] = 69
+  img[2] = 76
+  img[3] = 70
+  img[4] = 2
+  img[5] = 1
+  img[6] = 1
+  anSet16(img, 16, 3)
+  anSet16(img, 18, 183)
+  anSet32(img, 20, 1)
+  var entryAddr = 0
+  if not apk
+    entryAddr = anChunks[anChunkByName["$entry"]].addr
+  end
+  anSet64(img, 24, entryAddr)
+  anSet64(img, 32, 64)
+  anSet32(img, 48, 0)
+  anSet64(img, 40, shoff)
+  anSet16(img, 52, 64)
+  anSet16(img, 54, 56)
+  anSet16(img, 56, phnum)
+  anSet16(img, 58, 64)
+  anSet16(img, 60, shnum)
+  anSet16(img, 62, shnum - 1)
+  // Program headers: RX load, RW load, dynamic, gnu stack
+  anPhdr(img, 0, 6, 4, 64, 64, phnum * 56, 8)
+  anPhdr(img, 1, 1, 5, 0, 0, codeEnd, 16384)
+  anPhdr(img, 2, 1, 6, rwOff, rwOff, dataEnd - rwOff, 16384)
+  anPhdr(img, 3, 2, 6, dynamicOff, dynamicOff, dynCount * 16, 8)
+  anPhdr(img, 4, 1685382482, 4, rwOff, rwOff, dataOff - rwOff, 1)
+  anPhdr(img, 5, 1685382481, 6, 0, 0, 0, 0)
+  if not apk
+    anPhdr(img, 6, 3, 4, interpOff, interpOff, len(interp) + 1, 1)
+    for i in 0..len(interp)
+      img[interpOff + i] = str.byte(interp, i)
+    end
+  else
+    anPhdr(img, 6, 4, 4, noteOff, noteOff, 24, 4)
+    anSet32(img, noteOff, 8)
+    anSet32(img, noteOff + 4, 4)
+    anSet32(img, noteOff + 8, 1)
+    var noteName = "Android"
+    for i in 0..len(noteName)
+      img[noteOff + 12 + i] = str.byte(noteName, i)
+    end
+    anSet32(img, noteOff + 20, 24)
+  end
+  // GNU hash only, like lld --hash-style=gnu (the Android
+  // default since API 23); no DT_HASH SysV table.
+  // 1 bucket. For an APK library the chain covers only the
+  // defined exports and symoffset is the first export index,
+  // exactly like an lld library: undefined imports are never
+  // in the hash chain (the previous symoffset=1 chain over
+  // imports+exports was a deviation from every NDK library,
+  // and readelf could not resolve dynsym names through it).
+  // The console ELF has no exports; keep its import chain.
+  var symOffset = 1
+  if apk
+    symOffset = 1 + len(anImports)
+  end
+  anSet32(img, gnuHashOff, 1)
+  anSet32(img, gnuHashOff + 4, symOffset)
+  anSet32(img, gnuHashOff + 8, 2)
+  anSet32(img, gnuHashOff + 12, 26)
+  var bloom0 = 0
+  var bloom1 = 0
+  var chainBase = gnuHashOff + 16 + 16 + 4
+  var chainNames list str = []
+  if not apk
+    for imp in anImports
+      push(chainNames, str.slice(imp, str.indexOf(imp, "!") + 1, len(imp)))
+    end
+  end
+  for exp in expNames
+    push(chainNames, exp)
+  end
+  for i in 0..len(chainNames)
+    var h = anElfHash(chainNames[i])
+    var bloomBits = bit.or (bit.shl(1, bit.and (h, 63)), bit.shl(1, bit.and (bit.ushr(h, 26), 63)))
+    if bit.and (bit.ushr(h, 6), 1) == 0
+      bloom0 = bit.or (bloom0, bloomBits)
+    else
+      bloom1 = bit.or (bloom1, bloomBits)
+    end
+    var hv = bit.and (h, 4294967294)
+    if i == len(chainNames) - 1
+      hv = bit.or (hv, 1)
+    end
+    anSet32(img, chainBase + i * 4, hv)
+  end
+  anSet64(img, gnuHashOff + 16, bloom0)
+  anSet64(img, gnuHashOff + 24, bloom1)
+  if len(chainNames) > 0
+    anSet32(img, gnuHashOff + 32, symOffset)
+  end
+  // dynsym: null, imports (undef, GLOBAL FUNC), exports
+  for i in 0..len(anImports)
+    var sym = str.slice(anImports[i], str.indexOf(anImports[i], "!") + 1, len(anImports[i]))
+    var so = dynsymOff + (1 + i) * 24
+    anSet32(img, so, strOff[sym])
+    img[so + 4] = 18
+    anSet16(img, so + 6, 0)
+    anSet64(img, so + 8, 0)
+    anSet64(img, so + 16, 0)
+  end
+  for i in 0..len(expNames)
+    var so2 = dynsymOff + (1 + len(anImports) + i) * 24
+    anSet32(img, so2, strOff[expNames[i]])
+    img[so2 + 4] = 18
+    // st_shndx must be a defined section index, NOT SHN_ABS
+    // (65521): bionic resolves SHN_ABS symbols to the raw
+    // st_value with no load bias. Index 6 is .text, exactly
+    // like an lld library's exports.
+    anSet16(img, so2 + 6, 6)
+    anSet64(img, so2 + 8, anChunks[anChunkByName[expChunks[i]]].addr)
+    anSet64(img, so2 + 16, len(anChunks[anChunkByName[expChunks[i]]].bytes))
+  end
+  for i in 0..len(strtab)
+    img[dynstrOff + i] = strtab[i]
+  end
+  // rela.plt: JUMP_SLOT (1026) per import -> GOT slot
+  for i in 0..len(anImports)
+    var ro = relaOff + i * 24
+    anSet64(img, ro, gotOff + 24 + i * 8)
+    anSet64(img, ro + 8, bit.or (bit.shl(1 + i, 32), 1026))
+    anSet64(img, ro + 16, 0)
+    // GOT slot initial value: PLT stub address (lazy resolve
+    // would need resolver; BIND_NOW makes this moot, but keep
+    // it pointing at the stub so a stray call lands safely).
+    anSet64(img, gotOff + 24 + i * 8, pltOff + i * 16)
+  end
+  // dynamic entries
+  var di = 0
+  for lib in libs
+    anDyn(img, dynamicOff, di, 1, strOff[lib])
+    di += 1
+  end
+  anDyn(img, dynamicOff, di, 1879047925, gnuHashOff)
+  di += 1
+  anDyn(img, dynamicOff, di, 5, dynstrOff)
+  di += 1
+  anDyn(img, dynamicOff, di, 6, dynsymOff)
+  di += 1
+  anDyn(img, dynamicOff, di, 10, len(strtab))
+  di += 1
+  anDyn(img, dynamicOff, di, 11, 24)
+  di += 1
+  // No DT_RELA: the only relocations are the PLT JUMP_SLOTs,
+  // exactly like an lld Android library (DT_JMPREL only).
+  anDyn(img, dynamicOff, di, 23, relaOff)
+  di += 1
+  anDyn(img, dynamicOff, di, 2, len(anImports) * 24)
+  di += 1
+  anDyn(img, dynamicOff, di, 20, 7)
+  di += 1
+  anDyn(img, dynamicOff, di, 30, 8)
+  di += 1
+  var flags1 = 1
+  anDyn(img, dynamicOff, di, 1879048187, flags1)
+  di += 1
+  if apk
+    anDyn(img, dynamicOff, di, 14, strOff["libborn.so"])
+    di += 1
+  end
+  anDyn(img, dynamicOff, di, 3, gotOff)
+  di += 1
+  anDyn(img, dynamicOff, di, 0, 0)
+  di += 1
+  // PLT stubs: adrp x16, got ; ldr x17,[x16,#lo] ; br x17 ; nop
+  for i in 0..len(anImports)
+    var po = pltOff + i * 16
+    var gotAddr = gotOff + 24 + i * 8
+    var pageDelta = gotAddr / 4096 - po / 4096
+    anPatchWord(img, po, bit.or (2415919104, bit.or (bit.shl(bit.and (pageDelta, 3), 29), bit.or (bit.shl(bit.and (bit.ushr(pageDelta, 2), 524287), 5), 16))))
+    anPatchWord(img, po + 4, bit.or (4181721088, bit.or (bit.shl(bit.and (gotAddr, 4095) / 8, 10), bit.or (bit.shl(16, 5), 17))))
+    anPatchWord(img, po + 8, bit.or (3592355840, bit.shl(17, 5)))
+    anPatchWord(img, po + 12, 3573751839)
+  end
+  // Chunks + relocs
+  for chunk in anChunks
+    for i in 0..len(chunk.bytes)
+      img[chunk.addr + i] = chunk.bytes[i]
+    end
+  end
+  for chunk in anChunks
+    for r in chunk.relocs
+      var patchAddr = chunk.addr + r.patchOff
+      if r.kind == 0 or r.kind == 3 or r.kind == 4
+        var target = 0
+        if r.kind == 3
+          target = pltOff + anImportIndex[r.importName] * 16
+        else
+          target = anResolveTarget(r)
+        end
+        var delta = (target - patchAddr) / 4
+        var branchBase = 2483027968
+        if r.kind == 4
+          branchBase = 335544320
+        end
+        anPatchWord(img, patchAddr, bit.or (branchBase, bit.and (delta, 67108863)))
+      else if r.kind == 1 or r.kind == 2
+        var target2 = anResolveTarget(r)
+        if r.kind == 1
+          target2 += int(r.importName)
+        end
+        var reg = bit.and (anReadWord(img, patchAddr), 31)
+        var pageDelta2 = target2 / 4096 - patchAddr / 4096
+        anPatchWord(img, patchAddr, bit.or (2415919104, bit.or (bit.shl(bit.and (pageDelta2, 3), 29), bit.or (bit.shl(bit.and (bit.ushr(pageDelta2, 2), 524287), 5), reg))))
+        anPatchWord(img, patchAddr + 4, bit.or (2432696320, bit.or (bit.shl(bit.and (target2, 4095), 10), bit.or (bit.shl(reg, 5), reg))))
+      end
+    end
+  end
+  // Section headers (index: 1 note/interp, 2 gnu.hash,
+  // 3 dynsym, 4 dynstr, 5 rela.plt, 6 text, 7 plt,
+  // 8 dynamic, 9 got.plt, 10 data, 11 shstrtab).
+  for i in 0..len(shstr)
+    img[shstrOff + i] = shstr[i]
+  end
+  var hashUsed = 16 + 16 + 4 + len(chainNames) * 4
+  if apk
+    anShdr(img, shoff, 1, [shNameOff[secNames[0]], 7, 2, noteOff, noteOff, 24, 0, 0, 4, 0])
+  else
+    anShdr(img, shoff, 1, [shNameOff[secNames[0]], 1, 2, interpOff, interpOff, len(interp) + 1, 0, 0, 1, 0])
+  end
+  anShdr(img, shoff, 2, [shNameOff[".gnu.hash"], 1879047925, 2, gnuHashOff, gnuHashOff, hashUsed, 3, 0, 8, 0])
+  anShdr(img, shoff, 3, [shNameOff[".dynsym"], 11, 2, dynsymOff, dynsymOff, symCount * 24, 4, 1, 8, 24])
+  anShdr(img, shoff, 4, [shNameOff[".dynstr"], 3, 2, dynstrOff, dynstrOff, len(strtab), 0, 0, 1, 0])
+  anShdr(img, shoff, 5, [shNameOff[".rela.plt"], 4, 66, relaOff, relaOff, len(anImports) * 24, 3, 9, 8, 24])
+  anShdr(img, shoff, 6, [shNameOff[".text"], 1, 6, codeOff, codeOff, codeEnd - codeOff, 0, 0, 16, 0])
+  anShdr(img, shoff, 7, [shNameOff[".plt"], 1, 6, pltOff, pltOff, len(anImports) * 16, 0, 0, 16, 0])
+  anShdr(img, shoff, 8, [shNameOff[".dynamic"], 6, 3, dynamicOff, dynamicOff, dynCount * 16, 4, 0, 8, 16])
+  anShdr(img, shoff, 9, [shNameOff[".got.plt"], 1, 3, gotOff, gotOff, (3 + len(anImports)) * 8, 0, 0, 8, 0])
+  anShdr(img, shoff, 10, [shNameOff[".data"], 1, 3, dataOff, dataOff, dataEnd - dataOff, 0, 0, 16, 0])
+  anShdr(img, shoff, 11, [shNameOff[".shstrtab"], 3, 0, 0, shstrOff, len(shstr), 0, 0, 1, 0])
+  ret img
+end
+
+// f = [nameOff, type, flags, addr, off, size, link, info,
+// align, entsize] (Born functions take at most 8 parameters).
+fun anShdr(img list int, shoff int, idx int, f list int)
+  var base = shoff + idx * 64
+  anSet32(img, base, f[0])
+  anSet32(img, base + 4, f[1])
+  anSet64(img, base + 8, f[2])
+  anSet64(img, base + 16, f[3])
+  anSet64(img, base + 24, f[4])
+  anSet64(img, base + 32, f[5])
+  anSet32(img, base + 40, f[6])
+  anSet32(img, base + 44, f[7])
+  anSet64(img, base + 48, f[8])
+  anSet64(img, base + 56, f[9])
+end
+
+fun anSet16(buf list int, off int, v int)
+  buf[off] = bit.and (v, 255)
+  buf[off + 1] = bit.and (bit.ushr(v, 8), 255)
+end
+
+fun anPhdr(img list int, idx int, typ int, flags int, off int, vaddr int, filesz int, align int)
+  var base = 64 + idx * 56
+  anSet32(img, base, typ)
+  anSet32(img, base + 4, flags)
+  anSet64(img, base + 8, off)
+  anSet64(img, base + 16, vaddr)
+  anSet64(img, base + 24, vaddr)
+  anSet64(img, base + 32, filesz)
+  anSet64(img, base + 40, filesz)
+  anSet64(img, base + 48, align)
+end
+
+fun anDyn(img list int, dynamicOff int, idx int, tag int, val int)
+  anSet64(img, dynamicOff + idx * 16, tag)
+  anSet64(img, dynamicOff + idx * 16 + 8, val)
+end
+
+fun anElfHash(name str) int
+  var h = 5381
+  for i in 0..len(name)
+    h = bit.and (h * 33 + str.byte(name, i), 4294967295)
+  end
+  ret h
+end

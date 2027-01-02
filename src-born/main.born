@@ -5,11 +5,11 @@
 //     born add --path <dir>
 //   born search [text] [--offline]
 //   born install [--offline]
-//   born build [file.born] [-o <output>] [--target windows|linux|wasm] [--debug] [--offline] [--json]
+//   born build [file.born] [-o <output>] [--target windows|linux|wasm|android|android-console] [--debug] [--offline] [--json]
 //   born debug [file.born] [--break <spec>] [--offline] [-- <program args>]
 //   born check [file.born] [--offline] [--json]
 //   born fmt <file.born> [--check] [--json]
-//   born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]
+//   born emit-runtime <file.born> --target windows|linux|wasm|android [-o <out.json>]
 //   born lsp                 language server on stdio (LSP)
 //   born --version
 // Exit codes match the C++ compiler: 0 success, 1 compile or file
@@ -20,7 +20,7 @@
 //   common:    compileError(file, line, col, msg) fails with
 //              "file\tline\tcol\tmsg" (compileErrorSug appends a
 //              "\tsuggestion:<name>" tail; errMsg/errSuggestion
-//              split it back out); sourceLineOf(file, line) and
+//              split it back outBuf); sourceLineOf(file, line) and
 //              the gSourceLines registry map file -> source lines.
 //   lexer:     lexTokenize(file, src) -> list Token
 //   parser:    parseProgramEx(file, toks, isMain, requireStart)
@@ -74,13 +74,15 @@ import "optimizer.born"
 import "asm.born"
 import "codegen.born"
 import "wasm.born"
+import "android.born"
+import "apk.born"
 import "runtime-data.born"
 import "fmt.born"
 import "package.born"
 import "lsp.born"
 import "debug.born"
 
-fix BORN_VERSION = "3.0.0"
+fix BORN_VERSION = "3.1.0"
 
 type CliDiag
   file str
@@ -93,7 +95,7 @@ type CliDiag
 end
 
 fun cliPrintUsage()
-  out "Born {BORN_VERSION}\n\nUsage:\n  born init [name] [--json]\n  born add <name>[@version] [--offline] [--json]\n  born add <git-url>[@ref] [--offline] [--json]\n  born add --path <dir> [--offline] [--json]\n  born search [text] [--offline] [--json]\n  born install [--offline] [--json]\n  born build [file.born] [-o <output>] [--target windows|linux|wasm] [--debug] [--offline] [--json]\n  born debug [file.born] [--break <line|file:line|function>] [--offline] [-- <program args>]\n  born check [file.born] [--offline] [--json]\n  born fmt <file.born> [--check] [--json]\n  born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]\n  born lsp\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux,\nor a WebAssembly module with --target wasm (plus a host .html page).\nThe default target is the operating system the compiler runs on.\nWith no file, build and check use the package in born.toml\n(found upward from the working directory) and build writes an\nexecutable named after the package. Dependencies in born.toml\nare resolved for build and check (born.lock is verified);\ninit creates a package, add adds a dependency (by registry\nname, git URL, or local path), search lists registry packages,\nand install fetches dependencies and writes born.lock. The\nregistry index URL comes from $BORN_REGISTRY, else [registry]\nurl in born.toml, else the default Born registry. --offline\nforbids fetching. check reports compile errors without building. fmt\nrewrites a file in the canonical style (--check only reports).\n--json prints machine-readable diagnostics for tools and AI.\nlsp runs the Born language server on stdio (diagnostics,\ncompletion, hover, definition, symbols, formatting) for editors\nthat speak the Language Server Protocol; see editors/vscode/.\nbuild --debug writes an instrumented executable plus a .bdbg\ndebug-info file beside it; debug builds and runs one under the\nBorn debugger prompt (break/step/next/print/backtrace, help\ninside). Debug builds are native only (no wasm target)."
+  out "Born {BORN_VERSION}\n\nUsage:\n  born init [name] [--json]\n  born add <name>[@version] [--offline] [--json]\n  born add <git-url>[@ref] [--offline] [--json]\n  born add --path <dir> [--offline] [--json]\n  born search [text] [--offline] [--json]\n  born install [--offline] [--json]\n  born build [file.born] [-o <output>] [--target windows|linux|wasm|android|android-console] [--debug] [--offline] [--json]\n  born debug [file.born] [--break <line|file:line|function>] [--offline] [-- <program args>]\n  born check [file.born] [--offline] [--json]\n  born fmt <file.born> [--check] [--json]\n  born emit-runtime <file.born> --target windows|linux|wasm|android [-o <out.json>]\n  born lsp\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux,\na WebAssembly module with --target wasm (plus a host .html page),\nan installable Android APK (ARM64) with --target android, or an\nARM64 ELF for a shell with --target android-console.\nThe default target is the operating system the compiler runs on.\nWith no file, build and check use the package in born.toml\n(found upward from the working directory) and build writes an\nexecutable named after the package. Dependencies in born.toml\nare resolved for build and check (born.lock is verified);\ninit creates a package, add adds a dependency (by registry\nname, git URL, or local path), search lists registry packages,\nand install fetches dependencies and writes born.lock. The\nregistry index URL comes from $BORN_REGISTRY, else [registry]\nurl in born.toml, else the default Born registry. --offline\nforbids fetching. check reports compile errors without building. fmt\nrewrites a file in the canonical style (--check only reports).\n--json prints machine-readable diagnostics for tools and AI.\nlsp runs the Born language server on stdio (diagnostics,\ncompletion, hover, definition, symbols, formatting) for editors\nthat speak the Language Server Protocol; see editors/vscode/.\nbuild --debug writes an instrumented executable plus a .bdbg\ndebug-info file beside it; debug builds and runs one under the\nBorn debugger prompt (break/step/next/print/backtrace, help\ninside). Debug builds are native only (no wasm target)."
 end
 
 fun cliTruncate(s str, cap int) str
@@ -576,7 +578,7 @@ end
 // program itself is Born compiled to WebAssembly.
 fun cliWasmHostHtml(wasmName str) str
   var parts list str = []
-  push(parts, "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Born program</title>\n<style>body\{background:#121110;color:#e8e2d9;font:16px/1.6 system-ui,sans-serif;margin:24px\}pre\{background:#1b1917;border:1px solid #33302b;padding:16px;white-space:pre-wrap;word-break:break-word\}</style>\n</head><body><pre id=\"out\"></pre>\n<script>\nconst out=document.getElementById('out');\nconst dec=new TextDecoder(),enc=new TextEncoder();\nlet mem=null;const files=new Map(),handles=new Map();let nextH=3;\nlet stdin=new Uint8Array(0),stdinPos=0;\nclass BornExit extends Error\{constructor(c)\{super('exit');this.code=c\}\}\nfunction bytes()\{return new Uint8Array(mem.buffer)\}\nfunction readStr(p,l)\{return dec.decode(bytes().subarray(p,p+l))\}\nfunction writeBytes(p,b,cap)\{const n=Math.min(b.length,cap);bytes().set(b.subarray(0,n),p);return n\}\nconst env=\{\nwrite(fd,p,l)\{out.textContent+=readStr(p,l);return l\},\nread_stdin(p,cap)\{if(stdinPos>=stdin.length)\{const line=prompt('Input:');if(line===null)return 0;stdin=enc.encode(line+'\\n');stdinPos=0\}const n=Math.min(cap,stdin.length-stdinPos);bytes().set(stdin.subarray(stdinPos,stdinPos+n),p);stdinPos+=n;return n\},\nexit(c)\{throw new BornExit(c)\},\nnow_ms()\{return BigInt(Date.now())\},\nsleep_ms(ms)\{const end=Date.now()+Number(ms);while(Date.now()<end)\{\}\},\nsin:Math.sin,cos:Math.cos,pow:Math.pow,\nfs_open_read(p,l)\{const d=files.get(readStr(p,l));if(!d)return -1;const h=nextH++;handles.set(h,\{data:d,pos:0\});return h\},\nfs_read(h,p,cap)\{const e=handles.get(h);if(!e||!e.data)return -1;const n=Math.min(cap,e.data.length-e.pos);if(n<=0)return 0;bytes().set(e.data.subarray(e.pos,e.pos+n),p);e.pos+=n;return n\},\nfs_open_write(p,l,a)\{const h=nextH++;handles.set(h,\{path:readStr(p,l),chunks:[],append:!!a\});return h\},\nfs_write(h,p,l)\{const e=handles.get(h);if(!e||!e.chunks)return 0;e.chunks.push(bytes().slice(p,p+l));return 1\},\nfs_close(h)\{const e=handles.get(h);if(e&&e.chunks)\{let t=0;for(const c of e.chunks)t+=c.length;const all=new Uint8Array(t);let o=0;for(const c of e.chunks)\{all.set(c,o);o+=c.length\}if(e.append&&files.has(e.path))\{const old=files.get(e.path);const m=new Uint8Array(old.length+all.length);m.set(old);m.set(all,old.length);files.set(e.path,m)\}else files.set(e.path,all)\}handles.delete(h)\},\nfs_exists(p,l)\{return files.has(readStr(p,l))?1:0\},\nfs_remove(p,l)\{return files.delete(readStr(p,l))?1:0\},\nfs_size(p,l)\{const d=files.get(readStr(p,l));return d?BigInt(d.length):-1n\},\nfs_is_dir(p,l)\{const d=readStr(p,l);if(d==='.'||d==='/'||d==='')return 1;const k=d.replace(/\\/?$/,'/');if(files.has(k))return 1;for(const key of files.keys())if(key.startsWith(k))return 1;return 0\},fs_mkdir(p,l)\{const k=readStr(p,l).replace(/\\/?$/,'/');if(files.has(k))return 0;files.set(k,new Uint8Array(0));return 1\},\nfs_list(p,l,buf,cap)\{return writeBytes(buf,enc.encode([...files.keys()].sort().join('\\n')),cap)\},\nfs_chmod(p,l)\{return files.has(readStr(p,l))?1:0\},\narg_count()\{return 0\},arg_len()\{return -1\},arg_copy()\{return -1\},\nenv_len()\{return -1\},env_copy()\{return -1\},\ncwd_copy(p,cap)\{return writeBytes(p,enc.encode('/'),cap)\}\};\nWebAssembly.instantiateStreaming(fetch('")
+  push(parts, "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Born program</title>\n<style>body\{background:#121110;color:#e8e2d9;font:16px/1.6 system-ui,sans-serif;margin:24px\}pre\{background:#1b1917;border:1px solid #33302b;padding:16px;white-space:pre-wrap;word-break:break-word\}</style>\n</head><body><pre id=\"out\"></pre>\n<script>\nconst outBuf=document.getElementById('out');\nconst dec=new TextDecoder(),enc=new TextEncoder();\nlet mem=null;const files=new Map(),handles=new Map();let nextH=3;\nlet stdin=new Uint8Array(0),stdinPos=0;\nclass BornExit extends Error\{constructor(c)\{super('exit');this.code=c\}\}\nfunction bytes()\{return new Uint8Array(mem.buffer)\}\nfunction readStr(p,l)\{return dec.decode(bytes().subarray(p,p+l))\}\nfunction writeBytes(p,b,cap)\{const n=Math.min(b.length,cap);bytes().set(b.subarray(0,n),p);return n\}\nconst env=\{\nwrite(fd,p,l)\{out.textContent+=readStr(p,l);return l\},\nread_stdin(p,cap)\{if(stdinPos>=stdin.length)\{const line=prompt('Input:');if(line===null)return 0;stdin=enc.encode(line+'\\n');stdinPos=0\}const n=Math.min(cap,stdin.length-stdinPos);bytes().set(stdin.subarray(stdinPos,stdinPos+n),p);stdinPos+=n;return n\},\nexit(c)\{throw new BornExit(c)\},\nnow_ms()\{return BigInt(Date.now())\},\nsleep_ms(ms)\{const end=Date.now()+Number(ms);while(Date.now()<end)\{\}\},\nsin:Math.sin,cos:Math.cos,pow:Math.pow,\nfs_open_read(p,l)\{const d=files.get(readStr(p,l));if(!d)return -1;const h=nextH++;handles.set(h,\{data:d,pos:0\});return h\},\nfs_read(h,p,cap)\{const e=handles.get(h);if(!e||!e.data)return -1;const n=Math.min(cap,e.data.length-e.pos);if(n<=0)return 0;bytes().set(e.data.subarray(e.pos,e.pos+n),p);e.pos+=n;return n\},\nfs_open_write(p,l,a)\{const h=nextH++;handles.set(h,\{path:readStr(p,l),chunks:[],append:!!a\});return h\},\nfs_write(h,p,l)\{const e=handles.get(h);if(!e||!e.chunks)return 0;e.chunks.push(bytes().slice(p,p+l));return 1\},\nfs_close(h)\{const e=handles.get(h);if(e&&e.chunks)\{let t=0;for(const c of e.chunks)t+=c.length;const all=new Uint8Array(t);let o=0;for(const c of e.chunks)\{all.set(c,o);o+=c.length\}if(e.append&&files.has(e.path))\{const old=files.get(e.path);const m=new Uint8Array(old.length+all.length);m.set(old);m.set(all,old.length);files.set(e.path,m)\}else files.set(e.path,all)\}handles.delete(h)\},\nfs_exists(p,l)\{return files.has(readStr(p,l))?1:0\},\nfs_remove(p,l)\{return files.delete(readStr(p,l))?1:0\},\nfs_size(p,l)\{const d=files.get(readStr(p,l));return d?BigInt(d.length):-1n\},\nfs_is_dir(p,l)\{const d=readStr(p,l);if(d==='.'||d==='/'||d==='')return 1;const k=d.replace(/\\/?$/,'/');if(files.has(k))return 1;for(const key of files.keys())if(key.startsWith(k))return 1;return 0\},fs_mkdir(p,l)\{const k=readStr(p,l).replace(/\\/?$/,'/');if(files.has(k))return 0;files.set(k,new Uint8Array(0));return 1\},\nfs_list(p,l,buf,cap)\{return writeBytes(buf,enc.encode([...files.keys()].sort().join('\\n')),cap)\},\nfs_chmod(p,l)\{return files.has(readStr(p,l))?1:0\},\narg_count()\{return 0\},arg_len()\{return -1\},arg_copy()\{return -1\},\nenv_len()\{return -1\},env_copy()\{return -1\},\ncwd_copy(p,cap)\{return writeBytes(p,enc.encode('/'),cap)\}\};\nWebAssembly.instantiateStreaming(fetch('")
   push(parts, wasmName)
   push(parts, "'),\{env\}).then((\{instance\})=>\{mem=instance.exports.memory;try\{const code=instance.exports.main();if(code!==0)out.textContent+='\\n[exit '+code+']'\}catch(e)\{if(e instanceof BornExit)\{if(e.code!==0)out.textContent+='\\n[exit '+e.code+']'\}else if(e instanceof RangeError)\{out.textContent+='runtime error: stack overflow\\n[exit 1]'\}else\{out.textContent+='\\n'+e\}\}\}).catch(e=>\{out.textContent+='\\n'+e\});\n</script></body></html>\n")
   ret str.join(parts, "")
@@ -597,6 +599,8 @@ fun cliDefaultOutput(sourcePath str, target str) str
     outputPath += ".exe"
   else if target == "wasm"
     outputPath += ".wasm"
+  else if target == "android"
+    outputPath += ".apk"
   end
   ret outputPath
 end
@@ -838,14 +842,14 @@ fun cliRun(args list str, jsonMode bool) int
         ret cliFail(jsonOut, "unknown option '--target' for born " + cmd, false)
       end
       if i + 1 >= len(args)
-        ret cliFail(jsonOut, "--target needs windows, linux or wasm", false)
+        ret cliFail(jsonOut, "--target needs windows, linux, wasm, android or android-console", false)
       end
       i += 1
       var t = args[i]
-      if t == "windows" or t == "linux" or t == "wasm"
+      if t == "windows" or t == "linux" or t == "wasm" or t == "android" or t == "android-console"
         target = t
       else
-        ret cliFail(jsonOut, "unknown target '" + t + "' (use windows, linux or wasm)", false)
+        ret cliFail(jsonOut, "unknown target '" + t + "' (use windows, linux, wasm, android or android-console)", false)
       end
     else if arg == "--json"
       jsonOut = true
@@ -866,8 +870,8 @@ fun cliRun(args list str, jsonMode bool) int
   if cmd == "debug" and jsonOut
     ret cliFail(false, "born debug does not support --json (the program owns stdout)", false)
   end
-  if debugBuild and target == "wasm"
-    ret cliFail(jsonOut, "--debug is not supported for --target wasm (debug builds are native linux/windows)", false)
+  if debugBuild and (target == "wasm" or target == "android" or target == "android-console")
+    ret cliFail(jsonOut, "--debug is not supported for --target " + target + " (debug builds are native linux/windows)", false)
   end
 
   if cmd == "fmt"
@@ -958,6 +962,8 @@ fun cliRun(args list str, jsonMode bool) int
           outputPath += ".exe"
         else if target == "wasm"
           outputPath += ".wasm"
+        else if target == "android"
+          outputPath += ".apk"
         end
       else
         outputPath = cliDefaultOutput(sourcePath, target)
@@ -1015,6 +1021,8 @@ fun cliRun(args list str, jsonMode bool) int
     var jsonOut = ""
     if target == "wasm"
       jsonOut = waEmitRuntimeJson(prog)
+    else if target == "android" or target == "android-console"
+      jsonOut = anEmitRuntimeJson(prog)
     else
       jsonOut = cgEmitRuntimeJson(prog, target)
     end
@@ -1031,6 +1039,12 @@ fun cliRun(args list str, jsonMode bool) int
   var image list int = []
   if target == "wasm"
     image = waGenerate(prog)
+  else if target == "android"
+    var stem = cliStem(cliBaseName(outputPath))
+    var package = "com.born." + cliAndroidPackagePart(stem)
+    image = apkBuild(anGenerateElf(prog, true), package, stem)
+  else if target == "android-console"
+    image = anGenerateElf(prog, false)
   else
     image = cgGenerate(prog, target)
   end
@@ -1141,4 +1155,21 @@ start
     code = cliHandleError(err, jsonMode)
   end
   ret code
+end
+
+fun cliAndroidPackagePart(stem str) str
+  var outBuf = ""
+  for i in 0..len(stem)
+    var c = str.byte(stem, i)
+    if c >= 65 and c <= 90
+      c += 32
+    end
+    if (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95
+      outBuf += str.char(c)
+    end
+  end
+  if outBuf == "" or (str.byte(outBuf, 0) >= 48 and str.byte(outBuf, 0) <= 57)
+    outBuf = "app" + outBuf
+  end
+  ret outBuf
 end
