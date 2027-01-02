@@ -1,0 +1,23 @@
+// Exact big integers and decimals (3.3.0): values are decimal
+// strings, so nothing is lost to float rounding. Good for
+// money, counters past 2^63, and exact totals.
+// Build and run:
+//   born build big-dec.born
+//   ./big-dec
+import big
+import dec
+import math
+import str
+
+start
+  out big.pow("2", 100)
+  out big.add("12345678901234567890", "98765432109876543210")
+  out dec.add("0.1", "0.2")
+  out dec.mul("19.99", "3")
+  out dec.div("100", "3", 2)
+  out math.fixed(2.675, 2)
+  out math.grouped(1234567)
+  out math.mean([1.0, 2.0, 3.0, 4.0])
+  out str.padLeft("42", 5, "0")
+  out str.graphemeLen("hello")
+end

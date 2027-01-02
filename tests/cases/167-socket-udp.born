@@ -1,0 +1,30 @@
+import socket
+import str
+
+start
+  var a = socket.udpBind(0)
+  var b = socket.udpBind(0)
+  var payload = "p" + str.char(0) + "q"
+  out socket.sendTo(a, "127.0.0.1", socket.localPort(b), payload)
+  var got = socket.recvFrom(b, 100)
+  out len(got)
+  out str.byte(got, 1)
+  out socket.fromHost(b)
+  out socket.fromPort(b) == socket.localPort(a)
+  out socket.sendTo(b, socket.fromHost(b), socket.fromPort(b), "reply")
+  out socket.recvFrom(a, 100)
+  socket.setTimeout(a, 200)
+  try
+    out socket.recvFrom(a, 100)
+  else err
+    out err
+  end
+  try
+    out socket.send(a, "x")
+  else err
+    out err
+  end
+  out socket.close(a)
+  out socket.close(b)
+  out socket.close(b)
+end

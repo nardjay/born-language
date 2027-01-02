@@ -1,0 +1,39 @@
+// The 3.2.0 library pack: crypto, db, regex, zip, csv, and game.
+// Build and run:
+//   born build libs.born
+//   ./libs
+// It writes demo.db and demo.zip next to the program.
+import crypto
+import db
+import regex
+import zip
+import csv
+import game
+import str
+
+start
+  out "sha256(abc) = " + crypto.sha256("abc")
+  out "base64 = " + crypto.base64Encode("hello Born")
+
+  var d = db.open("demo.db")
+  db.put(d, "users", "xay", "admin")
+  db.put(d, "users", "jay", "dev")
+  out "users: " + str.join(db.keys(d, "users"), ", ")
+  out "xay is " + db.get(d, "users", "xay")
+  db.close(d)
+
+  out "numbers: " + str.join(regex.findAll("[0-9]+", "a1 b22 c333"), ", ")
+  out regex.replace("[0-9]+", "order 42 ships in 3 days", "#")
+
+  zip.write("demo.zip", ["notes.txt"], ["hello hello hello"])
+  out "zip holds: " + str.join(zip.list("demo.zip"), ", ")
+  out zip.read("demo.zip", "notes.txt")
+
+  var rows = csv.parse("name,score\nxay,10\njay,9\n")
+  out rows[1][0] + " scored " + rows[1][1]
+  out csv.writeLine(["a", "b,c"])
+
+  out game.clamp(15, 0, 10)
+  out game.distance(0, 0, 3, 4)
+  out game.circleHit(0, 0, 5, 8, 0, 3)
+end

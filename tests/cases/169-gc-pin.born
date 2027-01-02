@@ -1,0 +1,62 @@
+import gc
+import ffi
+import os
+import str
+
+fun makePinned() int
+  var s = "pinned"
+  for i in 0..5
+    s = s + "-value"
+  end
+  ret gc.pin(s)
+end
+
+type Box
+  n int
+  label str
+end
+
+start
+  var addr = makePinned()
+  for i in 0..1000
+    var junk = "junk" + str(i) + str(i) + str(i)
+    if len(junk) == 0
+      out junk
+    end
+  end
+  gc.collect()
+  var path = "libc.so.6"
+  if os.name() == "windows"
+    path = "msvcrt.dll"
+  else if os.name() == "android"
+    path = "libc.so"
+  end
+  var lib = ffi.load(path)
+  out ffi.callInt(lib, "strlen", [addr])
+  out ffi.readCstr(addr)
+  out gc.unpin(addr)
+  out gc.unpin(addr)
+  ffi.close(lib)
+  var xs list int = [10, 20, 30]
+  var la = gc.pin(xs)
+  var la2 = gc.pin(xs)
+  out la == la2
+  gc.collect()
+  out xs[1]
+  out gc.unpin(la)
+  out gc.unpin(la)
+  out gc.unpin(la)
+  var box = Box { n: 7, label: "box" }
+  var ba = gc.pin(box)
+  gc.collect()
+  out box.n
+  out box.label
+  out gc.unpin(ba)
+  var m map str int = map()
+  m["k"] = 3
+  var ma = gc.pin(m)
+  gc.collect()
+  out m["k"]
+  out gc.unpin(ma)
+  out gc.unpin(12345)
+end

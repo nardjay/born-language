@@ -6,10 +6,13 @@ changelog.
 
 Static site, no framework and no dependencies. Pages are generated
 from the markdown docs in the repository root (`TUTORIAL.md`,
-`SPEC.md`, `LIMITATIONS.md`, `CHANGELOG.md`) plus the real programs
+`SPEC.md`, `LIMITATIONS.md`, `CHANGELOG.md`, `docs/STDLIB.md`,
+`docs/FAQ.md`) plus the real programs
 in `examples/`, so the site stays in sync with the docs. The
 hand-written copy in `build.py` (home, download, FAQ) states the
-current release (3.1.0, including the Android ARM64 target with
+current release (3.3.0, including sockets, streams, exact
+big/dec arithmetic, direct URL imports, the library pack and FFI, and
+the Android ARM64 target with
 its minimal Java host shell, device-tested on an OPPO A18);
 keep it in sync with the markdown docs in the same change.
 

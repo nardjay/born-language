@@ -1,0 +1,44 @@
+import big
+import dec
+
+start
+  out big.add("12345678901234567890", "98765432109876543210")
+  out big.sub("100000000000000000000", "1")
+  out big.mul("99999999999999999999", "99999999999999999999")
+  out big.div("-100", "7")
+  out big.mod("-100", "7")
+  out big.pow("2", 64)
+  out big.pow("-3", 3)
+  out big.cmp("-5", "5")
+  out big.fromInt(-42)
+  out big.add("00012", "+3")
+  try
+    out big.add("12a", "1")
+  else err
+    out err
+  end
+  try
+    out big.div("1", "0")
+  else err
+    out err
+  end
+  out dec.add("0.1", "0.2")
+  out dec.sub("5", "5.00")
+  out dec.mul("1.20", "3.0")
+  out dec.div("1", "3", 4)
+  out dec.div("2.5", "0.5", 2)
+  out dec.round("2.675", 2)
+  out dec.round("-2.675", 2)
+  out dec.cmp("1.10", "1.1")
+  out dec.add("999999999999999999.99", "0.01")
+  try
+    out dec.add("1.2.3", "1")
+  else err
+    out err
+  end
+  try
+    out dec.div("1", "0.00", 2)
+  else err
+    out err
+  end
+end

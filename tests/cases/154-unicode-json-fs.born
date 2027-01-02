@@ -1,6 +1,6 @@
 // UTF-8 round-trips (2.11.0): JSON \u escapes including
 // surrogate pairs, json.quote/escape of emoji text, files, and
-// interpolation all preserve emoji, Tagalog, and CJK bytes.
+// interpolation all preserve emoji, accented Latin, and CJK bytes.
 import str
 import json
 import fs
@@ -21,7 +21,7 @@ start
   out len(json.get(doc, "nul"))
   out str.charLen(json.get(doc, "nul"))
   // quote/escape keep UTF-8 bytes as they are.
-  var text = "Kumusta 😀 你好 ñ"
+  var text = "Welcome 😀 你好 ñ"
   out json.quote(text)
   var round = "\{\"v\": " + json.quote(text) + "\}"
   out json.get(round, "v") == text

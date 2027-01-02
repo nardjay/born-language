@@ -1,0 +1,10 @@
+crypto.hexDecode: odd number of hex digits
+crypto.base64Decode: invalid base64 character
+regex: missing closing )
+regex: character class range is backwards
+regex: match step limit exceeded (pattern too expensive for this text)
+zip.write: unsafe entry name '../evil'
+csv.parse: unterminated quoted field
+true
+db.open: corrupt database file 'corrupt.db'
+db.get: invalid or closed database handle

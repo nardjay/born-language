@@ -22,7 +22,7 @@ start
     out err
   end
   try
-    var huge = str.repeat("x", 600000000)
+    var huge = str.repeat("x", 1200000000)
     out len(huge)
   else err2
     out err2

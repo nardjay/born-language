@@ -1,0 +1,24 @@
+import str
+
+start
+  out "[" + str.padLeft("42", 5, "0") + "]"
+  out "[" + str.padRight("42", 5, ".") + "]"
+  out "[" + str.center("hi", 6, "-") + "]"
+  out "[" + str.center("hi", 7, "-") + "]"
+  out str.padLeft("hello", 3, "0")
+  out "[" + str.padLeft("x", 4, "ab") + "]"
+  var family = "a" + str.fromCodePoint(128104) + str.fromCodePoint(8205) + str.fromCodePoint(128105) + "b"
+  out str.graphemeLen(family)
+  out len(str.graphemes(family))
+  out str.graphemeSlice(family, 1, 2) == str.fromCodePoint(128104) + str.fromCodePoint(8205) + str.fromCodePoint(128105)
+  var flag = str.fromCodePoint(127477) + str.fromCodePoint(127469) + "x"
+  out str.graphemeLen(flag)
+  var accented = "e" + str.fromCodePoint(769) + "!"
+  out str.graphemeLen(accented)
+  out str.graphemes(accented)[0] == accented[0] + str.fromCodePoint(769)
+  var thumb = str.fromCodePoint(128077) + str.fromCodePoint(127997)
+  out str.graphemeLen(thumb)
+  out str.graphemeLen("a\r\nb")
+  out str.graphemeLen("")
+  out str.graphemeSlice("hello", 1, 3)
+end

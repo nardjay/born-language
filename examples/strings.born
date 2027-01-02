@@ -19,7 +19,7 @@ start
   out str.startsWith("hello", "he")
   out str.endsWith("hello", "lo")
   out str.lower("BORN")
-  var text = "Kumusta 😀 ñ"
+  var text = "Welcome 😀 ñ"
   out len(text)
   out str.charLen(text)
   out str.charAt(text, 8)

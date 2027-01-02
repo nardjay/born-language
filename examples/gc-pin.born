@@ -1,0 +1,27 @@
+// Pinning a heap value for ffi with gc.pin / gc.unpin (3.3.0).
+// Build and run:
+//   born build gc-pin.born
+//   ./gc-pin
+// UNSAFE, like ffi itself: the address is only valid while
+// pinned. Unpin when the C call is done; never use the address
+// after the last unpin.
+import gc
+import ffi
+import os
+
+start
+  var text = "pinned for C"
+  var addr = gc.pin(text)
+  gc.collect()
+  var path = "libc.so.6"
+  if os.name() == "windows"
+    path = "msvcrt.dll"
+  else if os.name() == "android"
+    path = "libc.so"
+  end
+  var lib = ffi.load(path)
+  out ffi.callInt(lib, "strlen", [addr])
+  out ffi.readCstr(addr)
+  ffi.close(lib)
+  out gc.unpin(addr)
+end

@@ -1,0 +1,40 @@
+import socket
+import str
+
+start
+  var listener = socket.listen(0)
+  var port = socket.localPort(listener)
+  out port > 0
+  var client = socket.connect("127.0.0.1", port)
+  var peer = socket.accept(listener)
+  var payload = "a" + str.char(0) + "b"
+  out socket.send(client, payload)
+  var got = socket.recv(peer, 100)
+  out len(got)
+  out str.byte(got, 0)
+  out str.byte(got, 1)
+  out str.byte(got, 2)
+  out socket.send(peer, "pong")
+  out socket.recv(client, 100)
+  out socket.close(client)
+  out socket.close(client)
+  out len(socket.recv(peer, 100))
+  try
+    out socket.send(listener, "x")
+  else err
+    out err
+  end
+  try
+    out socket.accept(client)
+  else err
+    out err
+  end
+  socket.setTimeout(listener, 200)
+  try
+    out socket.accept(listener)
+  else err
+    out err
+  end
+  out socket.close(peer)
+  out socket.close(listener)
+end

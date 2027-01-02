@@ -1,0 +1,68 @@
+import stream
+import str
+
+start
+  var w = stream.openWrite("lines.txt")
+  for i in 0..20000
+    stream.writeLine(w, "line " + str(i))
+  end
+  out stream.flush(w)
+  out stream.close(w)
+  var r = stream.openRead("lines.txt")
+  var count = 0
+  var total = 0
+  var last = ""
+  while not stream.eof(r)
+    var line = stream.readLine(r)
+    if stream.eof(r)
+      break
+    end
+    count += 1
+    total += len(line)
+    last = line
+  end
+  out count
+  out last
+  out total > 100000
+  out stream.eof(r)
+  out stream.close(r)
+  var w2 = stream.openWrite("mixed.bin")
+  stream.write(w2, "one\r\ntwo\n\nlast-no-newline")
+  stream.close(w2)
+  var r2 = stream.openRead("mixed.bin")
+  out stream.readLine(r2)
+  out stream.readLine(r2)
+  out "[" + stream.readLine(r2) + "]"
+  out stream.eof(r2)
+  out stream.readLine(r2)
+  out stream.eof(r2)
+  out "[" + stream.readLine(r2) + "]"
+  stream.close(r2)
+  var w3 = stream.openWrite("bytes.bin")
+  out stream.writeBytes(w3, [0, 1, 2, 255])
+  stream.close(w3)
+  var a3 = stream.openAppend("bytes.bin")
+  stream.writeBytes(a3, [7])
+  stream.close(a3)
+  var r3 = stream.openRead("bytes.bin")
+  var bytes = stream.readBytes(r3, 3)
+  out len(bytes)
+  out bytes[2]
+  var rest = stream.readBytes(r3, 10)
+  out len(rest)
+  out rest[0]
+  out rest[1]
+  out stream.eof(r3)
+  stream.close(r3)
+  try
+    out stream.readLine(w3)
+  else err
+    out err
+  end
+  out stream.close(999)
+  try
+    out stream.openRead("missing-file.txt")
+  else err
+    out len(err) > 0
+  end
+end

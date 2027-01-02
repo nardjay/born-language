@@ -1,0 +1,19 @@
+import csv
+import str
+
+start
+  var rows = csv.parse("a,\"b,c\",\"d\"\"e\"\r\n1,\"x\ny\",3\n")
+  out len(rows)
+  out rows[0][1]
+  out rows[0][2]
+  out rows[1][1]
+  out csv.write(rows) == "a,\"b,c\",\"d\"\"e\"\r\n1,\"x\ny\",3\r\n"
+  out str.join(csv.parseLine("x,\"y,z\",w"), "|")
+  out csv.writeLine(["x", "y,z", "q\"q", "plain"])
+  out len(csv.parse(""))
+  var one = csv.parse("only")
+  out one[0][0]
+  out csv.write([["a"], ["b", "c"]]) == "a\r\nb,c\r\n"
+  var rt = csv.parse(csv.write(rows))
+  out rt[1][1] == rows[1][1]
+end

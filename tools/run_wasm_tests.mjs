@@ -1,6 +1,6 @@
 // Run tests/cases as WebAssembly and compare with expected output.
 //   node tools/run_wasm_tests.mjs [--born PATH] [FILTER]
-// Cases importing net/gui/thread/server are skipped (not supported
+// Cases importing net/gui/thread/server/audio/notify/ffi/socket are skipped (not supported
 // on the wasm target), as are cases using os.run/os.capture (no
 // processes in the browser sandbox). Everything else must match the native
 // expected stdout / exit code / stderr substring exactly.
@@ -27,7 +27,7 @@ let pass = 0, fail = 0, skip = 0;
 const failures = [];
 for (const name of names) {
   const src = fs.readFileSync(path.join(casesDir, name + ".born"), "utf8");
-  if (/^import (net|gui|thread|server)\b/m.test(src) || /\bos\.(run|capture)\b/.test(src)) { skip++; continue; }
+  if (/^import (net|gui|thread|server|audio|notify|ffi|socket)\b/m.test(src) || /\bos\.(run|capture)\b/.test(src)) { skip++; continue; }
   const read = (ext) => {
     const p = path.join(casesDir, name + ext);
     return fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null;
@@ -66,5 +66,5 @@ for (const name of names) {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 for (const f of failures) console.log("FAIL", f);
-console.log(`wasm cases: ${pass} passed, ${fail} failed, ${skip} skipped (net/gui/thread/server/os.run)`);
+console.log(`wasm cases: ${pass} passed, ${fail} failed, ${skip} skipped (net/gui/thread/server/audio/notify/ffi/socket/os.run)`);
 process.exit(fail ? 1 : 0);

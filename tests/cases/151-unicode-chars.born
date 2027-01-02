@@ -37,8 +37,8 @@ start
   out str.fromCodePoint(128512)
   out len(str.fromCodePoint(0))
   out str.codePointAt(str.fromCodePoint(1114111), 0)
-  // Tagalog and CJK text.
-  var tag = "Kumusta, ñandú!"
+  // Accented Latin and CJK text.
+  var tag = "Welcome, ñandú!"
   out len(tag)
   out str.charLen(tag)
   out str.charAt(tag, 9)

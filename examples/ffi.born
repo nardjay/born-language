@@ -1,0 +1,25 @@
+// Calling C library functions with ffi (UNSAFE: see SPEC 10.21).
+// Build and run:
+//   born build ffi.born
+//   ./ffi
+// It loads the system C library and calls strlen and abs.
+// Only load libraries you trust, with signatures you know:
+// a wrong signature can crash the program.
+import ffi
+import os
+
+start
+  var path = "libc.so.6"
+  if os.name() == "windows"
+    path = "msvcrt.dll"
+  else if os.name() == "android"
+    path = "libc.so"
+  end
+  var lib = ffi.load(path)
+  var text = ffi.cstr("hello Born")
+  out ffi.callInt(lib, "strlen", [text])
+  out ffi.readCstr(text)
+  ffi.freeCstr(text)
+  out ffi.callInt(lib, "abs", [-42])
+  ffi.close(lib)
+end

@@ -1,0 +1,26 @@
+import db
+import str
+
+start
+  var d = db.open("test.db")
+  out db.put(d, "users", "xay", "admin")
+  out db.put(d, "users", "jay", "dev")
+  out db.put(d, "cfg", "theme", "dark")
+  out db.put(d, "users", "xay", "owner")
+  out db.get(d, "users", "xay")
+  out db.has(d, "users", "nope")
+  out str.join(db.keys(d, "users"), "|")
+  out db.count(d, "users")
+  out db.count(d, "missing")
+  out str.join(db.tables(d), "|")
+  var bin = str.char(0) + "a" + str.char(255)
+  out db.put(d, "bin", "k", bin)
+  out db.delete(d, "users", "jay")
+  out db.delete(d, "users", "jay")
+  db.close(d)
+  var d2 = db.open("test.db")
+  out db.get(d2, "cfg", "theme")
+  out db.count(d2, "users")
+  out db.get(d2, "bin", "k") == bin
+  db.close(d2)
+end

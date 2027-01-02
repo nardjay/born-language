@@ -1,0 +1,30 @@
+// Buffered file streams with import stream (3.3.0): read and
+// write large files a line at a time without loading them whole.
+// Build and run:
+//   born build stream.born
+//   ./stream
+import stream
+import str
+
+start
+  var w = stream.openWrite("stream-demo.txt")
+  for i in 0..1000
+    stream.writeLine(w, "line " + str(i))
+  end
+  stream.close(w)
+
+  var r = stream.openRead("stream-demo.txt")
+  var count = 0
+  var last = ""
+  while not stream.eof(r)
+    var line = stream.readLine(r)
+    if stream.eof(r)
+      break
+    end
+    count += 1
+    last = line
+  end
+  stream.close(r)
+  out count
+  out last
+end

@@ -1,0 +1,23 @@
+import regex
+import str
+
+start
+  out regex.match("^h.llo$", "hello")
+  out regex.match("^h.llo$", "hallo!")
+  out regex.match("cat|dog", "hotdog")
+  out regex.find("[0-9]+", "abc123def45")
+  out regex.find("[0-9]+", "no digits")
+  out str.join(regex.findAll("[0-9]+", "a1b22c333"), "|")
+  out regex.replace("[0-9]+", "a1b22", "#")
+  out str.join(regex.split(",\\s*", "a, b,c"), "|")
+  out regex.match("^(cat|dog)s?$", "dogs")
+  out regex.find("a+?", "aaa")
+  out regex.find("a\{2,3}", "aaaa")
+  out regex.find("\\w+@\\w+\\.com", "mail x@y.com ok")
+  out regex.match("^[^0-9]+$", "abc")
+  out regex.match("^\\d\{3}-\\d\{4}$", "555-1234")
+  out regex.replace("o", "foo boo", "0")
+  out str.join(regex.findAll("[aeiou]", "banana"), "|")
+  out regex.match("colou?r", "color")
+  out regex.match("colou?r", "colour")
+end

@@ -1,0 +1,17 @@
+import zip
+import str
+
+start
+  var big = str.repeat("abcd", 2000)
+  out zip.write("test.zip", ["a.txt", "dir/b.txt", "big.txt"], ["hello hello hello", "world", big])
+  out str.join(zip.list("test.zip"), "|")
+  out zip.read("test.zip", "a.txt")
+  out zip.read("test.zip", "big.txt") == big
+  out zip.has("test.zip", "dir/b.txt")
+  out zip.has("test.zip", "nope.txt")
+  var bin = str.char(0) + str.char(255) + "x"
+  out zip.write("bin.zip", ["bin.dat"], [bin])
+  out zip.read("bin.zip", "bin.dat") == bin
+  out zip.write("empty.zip", [], [])
+  out len(zip.list("empty.zip"))
+end

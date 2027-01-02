@@ -1,0 +1,36 @@
+// Raw TCP and UDP sockets with import socket (3.3.0).
+// Build and run:
+//   born build socket.born
+//   ./socket
+// Data is a binary-safe string. Timeouts default to 30 seconds;
+// socket.setTimeout(id, 0) waits forever. There is no TLS here:
+// use import net for HTTPS. Not supported on the wasm target.
+import socket
+
+start
+  // TCP: listen on a free port, connect, accept, exchange.
+  var listener = socket.listen(0)
+  var port = socket.localPort(listener)
+  var client = socket.connect("127.0.0.1", port)
+  var peer = socket.accept(listener)
+  socket.send(client, "hello socket")
+  out socket.recv(peer, 100)
+  socket.send(peer, "hello back")
+  out socket.recv(client, 100)
+  socket.close(client)
+  socket.close(peer)
+  socket.close(listener)
+
+  // UDP: datagrams, with the sender in fromHost/fromPort.
+  var a = socket.udpBind(0)
+  var b = socket.udpBind(0)
+  try
+    socket.sendTo(a, "127.0.0.1", socket.localPort(b), "ping")
+    out socket.recvFrom(b, 100)
+    out socket.fromHost(b)
+  else err
+    out err
+  end
+  socket.close(a)
+  socket.close(b)
+end

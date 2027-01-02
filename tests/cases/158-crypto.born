@@ -1,0 +1,31 @@
+import crypto
+import str
+
+start
+  out crypto.sha256("abc")
+  out crypto.sha256("")
+  out crypto.sha256("The quick brown fox jumps over the lazy dog")
+  out crypto.hmac("key", "The quick brown fox jumps over the lazy dog")
+  out crypto.hexEncode(crypto.sha256Bytes([97, 98, 99]))
+  var hd = crypto.hexDecode("00Ff10")
+  out hd[0] + hd[1] + hd[2]
+  out crypto.hexEncode([0, 15, 255])
+  out crypto.base64Encode("hello?")
+  out crypto.base64Encode("f")
+  out crypto.base64Encode("fo")
+  out crypto.base64Encode("foo")
+  out crypto.base64Decode("aGVsbG8/")
+  out crypto.base64Decode("Zm9v")
+  out crypto.base64Decode("Zg")
+  out crypto.base64EncodeBytes([0, 255, 16])
+  var bd = crypto.base64DecodeBytes("AP8Q")
+  out bd[0] + bd[1] + bd[2]
+  var answered = false
+  try
+    answered = len(crypto.randomBytes(16)) == 16
+  else err
+    answered = str.contains(err, "crypto.randomBytes")
+  end
+  out answered
+  out len(crypto.randomBytes(0))
+end

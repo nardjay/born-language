@@ -1,0 +1,58 @@
+import crypto
+import db
+import regex
+import zip
+import csv
+import fs
+import str
+
+start
+  try
+    out len(crypto.hexDecode("xyz"))
+  else err
+    out err
+  end
+  try
+    out crypto.base64Decode("a!==")
+  else err
+    out err
+  end
+  try
+    out regex.match("(unclosed", "x")
+  else err
+    out err
+  end
+  try
+    out regex.match("[z-a]", "x")
+  else err
+    out err
+  end
+  try
+    out regex.match("(a+)+$", str.repeat("a", 30) + "b")
+  else err
+    out err
+  end
+  try
+    out zip.write("x.zip", ["../evil"], ["x"])
+  else err
+    out err
+  end
+  try
+    out len(csv.parse("\"unterminated"))
+  else err
+    out err
+  end
+  out fs.write("corrupt.db", "BORNDB1\ngarbagegarbage")
+  try
+    out db.open("corrupt.db")
+  else err
+    out err
+  end
+  var d = db.open("ok.db")
+  db.close(d)
+  try
+    out db.get(d, "t", "k")
+  else err
+    out err
+  end
+end

@@ -1,0 +1,30 @@
+import audio
+import notify
+import str
+
+start
+  var beepAnswered = false
+  try
+    beepAnswered = audio.beep(440, 10)
+    beepAnswered = true
+  else err
+    beepAnswered = str.contains(err, "audio.beep")
+  end
+  out beepAnswered
+  var wavAnswered = false
+  try
+    wavAnswered = audio.playWav("missing.wav")
+    wavAnswered = true
+  else err2
+    wavAnswered = str.contains(err2, "audio.playWav")
+  end
+  out wavAnswered
+  var notifyAnswered = false
+  try
+    notifyAnswered = notify.show("Born", "library pack")
+    notifyAnswered = true
+  else err3
+    notifyAnswered = str.contains(err3, "notify.show")
+  end
+  out notifyAnswered
+end
