@@ -10,7 +10,7 @@ from the markdown docs in the repository root (`TUTORIAL.md`,
 in `examples/`, so the site stays in sync with the docs. The
 hand-written copy in `build.py` (home, download, FAQ) states the
 current release (3.1.0, including the Android ARM64 target with
-its minimal Java host shell and pending physical-device proof);
+its minimal Java host shell, device-tested on an OPPO A18);
 keep it in sync with the markdown docs in the same change.
 
 The playground runs the real Born compiler in the browser:
