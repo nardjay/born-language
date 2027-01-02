@@ -27,6 +27,19 @@ Usage:
   python3 run_benchmarks.py                  # print the markdown tables
   python3 run_benchmarks.py --write-results  # also write RESULTS.md
   python3 run_benchmarks.py --runs 15        # more repetitions (min 7)
+  python3 run_benchmarks.py --json-out base.json
+                                             # also save a JSON snapshot
+  python3 run_benchmarks.py --compare base.json
+                                             # rerun and diff Born medians
+                                             # against a saved snapshot
+  python3 run_benchmarks.py --born ../born-born2
+                                             # benchmark another compiler
+
+One command reruns everything and, with --compare, prints a
+per-workload Born median diff against the baseline snapshot
+(negative = faster now). Compare only snapshots from the same
+machine; the snapshot records machine and compiler versions so
+a mismatch is visible.
 
 The Born compiler is expected at ../born relative to this file. If it
 is missing, it is rebuilt from ../src/born.cpp before benchmarking
@@ -34,6 +47,7 @@ is missing, it is rebuilt from ../src/born.cpp before benchmarking
 """
 
 import argparse
+import json
 import platform
 import statistics
 import subprocess
@@ -279,8 +293,40 @@ The fib row runs the same recursive computation in all three languages.
 cd benchmarks
 python3 run_benchmarks.py                  # print the tables
 python3 run_benchmarks.py --write-results  # also rewrite this file
+python3 run_benchmarks.py --json-out base.json   # save a snapshot
+python3 run_benchmarks.py --compare base.json    # rerun + diff vs snapshot
 ```
 """
+
+
+
+def compare_table(current, baseline):
+    lines = ["", "## Born median vs baseline", "",
+             f"Baseline: {baseline['machine'].get('born_version', '?')} on "
+             f"{baseline['machine'].get('cpu', '?')} "
+             f"({baseline['machine'].get('date_utc', '?')})",
+             f"Current:  {current['machine'].get('born_version', '?')} on "
+             f"{current['machine'].get('cpu', '?')} "
+             f"({current['machine'].get('date_utc', '?')})", "",
+             "| Workload | Baseline (ms) | Current (ms) | Change |",
+             "|---|---:|---:|---:|"]
+    rows = [(key, baseline["runtime_ms"].get(key, {}).get("Born"),
+             current["runtime_ms"].get(key, {}).get("Born"))
+            for key in current["runtime_ms"]]
+    rows.append(("compile fib",
+                 baseline.get("compile_ms", {}).get("Born"),
+                 current["compile_ms"].get("Born")))
+    for key, base, cur in rows:
+        if base is None or cur is None:
+            lines.append(f"| {key} | - | - | (missing) |")
+        else:
+            change = (cur - base) / base * 100.0 if base else 0.0
+            lines.append(f"| {key} | {base:.2f} | {cur:.2f} | {change:+.1f}% |")
+    lines.append("")
+    lines.append("Negative change = faster now. Whole-process medians on a "
+                 "shared machine move a few percent run to run; treat "
+                 "small changes as noise.")
+    return "\n".join(lines)
 
 
 def main():
@@ -289,10 +335,21 @@ def main():
                         help="timed runs per program (default 11, minimum 7)")
     parser.add_argument("--write-results", action="store_true",
                         help="write RESULTS.md next to this script")
+    parser.add_argument("--json-out", metavar="PATH",
+                        help="also write a JSON snapshot of this run")
+    parser.add_argument("--compare", metavar="PATH",
+                        help="JSON snapshot from --json-out to diff against")
+    parser.add_argument("--born", metavar="PATH",
+                        help="Born compiler to benchmark (default ../born)")
     args = parser.parse_args()
     if args.runs < 7:
         parser.error("--runs must be at least 7")
 
+    if args.born:
+        global BORN
+        BORN = Path(args.born).resolve()
+        if not BORN.is_file():
+            parser.error(f"--born compiler not found: {BORN}")
     ensure_born_compiler()
     machine = machine_details()
 
@@ -352,6 +409,22 @@ def main():
                         for language in LANGUAGES}
 
     print(markdown_tables(runtime, compile_time, sizes, args.runs))
+
+    snapshot = {
+        "machine": machine,
+        "runs": args.runs,
+        "runtime_ms": {key: {lang: runtime[key][lang]["median"]
+                             for lang in LANGUAGES} for key in runtime},
+        "compile_ms": {lang: compile_time[lang]["median"]
+                       for lang in LANGUAGES},
+        "sizes": sizes,
+    }
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(snapshot, indent=2) + "\n")
+        print(f"\nwrote {args.json_out}", file=sys.stderr)
+    if args.compare:
+        baseline = json.loads(Path(args.compare).read_text())
+        print(compare_table(snapshot, baseline))
 
     if args.write_results:
         document = results_document(runtime, compile_time, sizes,

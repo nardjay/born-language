@@ -35,7 +35,8 @@ not claim otherwise.
 - **Checked arithmetic traps.** Division/remainder by zero (int and
   float, including `-0.0`) is a runtime error, not a crash.
   `INT64_MIN / -1` wraps like other overflow instead of trapping.
-- **Explicit failures.** Library failures (`fs`/`net`/`json`/`thread`/`server`/`gui`) are
+- **Explicit failures.** Library failures (`fs`/`net`/`json`/`thread`/`server`/`gui`/
+`crypto`/`db`/`regex`/`zip`/`csv`/`audio`/`notify`/`ffi`) are
   catchable with `try ... else err ... end`; the `else` block is
   required, so an error cannot be silently swallowed. Outside
   `try`, `lastError()` holds the most recent failure message, and
@@ -111,7 +112,8 @@ not claim otherwise.
   stdout/stdin, the clock, math, and an in-memory virtual file
   system that starts empty on every run. It has no access to the
   visitor's real files, environment, or network: `net`, `gui`,
-  `thread`, and `server` do not exist on the wasm target, and the
+  `thread`, `server`, `audio`, `notify`, and `ffi` do not exist
+  on the wasm target, and the
   module's memory is its own linear memory, isolated by the
   WebAssembly sandbox. Share links encode code in the URL hash,
   which stays in the browser (hashes are not sent to the server),
@@ -134,7 +136,7 @@ not claim otherwise.
   working directory — that harness is for your own modules, not a
   sandbox for untrusted ones. In the browser playground, an
   infinite loop freezes the tab (no worker isolation yet) and a
-  program can allocate up to the 512 MiB heap cap; the browser's
+  program can allocate up to the 1 GiB heap cap; the browser's
   own limits are the backstop.
 - **Plain HTTP is plain, and listeners bind all interfaces.**
   `server.listen`/`listenTls` bind dual-stack IPv6+IPv4 on all
@@ -150,7 +152,7 @@ not claim otherwise.
   numbers. Be careful with money, sizes, and counters near
   `9223372036854775807`.
 - **Heap memory growth.** Programs allocate from a garbage-collected
-  512 MiB heap (128 MiB on Android; section 12 of SPEC.md).
+  1 GiB heap since 3.3.0 (128 MiB on Android; section 12 of SPEC.md).
   Garbage is reclaimed
   automatically, so allocation churn alone does not grow memory
   without bound; a program whose *live* data grows without bound
@@ -175,10 +177,79 @@ not claim otherwise.
   out-of-range number wraps. These are documented semantics, not
   errors.
 
+## Library pack and FFI (since 3.2.0)
+
+- **`ffi` is unsafe and outside the safety guarantee.** Loading
+  a `.dll`/`.so` runs native code with the program's full
+  privileges. A wrong signature, bad pointer, use after
+  `ffi.close`, or a hostile library can crash the process or
+  corrupt memory. Born checks handles, argument counts, and
+  C-string allocation ownership, but it cannot check C
+  signatures. Only load libraries you trust, never load a path
+  an attacker controls, and treat `ffi` code like C code.
+  `import ffi` is a compile error on WebAssembly, so the
+  playground sandbox cannot reach it.
+- **`crypto` is not encryption.** SHA-256/HMAC and encodings
+  only; no cipher and no password hashing. `randomBytes` comes
+  from the OS CSPRNG and fails clearly where none exists
+  (WebAssembly) instead of returning weak bytes.
+- **`zip` rejects traversal names** on write and read (absolute
+  paths, drive letters, backslashes, `.`/`..` components), and
+  verifies CRC32. It does not extract by itself; where you
+  write entry contents is still your decision. Zip64,
+  encrypted, and multi-disk archives are rejected.
+- **`db` files are CRC-checked** and corrupt files fail at
+  `open`; the store is not encrypted and not safe against a
+  hostile writer with file access.
+- **`regex` backtracking is bounded** by a step budget, so a
+  hostile pattern/text pair fails with a clear error instead of
+  hanging the program.
+- **`audio`/`notify` shell out honestly on Linux**
+  (`aplay`/`paplay`/`notify-send`, direct process execution, no
+  shell) and queue through the Android Java shell; unavailable
+  output is `false`, never fake success.
+
+## Sockets, streams, pinning, URL imports (since 3.3.0)
+
+- **`socket` is raw, unencrypted TCP/UDP.** `socket.listen` and
+  `socket.udpBind` bind all interfaces (dual-stack), so the
+  port is reachable from other machines, not just localhost.
+  Traffic is readable and modifiable on the network path; use
+  `net`/`server` HTTPS for anything sensitive, and treat every
+  received byte as untrusted input: bound your reads
+  (`recv`/`recvFrom` take an explicit maximum), and keep
+  timeouts on (30 s default) so a silent peer cannot hold your
+  program forever. `import socket` is a compile error on
+  WebAssembly.
+- **`stream` follows the same path rules as `fs`.** It opens
+  exactly the path you give it, truncates on `openWrite`, and
+  buffers output until flush/close; it adds no sandbox.
+- **`gc.pin` is unsafe like `ffi`.** It hands C a raw address
+  into the Born heap. The address is valid only while pinned;
+  C writing out of bounds or after the last `gc.unpin` can
+  corrupt memory. Pinning is a lifetime tool, not a safety
+  boundary.
+- **Direct URL imports fetch, never execute.** Building a
+  program with `import "https://github.com/user/repo"` runs
+  the system `git` (argv list, never a shell; URLs and refs
+  validated) to clone into the package cache on first build,
+  then pins commit + SHA-256 in `born.lock`; later builds
+  verify the pin before compiling and can run `--offline`.
+  Fetching runs no package code — but compiling and running
+  the program afterwards runs that package's code with your
+  privileges, like any dependency. Pin a ref (`@v1.0.0`) for
+  anything you ship, and review `born.lock` changes like code
+  changes. The LSP never fetches.
+- **`big`/`dec` inputs are bounded by memory, not by a digit
+  cap** (except `big.pow`, which refuses results over
+  1000000 digits). Parsing or multiplying attacker-controlled
+  million-digit strings costs quadratic time; validate lengths
+  at your boundary if that matters.
+
 ## Android APKs (since 3.1.0)
 
 An Android APK contains a minimal Java host shell
-(`com.born.BornActivity`, about 8.2 KB of prebuilt dex embedded
+(`com.born.BornActivity`, 13,624 bytes of prebuilt dex embedded
 in the compiler) that hosts the Born ARM64 `libborn.so` over
 JNI. The shell is host glue only — surface, touch, keys, and
 the soft keyboard — and contains no app logic; the app code,
@@ -193,6 +264,10 @@ sign updates your installed app will accept. HTTPS does not
 work on Android yet and fails cleanly (above); do not send
 secrets over plain HTTP from an Android build. Born Notes was device-tested on an OPPO A18 (UI and keyboard
 working, no crash); other Android devices are not yet tested.
+Since 3.2.0 the manifest also requests `POST_NOTIFICATIONS`
+and the shell polls request files in app internal storage for
+queued notifications/audio; that queue is not yet
+device-verified.
 
 ## Language server (`born lsp`, since 2.9.0)
 

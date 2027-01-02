@@ -1,0 +1,415 @@
+// Born runtime socket module, written in Born (3.3.0): raw TCP
+// and UDP sockets, import socket. Built on the same transport
+// the net client and HTTP server use (netConnect / platListen /
+// platAccept / netSendAll / netRecv in the platform files), plus
+// small platform hooks for UDP, local port, and timeouts. Not
+// supported on the wasm target (compile error, like net).
+//
+// Data is Born strings, which are binary-safe (length-prefixed,
+// NUL bytes included), the same convention as net/server bodies
+// and zip/db contents. Errors follow the library convention:
+// catchable in try, sentinel (0 / "" / false / -1) outside, with
+// lastError() set. A socket id is not thread-safe: use one id
+// from one thread at a time (a listener may accept in one thread
+// while accepted sockets are handled in others). Ids are reused
+// after close. There is no TLS here: use net/server for HTTPS.
+//
+// Entry block (scanned, so fromHost stays rooted): kind +0
+// (1 TCP connection, 2 TCP listener, 3 UDP), platform socket +8,
+// timeout ms +16, last sender host string +24, last sender
+// port +32.
+
+import raw
+
+var gSockets int = 0
+
+fun sockFail(msg str)
+  signalError(strFromCstr(litBytes(msg)))
+end
+
+fun sockEntry(id int) int
+  if id < 1 or id > 256 or gSockets == 0
+    ret 0
+  end
+  ret raw.load64(gSockets + (id - 1) * 8)
+end
+
+fun sockAlloc(kind int, sock int, timeoutMs int) int
+  if gSockets == 0
+    gSockets = gcAllocCommon(256 * 8, 0, 1)
+  end
+  var slot int = -1
+  var i int = 0
+  while i < 256
+    if raw.load64(gSockets + i * 8) == 0
+      slot = i
+      break
+    end
+    i += 1
+  end
+  if slot < 0
+    netClose(sock)
+    sockFail("socket: too many open sockets (max 256 at once)")
+    ret 0
+  end
+  var entry int = gcAllocCommon(64, 0, 1)
+  raw.store64(entry, kind)
+  raw.store64(entry + 8, sock)
+  raw.store64(entry + 16, timeoutMs)
+  raw.store64(entry + 24, emptyStr())
+  raw.store64(entry + 32, 0)
+  raw.store64(gSockets + slot * 8, entry)
+  platSockSetTimeout(sock, timeoutMs)
+  clearError()
+  ret slot + 1
+end
+
+fun sockCheckPort(port int, who str, allowZero bool) bool
+  var low int = 1
+  if allowZero
+    low = 0
+  end
+  if port < low or port > 65535
+    if allowZero
+      sockFail("socket: port must be between 0 and 65535 (0 picks a free port)")
+    else
+      sockFail("socket: port must be between 1 and 65535")
+    end
+    ret false
+  end
+  ret true
+end
+
+fun sockCheckHost(host int, who str) bool
+  if strLen(host) == 0 or strHasNul(host)
+    sockFail("socket: host must be a non-empty name or IP address without NUL bytes")
+    ret false
+  end
+  ret true
+end
+
+fun sockKind(id int, kind int, who str, want str) int
+  var entry int = sockEntry(id)
+  if entry == 0
+    sockFail(who)
+    ret 0
+  end
+  if raw.load64(entry) != kind
+    sockFail(want)
+    ret 0
+  end
+  ret entry
+end
+
+// TCP client: resolve host (name, IPv4, or IPv6; localhost and
+// literals never touch DNS) and connect. The connect itself is
+// bounded (about 15 seconds across candidates, like net);
+// afterwards the socket timeout defaults to 30 seconds.
+fun rt_socket_connect(host int, port int) int
+  if not sockCheckHost(host, "socket.connect")
+    ret 0
+  end
+  if not sockCheckPort(port, "socket.connect", false)
+    ret 0
+  end
+  var sock int = netConnect(strBytes(host), port)
+  if sock < 0
+    var msg int = errDetail("socket.connect: cannot connect to ", host)
+    msg = rt_str_concat(msg, litStr(":"))
+    msg = rt_str_concat(msg, rt_int_str(port))
+    signalError(msg)
+    ret 0
+  end
+  ret sockAlloc(1, sock, 30000)
+end
+
+// TCP listener on all interfaces, dual-stack IPv6+IPv4 where
+// available (like server.listen). Port 0 picks a free port;
+// read it back with socket.localPort.
+fun rt_socket_listen(port int) int
+  if not sockCheckPort(port, "socket.listen", true)
+    ret 0
+  end
+  var sock int = platListen(port, 0)
+  if sock < 0
+    var msg int = rt_str_concat(litStr("socket.listen: cannot listen on port "), rt_int_str(port))
+    msg = rt_str_concat(msg, litStr(" (already in use?)"))
+    signalError(msg)
+    ret 0
+  end
+  ret sockAlloc(2, sock, 30000)
+end
+
+fun rt_socket_accept(listener int) int
+  var entry int = sockKind(listener, 2, "socket.accept: bad socket id (closed?)", "socket.accept: this socket is not a listener")
+  if entry == 0
+    ret 0
+  end
+  var timeoutMs int = raw.load64(entry + 16)
+  if timeoutMs > 0 and not platAcceptWait(raw.load64(entry + 8), timeoutMs)
+    sockFail("socket.accept: timed out waiting for a connection")
+    ret 0
+  end
+  var sock int = platAccept(raw.load64(entry + 8))
+  if sock < 0
+    if sock == -11 or platSockTimedOut()
+      sockFail("socket.accept: timed out waiting for a connection")
+    else
+      sockFail("socket.accept: accept failed (listener closed?)")
+    end
+    ret 0
+  end
+  ret sockAlloc(1, sock, raw.load64(entry + 16))
+end
+
+// Send all of data; returns the byte count. A partial send is
+// retried internally, so success always means everything went
+// out. Failure (closed peer, timeout) is a catchable error.
+fun rt_socket_send(id int, data int) int
+  var entry int = sockKind(id, 1, "socket.send: bad socket id (closed?)", "socket.send: this socket is not a TCP connection")
+  if entry == 0
+    ret -1
+  end
+  if strLen(data) > 0 and not netSendAll(raw.load64(entry + 8), strBytes(data), strLen(data))
+    sockFail("socket.send: send failed (timed out or connection closed)")
+    ret -1
+  end
+  clearError()
+  ret strLen(data)
+end
+
+// Receive up to maxBytes. Returns "" when the peer closed the
+// connection cleanly; a timeout or other failure is a catchable
+// error, so "" always means closed, never "try again".
+fun rt_socket_recv(id int, maxBytes int) int
+  var entry int = sockKind(id, 1, "socket.recv: bad socket id (closed?)", "socket.recv: this socket is not a TCP connection")
+  if entry == 0
+    ret emptyStr()
+  end
+  if maxBytes < 1 or maxBytes > 16777216
+    sockFail("socket.recv: maxBytes must be between 1 and 16777216")
+    ret emptyStr()
+  end
+  var buf int = gcAllocCommon(maxBytes, 8, 1)
+  var got int = netRecv(raw.load64(entry + 8), buf, maxBytes)
+  if got < 0
+    if got == -11 or platSockTimedOut()
+      sockFail("socket.recv: timed out waiting for data")
+    else
+      sockFail("socket.recv: receive failed (connection reset?)")
+    end
+    ret emptyStr()
+  end
+  clearError()
+  ret rt_str_new(buf, got)
+end
+
+// UDP socket bound to a local port on all interfaces,
+// dual-stack where available. Port 0 picks a free port.
+fun rt_socket_udp_bind(port int) int
+  if not sockCheckPort(port, "socket.udpBind", true)
+    ret 0
+  end
+  var sock int = platUdpBind(port)
+  if sock < 0
+    var msg int = rt_str_concat(litStr("socket.udpBind: cannot bind UDP port "), rt_int_str(port))
+    msg = rt_str_concat(msg, litStr(" (already in use?)"))
+    signalError(msg)
+    ret 0
+  end
+  ret sockAlloc(3, sock, 30000)
+end
+
+// Send one datagram. The host is resolved on every call, so a
+// name costs a DNS lookup per datagram; use an IP literal for
+// high-rate traffic. Returns the byte count sent.
+fun rt_socket_send_to(id int, host int, port int, data int) int
+  var entry int = sockKind(id, 3, "socket.sendTo: bad socket id (closed?)", "socket.sendTo: this socket is not a UDP socket")
+  if entry == 0
+    ret -1
+  end
+  if not sockCheckHost(host, "socket.sendTo")
+    ret -1
+  end
+  if not sockCheckPort(port, "socket.sendTo", false)
+    ret -1
+  end
+  if strLen(data) > 65507
+    sockFail("socket.sendTo: datagram too large (max 65507 bytes)")
+    ret -1
+  end
+  var sent int = platSendTo(raw.load64(entry + 8), strBytes(host), port, strBytes(data), strLen(data))
+  if sent < 0
+    var msg int = errDetail("socket.sendTo: cannot send to ", host)
+    msg = rt_str_concat(msg, litStr(":"))
+    msg = rt_str_concat(msg, rt_int_str(port))
+    signalError(msg)
+    ret -1
+  end
+  clearError()
+  ret sent
+end
+
+fun sockFormatIpv4(bytes int) int
+  var buf int = gcAllocCommon(64, 8, 1)
+  var n int = 0
+  var i int = 0
+  while i < 4
+    if i > 0
+      raw.store8(buf + n, 46)
+      n += 1
+    end
+    n += fmtInt(buf + n, raw.load8(bytes + i))
+    i += 1
+  end
+  ret rt_str_new(buf, n)
+end
+
+fun sockFormatHost(addrOut int) int
+  var family int = raw.load64(addrOut)
+  var bytes int = addrOut + 16
+  if family == 2
+    ret sockFormatIpv4(bytes)
+  end
+  // IPv4-mapped IPv6 (::ffff:a.b.c.d) prints as the IPv4 form,
+  // which is what a dual-stack socket reports for IPv4 peers.
+  var mapped bool = true
+  var j int = 0
+  while j < 10
+    if raw.load8(bytes + j) != 0
+      mapped = false
+    end
+    j += 1
+  end
+  if raw.load8(bytes + 10) != 255 or raw.load8(bytes + 11) != 255
+    mapped = false
+  end
+  if mapped
+    ret sockFormatIpv4(bytes + 12)
+  end
+  var buf int = gcAllocCommon(64, 8, 1)
+  var n int = 0
+  var hex int = litBytes("0123456789abcdef")
+  var g int = 0
+  while g < 8
+    if g > 0
+      raw.store8(buf + n, 58)
+      n += 1
+    end
+    var v int = raw.shl(raw.load8(bytes + g * 2), 8) + raw.load8(bytes + g * 2 + 1)
+    if v == 0
+      raw.store8(buf + n, 48)
+      n += 1
+    else
+      var shift int = 12
+      var started bool = false
+      while shift >= 0
+        var digit int = raw.band(raw.ushr(v, shift), 15)
+        if digit != 0 or started
+          started = true
+          raw.store8(buf + n, raw.load8(hex + digit))
+          n += 1
+        end
+        shift -= 4
+      end
+    end
+    g += 1
+  end
+  ret rt_str_new(buf, n)
+end
+
+// Receive one datagram (truncated to maxBytes if longer; the
+// rest is discarded, as UDP does). The sender is available from
+// socket.fromHost / socket.fromPort until the next recvFrom on
+// this socket. An empty datagram returns "".
+fun rt_socket_recv_from(id int, maxBytes int) int
+  var entry int = sockKind(id, 3, "socket.recvFrom: bad socket id (closed?)", "socket.recvFrom: this socket is not a UDP socket")
+  if entry == 0
+    ret emptyStr()
+  end
+  if maxBytes < 1 or maxBytes > 65536
+    sockFail("socket.recvFrom: maxBytes must be between 1 and 65536")
+    ret emptyStr()
+  end
+  var buf int = gcAllocCommon(maxBytes, 8, 1)
+  var addrOut int = gcAllocCommon(64, 8, 1)
+  var got int = platRecvFrom(raw.load64(entry + 8), buf, maxBytes, addrOut)
+  if got < 0
+    if got == -11 or platSockTimedOut()
+      sockFail("socket.recvFrom: timed out waiting for a datagram")
+    else
+      sockFail("socket.recvFrom: receive failed")
+    end
+    ret emptyStr()
+  end
+  raw.store64(entry + 24, sockFormatHost(addrOut))
+  raw.store64(entry + 32, raw.load64(addrOut + 8))
+  clearError()
+  ret rt_str_new(buf, got)
+end
+
+fun rt_socket_from_host(id int) int
+  var entry int = sockKind(id, 3, "socket.fromHost: bad socket id (closed?)", "socket.fromHost: this socket is not a UDP socket")
+  if entry == 0
+    ret emptyStr()
+  end
+  clearError()
+  ret raw.load64(entry + 24)
+end
+
+fun rt_socket_from_port(id int) int
+  var entry int = sockKind(id, 3, "socket.fromPort: bad socket id (closed?)", "socket.fromPort: this socket is not a UDP socket")
+  if entry == 0
+    ret -1
+  end
+  clearError()
+  ret raw.load64(entry + 32)
+end
+
+fun rt_socket_local_port(id int) int
+  var entry int = sockEntry(id)
+  if entry == 0
+    sockFail("socket.localPort: bad socket id (closed?)")
+    ret -1
+  end
+  var port int = platLocalPort(raw.load64(entry + 8))
+  if port < 0
+    sockFail("socket.localPort: cannot read the local port")
+    ret -1
+  end
+  clearError()
+  ret port
+end
+
+// Timeout for recv/send/accept/recvFrom on this socket, in
+// milliseconds. 0 waits forever. The default is 30000. A
+// listener's timeout is inherited by accepted sockets.
+fun rt_socket_set_timeout(id int, ms int) int
+  var entry int = sockEntry(id)
+  if entry == 0
+    sockFail("socket.setTimeout: bad socket id (closed?)")
+    ret 0
+  end
+  if ms < 0 or ms > 86400000
+    sockFail("socket.setTimeout: timeout must be between 0 and 86400000 ms (0 waits forever)")
+    ret 0
+  end
+  raw.store64(entry + 16, ms)
+  platSockSetTimeout(raw.load64(entry + 8), ms)
+  clearError()
+  ret 1
+end
+
+// Close a socket. False when the id is bad or already closed
+// (a plain answer, not an error).
+fun rt_socket_close(id int) int
+  var entry int = sockEntry(id)
+  if entry == 0
+    clearError()
+    ret 0
+  end
+  raw.store64(gSockets + (id - 1) * 8, 0)
+  netClose(raw.load64(entry + 8))
+  clearError()
+  ret 1
+end

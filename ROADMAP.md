@@ -516,6 +516,55 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   additions (for example Android HTTPS if a TLS path that fits
   Born's size and honesty rules appears).
 
+### Born 3.2.0 — Library pack and FFI
+
+- Nine Born-written stdlib modules (`runtime-born/libs.born`):
+  `crypto`, `db`, `regex`, `zip`, `csv`, `audio`, `notify`,
+  `game`, and UNSAFE `ffi` (load `.dll`/`.so`, typed calls,
+  max 8 args, no variadic/struct-by-value/callbacks/mixed
+  int+double). WASM gets crypto/db/regex/zip/csv/game;
+  audio/notify/ffi are compile errors there. Android shell
+  gained queued notifications/audio and `POST_NOTIFICATIONS`.
+- One complete release zip with per-platform folders
+  (`windows/`, `linux/`, `android/`, `docs/`, `examples/`,
+  `source/`, `web/`), install README, and `SHA256SUMS.txt`.
+- Proof: 264/264 tests under both compilers, fuzz 600 clean
+  per compiler, wasm 134/134 applicable with
+  `node --stack-size=4096`, stage 2 == stage 3 byte-identical,
+  Wine `born.exe`/`main.exe` smoke, Android APK structural
+  verification. Remaining gaps: physical Windows PC run,
+  Android device verification of notify/audio/ffi, Linux
+  audio/notify with the external tools installed.
+
+### Born 3.3.0 — Sockets, streams, exact numbers, URL imports, complete docs
+
+- Blueprint production gaps closed: raw TCP/UDP `socket`
+  (timeouts, binary-safe, dual-stack; compile error on wasm),
+  buffered `stream` file IO (64 KiB, line iteration, wasm
+  virtual FS included), `gc.pin`/`gc.unpin` for FFI pointers
+  (reference-counted roots surviving collection, UNSAFE like
+  `ffi`), and direct git URL imports in code
+  (`import "https://github.com/user/repo@v1.0.0"`) pinned
+  through the existing package cache + `born.lock`, offline
+  builds included, no code execution on fetch.
+- Library completeness: `big`/`dec` exact arithmetic on decimal
+  strings, `math` gcd/lcm/statistics/formatting, `str`
+  padding and grapheme clusters (practical UAX #29 subset).
+- Docs 10/10 pass: `docs/STDLIB.md` generated from the checker
+  signatures documents all 276 public functions with
+  compile-checked examples (generation fails if one is
+  missing); new `docs/FAQ.md`; guide/spec/limitations/security/
+  stability/website swept for stale text. Benchmark
+  reproduction is one command (`benchmarks/run_benchmarks.py`).
+- GC heap 512 MiB -> 1 GiB (Android stays 128 MiB; Windows
+  commits on demand) because the compiler self-build outgrew
+  512 MiB with the larger runtime.
+- Remaining gaps, documented in LIMITATIONS.md: physical
+  Windows PC run, Android device verification of the new
+  socket/stream paths, full UAX #29 segmentation,
+  normalization/locale collation, HTTP/2, JPEG, DAP, registry
+  ecosystem size, independent audit.
+
 ## Ideas, not committed
 
 These are candidates only. They need Xay's approval and a design

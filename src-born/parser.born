@@ -288,7 +288,16 @@ fun parseProgramEx(file str, toks list Token, isMain bool, requireStart bool) Pr
           push(pathParts, str.slice(part, 2, len(part)))
         end
         var path = str.join(pathParts, "")
-        if str.endsWith(path, ".born") and len(path) >= 6
+        if isUrlImportSpec(path)
+          // Direct URL import: import "https://github.com/u/r"
+          // (optionally @ref, optionally `as alias`; the alias
+          // defaults to the sanitized repo name).
+          var urlAlias = parseImportAlias(t, urlImportAlias(path))
+          if urlAlias == ""
+            parseErrorAt(t, "cannot derive a module name from '" + path + "'; add an alias, like: import \"" + path + "\" as mylib")
+          end
+          push(prog.imports, makeUrlImportEntry(path, t.line, t.col, urlAlias))
+        else if str.endsWith(path, ".born") and len(path) >= 6
           // File import, plain or namespaced with `as alias`.
           var alias = parseImportAlias(t, "")
           push(prog.imports, makeFileImportEntry(path, t.line, t.col, alias))
@@ -299,7 +308,7 @@ fun parseProgramEx(file str, toks list Token, isMain bool, requireStart bool) Pr
           var alias = parseImportAlias(t, path)
           push(prog.imports, makePackageImportEntry(path, t.line, t.col, alias))
         else
-          parseErrorAt(t, "imported file must be a .born file: import \"" + path + "\" (for a package write: import \"mathx\")")
+          parseErrorAt(t, "imported file must be a .born file: import \"" + path + "\" (for a package write: import \"mathx\", or import a git URL directly: import \"https://github.com/user/mathx\")")
         end
         parseEndOfLine()
         parseSkipNewlines()
@@ -310,7 +319,7 @@ fun parseProgramEx(file str, toks list Token, isMain bool, requireStart bool) Pr
         parseErrorAt(t, "module 'raw' is runtime-only (it exists so the Born runtime itself can be written in Born); normal programs cannot import it")
       end
       if not isModuleName(mod)
-        parseErrorAt(t, "unknown module '" + mod + "' (modules are: fs, net, json, math, time, str, os, bit, gc, gui, thread, server; for your own file write: import \"helper.born\")")
+        parseErrorAt(t, "unknown module '" + mod + "' (modules are: fs, net, json, math, time, str, os, bit, gc, gui, thread, server, crypto, db, regex, zip, csv, audio, notify, game, ffi, socket, stream, big, dec; for your own file write: import \"helper.born\")")
       end
       pushUniqueStr(prog.imports, mod)
       pushUniqueStr(myModules, mod)

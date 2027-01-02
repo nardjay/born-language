@@ -112,10 +112,10 @@
               "name": "support.function.born"
             }
           },
-          "match": "\\b(fs|net|json|math|time|str|os|bit|gc|gui|thread|server)(\\.)([A-Za-z_][A-Za-z0-9_]*)"
+          "match": "\\b(fs|net|json|math|time|str|os|bit|gc|gui|thread|server|crypto|db|regex|zip|csv|audio|notify|game|ffi|socket|stream|big|dec)(\\.)([A-Za-z_][A-Za-z0-9_]*)"
         },
         {
-          "match": "(?<=^import\\s)\\b(fs|net|json|math|time|str|os|bit|gc|gui|thread|server)\\b",
+          "match": "(?<=^import\\s)\\b(fs|net|json|math|time|str|os|bit|gc|gui|thread|server|crypto|db|regex|zip|csv|audio|notify|game|ffi|socket|stream|big|dec)\\b",
           "name": "support.module.born"
         }
       ]

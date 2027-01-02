@@ -12,11 +12,12 @@
 //   0x0010000-0x0800000 runtime data (globals + literals)
 //   0x0800000-0x1800000 user data (globals + literals)
 //   0x1800000-0x2800000 shadow stack, grows down from 0x2800000
-//   0x2800000-0x4000000 platArena bump region (tables + GC meta)
-//   0x4000000-0x24000000 GC heap (512 MiB, grown on demand)
-// Memory starts at 1024 pages (64 MiB = 0x4000000), so everything
-// below the heap is committed from the start and the heap is
-// exactly the grown part (platCommit). Born has no hex literals;
+//   0x2800000-0x5000000 platArena bump region (tables + GC meta)
+//   0x5000000-0x45000000 GC heap (1 GiB, grown on demand)
+// Memory starts at 2048 pages (128 MiB = 0x8000000), so everything
+// below the heap plus the first heap pages is committed from the
+// start and the rest grows on demand (platCommit). Born has no
+// hex literals;
 // the decimals below carry their hex in comments.
 
 import raw
@@ -73,19 +74,19 @@ fun platExit(code int)
 end
 
 fun platArena(size int) int
-  if size == 536870912
-    // The GC heap: fixed base 0x4000000, grown on demand by
+  if size == 1073741824
+    // The GC heap: fixed base 0x5000000, grown on demand by
     // platCommit as the bump top advances. Grown pages are zero.
-    ret 67108864
+    ret 83886080
   end
-  if size <= 0 or size > 25165824
+  if size <= 0 or size > 41943040
     ret 0
   end
   var need int = raw.band(size + 15, raw.bnot(15))
   if gArenaTop == 0
     gArenaTop = 41943040
   end
-  if need > 67108864 - gArenaTop
+  if need > 83886080 - gArenaTop
     ret 0
   end
   var r int = gArenaTop
@@ -99,14 +100,14 @@ fun platArena(size int) int
 end
 
 // End of committed linear memory. In rt_init this is the initial
-// 64 MiB, i.e. exactly the heap base; the first heap bump grows.
+// 128 MiB, past the heap base; later heap bumps grow it.
 fun platCommittedEnd() int
   ret raw.hostMemSize() * 65536
 end
 
 // Grow memory so [0, endAddr) is committed; update gMemCommitted.
 // Grows in 16 MiB steps (allocation-heavy programs should not pay
-// a host call per block), capped at the heap end 0x24000000. If
+// a host call per block), capped at the heap end 0x45000000. If
 // the slack step fails at the memory limit, retry with the exact
 // pages needed before giving up. Returns false when endAddr still is
 // not committed; callers then collect/retry or report OOM, and
@@ -116,8 +117,8 @@ fun platCommit(endAddr int) bool
     ret true
   end
   var target int = raw.band(endAddr + 16777215, raw.bnot(16777215))
-  if target > 603979776
-    target = 603979776
+  if target > 1157627904
+    target = 1157627904
   end
   var cur int = raw.hostMemSize() * 65536
   if target > cur
@@ -333,6 +334,63 @@ end
 
 fun platOsName() int
   ret litStr("wasm")
+end
+
+// ---------------------------------------------------------------- library pack hooks (3.2.0)
+// The wasm host interface has no random source and no rename
+// (adding host imports would break existing hosts), so
+// crypto.randomBytes fails clearly here and platRename is a
+// copy + remove over the virtual file system: correct, but not
+// atomic. audio/notify/ffi are rejected at compile time on wasm;
+// these stubs only satisfy the linker.
+
+fun platRandomBytes(buf int, n int) bool
+  ret false
+end
+
+fun platRename(fromPath int, toPath int) bool
+  var fromStr int = strFromCstr(fromPath)
+  var data int = libReadFileQuiet(fromStr)
+  if data == 0
+    ret false
+  end
+  slotSuppressAdd(1)
+  var wrote int = rt_fs_write(strFromCstr(toPath), data)
+  if wrote != 0
+    rt_fs_remove(fromStr)
+  end
+  slotSuppressAdd(0 - 1)
+  ret wrote != 0
+end
+
+fun platBeep(freq int, ms int) bool
+  ret false
+end
+
+fun platPlayWav(path int) bool
+  ret false
+end
+
+// ffi is rejected at compile time on wasm; these stubs only
+// satisfy the linker for the shared libs.born code.
+fun platFfiLoad(path int) int
+  ret 0
+end
+
+fun platFfiSymbol(handle int, name int) int
+  ret 0
+end
+
+fun platFfiClose(handle int) bool
+  ret false
+end
+
+fun platFfiError() int
+  ret litStr("ffi is not supported on the wasm target")
+end
+
+fun platNotify(title int, body int) bool
+  ret false
 end
 
 // No processes in the browser sandbox: os.run/os.capture fail

@@ -43,7 +43,7 @@ build.bat                  :: Windows: MinGW g++ if present, else MSVC cl
 Check:
 
 ```sh
-./born --version           # Born 3.1.0
+./born --version           # Born 3.3.0
 ./born build examples/main.born -o main && ./main
 # hello Xay / 45 / 55
 ```
@@ -115,11 +115,12 @@ node tools/run_wasm_tests.mjs --born ./born
 node tools/wasm-host.mjs program.wasm      # run one module
 ```
 
-Cases importing `net`/`gui`/`thread`/`server` are skipped there
+Cases importing `net`/`gui`/`thread`/`server`/`audio`/`notify`/`ffi`/`socket`
+are skipped there
 (unsupported on wasm); everything else must match the native
 expected stdout/exit/stderr exactly. One deep-recursion case
 exceeds Node's default host stack and needs
-`node --stack-size=8192 tools/run_wasm_tests.mjs` to pass; that
+`node --stack-size=4096 tools/run_wasm_tests.mjs` to pass; that
 is a host limit, reported as a failure by default, not hidden. Optimizer changes need a
 semantics regression case proving the transformation preserves
 behavior (see `tests/cases/87-optimizer-tricky.born`).
@@ -129,7 +130,14 @@ behavior (see `tests/cases/87-optimizer-tricky.born`).
 ```sh
 python3 benchmarks/run_benchmarks.py                  # print tables
 python3 benchmarks/run_benchmarks.py --write-results  # update RESULTS.md
+python3 benchmarks/run_benchmarks.py --json-out base.json   # save a snapshot
+python3 benchmarks/run_benchmarks.py --compare base.json    # rerun + diff
+python3 benchmarks/run_benchmarks.py --born ./born-born2    # other compiler
 ```
+
+One command reruns the whole suite; `--compare` diffs Born
+medians against a saved snapshot from the same machine
+(negative = faster now; a few percent is run-to-run noise).
 
 Method is documented in `benchmarks/RESULTS.md`: fair workloads
 read their size from stdin, outputs are verified before timing,
@@ -137,6 +145,47 @@ languages are interleaved, median of 11 runs. Report numbers
 honestly, win or lose, and compare against the previous release in
 the same session when claiming a speed change. Correctness beats
 speed: a faster wrong program is a bug.
+
+## Standard-library reference
+
+`docs/STDLIB.md` documents every public library function with
+an example. It is generated from the checker's signature table
+(`src-born/checker.born`), the LSP one-line docs
+(`src-born/lsp.born`), and the examples in
+`tools/stdlib_examples.py`:
+
+```sh
+python3 tools/gen_stdlib_ref.py                 # regenerate docs/STDLIB.md
+python3 tools/gen_stdlib_ref.py --check         # fail if it is stale
+python3 tools/gen_stdlib_ref.py --check --check-examples --born ./born-born2
+```
+
+Generation fails if any public function lacks a doc or an
+example, or if a doc/example names a function that does not
+exist, so a new library function is not done until it is
+documented. `--check-examples` compile-checks every example.
+
+## Continuous integration, exactly
+
+`.github/workflows/ci.yml` runs on every push and pull request:
+
+- **Linux job (full):** build the C++ bootstrap, check runtime
+  blobs are current, self-host (stage 2 == stage 3 byte
+  compare), the full test suite under both compilers, the fuzz
+  harness (600 cases) under both compilers, the WebAssembly
+  case suite under Node, the standard-library reference check
+  (including compile-checking all 276 examples), and
+  `born fmt --check` on the examples.
+- **Windows job (smoke, not the full suite):** build with MSVC
+  (`build.bat`), `--version`, build and run `examples/main.born`
+  (output checked), modules/fmt/JSON-diagnostics smoke, build
+  the Born-written compiler, and run the LSP tests under both
+  compilers. The full suite does not run on Windows CI yet:
+  parts of the runner assume POSIX fixtures and local servers,
+  so Windows coverage is the smoke set above plus Wine
+  verification at release time (see the release procedure).
+  That gap is stated, not hidden: a green Windows job means
+  "builds and smokes on real Windows", not "full suite passed".
 
 ## Runtime blobs
 
@@ -150,7 +199,7 @@ the wasm target), embedded in both compilers as
 (`main-linux.born`, `main-windows.born`, `main-wasm.born`,
 `main-android.born`); a
 change to shared runtime code (`core.born`, `fs-os.born`,
-`json.born`) affects every target, a change to
+`json.born`, `libs.born`) affects every target, a change to
 `platform-wasm.born` affects only wasm, and a change to
 `platform-android.born` affects only Android. The runtime
 uses `import raw` intrinsics that only `born emit-runtime`
@@ -200,6 +249,8 @@ src/born.cpp          the C++ bootstrap compiler (same language;
                       builds src-born/ the first time)
 runtime-born/         the Born runtime, written in Born (core,
                       fs-os, json, net, gui, thread, server,
+                      libs (crypto/db/regex/zip/csv/audio/
+                      notify/game/ffi),
                       platform-linux/windows/wasm/android)
 src/runtime_blobs.h   generated runtime machine code (do not edit)
 tools/gen_debug_data.py  regenerates src-born/debug-data.born from
@@ -273,7 +324,9 @@ always be valid JSON. Run it after parser/checker/codegen changes.
    the same change: README.md, SPEC.md, TUTORIAL.md,
    LIMITATIONS.md, ROADMAP.md, CHANGELOG.md, CONTRIBUTING.md,
    SECURITY.md, STABILITY.md, `android-shell/README.md`, and
-   the website copy in `website/build.py`. Docs are English
+   the website copy in `website/build.py`, `docs/STDLIB.md`
+   (regenerate with `tools/gen_stdlib_ref.py`), `docs/FAQ.md`,
+   and `docs/TUTORIAL-FULL.md`. Docs are English
    only. Claims must match reality:
    CI runs on GitHub Actions (Linux + Windows, every push;
    first green run 2027-01-02), but do not say a GitHub
@@ -305,14 +358,19 @@ always be valid JSON. Run it after parser/checker/codegen changes.
    JNI exports). Born Notes is device-tested on an OPPO A18
    (UI and keyboard working, no crash); never claim device
    verification for other devices from structural checks alone.
-6. Package `born-X.Y.Z.zip` from a clean tree (source, docs,
-   examples, tests, benchmarks, tools, assets, `.github/`,
-   `editors/`, `website/` including `website/born.wasm`, `born.exe`,
-   `main.exe`; no local tool downloads, no old zips, no
-   `website/dist/` build output).
-   Include `SHA256SUMS.txt` inside the zip with the SHA-256 of
-   `born.exe`, `main.exe`, and `website/born.wasm`, and record
-   the zip's own SHA-256 in the release notes.
+6. Package one complete `born-X.Y.Z.zip` from a clean tree
+   with clear per-platform folders: `windows/` (`born.exe`,
+   `main.exe`), `linux/` (`born`, `main`), `android/` (signed
+   sample APK and ARM64 console ELF), `docs/`, `examples/`,
+   `source/` (full source tree: compiler, runtime, tests,
+   benchmarks, tools, assets, `.github/`, `editors/`,
+   `website/` including `website/born.wasm`), and `web/`
+   (`born.wasm`); no local tool downloads, no old zips, no
+   `website/dist/` build output, no scratch binaries. The zip
+   root README carries install instructions per platform in
+   English. Include `SHA256SUMS.txt` inside the zip with the
+   SHA-256 of every packaged binary, and record the zip's own
+   SHA-256 in the release notes.
 7. Verify the zip from a clean extract: build the bootstrap,
    stage 1, stage 2, byte-compare stage 2 vs stage 3, run the
    full test suite against stage 2, verify the checksums, and

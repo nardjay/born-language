@@ -1,4 +1,4 @@
-# Born stability promise (since 3.0.0; current release 3.1.0)
+# Born stability promise (since 3.0.0; current release 3.3.0)
 
 Born 3.0.0 is the first release with a written stability promise.
 This document is that promise. It is deliberately simple: no
@@ -93,7 +93,7 @@ Stable (covered by this promise and the test suite):
 - **Linux x86-64** — native ELF output and the `born` compiler.
   The full test suite runs on Linux under both compilers.
 - **WebAssembly** — `--target wasm`, the console core of the
-  language (no `net`/`gui`/`thread`/`server`; see SPEC.md
+  language (no `net`/`gui`/`thread`/`server`/`audio`/`notify`/`ffi`; see SPEC.md
   section 13.2). The wasm host interface described in SPEC.md is
   part of the promise within 3.x.
 - **Android ARM64** (since 3.1.0) — `--target android` (signed
@@ -150,5 +150,14 @@ this promise:
   semantic-versioning intent informally (see README.md); 3.0.0
   makes it a written commitment and is itself a major bump so the
   promise starts clean.
+- 3.3.0: `socket`, `stream`, `big`, `dec` modules, `gc.pin`/
+  `gc.unpin`, `math` statistics/formatting, `str` padding and
+  grapheme clusters, and direct URL imports added; GC heap
+  grown 512 MiB -> 1 GiB (a capacity increase, not a semantic
+  change); generated standard-library reference
+  (docs/STDLIB.md) becomes part of the documented surface.
+- 3.2.0: library pack and FFI added (`crypto`, `db`, `regex`,
+  `zip`, `csv`, `audio`, `notify`, `game`, `ffi`); `ffi` is
+  explicitly unsafe and outside the memory-safety guarantee.
 - 3.1.0: Android ARM64 added as a supported platform (minor
   release, backward compatible; device-tested on an OPPO A18).

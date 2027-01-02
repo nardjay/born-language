@@ -5,7 +5,7 @@
 <style>body{background:#121110;color:#e8e2d9;font:16px/1.6 system-ui,sans-serif;margin:24px}pre{background:#1b1917;border:1px solid #33302b;padding:16px;white-space:pre-wrap;word-break:break-word}</style>
 </head><body><pre id="out"></pre>
 <script>
-const out=document.getElementById('out');
+const outBuf=document.getElementById('out');
 const dec=new TextDecoder(),enc=new TextEncoder();
 let mem=null;const files=new Map(),handles=new Map();let nextH=3;
 let stdin=new Uint8Array(0),stdinPos=0;

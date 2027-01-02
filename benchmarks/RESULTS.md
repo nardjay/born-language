@@ -1,6 +1,6 @@
 # Born benchmark results
 
-Measured 2027-01-02 06:34 UTC by `run_benchmarks.py` in this directory.
+Measured 2027-01-02 11:43 UTC by `run_benchmarks.py` in this directory.
 Every number below comes from that run; re-run the script to reproduce.
 
 ## Results
@@ -9,48 +9,48 @@ Median wall time over 11 timed runs per program (plus 1 discarded warm-up run ea
 
 | Workload | Born (ms) | C (ms) | C++ (ms) | Born / C |
 |---|---:|---:|---:|---:|
-| fib-input (fib(32), n from stdin) | 1.53 | 7.66 | 7.75 | 0.20x |
-| loop-input (sum 0..n-1, n=50M from stdin) | 16.05 | 32.12 | 32.24 | 0.50x |
-| nested loops (3000x3000, n from stdin) | 15.86 | 15.86 | 15.99 | 1.00x |
-| call-heavy (20M small calls, n from stdin) | 164.70 | 164.75 | 164.83 | 1.00x |
-| list push/sum (2M, n from stdin) | 16.22 | 32.31 | 32.40 | 0.50x |
-| string building (8000 concats, n from stdin) | 32.25 | 164.63 | 164.97 | 0.20x |
-| record access (1M records, n from stdin) | 64.75 | 64.57 | 64.59 | 1.00x |
-| empty program (startup) | 1.39 | 1.45 | 1.49 | 0.96x |
-| loop10m (sum 0..9,999,999, constant) | 3.54 | 1.49 | 1.46 | 2.37x |
-| fib30 (recursive fib(30), constant) | 1.60 | 3.75 | 3.81 | 0.43x |
-| compile fib program | 8.07 | 114.58 | 164.82 | 0.07x |
+| fib-input (fib(32), n from stdin) | 1.46 | 7.63 | 7.67 | 0.19x |
+| loop-input (sum 0..n-1, n=50M from stdin) | 16.00 | 32.09 | 32.17 | 0.50x |
+| nested loops (3000x3000, n from stdin) | 15.95 | 31.94 | 32.04 | 0.50x |
+| call-heavy (20M small calls, n from stdin) | 164.70 | 164.67 | 164.73 | 1.00x |
+| list push/sum (2M, n from stdin) | 16.06 | 32.12 | 32.19 | 0.50x |
+| string building (8000 concats, n from stdin) | 32.29 | 164.59 | 164.77 | 0.20x |
+| record access (1M records, n from stdin) | 64.45 | 64.61 | 64.57 | 1.00x |
+| empty program (startup) | 1.42 | 1.42 | 1.43 | 0.99x |
+| loop10m (sum 0..9,999,999, constant) | 3.48 | 1.45 | 1.46 | 2.39x |
+| fib30 (recursive fib(30), constant) | 1.35 | 3.41 | 3.43 | 0.40x |
+| compile fib program | 7.94 | 114.43 | 114.59 | 0.07x |
 
 Spread of the timed runs (min - max, ms):
 
 | Workload | Born | C | C++ |
 |---|---|---|---|
-| fib-input (fib(32), n from stdin) | 1.41 - 2.82 | 7.52 - 7.85 | 7.61 - 15.88 |
-| loop-input (sum 0..n-1, n=50M from stdin) | 15.95 - 32.10 | 31.95 - 32.77 | 32.05 - 64.23 |
-| nested loops (3000x3000, n from stdin) | 15.71 - 16.04 | 15.61 - 32.04 | 15.67 - 32.12 |
-| call-heavy (20M small calls, n from stdin) | 164.41 - 214.98 | 164.52 - 215.10 | 164.61 - 215.40 |
-| list push/sum (2M, n from stdin) | 16.03 - 32.22 | 32.03 - 32.39 | 32.24 - 32.99 |
-| string building (8000 concats, n from stdin) | 32.14 - 66.40 | 114.51 - 164.92 | 114.60 - 265.17 |
-| record access (1M records, n from stdin) | 64.24 - 114.91 | 64.38 - 64.77 | 64.36 - 64.97 |
-| empty program (startup) | 1.29 - 1.54 | 1.34 - 1.98 | 1.31 - 1.69 |
-| loop10m (sum 0..9,999,999, constant) | 3.44 - 3.79 | 1.41 - 1.63 | 1.33 - 1.61 |
-| fib30 (recursive fib(30), constant) | 1.41 - 1.70 | 3.51 - 15.84 | 3.55 - 7.94 |
-| compile fib program | 7.97 - 8.40 | 114.21 - 116.23 | 114.70 - 166.03 |
+| fib-input (fib(32), n from stdin) | 1.33 - 1.78 | 7.57 - 15.70 | 7.50 - 8.52 |
+| loop-input (sum 0..n-1, n=50M from stdin) | 15.87 - 16.28 | 32.00 - 32.26 | 32.03 - 64.20 |
+| nested loops (3000x3000, n from stdin) | 15.75 - 32.67 | 15.79 - 32.20 | 16.03 - 32.44 |
+| call-heavy (20M small calls, n from stdin) | 164.48 - 214.82 | 164.58 - 165.30 | 164.56 - 166.57 |
+| list push/sum (2M, n from stdin) | 15.90 - 66.30 | 31.88 - 51.43 | 31.99 - 32.37 |
+| string building (8000 concats, n from stdin) | 32.10 - 64.35 | 164.44 - 165.07 | 164.55 - 164.93 |
+| record access (1M records, n from stdin) | 64.29 - 66.39 | 64.26 - 114.58 | 64.25 - 65.03 |
+| empty program (startup) | 1.32 - 1.57 | 1.37 - 1.59 | 1.35 - 1.64 |
+| loop10m (sum 0..9,999,999, constant) | 3.37 - 3.69 | 1.37 - 1.60 | 1.33 - 1.62 |
+| fib30 (recursive fib(30), constant) | 1.28 - 1.47 | 3.37 - 3.51 | 3.38 - 7.55 |
+| compile fib program | 7.83 - 16.24 | 114.29 - 114.66 | 114.40 - 164.91 |
 
 Binary sizes (bytes):
 
 | Program | Born | C | C++ |
 |---|---:|---:|---:|
-| fib-input | 33,896 | 16,104 | 16,112 |
-| loop-input | 29,800 | 16,072 | 16,080 |
-| nested | 29,800 | 16,072 | 16,072 |
-| calls | 29,800 | 16,072 | 16,072 |
-| list | 33,896 | 16,160 | 16,160 |
-| string | 29,832 | 16,160 | 16,168 |
-| record | 33,896 | 16,160 | 16,168 |
-| empty | 25,688 | 15,776 | 15,776 |
-| loop | 25,688 | 15,968 | 15,968 |
-| fib | 29,784 | 15,992 | 16,000 |
+| fib-input | 33,976 | 16,104 | 16,112 |
+| loop-input | 29,880 | 16,072 | 16,080 |
+| nested | 29,880 | 16,072 | 16,072 |
+| calls | 29,880 | 16,072 | 16,072 |
+| list | 33,976 | 16,160 | 16,160 |
+| string | 29,912 | 16,160 | 16,168 |
+| record | 33,976 | 16,160 | 16,168 |
+| empty | 25,768 | 15,776 | 15,776 |
+| loop | 25,768 | 15,968 | 15,968 |
+| fib | 29,864 | 15,992 | 16,000 |
 
 ## Workloads
 
@@ -99,10 +99,10 @@ The fib row runs the same recursive computation in all three languages.
 
 ## Machine
 
-- Date: 2027-01-02 06:34 UTC
+- Date: 2027-01-02 11:43 UTC
 - System: Linux htch-runtime 7.0.0-58-generic x86_64
 - CPU: AMD EPYC 9D25 126-Core Processor
-- Born compiler: Born 3.0.0
+- Born compiler: Born 3.3.0
 - gcc: gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
 - g++: g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
 - Python (timing harness): 3.12.3
@@ -113,4 +113,6 @@ The fib row runs the same recursive computation in all three languages.
 cd benchmarks
 python3 run_benchmarks.py                  # print the tables
 python3 run_benchmarks.py --write-results  # also rewrite this file
+python3 run_benchmarks.py --json-out base.json   # save a snapshot
+python3 run_benchmarks.py --compare base.json    # rerun + diff vs snapshot
 ```

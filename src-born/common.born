@@ -520,7 +520,10 @@ fun isModuleName(s str) bool
   if s == "fs" or s == "net" or s == "json" or s == "math"
     ret true
   end
-  ret s == "time" or s == "str" or s == "os" or s == "bit" or s == "gc" or s == "gui" or s == "thread" or s == "server" or s == "raw"
+  if s == "time" or s == "str" or s == "os" or s == "bit" or s == "gc" or s == "gui" or s == "thread" or s == "server"
+    ret true
+  end
+  ret s == "crypto" or s == "db" or s == "regex" or s == "zip" or s == "csv" or s == "audio" or s == "notify" or s == "game" or s == "ffi" or s == "socket" or s == "stream" or s == "big" or s == "dec" or s == "raw"
 end
 
 // ------------------------------------------------------------------ imports
@@ -531,6 +534,85 @@ end
 
 fun makePackageImportEntry(name str, line int, col int, alias str) str
   ret "pkg\t{line}\t{col}\t{alias}\t{name}"
+end
+
+// Direct URL import (3.3.0): import "https://github.com/user/repo"
+// or with a ref, import "https://github.com/user/repo@v1.0.0".
+// The entry target is the spec exactly as written; the loader
+// resolves it through the package map the CLI fills after
+// fetching it into the package cache and pinning born.lock.
+fun makeUrlImportEntry(spec str, line int, col int, alias str) str
+  ret "url\t{line}\t{col}\t{alias}\t{spec}"
+end
+
+fun isUrlImportEntry(entry str) bool
+  ret str.startsWith(entry, "url\t")
+end
+
+fun isUrlImportSpec(path str) bool
+  ret str.contains(path, "://") or str.startsWith(path, "git@")
+end
+
+// Default alias / package name for a URL import spec: the repo
+// basename without any @ref or .git, lowercased, with anything
+// outside [a-z0-9_] turned into "_" and leading non-letters
+// dropped. "" when nothing usable remains or the result would
+// collide with a standard module or keyword (the parser then
+// asks for an explicit `as alias`).
+fun urlImportAlias(spec str) str
+  var s = spec
+  var lastSlash = -1
+  for i in 0..len(s)
+    if str.byte(s, i) == 47
+      lastSlash = i
+    end
+  end
+  var at = -1
+  for i in lastSlash + 1..len(s)
+    if str.byte(s, i) == 64
+      at = i
+    end
+  end
+  if at >= 0
+    s = str.slice(s, 0, at)
+  end
+  while len(s) > 1 and str.endsWith(s, "/")
+    s = str.slice(s, 0, len(s) - 1)
+  end
+  if str.endsWith(s, ".git")
+    s = str.slice(s, 0, len(s) - 4)
+  end
+  var base = s
+  var cut = -1
+  for i in 0..len(s)
+    var b = str.byte(s, i)
+    if b == 47 or b == 58
+      cut = i
+    end
+  end
+  if cut >= 0
+    base = str.slice(s, cut + 1, len(s))
+  end
+  var lowered = str.lower(base)
+  var parts list str = []
+  for i in 0..len(lowered)
+    var b2 = str.byte(lowered, i)
+    if isLowerByte(b2) or isDigitByte(b2) or b2 == 95
+      push(parts, str.slice(lowered, i, i + 1))
+    else
+      push(parts, "_")
+    end
+  end
+  var joined = str.join(parts, "")
+  var startPos = 0
+  while startPos < len(joined) and not isLowerByte(str.byte(joined, startPos))
+    startPos += 1
+  end
+  var result = str.slice(joined, startPos, len(joined))
+  if result == "" or isModuleName(result) or isKeyword(result)
+    ret ""
+  end
+  ret result
 end
 
 fun isFileImportEntry(entry str) bool
@@ -605,7 +687,7 @@ end
 fun stdImportsOf(prog Program) list str
   var result list str = []
   for entry in prog.imports
-    if not isFileImportEntry(entry) and not isPackageImportEntry(entry)
+    if not isFileImportEntry(entry) and not isPackageImportEntry(entry) and not isUrlImportEntry(entry)
       push(result, entry)
     end
   end

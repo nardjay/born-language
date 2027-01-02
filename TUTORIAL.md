@@ -23,7 +23,7 @@ Check that Born works:
 born --version
 ```
 
-You should see a version like `Born 3.1.0`.
+You should see a version like `Born 3.3.0`.
 
 That is the whole install. Born is one program. You do not need
 Node, Python, Java, or an SDK to write Born programs.
@@ -261,6 +261,22 @@ born build --offline   build from the local cache only
 Installing a package never runs its code. Builds check the
 lockfile hashes before compiling. See `examples/packages/`.
 
+Since 3.3.0 you can also import a GitHub repo directly in code.
+The first build fetches it into the cache and pins it in
+`born.lock`; later builds verify the pin and work offline:
+
+```text
+import "https://github.com/user/repo@v1.0.0"
+
+start
+  out repo.hello()
+end
+```
+
+The package name comes from the repo name (`repo` above) and
+must match the name in that repo's `born.toml`. You can rename
+it in your file with `as`: `import "https://github.com/user/repo" as r`.
+
 ## 9. Handy commands
 
 ```text
@@ -305,7 +321,127 @@ can work with Born.
 **Where do I learn more?**
 Run the programs in `examples/`. The full tour is
 [docs/TUTORIAL-FULL.md](docs/TUTORIAL-FULL.md), the complete
-reference is [SPEC.md](SPEC.md), and known limits are stated
+reference is [SPEC.md](SPEC.md), every library function with an
+example is in [docs/STDLIB.md](docs/STDLIB.md), common questions
+are in [docs/FAQ.md](docs/FAQ.md), and known limits are stated
 plainly in [LIMITATIONS.md](LIMITATIONS.md). The
 [playground](https://born-language.vercel.app/playground.html) is
 the fastest way to try an idea.
+
+## Library pack and FFI (3.2.0)
+
+Born 3.2.0 adds `crypto` (SHA-256/HMAC, random bytes, hex,
+base64), `db` (a small persistent store in one file), `regex`,
+`zip`, `csv`, `audio`, `notify`, `game` helpers, and `ffi` for
+calling native `.dll`/`.so` libraries. Start with
+`examples/libs.born`:
+
+```text
+import crypto
+import regex
+import str
+
+start
+  out crypto.sha256("abc")
+  out str.join(regex.findAll("[0-9]+", "a1 b22"), ", ")
+end
+```
+
+Two honest warnings: `audio`/`notify` return `false` where the
+platform has no output (Windows notifications are unavailable;
+Linux needs `aplay`/`paplay`/`notify-send`), and `ffi` is
+UNSAFE — a wrong C signature can crash your program, so only
+load libraries you trust (`examples/ffi.born`, SPEC 10.21).
+On WebAssembly, `audio`/`notify`/`ffi` are compile errors and
+`crypto.randomBytes` fails clearly.
+
+
+## Sockets, streams, exact numbers (3.3.0)
+
+Born 3.3.0 adds raw networking, buffered file streams, exact
+arithmetic, and a few everyday helpers. Every function is in
+[docs/STDLIB.md](docs/STDLIB.md) with an example.
+
+**Raw TCP/UDP** with `import socket` (Windows/Linux/Android;
+compile error on WebAssembly). Port `0` picks a free port, which
+is handy for tests. Data is a binary-safe string:
+
+```text
+import socket
+
+start
+  var listener = socket.listen(0)
+  var port = socket.localPort(listener)
+  var client = socket.connect("127.0.0.1", port)
+  var peer = socket.accept(listener)
+  socket.send(client, "hello socket")
+  out socket.recv(peer, 1024)        // hello socket
+  socket.send(peer, "hello back")
+  out socket.recv(client, 1024)      // hello back
+  socket.close(client)
+  socket.close(peer)
+  socket.close(listener)
+end
+```
+
+UDP is `socket.udpBind(0)`, `socket.sendTo(id, host, port, data)`,
+`socket.recvFrom(id, 65536)`, then `socket.fromHost(id)` /
+`socket.fromPort(id)` say who sent it. Timeouts default to
+30 seconds; `socket.setTimeout(id, 5000)` changes that, and a
+timeout is a catchable error. There is no TLS in `socket` — use
+`net`/`server` for HTTPS. Full sample: `examples/socket.born`.
+
+**Buffered streams** with `import stream` read a large file a
+line at a time without loading it whole:
+
+```text
+import stream
+
+start
+  var w = stream.openWrite("lines.txt")
+  for i in 1..=1000
+    stream.writeLine(w, "line {i}")
+  end
+  stream.close(w)
+  var r = stream.openRead("lines.txt")
+  var count = 0
+  var last = ""
+  while not stream.eof(r)
+    var line = stream.readLine(r)
+    if not stream.eof(r)
+      count += 1
+      last = line
+    end
+  end
+  stream.close(r)
+  out count                          // 1000
+  out last                           // line 1000
+end
+```
+
+**Exact numbers** with `import big` and `import dec`. Values are
+decimal strings, so they print exactly:
+
+```text
+import big
+import dec
+import math
+import str
+
+start
+  out big.pow("2", 100)
+  out dec.add("0.1", "0.2")          // 0.3, exactly
+  out dec.mul("19.99", "3")          // 59.97
+  out math.fixed(2.675, 2)           // 2.68
+  out math.grouped(1234567)          // 1,234,567
+  out math.mean([1.0, 2.0, 3.0, 4.0])  // 2.5
+  out str.padLeft("42", 5, "0")      // 00042
+  out str.graphemeLen("a👨‍👩‍👧b")        // 3 (family emoji is one)
+end
+```
+
+**Pinning for FFI:** `gc.pin(value)` keeps a string/list/map/
+record alive across `gc.collect()` and returns its data address
+for `ffi` calls; `gc.unpin(addr)` releases it. It is UNSAFE like
+`ffi` — the address is only valid while pinned. Sample:
+`examples/gc-pin.born`.

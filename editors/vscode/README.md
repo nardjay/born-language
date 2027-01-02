@@ -33,12 +33,12 @@ and with a repo checkout):
 
 ```sh
 # Linux / macOS
-cp -r editors/vscode ~/.vscode/extensions/born-3.1.0
+cp -r editors/vscode ~/.vscode/extensions/born-3.3.0
 ```
 
 ```bat
 :: Windows (cmd), from the born folder
-xcopy /E /I editors\vscode %USERPROFILE%\.vscode\extensions\born-3.1.0
+xcopy /E /I editors\vscode %USERPROFILE%\.vscode\extensions\born-3.3.0
 ```
 
 Then reload VS Code (`Developer: Reload Window`). To update,

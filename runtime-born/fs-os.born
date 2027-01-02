@@ -400,3 +400,401 @@ fun rt_os_capture(cmd int) int
   clearError()
   ret gRunOutput
 end
+
+// ---------------------------------------------------------------- stream
+// Buffered file streams (3.3.0): import stream. A reader or
+// writer handle over one file with a 64 KiB buffer, so reading a
+// large file line by line (or writing many small pieces) costs
+// one platform read/write per buffer, not per line. Built on the
+// same platOpenRead/platRead/platOpenWrite/platWriteHandle hooks
+// as fs, so it works on every target, including the wasm virtual
+// file system. Errors follow the library convention: catchable
+// in try, sentinel (0 / "" / empty list / false) outside, with
+// lastError() set. A handle is not thread-safe: use one handle
+// from one thread at a time. Ids are reused after close.
+//
+// Entry block (scanned, so buf/path stay rooted): kind +0
+// (1 reader, 2 writer), platform handle +8, buffer +16, buffer
+// length +24, buffer position +32 (reader), eof flag +40,
+// path string +48.
+
+var gStreams int = 0
+var gStreamCount int = 0
+
+fun streamFail(msg str)
+  signalError(strFromCstr(litBytes(msg)))
+end
+
+fun streamEntry(id int) int
+  if id < 1 or id > 64 or gStreams == 0
+    ret 0
+  end
+  ret raw.load64(gStreams + (id - 1) * 8)
+end
+
+fun streamAlloc(kind int, handle int, path int) int
+  if gStreams == 0
+    gStreams = gcAllocCommon(64 * 8, 0, 1)
+    gStreamCount = 0
+  end
+  var slot int = -1
+  var i int = 0
+  while i < 64
+    if raw.load64(gStreams + i * 8) == 0
+      slot = i
+      break
+    end
+    i += 1
+  end
+  if slot < 0
+    platCloseHandle(handle)
+    streamFail("stream: too many open streams (max 64 at once)")
+    ret 0
+  end
+  var entry int = gcAllocCommon(64, 0, 1)
+  raw.store64(entry, kind)
+  raw.store64(entry + 8, handle)
+  raw.store64(entry + 16, gcAllocCommon(65536, 8, 1))
+  raw.store64(entry + 24, 0)
+  raw.store64(entry + 32, 0)
+  raw.store64(entry + 40, 0)
+  raw.store64(entry + 48, path)
+  raw.store64(gStreams + slot * 8, entry)
+  if slot + 1 > gStreamCount
+    gStreamCount = slot + 1
+  end
+  clearError()
+  ret slot + 1
+end
+
+fun streamOpen(path int, kind int, append bool, who str) int
+  if strHasNul(path)
+    streamFail("stream: invalid path (embedded NUL)")
+    ret 0
+  end
+  var handle int = -1
+  if kind == 1
+    handle = platOpenRead(strBytes(path))
+  else
+    handle = platOpenWrite(strBytes(path), append)
+  end
+  if handle < 0
+    signalError(errQuoted(who, path))
+    ret 0
+  end
+  ret streamAlloc(kind, handle, path)
+end
+
+fun rt_stream_open_read(path int) int
+  ret streamOpen(path, 1, false, "stream.openRead: cannot open '")
+end
+
+fun rt_stream_open_write(path int) int
+  ret streamOpen(path, 2, false, "stream.openWrite: cannot open '")
+end
+
+fun rt_stream_open_append(path int) int
+  ret streamOpen(path, 2, true, "stream.openAppend: cannot open '")
+end
+
+// Refill a reader buffer. Returns true when bytes are available;
+// at end of file sets the eof flag and returns false. A read
+// failure is a catchable error.
+fun streamFill(entry int) bool
+  if raw.load64(entry + 32) < raw.load64(entry + 24)
+    ret true
+  end
+  if raw.load64(entry + 40) != 0
+    ret false
+  end
+  var got int = platRead(raw.load64(entry + 8), raw.load64(entry + 16), 65536)
+  if got < 0
+    signalError(errQuoted("stream: cannot read '", raw.load64(entry + 48)))
+    ret false
+  end
+  if got == 0
+    raw.store64(entry + 40, 1)
+    raw.store64(entry + 24, 0)
+    raw.store64(entry + 32, 0)
+    ret false
+  end
+  raw.store64(entry + 24, got)
+  raw.store64(entry + 32, 0)
+  ret true
+end
+
+fun streamReader(id int, who str) int
+  var entry int = streamEntry(id)
+  if entry == 0
+    streamFail(who)
+    ret 0
+  end
+  if raw.load64(entry) != 1
+    streamFail("stream: this handle is a writer, not a reader")
+    ret 0
+  end
+  ret entry
+end
+
+fun streamWriter(id int, who str) int
+  var entry int = streamEntry(id)
+  if entry == 0
+    streamFail(who)
+    ret 0
+  end
+  if raw.load64(entry) != 2
+    streamFail("stream: this handle is a reader, not a writer")
+    ret 0
+  end
+  ret entry
+end
+
+// Next line without its newline (a trailing carriage return of a
+// CRLF pair is dropped too). At end of file returns "" and
+// stream.eof(id) becomes true, which is how an empty last line
+// and end of file are told apart. A final line with no newline
+// is returned as-is; eof turns true on the following call.
+fun rt_stream_read_line(id int) int
+  var entry int = streamReader(id, "stream.readLine: bad stream id (closed?)")
+  if entry == 0
+    ret emptyStr()
+  end
+  var cap int = 256
+  var len int = 0
+  var lineBuf int = gcAllocCommon(cap, 8, 1)
+  var sawAny bool = false
+  while true
+    if not streamFill(entry)
+      if slotLastError() != 0
+        ret emptyStr()
+      end
+      break
+    end
+    var buf int = raw.load64(entry + 16)
+    var pos int = raw.load64(entry + 32)
+    var bufLen int = raw.load64(entry + 24)
+    var chunkStart int = pos
+    while pos < bufLen and raw.load8(buf + pos) != 10
+      pos += 1
+    end
+    var chunk int = pos - chunkStart
+    if chunk > 0
+      sawAny = true
+      if len + chunk > cap
+        var ncap int = cap * 2
+        if ncap < len + chunk
+          ncap = len + chunk
+        end
+        var grown int = gcAllocCommon(ncap, 8, 1)
+        memCopy(grown, lineBuf, len)
+        lineBuf = grown
+        cap = ncap
+      end
+      memCopy(lineBuf + len, buf + chunkStart, chunk)
+      len += chunk
+    end
+    if pos < bufLen
+      // Consume the newline; drop a CR that came before it.
+      raw.store64(entry + 32, pos + 1)
+      if len > 0 and raw.load8(lineBuf + len - 1) == 13
+        len -= 1
+      end
+      clearError()
+      ret rt_str_new(lineBuf, len)
+    end
+    raw.store64(entry + 32, pos)
+  end
+  if not sawAny
+    // Nothing read: end of file (eof flag already set by fill).
+    clearError()
+    ret emptyStr()
+  end
+  clearError()
+  ret rt_str_new(lineBuf, len)
+end
+
+// Up to n bytes as a list of byte values (like fs.readBytes);
+// fewer at end of file, empty when already at end of file.
+fun rt_stream_read_bytes(id int, n int) int
+  var entry int = streamReader(id, "stream.readBytes: bad stream id (closed?)")
+  if entry == 0
+    ret listNew(4, true)
+  end
+  if n < 0
+    streamFail("stream.readBytes: byte count must not be negative")
+    ret listNew(4, true)
+  end
+  var cap int = n
+  if cap < 4
+    cap = 4
+  end
+  if cap > 16777216
+    cap = 16777216
+  end
+  var res int = listNew(cap, true)
+  var got int = 0
+  while got < n
+    if not streamFill(entry)
+      if slotLastError() != 0
+        ret listNew(4, true)
+      end
+      break
+    end
+    var buf int = raw.load64(entry + 16)
+    var pos int = raw.load64(entry + 32)
+    var avail int = raw.load64(entry + 24) - pos
+    var take int = avail
+    if take > n - got
+      take = n - got
+    end
+    var i int = 0
+    while i < take
+      rt_list_push(res, raw.load8(buf + pos + i))
+      i += 1
+    end
+    raw.store64(entry + 32, pos + take)
+    got += take
+  end
+  clearError()
+  ret res
+end
+
+fun streamFlushEntry(entry int) bool
+  var len int = raw.load64(entry + 24)
+  if len == 0
+    ret true
+  end
+  if not platWriteHandle(raw.load64(entry + 8), raw.load64(entry + 16), len)
+    signalError(errQuoted("stream: cannot write '", raw.load64(entry + 48)))
+    ret false
+  end
+  raw.store64(entry + 24, 0)
+  ret true
+end
+
+fun streamWriteBytes(entry int, bytes int, len int) bool
+  var p int = bytes
+  var left int = len
+  while left > 0
+    var buffered int = raw.load64(entry + 24)
+    var room int = 65536 - buffered
+    if left < room
+      memCopy(raw.load64(entry + 16) + buffered, p, left)
+      raw.store64(entry + 24, buffered + left)
+      ret true
+    end
+    if buffered > 0
+      memCopy(raw.load64(entry + 16) + buffered, p, room)
+      raw.store64(entry + 24, 65536)
+      p += room
+      left -= room
+      if not streamFlushEntry(entry)
+        ret false
+      end
+    else
+      // Buffer empty and the piece fills it or more: write the
+      // whole piece straight through, keep the tail buffered.
+      var direct int = left - (left % 65536)
+      if direct > 0
+        if not platWriteHandle(raw.load64(entry + 8), p, direct)
+          signalError(errQuoted("stream: cannot write '", raw.load64(entry + 48)))
+          ret false
+        end
+        p += direct
+        left -= direct
+      end
+    end
+  end
+  ret true
+end
+
+fun rt_stream_write(id int, text int) int
+  var entry int = streamWriter(id, "stream.write: bad stream id (closed?)")
+  if entry == 0
+    ret 0
+  end
+  if not streamWriteBytes(entry, strBytes(text), strLen(text))
+    ret 0
+  end
+  clearError()
+  ret 1
+end
+
+fun rt_stream_write_bytes(id int, bytes int) int
+  var entry int = streamWriter(id, "stream.writeBytes: bad stream id (closed?)")
+  if entry == 0
+    ret 0
+  end
+  var s int = bytesToStr(bytes, "stream.writeBytes")
+  if s == 0
+    ret 0
+  end
+  if not streamWriteBytes(entry, strBytes(s), strLen(s))
+    ret 0
+  end
+  clearError()
+  ret 1
+end
+
+fun rt_stream_write_line(id int, text int) int
+  var entry int = streamWriter(id, "stream.writeLine: bad stream id (closed?)")
+  if entry == 0
+    ret 0
+  end
+  if not streamWriteBytes(entry, strBytes(text), strLen(text))
+    ret 0
+  end
+  if not streamWriteBytes(entry, litBytes("\n"), 1)
+    ret 0
+  end
+  clearError()
+  ret 1
+end
+
+fun rt_stream_flush(id int) int
+  var entry int = streamWriter(id, "stream.flush: bad stream id (closed?)")
+  if entry == 0
+    ret 0
+  end
+  if not streamFlushEntry(entry)
+    ret 0
+  end
+  clearError()
+  ret 1
+end
+
+fun rt_stream_eof(id int) int
+  var entry int = streamReader(id, "stream.eof: bad stream id (closed?)")
+  if entry == 0
+    ret 0
+  end
+  clearError()
+  // Buffered bytes mean not at end yet, even if the platform
+  // file is already fully read into the buffer.
+  if raw.load64(entry + 32) < raw.load64(entry + 24)
+    ret 0
+  end
+  ret raw.load64(entry + 40)
+end
+
+// Close flushes a writer first. False when the id is bad or the
+// final flush fails; the handle is closed either way.
+fun rt_stream_close(id int) int
+  var entry int = streamEntry(id)
+  if entry == 0
+    // Closing a bad or already-closed id is a plain false.
+    clearError()
+    ret 0
+  end
+  raw.store64(gStreams + (id - 1) * 8, 0)
+  var ok bool = true
+  if raw.load64(entry) == 2
+    ok = streamFlushEntry(entry)
+  end
+  platCloseHandle(raw.load64(entry + 8))
+  if not ok
+    ret 0
+  end
+  clearError()
+  ret 1
+end
