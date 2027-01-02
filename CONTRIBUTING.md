@@ -235,7 +235,9 @@ always be valid JSON. Run it after parser/checker/codegen changes.
    `src-born/main.born` (`BORN_VERSION`), and sync
    README.md, TUTORIAL.md, LIMITATIONS.md, ROADMAP.md, and
    CHANGELOG.md in the same change. Claims must match reality:
-   do not say CI runs or a release exists until they do.
+   CI runs on GitHub Actions (Linux + Windows, every push;
+   first green run 2027-01-02), but do not say a GitHub
+   Release exists until one is published.
 2. Regenerate runtime blobs if `runtime-born/` changed
    (`python3 tools/gen_runtime.py --born ./born-born`), then
    `python3 tools/check_runtime.py --born ./born-born`.

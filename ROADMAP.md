@@ -293,8 +293,10 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
 - **Clean and small.** New features must fit Born's own syntax and
   avoid bloat, duplicate ways to do the same thing, and Rust-copy
   design.
-- **Production hardening.** Physical Windows PC verification,
-  CI and a published release, then only measured, clean
+- **Production hardening.** Physical Windows PC verification
+  and a published release (CI is done: GitHub Actions runs the
+  Linux suite and Windows build/smoke on every push, first
+  green run 2027-01-02), then only measured, clean
   additions. Self-hosting is done, in Xay's order: complete
   (1.4.0), recursion speed (1.5.0), then self-host (2.0.0),
   loop parity + production pack (2.1.0), runtime in Born (2.2.0),
@@ -317,6 +319,10 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
 - 206/206 native tests under both compilers, fuzz 1,200 clean,
   stage 2 == stage 3 byte-identical, namespaces in the
   playground compiler.
+- CI added after 2.8.0: GitHub Actions (Linux + Windows) runs
+  on every push; first green run 2027-01-02. Remaining
+  production gaps: physical PC verification and a published
+  GitHub Release (maintainer steps).
 
 ## Ideas, not committed
 

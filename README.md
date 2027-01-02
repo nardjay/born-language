@@ -431,10 +431,9 @@ and the one failure is a deep-recursion case that exceeds Node's
 default host stack (129-deep recursion passes with
 `--stack-size=8192`; see LIMITATIONS.md). The compiler is also
 fuzz-tested with `python3 tools/fuzz.py` (1,200 cases clean, seed
-20270101, for 2.8.0). A GitHub Actions
-workflow (Linux suite, Windows build/smoke) is prepared in the
-release zip at `.github/workflows/ci.yml` but is not yet added
-to the GitHub repository, so CI does not run on GitHub yet.
+20270101, for 2.8.0). CI runs on GitHub Actions
+(`.github/workflows/ci.yml`) on Linux and Windows on every push
+to the GitHub repository; the first green run was 2027-01-02.
 
 Native benchmarks measured for 2.6.0 on an AMD EPYC Linux VM,
 median of 11 interleaved whole-process runs, fair workloads (size

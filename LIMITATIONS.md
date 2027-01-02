@@ -424,8 +424,10 @@ custom headers and bounded redirects, a garbage collector that
 bounds long-running allocating programs, and generated code that
 is at or ahead of C/C++ on every fair benchmark workload measured,
 including recursive fib. It is not yet a full production ecosystem:
-no physical Windows PC verification yet, no CI or published
-GitHub Release yet (maintainer steps), a 512 MiB heap cap with
+no physical Windows PC verification yet and no published
+GitHub Release yet (maintainer steps; CI does run on GitHub
+Actions, Linux and Windows on every push, first green
+2027-01-02), a 512 MiB heap cap with
 stop-the-world pauses proportional to live data, byte strings,
 IPv4-only networking with no proxy or cookie jar, a v1 GUI
 (one window, five widgets, no layout/images), a git/path-only
