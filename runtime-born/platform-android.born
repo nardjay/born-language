@@ -1,0 +1,2368 @@
+// Born runtime, Android (ARM64) platform layer, written in Born.
+// Derived from platform-linux.born: aarch64 uses the asm-generic
+// syscall table, so sys6 translates the x86-64 numbers the rest
+// of this file was written with (open/access/unlink/mkdir/chmod
+// become their *at forms, poll becomes ppoll, fork becomes
+// clone(SIGCHLD), dup2 becomes dup3). Console ELF and APK share
+// this layer; in an APK, stdout/stderr also go to logcat, stdin
+// is EOF, cwd is the app internal storage, and the GUI maps to
+// NativeActivity/ANativeWindow/AInputQueue (see GUI section).
+// HTTPS: Android has no app-accessible libssl, so TLS calls fail
+// cleanly with a runtime error (documented limitation); plain
+// HTTP, sockets, server, threads and GC all work.
+
+import raw
+
+var gAnActivity int = 0
+var gAnState int = 0
+var gAnLogBuf int = 0
+var gAnLogLen int = 0
+
+fun sys6(n int, a int, b int, c int, d int, e int, f int) int
+  if n == 0
+    ret raw.syscall(63, a, b, c, d, e, f)
+  else if n == 1
+    ret raw.syscall(64, a, b, c, d, e, f)
+  else if n == 2
+    ret raw.syscall(56, -100, a, b, c, 0, 0)
+  else if n == 3
+    ret raw.syscall(57, a, b, c, d, e, f)
+  else if n == 7
+    // poll(pfd, n, timeoutMs) -> ppoll(pfd, n, &timespec, NULL)
+    var ts int = gcAllocCommon(16, 8, 1)
+    raw.store64(ts, c / 1000)
+    raw.store64(ts + 8, (c % 1000) * 1000000)
+    if c < 0
+      ret raw.syscall(73, a, b, 0, 0, 0, 0)
+    end
+    ret raw.syscall(73, a, b, ts, 0, 0, 0)
+  else if n == 9
+    ret raw.syscall(222, a, b, c, d, e, f)
+  else if n == 11
+    ret raw.syscall(215, a, b, c, d, e, f)
+  else if n == 13
+    ret raw.syscall(134, a, b, c, d, e, f)
+  else if n == 21
+    ret raw.syscall(48, -100, a, b, 0, 0, 0)
+  else if n == 22
+    ret raw.syscall(59, a, 524288, 0, 0, 0, 0)
+  else if n == 24
+    ret raw.syscall(124, a, b, c, d, e, f)
+  else if n == 33
+    ret raw.syscall(24, a, b, 0, 0, 0, 0)
+  else if n == 35
+    ret raw.syscall(101, a, b, c, d, e, f)
+  else if n == 39
+    ret raw.syscall(172, a, b, c, d, e, f)
+  else if n == 41
+    ret raw.syscall(198, a, b, c, d, e, f)
+  else if n == 42
+    ret raw.syscall(203, a, b, c, d, e, f)
+  else if n == 43
+    ret raw.syscall(242, a, b, c, 524288, 0, 0)
+  else if n == 44
+    ret raw.syscall(206, a, b, c, d, e, f)
+  else if n == 45
+    ret raw.syscall(207, a, b, c, d, e, f)
+  else if n == 49
+    ret raw.syscall(200, a, b, c, d, e, f)
+  else if n == 50
+    ret raw.syscall(201, a, b, c, d, e, f)
+  else if n == 54
+    ret raw.syscall(208, a, b, c, d, e, f)
+  else if n == 55
+    ret raw.syscall(209, a, b, c, d, e, f)
+  else if n == 57
+    ret raw.syscall(220, 17, 0, 0, 0, 0, 0)
+  else if n == 59
+    ret raw.syscall(221, a, b, c, d, e, f)
+  else if n == 61
+    ret raw.syscall(260, a, b, c, d, e, f)
+  else if n == 72
+    ret raw.syscall(25, a, b, c, d, e, f)
+  else if n == 79
+    ret raw.syscall(17, a, b, c, d, e, f)
+  else if n == 83
+    ret raw.syscall(34, -100, a, b, 0, 0, 0)
+  else if n == 87
+    ret raw.syscall(35, -100, a, 0, 0, 0, 0)
+  else if n == 90
+    ret raw.syscall(53, -100, a, b, 0, 0, 0)
+  else if n == 131
+    ret raw.syscall(132, a, b, c, d, e, f)
+  else if n == 202
+    ret raw.syscall(98, a, b, c, d, e, f)
+  else if n == 217
+    ret raw.syscall(61, a, b, c, d, e, f)
+  else if n == 228
+    ret raw.syscall(113, a, b, c, d, e, f)
+  else if n == 231
+    ret raw.syscall(94, a, b, c, d, e, f)
+  else if n == 234
+    ret raw.syscall(131, a, b, c, d, e, f)
+  else if n == 262
+    ret raw.syscall(79, a, b, c, d, e, f)
+  else if n == 293
+    ret raw.syscall(59, a, b, c, d, e, f)
+  end
+  ret -38
+end
+
+// Startup stage marker: appends one line to born-stage.txt in
+// the app external files dir (visible in Android/data/<pkg>/files
+// with a file manager, no root/adb needed), falling back to the
+// internal files dir. Diagnostic for the APK "keeps stopping"
+// reports: stage0/0b/0c are written by the onCreate stub itself
+// (see android.born), stage 1 = platInit reached, stage 2 =
+// rt_init finished. Raw syscalls only; failures are ignored.
+// Note: externalDataPath can be an empty string (not NULL) when
+// getExternalFilesDir returns null, and the external dir may not
+// exist yet, so empty/open-failure must fall back, not give up.
+fun platStageWrite(dir int, msg int, mlen int) bool
+  if dir == 0 or raw.load8(dir) == 0
+    ret false
+  end
+  var buf int = platArena(1024)
+  if buf == 0
+    ret false
+  end
+  var i int = 0
+  while i < 900 and raw.load8(dir + i) != 0
+    raw.store8(buf + i, raw.load8(dir + i))
+    i += 1
+  end
+  raw.store8(buf + i, 0)
+  // mkdirat(AT_FDCWD, dir, 0755): create the files dir if the
+  // framework has not; EEXIST is fine.
+  raw.syscall(34, -100, buf, 493, 0, 0, 0)
+  var suffix int = litBytes("/born-stage.txt")
+  var j int = 0
+  while raw.load8(suffix + j) != 0
+    raw.store8(buf + i, raw.load8(suffix + j))
+    i += 1
+    j += 1
+  end
+  raw.store8(buf + i, 0)
+  // openat(AT_FDCWD, path, O_WRONLY|O_CREAT|O_APPEND, 0644)
+  var fd int = raw.syscall(56, -100, buf, 1089, 420, 0, 0)
+  if fd < 0
+    ret false
+  end
+  raw.syscall(64, fd, msg, mlen, 0, 0, 0)
+  raw.syscall(82, fd, 0, 0, 0, 0, 0)
+  raw.syscall(57, fd, 0, 0, 0, 0, 0)
+  ret true
+end
+
+fun platStageMsg(msg int, mlen int)
+  if gAnActivity == 0
+    ret
+  end
+  if platStageWrite(raw.load64(gAnActivity + 40), msg, mlen)
+    ret
+  end
+  platStageWrite(raw.load64(gAnActivity + 32), msg, mlen)
+end
+
+fun platStage(n int)
+  if n == 2
+    platStageMsg(litBytes("stage2 rt_init done\n"), 20)
+  else
+    platStageMsg(litBytes("stage1 platInit\n"), 16)
+  end
+end
+
+fun platInit()
+  gPid = sys6(39, 0, 0, 0, 0, 0, 0)
+  // APK entry state lives in the compiler-emitted $anstate data
+  // chunk; the runtime reaches it through the activity pointer
+  // the onCreate stub stored there. The stub also leaves the
+  // state address in the first word of the fake argv block area
+  // is not available, so platInit recovers it from gInitialStack
+  // (fake argc block at state+16) when argc == 1 and argv[0]
+  // points at "born" inside our own data.
+  if gInitialStack != 0 and raw.load64(gInitialStack) == 1
+    var argv0 int = raw.load64(gInitialStack + 8)
+    if argv0 != 0 and raw.load8(argv0) == 98 and raw.load8(argv0 + 1) == 111 and raw.load8(argv0 + 2) == 114 and raw.load8(argv0 + 3) == 110 and raw.load8(argv0 + 4) == 0
+      gAnState = gInitialStack - 16
+      gAnActivity = raw.load64(gAnState)
+    end
+  end
+  if gAnActivity != 0
+    // 128 MiB heap on Android: a 512 MiB mmap plus ART and the
+    // 8 MiB thread stack can exceed low-RAM app VA limits.
+    gHeapSize = 134217728
+    platStage(1)
+    platWrite(2, litBytes("born: android app starting\n"), 27)
+    // cwd = app internal storage so fs paths land in app data.
+    var internal int = raw.load64(gAnActivity + 32)
+    if internal != 0
+      raw.syscall(49, internal, 0, 0, 0, 0, 0)
+    end
+    // Born main thread is a pthread: record its stack bounds
+    // for the GC root scan.
+    // platInit runs before rt_init creates the GC heap, so
+    // gcAllocCommon here returns 0 -> oomThrow -> exit_group
+    // (the APK "keep stopping" on open). Use arena pages.
+    var attr int = platArena(4096)
+    var self int = raw.call("libc.so", "pthread_self")
+    if attr != 0 and raw.call("libc.so", "pthread_getattr_np", self, attr) == 0
+      var basePtr int = attr + 1024
+      if raw.call("libc.so", "pthread_attr_getstack", attr, basePtr, basePtr + 8) == 0
+        var stackBase int = raw.load64(basePtr)
+        var stackSize int = raw.load64(basePtr + 8)
+        // Sanity: only trust bounds that look like our 8 MiB
+        // pthread stack; bogus bounds would make the GC root
+        // scan read unmapped memory.
+        if stackBase != 0 and stackSize >= 1048576 and stackSize <= 67108864
+          gMainStackLow = stackBase
+          gMainStackTop = stackBase + stackSize
+        end
+      end
+      raw.call("libc.so", "pthread_attr_destroy", attr)
+    end
+  end
+end
+
+fun platWrite(fd int, buf int, len int)
+  if gAnActivity != 0 and (fd == 1 or fd == 2)
+    // Mirror to logcat line by line (tag Born); the write below
+    // still runs and lands in /dev/null inside an app process.
+    if gAnLogBuf == 0
+      gAnLogBuf = platArena(8192)
+    end
+    if gAnLogBuf != 0
+      var i int = 0
+      while i < len
+        var c int = raw.load8(buf + i)
+        if c == 10 or gAnLogLen >= 8000
+          raw.store8(gAnLogBuf + gAnLogLen, 0)
+          var prio int = 4
+          if fd == 2
+            prio = 6
+          end
+          raw.call("liblog.so", "__android_log_write", prio, litBytes("Born"), gAnLogBuf)
+          gAnLogLen = 0
+          if c != 10
+            raw.store8(gAnLogBuf, c)
+            gAnLogLen = 1
+          end
+        else
+          raw.store8(gAnLogBuf + gAnLogLen, c)
+          gAnLogLen += 1
+        end
+        i += 1
+      end
+    end
+  end
+  var p int = buf
+  var left int = len
+  while left > 0
+    var w int = sys6(1, fd, p, left, 0, 0, 0)
+    if w == -4
+      continue
+    end
+    if w <= 0
+      break
+    end
+    p += w
+    left -= w
+  end
+end
+
+fun platReadStdin(buf int, cap int) int
+  if gAnActivity != 0
+    ret 0
+  end
+  while true
+    var got int = sys6(0, 0, buf, cap, 0, 0, 0)
+    if got == -4
+      continue
+    end
+    ret got
+  end
+  ret -1
+end
+
+fun platExit(code int)
+  sys6(231, code, 0, 0, 0, 0, 0)
+end
+
+fun platArena(size int) int
+  // mmap(NULL, size, PROT_READ|PROT_WRITE,
+  //      MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0)
+  var r int = sys6(9, 0, size, 3, 16418, -1, 0)
+  if r < 0 and r > -4096
+    ret 0
+  end
+  ret r
+end
+
+// The native heap is one mmap region; NORESERVE pages fault in on
+// touch, so the whole heap counts as committed and bump
+// allocation never calls platCommit. Wasm grows memory instead.
+fun platCommittedEnd() int
+  ret gHeapEnd
+end
+
+fun platCommit(endAddr int) bool
+  gMemCommitted = gHeapEnd
+  ret endAddr <= gHeapEnd
+end
+
+// Stack-overflow guard: SIGSEGV on an alternate stack; a fault near
+// rsp becomes a clean runtime error, anything else re-faults with the
+// default handler. The restorer is a tiny compiler-emitted stub
+// (raw.sigRestorer), documented in SPEC.md.
+fun rt_segv_handler(sig int, info int, uctx int) int
+  var siCode int = raw.load32(info + 8)
+  var addr int = raw.load64(info + 16)
+  var rsp int = raw.load64(uctx + 432)
+  var diff int = addr - rsp
+  if diff < 0
+    diff = rsp - addr
+  end
+  if (siCode == 1 or siCode == 2) and diff < 4194304
+    platWrite(2, litBytes("runtime error: stack overflow\n"), 30)
+    platExit(1)
+  end
+  // Signal context: never allocate from the GC heap here (the
+  // handler runs on an alternate stack and may interrupt a
+  // collection). A fresh OS page is zero-filled and safe.
+  var act int = platArena(4096)
+  if act == 0
+    platExit(1)
+  end
+  sys6(13, 11, act, 0, 8, 0, 0)
+  ret 0
+end
+
+fun installStackGuard()
+  if gAnActivity != 0
+    // ART/libsigchain owns SIGSEGV in an app process; a raw
+    // rt_sigaction would steal it. Console ELF keeps the guard.
+    ret
+  end
+  var alt int = platArena(65536)
+  if alt == 0
+    ret
+  end
+  var ss int = platArena(4096)
+  raw.store64(ss, alt)
+  raw.store32(ss + 8, 0)
+  raw.store64(ss + 16, 65536)
+  if sys6(131, ss, 0, 0, 0, 0, 0) != 0
+    ret
+  end
+  var act int = ss + 64
+  raw.store64(act, raw.funcAddr("rt_segv_handler"))
+  raw.store64(act + 8, 4 + 67108864 + 134217728)
+  raw.store64(act + 16, raw.sigRestorer())
+  raw.store64(act + 24, 0)
+  sys6(13, 11, act, 0, 8, 0, 0)
+end
+
+fun platNowSec() int
+  var ts int = gcAllocCommon(16, 8, 1)
+  raw.store64(ts, 0)
+  raw.store64(ts + 8, 0)
+  sys6(228, 0, ts, 0, 0, 0, 0)
+  ret raw.load64(ts)
+end
+
+fun platMillis() int
+  var ts int = gcAllocCommon(16, 8, 1)
+  raw.store64(ts, 0)
+  raw.store64(ts + 8, 0)
+  sys6(228, 1, ts, 0, 0, 0, 0)
+  ret raw.load64(ts) * 1000 + raw.load64(ts + 8) / 1000000
+end
+
+fun platSleep(ms int)
+  if ms <= 0
+    ret
+  end
+  var ts int = gcAllocCommon(32, 8, 1)
+  raw.store64(ts, ms / 1000)
+  raw.store64(ts + 8, (ms % 1000) * 1000000)
+  // nanosleep is never restarted after a signal (the GC stop
+  // signal included); loop with the remaining time.
+  while sys6(35, ts, ts + 16, 0, 0, 0, 0) == -4
+    raw.store64(ts, raw.load64(ts + 16))
+    raw.store64(ts + 8, raw.load64(ts + 24))
+  end
+end
+
+// ---------------------------------------------------------------- fs/os hooks
+
+fun platOpenRead(path int) int
+  var fd int = sys6(2, path, 0, 0, 0, 0, 0)
+  if fd < 0
+    ret -1
+  end
+  ret fd
+end
+
+fun platRead(handle int, buf int, n int) int
+  while true
+    var got int = sys6(0, handle, buf, n, 0, 0, 0)
+    if got == -4
+      continue
+    end
+    ret got
+  end
+  ret -1
+end
+
+fun platCloseHandle(handle int)
+  sys6(3, handle, 0, 0, 0, 0, 0)
+end
+
+fun platOpenWrite(path int, append bool) int
+  var flags int = 1 + 64 + 512
+  if append
+    flags = 1 + 64 + 1024
+  end
+  var fd int = sys6(2, path, flags, 420, 0, 0, 0)
+  if fd < 0
+    ret -1
+  end
+  ret fd
+end
+
+fun platWriteHandle(handle int, buf int, len int) bool
+  var p int = buf
+  var left int = len
+  while left > 0
+    var w int = sys6(1, handle, p, left, 0, 0, 0)
+    if w == -4
+      continue
+    end
+    if w <= 0
+      ret false
+    end
+    p += w
+    left -= w
+  end
+  ret true
+end
+
+fun platExists(path int) bool
+  ret sys6(21, path, 0, 0, 0, 0, 0) == 0
+end
+
+fun platRemove(path int) bool
+  ret sys6(87, path, 0, 0, 0, 0, 0) == 0
+end
+
+fun platListDir(dir int) int
+  var res int = listNew(16, false)
+  var fd int = sys6(2, strBytes(dir), 16384, 0, 0, 0, 0) // O_DIRECTORY (aarch64)
+  if fd < 0
+    ret 0
+  end
+  var buf int = gcAllocCommon(32768, 8, 1)
+  while true
+    var n int = sys6(217, fd, buf, 32768, 0, 0, 0)
+    if n <= 0
+      break
+    end
+    var off int = 0
+    while off < n
+      if off + 19 > n
+        break
+      end
+      var reclen int = raw.load16(buf + off + 16)
+      if reclen < 20 or off + reclen > n
+        break
+      end
+      var name int = buf + off + 19
+      var maxname int = reclen - 19
+      var nlen int = 0
+      while nlen < maxname and raw.load8(name + nlen) != 0
+        nlen += 1
+      end
+      if nlen == maxname
+        break
+      end
+      var dot bool = raw.load8(name) == 46 and (raw.load8(name + 1) == 0 or (raw.load8(name + 1) == 46 and raw.load8(name + 2) == 0))
+      if not dot
+        if allocWouldOom(65536)
+          sys6(3, fd, 0, 0, 0, 0, 0)
+          oomThrow()
+        end
+        rt_list_push(res, rt_str_new(name, nlen))
+      end
+      off += reclen
+    end
+  end
+  sys6(3, fd, 0, 0, 0, 0, 0)
+  ret res
+end
+
+fun platFileSize(path int) int
+  var st int = gcAllocCommon(144, 8, 1)
+  if sys6(262, -100, path, st, 0, 0, 0) != 0
+    ret -1
+  end
+  ret raw.load64(st + 48)
+end
+
+fun platIsDir(path int) bool
+  var st int = gcAllocCommon(144, 8, 1)
+  if sys6(262, -100, path, st, 0, 0, 0) != 0
+    ret false
+  end
+  var mode int = raw.load32(st + 16)
+  ret raw.band(mode, 61440) == 16384
+end
+
+fun platMkdir(path int) bool
+  ret sys6(83, path, 493, 0, 0, 0, 0) == 0
+end
+
+fun platChmod(path int, mode int) bool
+  ret sys6(90, path, mode, 0, 0, 0, 0) == 0
+end
+
+fun platCwd() int
+  var buf int = gcAllocCommon(4096, 8, 1)
+  var r int = sys6(79, buf, 4096, 0, 0, 0, 0)
+  if r <= 0
+    ret 0
+  end
+  ret strFromCstr(buf)
+end
+
+fun platArgs() int
+  var res int = listNew(8, false)
+  if gInitialStack == 0
+    ret res
+  end
+  var argc int = raw.load64(gInitialStack)
+  var i int = 1
+  while i < argc
+    rt_list_push(res, strFromCstr(raw.load64(gInitialStack + (1 + i) * 8)))
+    i += 1
+  end
+  ret res
+end
+
+fun platEnv(name int) int
+  if gInitialStack == 0
+    ret 0
+  end
+  var argc int = raw.load64(gInitialStack)
+  var envp int = gInitialStack + (1 + argc + 1) * 8
+  var i int = 0
+  while raw.load64(envp + i * 8) != 0
+    var e int = raw.load64(envp + i * 8)
+    var j int = 0
+    while j < strLen(name) and raw.load8(e + j) != 0 and raw.load8(e + j) == raw.load8(strBytes(name) + j)
+      j += 1
+    end
+    if j == strLen(name) and raw.load8(e + j) == 61
+      ret strFromCstr(e + j + 1)
+    end
+    i += 1
+  end
+  ret 0
+end
+
+fun platOsName() int
+  ret litStr("android")
+end
+
+// ---------------------------------------------------------------- os.run
+// Resolve a program name against PATH (execve does not search).
+// Returns a C string path, or 0 when not found / not executable.
+fun platResolveProgram(name int) int
+  var bytes int = strBytes(name)
+  var hasSlash bool = false
+  for i in 0..strLen(name)
+    if raw.load8(bytes + i) == 47
+      hasSlash = true
+    end
+  end
+  if hasSlash
+    if sys6(21, bytes, 1, 0, 0, 0, 0) == 0
+      ret bytes
+    end
+    ret 0
+  end
+  var pathEnv int = platEnv(litStr("PATH"))
+  var dirs int = litBytes("/usr/bin:/bin")
+  if pathEnv != 0
+    dirs = strBytes(pathEnv)
+  end
+  var startPos int = 0
+  var i int = 0
+  while true
+    var c int = raw.load8(dirs + i)
+    if c == 58 or c == 0
+      var dirLen int = i - startPos
+      var buf int = gcAllocCommon(dirLen + strLen(name) + 2, 8, 1)
+      var n int = 0
+      if dirLen == 0
+        raw.store8(buf, 46)
+        n = 1
+      else
+        memCopy(buf, dirs + startPos, dirLen)
+        n = dirLen
+      end
+      raw.store8(buf + n, 47)
+      memCopy(buf + n + 1, bytes, strLen(name))
+      raw.store8(buf + n + 1 + strLen(name), 0)
+      if sys6(21, buf, 1, 0, 0, 0, 0) == 0
+        ret buf
+      end
+      if c == 0
+        break
+      end
+      startPos = i + 1
+    end
+    i += 1
+  end
+  ret 0
+end
+
+// Run cmd (list str) with fork+execve, no shell. Capture mode
+// pipes stdout into gRunOutput. Returns exit code (128+signal
+// when killed), or -1 when the program cannot be started.
+fun platRun(cmd int, capture bool) int
+  var argc int = listLen(cmd)
+  var prog int = platResolveProgram(listElem(cmd, 0))
+  if prog == 0
+    ret -1
+  end
+  var argv int = gcAllocCommon((argc + 1) * 8, 8, 1)
+  for i in 0..argc
+    raw.store64(argv + i * 8, strBytes(listElem(cmd, i)))
+  end
+  raw.store64(argv + argc * 8, 0)
+  var envp int = 0
+  if gInitialStack != 0
+    var stackArgc int = raw.load64(gInitialStack)
+    envp = gInitialStack + (1 + stackArgc + 1) * 8
+  end
+  var outPipe int = gcAllocCommon(16, 8, 1)
+  var errPipe int = gcAllocCommon(16, 8, 1)
+  raw.store32(outPipe, -1)
+  raw.store32(outPipe + 4, -1)
+  // Error pipe is close-on-exec: EOF means exec succeeded, a byte
+  // means it failed, so a real exit code 127 is never confused
+  // with "cannot start".
+  if sys6(293, errPipe, 524288, 0, 0, 0, 0) != 0
+    ret -1
+  end
+  if capture and sys6(22, outPipe, 0, 0, 0, 0, 0) != 0
+    sys6(3, raw.load32(errPipe), 0, 0, 0, 0, 0)
+    sys6(3, raw.load32(errPipe + 4), 0, 0, 0, 0, 0)
+    ret -1
+  end
+  var pid int = sys6(57, 0, 0, 0, 0, 0, 0)
+  if pid < 0
+    sys6(3, raw.load32(errPipe), 0, 0, 0, 0, 0)
+    sys6(3, raw.load32(errPipe + 4), 0, 0, 0, 0, 0)
+    if capture
+      sys6(3, raw.load32(outPipe), 0, 0, 0, 0, 0)
+      sys6(3, raw.load32(outPipe + 4), 0, 0, 0, 0, 0)
+    end
+    ret -1
+  end
+  if pid == 0
+    // Child: no allocation, no GC, only syscalls until exec.
+    sys6(3, raw.load32(errPipe), 0, 0, 0, 0, 0)
+    if capture
+      sys6(33, raw.load32(outPipe + 4), 1, 0, 0, 0, 0)
+      sys6(3, raw.load32(outPipe), 0, 0, 0, 0, 0)
+      sys6(3, raw.load32(outPipe + 4), 0, 0, 0, 0, 0)
+    end
+    sys6(59, prog, argv, envp, 0, 0, 0)
+    raw.store8(errPipe, 1)
+    sys6(1, raw.load32(errPipe + 4), errPipe, 1, 0, 0, 0)
+    sys6(231, 127, 0, 0, 0, 0, 0)
+  end
+  sys6(3, raw.load32(errPipe + 4), 0, 0, 0, 0, 0)
+  if capture
+    sys6(3, raw.load32(outPipe + 4), 0, 0, 0, 0, 0)
+  end
+  var probe int = gcAllocCommon(8, 8, 1)
+  var execFailed bool = false
+  while true
+    var got int = sys6(0, raw.load32(errPipe), probe, 1, 0, 0, 0)
+    if got == -4
+      continue
+    end
+    if got > 0
+      execFailed = true
+    end
+    break
+  end
+  sys6(3, raw.load32(errPipe), 0, 0, 0, 0, 0)
+  if capture
+    var cap int = 65536
+    var outLen int = 0
+    var buf int = gcAllocCommon(cap, 8, 1)
+    while true
+      if outLen + 32768 > cap
+        var nb int = gcAllocCommon(cap * 2, 8, 1)
+        memCopy(nb, buf, outLen)
+        buf = nb
+        cap = cap * 2
+      end
+      var got2 int = sys6(0, raw.load32(outPipe), buf + outLen, 32768, 0, 0, 0)
+      if got2 == -4
+        continue
+      end
+      if got2 <= 0
+        break
+      end
+      outLen += got2
+    end
+    sys6(3, raw.load32(outPipe), 0, 0, 0, 0, 0)
+    gRunOutput = rt_str_new(buf, outLen)
+  end
+  var status int = gcAllocCommon(8, 8, 1)
+  while true
+    var waited int = sys6(61, pid, status, 0, 0, 0, 0)
+    if waited == -4
+      continue
+    end
+    break
+  end
+  if execFailed
+    ret -1
+  end
+  var st int = raw.load32(status)
+  var sig int = raw.band(st, 127)
+  if sig == 0
+    ret raw.band(raw.shr(st, 8), 255)
+  end
+  ret 128 + sig
+end
+
+// ---------------------------------------------------------------- net transport
+
+fun parseIpv4(s int, ip int) bool
+  var part int = 0
+  var val int = 0
+  var digits int = 0
+  var p int = s
+  while true
+    var c int = raw.load8(p)
+    if c >= 48 and c <= 57
+      val = val * 10 + (c - 48)
+      digits += 1
+      if val > 255
+        ret false
+      end
+    else if c == 46 or c == 0
+      if digits == 0 or part > 3
+        ret false
+      end
+      raw.store8(ip + part, val)
+      part += 1
+      val = 0
+      digits = 0
+      if c == 0
+        break
+      end
+    else
+      ret false
+    end
+    p += 1
+  end
+  ret part == 4
+end
+
+fun ciEqCstr(s int, lit str) bool
+  var n int = cstrLen(s)
+  if n != strLen(litStr(lit))
+    ret false
+  end
+  var i int = 0
+  while i < n
+    var c int = raw.load8(s + i)
+    if c >= 65 and c <= 90
+      c += 32
+    end
+    if c != raw.load8(litBytes(lit) + i)
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+// Parse an IPv6 literal (no brackets, no zone id) into 16 bytes.
+fun parseIpv6(s int, ip int) bool
+  var groups int = gcAllocCommon(64, 8, 1)
+  var n int = 0
+  var dc int = -1
+  var p int = s
+  memSet(ip, 0, 16)
+  if raw.load8(p) == 58
+    if raw.load8(p + 1) != 58
+      ret false
+    end
+    dc = 0
+    p += 2
+    if raw.load8(p) == 0
+      ret true
+    end
+  end
+  while raw.load8(p) != 0
+    // Embedded IPv4 tail: the rest must be a dotted quad.
+    var hasDot bool = false
+    var q int = p
+    while raw.load8(q) != 0 and raw.load8(q) != 58
+      if raw.load8(q) == 46
+        hasDot = true
+      end
+      q += 1
+    end
+    if hasDot
+      var v4 int = gcAllocCommon(16, 8, 1)
+      if not parseIpv4(p, v4) or n > 6
+        ret false
+      end
+      raw.store64(groups + n * 8, raw.shl(raw.load8(v4), 8) + raw.load8(v4 + 1))
+      raw.store64(groups + (n + 1) * 8, raw.shl(raw.load8(v4 + 2), 8) + raw.load8(v4 + 3))
+      n += 2
+      p += cstrLen(p)
+      break
+    end
+    var val int = 0
+    var digits int = 0
+    while true
+      var c int = raw.load8(p)
+      var hv int = -1
+      if c >= 48 and c <= 57
+        hv = c - 48
+      else if c >= 97 and c <= 102
+        hv = c - 87
+      else if c >= 65 and c <= 70
+        hv = c - 55
+      end
+      if hv < 0
+        break
+      end
+      val = val * 16 + hv
+      digits += 1
+      if digits > 4
+        ret false
+      end
+      p += 1
+    end
+    if digits == 0 or n >= 8
+      ret false
+    end
+    raw.store64(groups + n * 8, val)
+    n += 1
+    if raw.load8(p) == 0
+      break
+    end
+    if raw.load8(p) != 58
+      ret false
+    end
+    if raw.load8(p + 1) == 58
+      if dc >= 0
+        ret false
+      end
+      dc = n
+      p += 2
+      if raw.load8(p) == 0
+        break
+      end
+    else
+      p += 1
+      if raw.load8(p) == 0
+        ret false
+      end
+    end
+  end
+  if dc < 0 and n != 8
+    ret false
+  end
+  if dc >= 0 and n >= 8
+    ret false
+  end
+  var outIdx int = 0
+  var i int = 0
+  while i < n
+    if dc >= 0 and i == dc
+      outIdx += 8 - n
+    end
+    var g int = raw.load64(groups + i * 8)
+    raw.store8(ip + outIdx * 2, raw.ushr(g, 8))
+    raw.store8(ip + outIdx * 2 + 1, raw.band(g, 255))
+    outIdx += 1
+    i += 1
+  end
+  ret true
+end
+
+fun hostIsIpLiteral(host int) bool
+  var buf int = gcAllocCommon(16, 8, 1)
+  ret parseIpv4(host, buf) or parseIpv6(host, buf)
+end
+
+// Candidate address list: 24-byte entries, family +0 (2 or 10),
+// address bytes +8 (4 or 16 used). At most 16 candidates.
+fun candAdd(outPtr int, count int, family int, addr int) int
+  if count >= 16
+    ret count
+  end
+  var i int = 0
+  while i < count
+    if raw.load64(outPtr + i * 24) == family and bytesEq(outPtr + i * 24 + 8, addr, 16)
+      ret count
+    end
+    i += 1
+  end
+  raw.store64(outPtr + count * 24, family)
+  memSet(outPtr + count * 24 + 8, 0, 16)
+  if family == 2
+    memCopy(outPtr + count * 24 + 8, addr, 4)
+  else
+    memCopy(outPtr + count * 24 + 8, addr, 16)
+  end
+  ret count + 1
+end
+
+// /etc/hosts lookup (both families, IPv6 first). Returns the
+// candidate count, 0 when the name is not in the file.
+fun dnsCandidates(host int, outPtr int) int
+  var ip int = gcAllocCommon(16, 8, 1)
+  if parseIpv6(host, ip)
+    ret candAdd(outPtr, 0, 10, ip)
+  end
+  if parseIpv4(host, ip)
+    ret candAdd(outPtr, 0, 2, ip)
+  end
+  if ciEqCstr(host, "localhost") or ciEqCstr(host, "localhost.")
+    memSet(ip, 0, 16)
+    raw.store8(ip + 15, 1)
+    var count int = candAdd(outPtr, 0, 10, ip)
+    memSet(ip, 0, 16)
+    raw.store8(ip, 127)
+    raw.store8(ip + 3, 1)
+    ret candAdd(outPtr, count, 2, ip)
+  end
+  // Android: no /etc/resolv.conf for apps. Bionic getaddrinfo
+  // goes through netd (VPN / Private DNS aware).
+  var hints int = gcAllocCommon(48, 8, 1)
+  memSet(hints, 0, 48)
+  raw.store32(hints + 4, 0)
+  raw.store32(hints + 8, 1)
+  var resPtr int = gcAllocCommon(16, 8, 1)
+  raw.store64(resPtr, 0)
+  var rc int = raw.call("libc.so", "getaddrinfo", strBytes(host), 0, hints, resPtr)
+  if rc != 0
+    ret 0
+  end
+  var count2 int = 0
+  var ai int = raw.load64(resPtr)
+  var pass int = 0
+  while pass < 2
+    var cur int = ai
+    while cur != 0
+      var family int = raw.load32(cur + 4)
+      var want int = 10
+      if pass == 1
+        want = 2
+      end
+      if family == want
+        var addr int = raw.load64(cur + 24)
+        if addr != 0
+          memSet(ip, 0, 16)
+          if family == 10
+            memCopy(ip, addr + 8, 16)
+          else
+            memCopy(ip, addr + 4, 4)
+          end
+          count2 = candAdd(outPtr, count2, family, ip)
+        end
+      end
+      cur = raw.load64(cur + 40)
+    end
+    pass += 1
+  end
+  raw.call("libc.so", "freeaddrinfo", ai)
+  ret count2
+end
+
+fun connectOne(family int, addr int, port int, timeoutMs int) int
+  var s int = sys6(41, family, 1, 6, 0, 0, 0)
+  if s < 0
+    ret -1
+  end
+  var tv int = gcAllocCommon(16, 8, 1)
+  raw.store64(tv, 15)
+  raw.store64(tv + 8, 0)
+  sys6(54, s, 1, 20, tv, 16, 0)
+  sys6(54, s, 1, 21, tv, 16, 0)
+  var flags int = sys6(72, s, 3, 0, 0, 0, 0)
+  if flags >= 0
+    sys6(72, s, 4, raw.bor(flags, 2048), 0, 0, 0)
+  end
+  var sa int = gcAllocCommon(32, 8, 1)
+  memSet(sa, 0, 32)
+  raw.store8(sa, family)
+  raw.store8(sa + 2, raw.ushr(port, 8))
+  raw.store8(sa + 3, raw.band(port, 255))
+  var saLen int = 16
+  if family == 2
+    memCopy(sa + 4, addr, 4)
+  else
+    memCopy(sa + 8, addr, 16)
+    saLen = 28
+  end
+  var conn int = sys6(42, s, sa, saLen, 0, 0, 0)
+  if conn == -115
+    var deadline int = rt_time_millis() + timeoutMs
+    var ready bool = false
+    while not ready
+      var remain int = deadline - rt_time_millis()
+      if remain <= 0
+        break
+      end
+      var pfd int = gcAllocCommon(16, 8, 1)
+      raw.store32(pfd, s)
+      raw.store16(pfd + 4, 4)
+      raw.store16(pfd + 6, 0)
+      var pr int = sys6(7, pfd, 1, remain, 0, 0, 0)
+      if pr == -4
+        continue
+      end
+      if pr > 0
+        ready = true
+      end
+      break
+    end
+    if not ready
+      sys6(3, s, 0, 0, 0, 0, 0)
+      ret -1
+    end
+    var errBuf int = gcAllocCommon(16, 8, 1)
+    raw.store32(errBuf + 8, 4)
+    if sys6(55, s, 1, 4, errBuf, errBuf + 8, 0) != 0 or raw.load32(errBuf) != 0
+      sys6(3, s, 0, 0, 0, 0, 0)
+      ret -1
+    end
+    conn = 0
+  end
+  if conn < 0
+    sys6(3, s, 0, 0, 0, 0, 0)
+    ret -1
+  end
+  if flags >= 0
+    sys6(72, s, 4, flags, 0, 0, 0)
+  end
+  ret s
+end
+
+fun netConnect(host int, port int) int
+  var cands int = gcAllocCommon(16 * 24, 8, 1)
+  var count int = dnsCandidates(host, cands)
+  if count == 0
+    ret -1
+  end
+  var deadline int = rt_time_millis() + 15000
+  var i int = 0
+  while i < count
+    var remain int = deadline - rt_time_millis()
+    if remain <= 0
+      ret -1
+    end
+    var perTry int = 4000
+    if count == 1
+      perTry = 10000
+    end
+    if perTry > remain
+      perTry = remain
+    end
+    var s int = connectOne(raw.load64(cands + i * 24), cands + i * 24 + 8, port, perTry)
+    if s >= 0
+      ret s
+    end
+    i += 1
+  end
+  ret -1
+end
+
+fun netSendAll(sock int, buf int, len int) bool
+  var p int = buf
+  var left int = len
+  while left > 0
+    var w int = sys6(44, sock, p, left, 16384, 0, 0)
+    if w == -4
+      continue
+    end
+    if w <= 0
+      ret false
+    end
+    p += w
+    left -= w
+  end
+  ret true
+end
+
+fun netRecv(sock int, buf int, cap int) int
+  while true
+    var got int = sys6(45, sock, buf, cap, 0, 0, 0)
+    if got == -4
+      continue
+    end
+    ret got
+  end
+  ret -1
+end
+
+fun netSetSendTimeout(sock int, ms int)
+  if ms < 1
+    ms = 1
+  end
+  var tv int = gcAllocCommon(16, 8, 1)
+  raw.store64(tv, ms / 1000)
+  raw.store64(tv + 8, (ms % 1000) * 1000)
+  sys6(54, sock, 1, 21, tv, 16, 0)
+end
+
+fun netClose(sock int)
+  sys6(3, sock, 0, 0, 0, 0, 0)
+end
+
+fun netSetRecvTimeout(sock int, ms int)
+  if ms < 1
+    ms = 1
+  end
+  var tv int = gcAllocCommon(16, 8, 1)
+  raw.store64(tv, ms / 1000)
+  raw.store64(tv + 8, (ms % 1000) * 1000)
+  sys6(54, sock, 1, 20, tv, 16, 0)
+end
+
+// HTTPS via system OpenSSL (libssl.so.3). Client handle block:
+// ssl+0, ctx+8, sock+16. TLS 1.2+ with strong ciphers only, on
+// both the client and the server side; certificate verification
+// is always on for the client and cannot be disabled.
+
+// Shared context hardening: minimum TLS 1.2 (SSL_CTX_ctrl cmd
+// 123 = SSL_CTRL_SET_MIN_PROTO_VERSION, 0x0303 = TLS1.2), no
+// compression, no renegotiation, server cipher preference, and
+// an ECDHE/DHE AEAD cipher list for TLS 1.2 (TLS 1.3 suites are
+// AEAD by construction).
+// raw.call returns the full rax register, but C functions that
+// return a 32-bit int only define eax: a -1 return can arrive as
+// 4294967295. Sign-extend those results before comparing them.
+// (Pointer returns must not go through this.)
+// ---------------------------------------------------------------- TLS
+// Android apps cannot load the system libssl (private platform
+// library since API 24). HTTPS client and TLS server therefore
+// fail cleanly on Android in 3.1.0; plain HTTP works. This is a
+// documented limitation, not a silent downgrade: no plaintext is
+// ever sent for an https URL.
+
+fun cInt(v int) int
+  var w int = raw.band(v, 4294967295)
+  if w >= 2147483648
+    ret w - 4294967296
+  end
+  ret w
+end
+
+fun platTlsConnect(host int, port int) int
+  raw.store64(curSlot() + 264, 2)
+  ret 0
+end
+
+fun platErrno() int
+  var p int = raw.call("libc.so", "__errno")
+  if p == 0
+    ret 0
+  end
+  ret raw.load32(p)
+end
+
+fun platTlsSend(handle int, buf int, len int) bool
+  ret false
+end
+
+fun platTlsRecv(handle int, buf int, cap int) int
+  ret -2
+end
+
+fun platTlsClose(handle int)
+end
+
+fun platTlsSetTimeout(handle int, ms int)
+end
+
+fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
+  ret -1
+end
+
+fun platTlsServerOp(block int) int
+  ret -2
+end
+
+
+// ---------------------------------------------------------------- gui (Android)
+// NativeActivity + ANativeWindow software rendering + AInputQueue,
+// or the Java/JNI shell (com.born.BornActivity) hosting the same
+// Born thread: nativeStart builds a fake activity in $anstate,
+// stores the Surface window at +48, sets javaMode at +64, and
+// nativeTouch/nativeKey/nativeClose push events onto the
+// $anstate ring queue drained by anGuiDrainJava. Either way the
+// framework owns the surface: callbacks (compiler stubs) store
+// window/input pointers in $anstate (+48 window, +56 input queue,
+// +8 generation). platGuiOpen waits for them; drawing locks the
+// window buffer; text is an embedded 8x16 bitmap font (ASCII,
+// DejaVu Sans Mono derived, hex rows) scaled by an integer factor
+// so desktop-pixel metrics stay readable on a phone. Logical size
+// = surface / scale; gui.window w/h are advisory on Android.
+// Soft keyboard: ANativeActivity_showSoftInput is attempted when
+// an input is focused by gui.born polling; hardware keys work via
+// AKeyEvent. Full IME text needs a Java shim (documented limit).
+
+var gAnWin int = 0
+var gAnInput int = 0
+var gAnLooper int = 0
+var gAnScale int = 3
+var gAnSurfW int = 0
+var gAnSurfH int = 0
+var gAnBits int = 0
+var gAnStride int = 0
+var gAnBufW int = 0
+var gAnBufH int = 0
+var gAnDrawing int = 0
+var gAnClosed int = 0
+var gAnGenSeen int = 0
+var gAnLogW int = 0
+var gAnLogH int = 0
+var gAnReqW int = 0
+var gAnReqH int = 0
+var gAnBufFmt int = 0
+var gAnDrawLogged int = 0
+var gAnLastExpose int = 0
+fun anFontHex() int
+  ret litStr("000000000000000000000000000000000000000000181818181818001818000000000000002c2c2c2c00000000000000000000001216147f242cfe68484800000000000000003c6a60381e024e3c0000000000000070909076186e0b0b0e000000000000003c6020305bcbc6463b0000000000000018181818000000000000000000000808181010101010101808080000000030101818080808081818103000000000000010563c3c56100000000000000000000000181818fe18181800000000000000000000000000000018181010000000000000000000003c000000000000000000000000000000000018180000000000000006040c081810103020604000000000003c6446425a4246643c0000000000000078080808080808083e000000000000003c4406060c1830607e000000000000003c4406043c0606463c000000000000000c1c142464447e0404000000000000007c60607c040606447c000000000000003c60407c664242663c000000000000007e06040c0818181030000000000000003c6646663c6642663c000000000000003c644646663e0604380000000000000000001818000000181800000000000000000018180000001818101000000000000000021c70701c020000000000000000000000fe0000fe0000000000000000000000c0780e0e78c000000000000000003c26060c1810001010000000000000003c6242df939393df40601c000000000018183c2c24667e42c3000000000000007c4646467c4642467c000000000000001c226040404060221c00000000000000784c46464242464c78000000000000007e6060607e6060607e000000000000007e6060607e60606060000000000000003c6240404e4242623c00000000000000424242427e42424242000000000000007e181818181818187e000000000000003c0404040404044c78000000000000004244487078484c46430000000000000060606060606060607e00000000000000e6e6e6fadadac2c2c200000000000000626272525a4a4e4646000000000000003c664642424246663c000000000000007c666262667c606060000000000000003c664642424246663c0c0400000000007c4646467c4c464243000000000000003c6440603c0602463c00000000000000ff18181818181818180000000000000042424242424246663c00000000000000c2424664242c3c18180000000000000083c3c3da5a5a6e66660000000000000042663c18183c2466c200000000000000c266243c1818181818000000000000007e06040c181020607f00000000001c101010101010101010101c00000000000040602030101018080c0406000000380808080808080808080838000000000000183c6442000000000000000000000000000000000000000000000000000000301000000000000000000000000000000000003c46063e46467e0000000000404040407c66626262667c0000000000000000001c22606060221c0000000000060606063e66464646663e0000000000000000003c66427e40623c00000000000e1810107e1010101010100000000000000000003e66464646663e0604000000606060607c6666666666660000000000180000003818181818187e00000000000800000038080808080808081800000060606060666c78786c66620000000000701010101010101010180e0000000000000000007e5a5a5a5a5a5a0000000000000000007c6666666666660000000000000000003c66464246663c0000000000000000007c66626262667c4040000000000000003e66464646663e0606000000000000003e3030303030300000000000000000003c64603c06463c0000000000000010107e10101010101e0000000000000000006666666666663e000000000000000000424664243c181800000000000000000083c3da5a7e6e64000000000000000000662418183c2442000000000000000000426624243c18181810000000000000007e040c1830207e00000000000e181818187010181818180e000000001818181818181818181818181800000070101818180e18181818107000000000000000000000720e0000000000")
+end
+
+fun anStateWin() int
+  if gAnState == 0
+    ret 0
+  end
+  ret raw.load64(gAnState + 48)
+end
+
+fun anStateInput() int
+  if gAnState == 0
+    ret 0
+  end
+  ret raw.load64(gAnState + 56)
+end
+
+// 1 when hosted by the Java/JNI shell instead of
+// NativeActivity ($anstate+64, set by the nativeStart stub).
+fun anJavaMode() bool
+  if gAnState == 0
+    ret false
+  end
+  ret raw.load64(gAnState + 64) != 0
+end
+
+fun anGuiLogicalW() int
+  ret gAnLogW
+end
+
+fun anGuiLogicalH() int
+  ret gAnLogH
+end
+
+// Shared with gui.born: nonzero only on Android, where the
+// logical size fills the portrait surface (see anGuiFit).
+fun platGuiLogicalW() int
+  ret gAnLogW
+end
+
+fun platGuiLogicalH() int
+  ret gAnLogH
+end
+
+// Fit the requested logical width to the surface width and
+// extend the logical height to the surface aspect, so a
+// 400x300 diag fills a 720x1600 portrait phone as 400x888
+// logical (rational scale 1.8) instead of a small 400x300
+// patch in the corner with the rest of the buffer black.
+// Landscape surfaces fit by height instead.
+fun anGuiFit()
+  if gAnSurfW <= 0 or gAnSurfH <= 0 or gAnReqW <= 0 or gAnReqH <= 0
+    ret
+  end
+  gAnLogW = gAnReqW
+  gAnLogH = gAnSurfH * gAnReqW / gAnSurfW
+  if gAnLogH < gAnReqH
+    gAnLogH = gAnReqH
+    gAnLogW = gAnSurfW * gAnReqH / gAnSurfH
+  end
+  if gAnLogW <= 0
+    gAnLogW = gAnReqW
+  end
+  if gAnLogH <= 0
+    gAnLogH = gAnReqH
+  end
+end
+
+fun anMapX(x int) int
+  if gAnLogW <= 0 or gAnBufW <= 0
+    ret x
+  end
+  ret x * gAnBufW / gAnLogW
+end
+
+fun anMapY(y int) int
+  if gAnLogH <= 0 or gAnBufH <= 0
+    ret y
+  end
+  ret y * gAnBufH / gAnLogH
+end
+
+fun anBlockW() int
+  if gAnLogW <= 0 or gAnBufW <= gAnLogW
+    ret 1
+  end
+  ret (gAnBufW + gAnLogW - 1) / gAnLogW
+end
+
+fun anBlockH() int
+  if gAnLogH <= 0 or gAnBufH <= gAnLogH
+    ret 1
+  end
+  ret (gAnBufH + gAnLogH - 1) / gAnLogH
+end
+
+fun anBufLit(buf int, n int, lit int) int
+  var i int = 0
+  while raw.load8(lit + i) != 0
+    raw.store8(buf + n, raw.load8(lit + i))
+    n += 1
+    i += 1
+  end
+  ret n
+end
+
+fun anBufInt(buf int, n int, v int) int
+  if v < 0
+    raw.store8(buf + n, 45)
+    n += 1
+    v = 0 - v
+  end
+  var digits int = gcAllocCommon(32, 8, 1)
+  var d int = 0
+  if v == 0
+    raw.store8(digits, 48)
+    d = 1
+  end
+  while v > 0
+    raw.store8(digits + d, 48 + v - v / 10 * 10)
+    d += 1
+    v = v / 10
+  end
+  while d > 0
+    d -= 1
+    raw.store8(buf + n, raw.load8(digits + d))
+    n += 1
+  end
+  ret n
+end
+
+// One diagnostic line in born-stage.txt proving the surface
+// geometry/format the first frames actually locked.
+fun anGuiStageLine(lockRc int)
+  var buf int = gcAllocCommon(512, 8, 1)
+  var n int = 0
+  n = anBufLit(buf, n, litBytes("gui surf="))
+  n = anBufInt(buf, n, gAnSurfW)
+  n = anBufLit(buf, n, litBytes("x"))
+  n = anBufInt(buf, n, gAnSurfH)
+  n = anBufLit(buf, n, litBytes(" buf="))
+  n = anBufInt(buf, n, gAnBufW)
+  n = anBufLit(buf, n, litBytes("x"))
+  n = anBufInt(buf, n, gAnBufH)
+  n = anBufLit(buf, n, litBytes(" stride="))
+  n = anBufInt(buf, n, gAnStride)
+  n = anBufLit(buf, n, litBytes(" fmt="))
+  n = anBufInt(buf, n, gAnBufFmt)
+  n = anBufLit(buf, n, litBytes(" logical="))
+  n = anBufInt(buf, n, gAnLogW)
+  n = anBufLit(buf, n, litBytes("x"))
+  n = anBufInt(buf, n, gAnLogH)
+  n = anBufLit(buf, n, litBytes(" lock="))
+  n = anBufInt(buf, n, lockRc)
+  n = anBufLit(buf, n, litBytes("\n"))
+  platStageMsg(buf, n)
+end
+
+// Full-surface test pattern: teal fill, bright border, center
+// block. Posted from platGuiOpen and after every surface
+// change, then overwritten by the next guiDraw.
+fun platGuiTestPattern()
+  platGuiBeginDraw()
+  if gAnDrawing == 0
+    ret
+  end
+  platGuiRect(0, 0, gAnLogW, gAnLogH, 660510)
+  platGuiRect(0, 0, gAnLogW, 8, 16763904)
+  platGuiRect(0, gAnLogH - 8, gAnLogW, 8, 16763904)
+  platGuiRect(0, 0, 8, gAnLogH, 16763904)
+  platGuiRect(gAnLogW - 8, 0, 8, gAnLogH, 16763904)
+  platGuiRect(gAnLogW / 2 - 40, gAnLogH / 2 - 40, 80, 80, 16777215)
+  platGuiEndDraw()
+end
+
+fun platGuiOpen(title int, w int, h int) int
+  if gAnActivity == 0
+    ret 0
+  end
+  gAnLooper = raw.call("libandroid.so", "ALooper_prepare", 0)
+  var waited int = 0
+  while anStateWin() == 0 and waited < 10000
+    platSleep(10)
+    waited += 10
+  end
+  gAnWin = anStateWin()
+  if gAnWin == 0
+    ret 0
+  end
+  gAnReqW = w
+  gAnReqH = h
+  // WINDOW_FORMAT_RGBA_8888 = 1. Explicit geometry (0,0 keeps
+  // the surface size) so lock returns RGBA8888 buffers whose
+  // byte order matches anColor32 on little-endian ARM64.
+  raw.call("libandroid.so", "ANativeWindow_setBuffersGeometry", gAnWin, 0, 0, 1)
+  gAnSurfW = cInt(raw.call("libandroid.so", "ANativeWindow_getWidth", gAnWin))
+  gAnSurfH = cInt(raw.call("libandroid.so", "ANativeWindow_getHeight", gAnWin))
+  if gAnSurfW <= 0
+    gAnSurfW = w
+  end
+  if gAnSurfH <= 0
+    gAnSurfH = h
+  end
+  anGuiFit()
+  gAnLastExpose = platMillis()
+  // Visible first frame: paint a test pattern immediately, so
+  // a working surface is proven even before the app draws its
+  // widgets (guiDraw overwrites it right after gui.window).
+  platGuiTestPattern()
+  gAnInput = anStateInput()
+  if gAnInput != 0 and gAnLooper != 0
+    raw.call("libandroid.so", "AInputQueue_attachLooper", gAnInput, gAnLooper, 1, 0, 0)
+  end
+  gAnGenSeen = raw.load32(gAnState + 8)
+  platWrite(2, litBytes("born: gui open\n"), 15)
+  ret 1
+end
+
+fun platGuiClose()
+  gAnClosed = 1
+  // In Java/JNI mode gAnActivity is the fake struct in
+  // $anstate; the Java shell owns finishing the Activity.
+  if gAnActivity != 0 and not anJavaMode()
+    raw.call("libandroid.so", "ANativeActivity_finish", gAnActivity)
+  end
+end
+
+fun platGuiBeginDraw()
+  gAnDrawing = 0
+  var win int = anStateWin()
+  if win == 0 or gAnClosed != 0
+    ret
+  end
+  if win != gAnWin
+    gAnWin = win
+    raw.call("libandroid.so", "ANativeWindow_setBuffersGeometry", gAnWin, 0, 0, 1)
+    gAnSurfW = cInt(raw.call("libandroid.so", "ANativeWindow_getWidth", gAnWin))
+    gAnSurfH = cInt(raw.call("libandroid.so", "ANativeWindow_getHeight", gAnWin))
+    anGuiFit()
+  end
+  var buf int = gcAllocCommon(64, 8, 1)
+  var lockRc int = cInt(raw.call("libandroid.so", "ANativeWindow_lock", gAnWin, buf, 0))
+  if lockRc != 0
+    if gAnDrawLogged < 3
+      gAnDrawLogged += 1
+      anGuiStageLine(lockRc)
+    end
+    ret
+  end
+  // ANativeWindow_Buffer: width, height, stride (pixels),
+  // format, bits.
+  gAnBufW = raw.load32(buf)
+  gAnBufH = raw.load32(buf + 4)
+  gAnStride = raw.load32(buf + 8)
+  gAnBufFmt = raw.load32(buf + 12)
+  gAnBits = raw.load64(buf + 16)
+  if gAnBufW > 0 and gAnBufH > 0 and (gAnBufW != gAnSurfW or gAnBufH != gAnSurfH)
+    gAnSurfW = gAnBufW
+    gAnSurfH = gAnBufH
+    anGuiFit()
+  end
+  if gAnDrawLogged < 3
+    gAnDrawLogged += 1
+    anGuiStageLine(0)
+  end
+  if gAnBits == 0
+    raw.call("libandroid.so", "ANativeWindow_unlockAndPost", gAnWin)
+    ret
+  end
+  gAnDrawing = 1
+end
+
+fun platGuiEndDraw()
+  if gAnDrawing != 0
+    raw.call("libandroid.so", "ANativeWindow_unlockAndPost", gAnWin)
+    gAnDrawing = 0
+    gAnBits = 0
+  end
+end
+
+fun anColor32(color int) int
+  var r int = raw.band(raw.ushr(color, 16), 255)
+  var g int = raw.band(raw.ushr(color, 8), 255)
+  var b int = raw.band(color, 255)
+  ret raw.bor(4278190080, raw.bor(raw.shl(b, 16), raw.bor(raw.shl(g, 8), r)))
+end
+
+fun platGuiRect(x int, y int, w int, h int, color int)
+  if gAnDrawing == 0
+    ret
+  end
+  var x0 int = anMapX(x)
+  var y0 int = anMapY(y)
+  var x1 int = anMapX(x + w)
+  var y1 int = anMapY(y + h)
+  if x1 <= x0 and w > 0
+    x1 = x0 + 1
+  end
+  if y1 <= y0 and h > 0
+    y1 = y0 + 1
+  end
+  if x0 < 0
+    x0 = 0
+  end
+  if y0 < 0
+    y0 = 0
+  end
+  if x1 > gAnBufW
+    x1 = gAnBufW
+  end
+  if y1 > gAnBufH
+    y1 = gAnBufH
+  end
+  var c int = anColor32(color)
+  var yy int = y0
+  while yy < y1
+    var row int = gAnBits + yy * gAnStride * 4
+    var xx int = x0
+    while xx < x1
+      raw.store32(row + xx * 4, c)
+      xx += 1
+    end
+    yy += 1
+  end
+end
+
+fun platGuiFrame(x int, y int, w int, h int, color int)
+  platGuiRect(x, y, w, 1, color)
+  platGuiRect(x, y + h - 1, w, 1, color)
+  platGuiRect(x, y, 1, h, color)
+  platGuiRect(x + w - 1, y, 1, h, color)
+end
+
+fun anFontByte(idx int) int
+  var hi int = raw.load8(strBytes(anFontHex()) + idx * 2)
+  var lo int = raw.load8(strBytes(anFontHex()) + idx * 2 + 1)
+  if hi > 57
+    hi -= 39
+  end
+  if lo > 57
+    lo -= 39
+  end
+  ret (hi - 48) * 16 + lo - 48
+end
+
+fun platGuiText(x int, y int, bytes int, len int, color int)
+  if gAnDrawing == 0
+    ret
+  end
+  var c int = anColor32(color)
+  var i int = 0
+  while i < len
+    var ch int = raw.load8(bytes + i)
+    if ch < 32 or ch > 126
+      ch = 63
+    end
+    var glyph int = (ch - 32) * 16
+    var row int = 0
+    while row < 16
+      var bits int = anFontByte(glyph + row)
+      var col int = 0
+      while col < 8
+        if raw.band(bits, raw.shl(1, 7 - col)) != 0
+          var px int = anMapX(x + i * 8 + col)
+          var py int = anMapY(y + row)
+          var dy int = 0
+          while dy < anBlockH()
+            var dx int = 0
+            while dx < anBlockW()
+              var fx int = px + dx
+              var fy int = py + dy
+              if fx >= 0 and fx < gAnBufW and fy >= 0 and fy < gAnBufH
+                raw.store32(gAnBits + fy * gAnStride * 4 + fx * 4, c)
+              end
+              dx += 1
+            end
+            dy += 1
+          end
+        end
+        col += 1
+      end
+      row += 1
+    end
+    i += 1
+  end
+end
+
+fun platGuiTextWidth(bytes int, len int) int
+  ret len * 8
+end
+
+fun platGuiPixels(x int, y int, w int, h int, buf int)
+  if gAnDrawing == 0
+    ret
+  end
+  var yy int = 0
+  while yy < h
+    var xx int = 0
+    while xx < w
+      var src int = raw.load32(buf + (yy * w + xx) * 4)
+      var r int = raw.band(raw.ushr(src, 16), 255)
+      var g int = raw.band(raw.ushr(src, 8), 255)
+      var b int = raw.band(src, 255)
+      var c int = raw.bor(4278190080, raw.bor(raw.shl(b, 16), raw.bor(raw.shl(g, 8), r)))
+      var px int = anMapX(x + xx)
+      var py int = anMapY(y + yy)
+      var dy int = 0
+      while dy < anBlockH()
+        var dx int = 0
+        while dx < anBlockW()
+          var fx int = px + dx
+          var fy int = py + dy
+          if fx >= 0 and fx < gAnBufW and fy >= 0 and fy < gAnBufH
+            raw.store32(gAnBits + fy * gAnStride * 4 + fx * 4, c)
+          end
+          dx += 1
+        end
+        dy += 1
+      end
+      xx += 1
+    end
+    yy += 1
+  end
+end
+
+fun platGuiSetEvent(evOut int, evType int, x int, y int, code int, w int, h int)
+  raw.store64(evOut, evType)
+  raw.store64(evOut + 8, x)
+  raw.store64(evOut + 16, y)
+  raw.store64(evOut + 24, code)
+  raw.store64(evOut + 32, w)
+  raw.store64(evOut + 40, h)
+  raw.store64(evOut + 48, 0)
+  raw.store64(evOut + 56, 0)
+end
+
+fun platGuiKeyCode(keycode int) int
+  if keycode >= 29 and keycode <= 54
+    ret keycode - 29 + 97
+  end
+  if keycode >= 7 and keycode <= 16
+    ret keycode - 7 + 48
+  end
+  if keycode == 62
+    ret 32
+  end
+  if keycode == 66 or keycode == 160
+    ret 13
+  end
+  if keycode == 67
+    ret 8
+  end
+  if keycode == 61
+    ret 9
+  end
+  if keycode == 111
+    ret 27
+  end
+  if keycode == 112
+    ret 127
+  end
+  if keycode == 21
+    ret 1001
+  end
+  if keycode == 22
+    ret 1002
+  end
+  if keycode == 19
+    ret 1003
+  end
+  if keycode == 20
+    ret 1004
+  end
+  if keycode == 122
+    ret 1005
+  end
+  if keycode == 123
+    ret 1006
+  end
+  if keycode >= 131 and keycode <= 142
+    ret keycode - 131 + 1010
+  end
+  if keycode == 55
+    ret 44
+  end
+  if keycode == 56
+    ret 46
+  end
+  if keycode == 69
+    ret 45
+  end
+  if keycode == 70
+    ret 61
+  end
+  if keycode == 71
+    ret 91
+  end
+  if keycode == 72
+    ret 93
+  end
+  if keycode == 73
+    ret 92
+  end
+  if keycode == 74
+    ret 59
+  end
+  if keycode == 75
+    ret 39
+  end
+  if keycode == 76
+    ret 47
+  end
+  if keycode == 77
+    ret 64
+  end
+  if keycode == 81
+    ret 43
+  end
+  if keycode == 68
+    ret 96
+  end
+  ret 0
+end
+
+fun platGuiKeySpecial(keycode int) int
+  if keycode == 67
+    ret 1
+  end
+  if keycode == 66 or keycode == 160
+    ret 2
+  end
+  if keycode == 61
+    ret 3
+  end
+  if keycode == 111
+    ret 4
+  end
+  if keycode == 21
+    ret 5
+  end
+  if keycode == 22
+    ret 6
+  end
+  if keycode == 112
+    ret 7
+  end
+  if keycode == 19
+    ret 8
+  end
+  if keycode == 20
+    ret 9
+  end
+  if keycode == 122
+    ret 10
+  end
+  if keycode == 123
+    ret 11
+  end
+  ret 0
+end
+
+// Drain one event from the Java/JNI ring queue in $anstate:
+// head +80 (producer, JNI stubs on the Java UI thread), tail
+// +88 (consumer, here), ring at +1248, 128 entries x 32B
+// {type, x, y, code}. Touch types 1/2/3 carry raw surface
+// pixels; key types 10/11 carry x = unicode char, code =
+// Android keycode; type 7 is a close request. Returns 1 when
+// an event was written to evOut, 0 when the queue is empty.
+fun anGuiDrainJava(evOut int) int
+  while true
+    var head int = raw.load64(gAnState + 80)
+    var tail int = raw.load64(gAnState + 88)
+    if head == tail
+      ret 0
+    end
+    raw.fence()
+    var entry int = gAnState + 1248 + tail * 32
+    var evType int = raw.load64(entry)
+    var x int = raw.load64(entry + 8)
+    var y int = raw.load64(entry + 16)
+    var code int = raw.load64(entry + 24)
+    raw.fence()
+    var next int = tail + 1
+    if next >= 128
+      next = 0
+    end
+    raw.store64(gAnState + 88, next)
+    if evType == 1 or evType == 2 or evType == 3
+      var lx int = x
+      var ly int = y
+      if gAnSurfW > 0 and gAnLogW > 0
+        lx = x * gAnLogW / gAnSurfW
+      end
+      if gAnSurfH > 0 and gAnLogH > 0
+        ly = y * gAnLogH / gAnSurfH
+      end
+      platGuiSetEvent(evOut, evType, lx, ly, 0, anGuiLogicalW(), anGuiLogicalH())
+      ret 1
+    end
+    if evType == 7
+      platGuiSetEvent(evOut, 7, 0, 0, 0, anGuiLogicalW(), anGuiLogicalH())
+      ret 1
+    end
+    if evType == 10 or evType == 11
+      if code == 4 and evType == 10
+        // Back key down = close, same as the AInputQueue path.
+        platGuiSetEvent(evOut, 7, 0, 0, 0, anGuiLogicalW(), anGuiLogicalH())
+        ret 1
+      end
+      var bornCode int = platGuiKeyCode(code)
+      var ch int = 0
+      if x >= 32 and x <= 126
+        ch = x
+      end
+      if ch != 0 and bornCode == 0
+        bornCode = ch
+      end
+      var special int = platGuiKeySpecial(code)
+      platGuiSetEvent(evOut, evType, 0, 0, bornCode, anGuiLogicalW(), anGuiLogicalH())
+      raw.store64(evOut + 48, ch)
+      raw.store64(evOut + 56, special)
+      ret 1
+    end
+    // Unknown ring type: consumed above, keep draining.
+  end
+  ret 0
+end
+
+fun anGuiDrainInput(evOut int) int
+  if anJavaMode() and anGuiDrainJava(evOut) != 0
+    ret 1
+  end
+  var queue int = anStateInput()
+  if queue == 0
+    ret 0
+  end
+  if queue != gAnInput
+    gAnInput = queue
+    if gAnLooper != 0
+      raw.call("libandroid.so", "AInputQueue_attachLooper", gAnInput, gAnLooper, 1, 0, 0)
+    end
+  end
+  var evPtr int = gcAllocCommon(16, 8, 1)
+  raw.store64(evPtr, 0)
+  if cInt(raw.call("libandroid.so", "AInputQueue_getEvent", queue, evPtr)) < 0
+    ret 0
+  end
+  var ev int = raw.load64(evPtr)
+  if ev == 0
+    ret 0
+  end
+  if cInt(raw.call("libandroid.so", "AInputQueue_preDispatchEvent", queue, ev)) != 0
+    ret 0
+  end
+  var result int = 0
+  var evType int = cInt(raw.call("libandroid.so", "AInputEvent_getType", ev))
+  if evType == 2
+    var action int = cInt(raw.call("libandroid.so", "AMotionEvent_getAction", ev))
+    var masked int = raw.band(action, 255)
+    var fx float = raw.callF("libandroid.so", "AMotionEvent_getX", ev, 0)
+    var fy float = raw.callF("libandroid.so", "AMotionEvent_getY", ev, 0)
+    var x int = int(fx)
+    var y int = int(fy)
+    if gAnSurfW > 0 and gAnLogW > 0
+      x = x * gAnLogW / gAnSurfW
+    end
+    if gAnSurfH > 0 and gAnLogH > 0
+      y = y * gAnLogH / gAnSurfH
+    end
+    if masked == 0
+      platGuiSetEvent(evOut, 1, x, y, 0, anGuiLogicalW(), anGuiLogicalH())
+      result = 1
+    else if masked == 1 or masked == 3
+      platGuiSetEvent(evOut, 2, x, y, 0, anGuiLogicalW(), anGuiLogicalH())
+      result = 1
+    else if masked == 2
+      platGuiSetEvent(evOut, 3, x, y, 0, anGuiLogicalW(), anGuiLogicalH())
+      result = 1
+    end
+  else if evType == 1
+    var keyAction int = cInt(raw.call("libandroid.so", "AKeyEvent_getAction", ev))
+    var keycode int = cInt(raw.call("libandroid.so", "AKeyEvent_getKeyCode", ev))
+    var meta int = cInt(raw.call("libandroid.so", "AKeyEvent_getMetaState", ev))
+    if keycode == 4 and keyAction == 0
+      platGuiSetEvent(evOut, 7, 0, 0, 0, anGuiLogicalW(), anGuiLogicalH())
+      result = 1
+    else
+      var code int = platGuiKeyCode(keycode)
+      var special int = platGuiKeySpecial(keycode)
+      var shift bool = raw.band(meta, 1) != 0 or raw.band(meta, 64) != 0 or raw.band(meta, 128) != 0
+      var ch int = 0
+      if code >= 97 and code <= 122
+        ch = code
+        if shift
+          ch = code - 32
+          code = ch
+        end
+      else if code >= 32 and code < 127
+        ch = code
+      end
+      var bornType int = 10
+      if keyAction == 1
+        bornType = 11
+      end
+      platGuiSetEvent(evOut, bornType, 0, 0, code, anGuiLogicalW(), anGuiLogicalH())
+      raw.store64(evOut + 48, ch)
+      raw.store64(evOut + 56, special)
+      result = 1
+    end
+  end
+  raw.call("libandroid.so", "AInputQueue_finishEvent", queue, ev, 1)
+  ret result
+end
+
+fun platGuiNextEvent(evOut int) int
+  ret anGuiDrainInput(evOut)
+end
+
+fun platGuiPollEventTimeout(evOut int, timeoutMs int) int
+  var deadline int = platMillis() + timeoutMs
+  while true
+    if anGuiDrainInput(evOut) != 0
+      ret 1
+    end
+    var gen int = 0
+    if gAnState != 0
+      gen = raw.load32(gAnState + 8)
+    end
+    if gen != gAnGenSeen
+      gAnGenSeen = gen
+      var win int = anStateWin()
+      if win == 0
+        platGuiSetEvent(evOut, 8, 0, 0, 0, anGuiLogicalW(), anGuiLogicalH())
+        ret 1
+      end
+      gAnWin = win
+      raw.call("libandroid.so", "ANativeWindow_setBuffersGeometry", gAnWin, 0, 0, 1)
+      var nw int = cInt(raw.call("libandroid.so", "ANativeWindow_getWidth", gAnWin))
+      var nh int = cInt(raw.call("libandroid.so", "ANativeWindow_getHeight", gAnWin))
+      if nw > 0
+        gAnSurfW = nw
+      end
+      if nh > 0
+        gAnSurfH = nh
+      end
+      anGuiFit()
+      gAnLastExpose = platMillis()
+      platGuiSetEvent(evOut, 6, 0, 0, 0, anGuiLogicalW(), anGuiLogicalH())
+      ret 1
+    end
+    // Periodic expose: frames posted before the surface was
+    // visible (or discarded on a surface swap) repaint within
+    // half a second instead of staying blank until a touch.
+    if anStateWin() != 0 and platMillis() - gAnLastExpose >= 500
+      gAnLastExpose = platMillis()
+      platGuiSetEvent(evOut, 8, 0, 0, 0, anGuiLogicalW(), anGuiLogicalH())
+      ret 1
+    end
+    if timeoutMs >= 0 and platMillis() >= deadline
+      ret 0
+    end
+    var slice int = 50
+    if timeoutMs >= 0
+      var left int = deadline - platMillis()
+      if left < slice
+        slice = left
+      end
+      if slice < 0
+        slice = 0
+      end
+    end
+    if gAnLooper != 0
+      raw.call("libandroid.so", "ALooper_pollOnce", slice, 0, 0, 0)
+    else
+      platSleep(slice)
+    end
+  end
+  ret 0
+end
+
+// ---------------------------------------------------------------- threads
+// True OS threads via pthread (see platThreadCreate for why),
+// futex waits, and a SIGUSR1 stop-the-world handshake for the GC.
+
+fun platYield()
+  sys6(24, 0, 0, 0, 0, 0, 0)
+end
+
+fun platWaitWord(addr int, expected int)
+  // futex(addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0). The
+  // kernel compares the low 32 bits; callers keep wait words in
+  // 31 bits and always re-check their condition in a loop.
+  sys6(202, addr, 128, raw.band(expected, 2147483647), 0, 0, 0)
+end
+
+fun platWakeWord(addr int, all bool)
+  var n int = 1
+  if all
+    n = 2147483647
+  end
+  sys6(202, addr, 129, n, 0, 0, 0)
+end
+
+fun platFree(ptr int, size int)
+  if ptr != 0 and size > 0
+    sys6(11, ptr, size, 0, 0, 0, 0)
+  end
+end
+
+// GC stop signal handler. Runs on the thread's alternate stack in
+// signal context: no allocation, no locks. Copies the interrupted
+// registers from the ucontext into the thread's slot (layout in
+// core.born), acknowledges the stop generation, and parks on a
+// futex until the collector resumes it. A late delivery after the
+// resume sees gResumeGen already at the generation and returns.
+fun rt_gc_stop_handler(sig int, info int, uctx int) int
+  var tid int = raw.tid()
+  var slot int = 0
+  var i int = 0
+  while i < 256
+    var cand int = gThreadSlots + i * 512
+    var st int = raw.load64(cand)
+    if (st == 1 or st == 2) and raw.load64(cand + 8) == tid
+      slot = cand
+      break
+    end
+    i += 1
+  end
+  if slot == 0
+    ret 0
+  end
+  var gen int = gStopGen
+  // aarch64 ucontext: regs x0-x30 at uctx+184, sp at uctx+432.
+  // Slot root area is +104..+232 with sp at +160 (core layout):
+  // x0-x6, sp, x7-x15. Born code keeps live values in stack
+  // slots, so caller-saved x0-x15 + stack scan covers roots.
+  var g int = uctx + 184
+  var k int = 0
+  while k < 7
+    raw.store64(slot + 104 + k * 8, raw.load64(g + k * 8))
+    k += 1
+  end
+  raw.store64(slot + 160, raw.load64(uctx + 432))
+  k = 7
+  while k < 16
+    raw.store64(slot + 112 + k * 8, raw.load64(g + k * 8))
+    k += 1
+  end
+  raw.fence()
+  raw.store64(slot + 88, gen)
+  while gResumeGen != gen
+    platWaitWord(raw.addr(gResumeGen), gResumeGen)
+  end
+  ret 0
+end
+
+var gGcSignalInstalled int = 0
+// Tids signalled by the current platStopThreads call, one word
+// per slot, outside the GC heap. The wait loop must only wait
+// for threads it actually signalled: a worker still in
+// platThreadSetup has no published tid, and if it publishes one
+// between the signal pass and the wait pass, waiting for its
+// acknowledgement would deadlock (it was never signalled, and
+// the trampoline blocks on the registry lock the collector
+// holds before it can run user code).
+var gStopTids int = 0
+
+fun platInstallGcSignal()
+  if gStopTids == 0
+    gStopTids = platArena(2048)
+  end
+  if gGcSignalInstalled != 0
+    ret
+  end
+  var act int = platArena(4096)
+  if act == 0
+    ret
+  end
+  raw.store64(act, raw.funcAddr("rt_gc_stop_handler"))
+  // SA_SIGINFO | SA_RESTORER | SA_ONSTACK | SA_RESTART
+  raw.store64(act + 8, 4 + 67108864 + 134217728 + 268435456)
+  raw.store64(act + 16, raw.sigRestorer())
+  raw.store64(act + 24, 0)
+  if sys6(13, 10, act, 0, 8, 0, 0) == 0
+    gGcSignalInstalled = 1
+  end
+end
+
+fun platStopThreads()
+  if gThreadsEver == 0
+    ret
+  end
+  var gen int = raw.band(gStopGen + 1, 2147483647)
+  if gen == 0
+    gen = 1
+  end
+  gStopGen = gen
+  raw.fence()
+  var selfTid int = raw.tid()
+  var i int = 0
+  while i < 256
+    var slot int = gThreadSlots + i * 512
+    var st int = raw.load64(slot)
+    var tid int = raw.load64(slot + 8)
+    raw.store64(slot + 464, 0)
+    if gStopTids != 0
+      raw.store64(gStopTids + i * 8, 0)
+    end
+    if (st == 1 or st == 2) and tid != 0 and tid != selfTid
+      raw.store64(slot + 464, 1)
+      if gStopTids != 0
+        raw.store64(gStopTids + i * 8, tid)
+      end
+      sys6(234, gPid, tid, 10, 0, 0, 0)
+    end
+    i += 1
+  end
+  // Wait for every signalled thread to park. The handler runs even
+  // when the thread is blocked in a syscall or a futex wait. Only
+  // the snapshot tids are waited on (see gStopTids).
+  i = 0
+  while i < 256
+    var slot2 int = gThreadSlots + i * 512
+    var st2 int = raw.load64(slot2)
+    var tid2 int = raw.load64(slot2 + 8)
+    var signalled int = tid2
+    if gStopTids != 0
+      signalled = raw.load64(gStopTids + i * 8)
+    end
+    if (st2 == 1 or st2 == 2) and tid2 != 0 and tid2 == signalled and tid2 != selfTid
+      var spins int = 0
+      while raw.load64(slot2 + 88) != gen
+        raw.pause()
+        spins += 1
+        if spins >= 1000
+          platYield()
+          spins = 0
+        end
+      end
+    end
+    i += 1
+  end
+end
+
+fun platResumeThreads()
+  if gThreadsEver == 0
+    ret
+  end
+  var i int = 0
+  while i < 256
+    raw.store64(gThreadSlots + i * 512 + 464, 0)
+    i += 1
+  end
+  gResumeGen = gStopGen
+  raw.fence()
+  platWakeWord(raw.addr(gResumeGen), true)
+end
+
+// Per-thread setup in the trampoline: record the OS tid and the
+// pthread stack bounds (the GC scans rsp..top), and install the
+// alternate signal stack (the stack-overflow guard and the GC
+// stop handler both run on it).
+fun platThreadSetup(slot int)
+  raw.store64(slot + 16, raw.call("libc.so", "pthread_self"))
+  // No GC-heap allocation here: until the tid is published the
+  // collector cannot stop this thread, so anything it held on
+  // the GC heap could be swept under it. The pthread attr and
+  // stack box live in the slot scratch area (+384/+448; the
+  // sigaltstack struct is at +360).
+  var attr int = slot + 384
+  if raw.call("libc.so", "pthread_getattr_np", raw.load64(slot + 16), attr) == 0
+    var stackBox int = slot + 448
+    if raw.call("libc.so", "pthread_attr_getstack", attr, stackBox, stackBox + 8) == 0
+      raw.store64(slot + 24, raw.load64(stackBox))
+      raw.store64(slot + 32, raw.load64(stackBox) + raw.load64(stackBox + 8))
+    end
+    raw.call("libc.so", "pthread_attr_destroy", attr)
+  end
+  var alt int = 0
+  if gAnActivity == 0
+    alt = platArena(65536)
+  end
+  if alt != 0
+    raw.store64(slot + 288, alt)
+    raw.store64(slot + 352, 65536)
+    var ss int = slot + 360
+    raw.store64(ss, alt)
+    raw.store32(ss + 8, 0)
+    raw.store64(ss + 16, 65536)
+    sys6(131, ss, 0, 0, 0, 0, 0)
+  end
+  // Publish the tid last: the creator waits for it, and the GC
+  // stop signal targets it.
+  raw.fence()
+  raw.store64(slot + 8, raw.tid())
+end
+
+// Create a worker thread for the claimed slot idx. The caller
+// (thread.born) holds no locks; the slot is already claimed with
+// worker/arg filled in. Returns 1, or 0 on failure. The worker
+// waits for the go word.
+//
+// Workers are real pthreads, not raw clone threads: a clone
+// thread shares the main thread's libc TLS, so any libc-using
+// library called from a worker (OpenSSL in an HTTPS handler,
+// X11) corrupts malloc/thread-local state when another thread
+// also uses it. Programs that use the thread module therefore
+// link libc.so.6 on Linux; programs that do not stay static.
+fun platThreadCreate(idx int, slot int) int
+  platInstallGcSignal()
+  var attr int = gcAllocCommon(64, 8, 1)
+  if raw.call("libc.so", "pthread_attr_init", attr) != 0
+    ret 0
+  end
+  raw.call("libc.so", "pthread_attr_setstacksize", attr, 8388608)
+  var rc int = raw.call("libc.so", "pthread_create", slot + 16, attr, raw.funcAddr("threadTrampoline"), idx)
+  raw.call("libc.so", "pthread_attr_destroy", attr)
+  if rc != 0
+    ret 0
+  end
+  // Wait until the worker has registered its tid and stack, so
+  // a GC stop signal can always reach it once spawn returns.
+  var spins int = 0
+  while raw.load64(slot + 8) == 0
+    raw.pause()
+    spins += 1
+    if spins >= 1000
+      platYield()
+      spins = 0
+    end
+  end
+  ret 1
+end
+
+fun platThreadResume(slot int)
+end
+
+// Wait until the worker has fully exited, so its slot and
+// alternate stack can be freed. Born-detached threads are still
+// joinable at the pthread level; reaping is lazy (thread.born).
+fun platThreadReap(slot int)
+  var handle int = raw.load64(slot + 16)
+  if handle != 0
+    raw.call("libc.so", "pthread_join", handle, 0)
+  end
+end
+
+fun platThreadStackAlloc(slot int) bool
+  // pthread allocates the stack (8 MiB, set in platThreadCreate);
+  // the worker records its bounds in platThreadSetup.
+  ret true
+end
+
+// ---------------------------------------------------------------- server transport
+
+// Listen on a port. v6Only=0 is dual-stack: one IPv6 socket with
+// IPV6_V6ONLY off accepts both IPv6 and IPv4 (as v4-mapped)
+// clients, falling back to an IPv4 socket when IPv6 is
+// unavailable on the machine. v6Only=1 binds [::] IPv6 only.
+fun platListen(port int, v6Only int) int
+  var s int = sys6(41, 10, 1, 6, 0, 0, 0)
+  if s >= 0
+    var opt int = gcAllocCommon(16, 8, 1)
+    raw.store32(opt, v6Only)
+    sys6(54, s, 41, 26, opt, 4, 0)
+    raw.store32(opt, 1)
+    sys6(54, s, 1, 2, opt, 4, 0)
+    var addr int = gcAllocCommon(32, 8, 1)
+    memSet(addr, 0, 32)
+    raw.store8(addr, 10)
+    raw.store8(addr + 2, raw.ushr(port, 8))
+    raw.store8(addr + 3, raw.band(port, 255))
+    // [::]: all interfaces, both families when dual-stack.
+    if sys6(49, s, addr, 28, 0, 0, 0) == 0 and sys6(50, s, 512, 0, 0, 0, 0) == 0
+      ret s
+    end
+    sys6(3, s, 0, 0, 0, 0, 0)
+    if v6Only != 0
+      ret -1
+    end
+  else if v6Only != 0
+    ret -1
+  end
+  // IPv4 fallback (no IPv6 on this machine).
+  var s4 int = sys6(41, 2, 1, 6, 0, 0, 0)
+  if s4 < 0
+    ret -1
+  end
+  var one int = gcAllocCommon(16, 8, 1)
+  raw.store32(one, 1)
+  sys6(54, s4, 1, 2, one, 4, 0)
+  var addr4 int = gcAllocCommon(16, 8, 1)
+  memSet(addr4, 0, 16)
+  raw.store8(addr4, 2)
+  raw.store8(addr4 + 2, raw.ushr(port, 8))
+  raw.store8(addr4 + 3, raw.band(port, 255))
+  // 0.0.0.0: all IPv4 interfaces.
+  if sys6(49, s4, addr4, 16, 0, 0, 0) != 0
+    sys6(3, s4, 0, 0, 0, 0, 0)
+    ret -1
+  end
+  if sys6(50, s4, 512, 0, 0, 0, 0) != 0
+    sys6(3, s4, 0, 0, 0, 0, 0)
+    ret -1
+  end
+  ret s4
+end
+
+fun platAccept(srv int) int
+  while true
+    var c int = sys6(43, srv, 0, 0, 0, 0, 0)
+    if c == -4
+      continue
+    end
+    ret c
+  end
+  ret -1
+end

@@ -206,6 +206,14 @@ fun rt_gui_window(title int, w int, h int)
   gGuiOpen = 1
   gGuiW = w
   gGuiH = h
+  // Android: logical size fills the phone surface (portrait
+  // aspect), so the background and layout cover the screen.
+  if platGuiLogicalW() > 0
+    gGuiW = platGuiLogicalW()
+  end
+  if platGuiLogicalH() > 0
+    gGuiH = platGuiLogicalH()
+  end
   guiDraw()
   clearError()
 end

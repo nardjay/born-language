@@ -81,11 +81,12 @@ var gMainStackLow int = 0
 var gMainHandle int = 0
 var gCtxBuf int = 0
 // GC state. gHeap is the bump top, gHeapEnd the heap end; the heap
-// base is always gHeapEnd - 536870912 (fixed 512 MiB heap), so no
+// base is always gHeapEnd - gHeapSize (fixed 512 MiB heap), so no
 // global ever holds the heap base itself (it would look like a root
 // pointer to the first block when runtime globals are scanned).
 // gGcMeta points at the GC metadata region outside the heap.
 var gGcMeta int = 0
+var gHeapSize int = 536870912
 var gGcReady int = 0
 var gGcInProgress int = 0
 var gGcBytesSince int = 0
@@ -658,7 +659,7 @@ fun oomThrow()
 end
 
 fun gcHeapBase() int
-  ret gHeapEnd - 536870912
+  ret gHeapEnd - gHeapSize
 end
 
 fun gcBlockSize(block int) int
@@ -1183,7 +1184,7 @@ fun gcAllocInner(size int, noscan int, zero int) int
     platExit(1)
   end
   var collected bool = false
-  var base int = gHeapEnd - 536870912
+  var base int = gHeapEnd - gHeapSize
   if gGcReady != 0
     gGcBytesSince += need
     if gGcBytesSince > gGcThreshold
@@ -1559,7 +1560,7 @@ fun rt_alloc2(size int, noscan int) int
         raw.store64(fhead, raw.bor(need, raw.bor(noscan, gGcAllocFlags)))
         ret fhead + 16
       end
-      var base int = gHeapEnd - 536870912
+      var base int = gHeapEnd - gHeapSize
       var heapUsed int = gHeap - base
       if need <= gHeapEnd - gHeap and (heapUsed <= 8388608 or heapUsed <= gGcLiveBytes * 2)
         var fresh int = gHeap
@@ -1611,6 +1612,7 @@ fun rt_init(initialStack int, userGlobals int, userGlobalsCount int)
   // initializer code), so GC state with a nonzero start value is
   // set here, before the first allocation.
   gGcThreshold = 8388608
+  gHeapSize = 536870912
   gGcMarkEpoch = 2
   gInitialStack = initialStack
   gUserGlobals = userGlobals
@@ -1646,8 +1648,15 @@ fun rt_init(initialStack int, userGlobals int, userGlobalsCount int)
   if gMainStackTop != 0
     raw.store64(gThreadSlots + 32, gMainStackTop)
   end
-  var size int = 536870912
+  // Android apps can refuse a 512 MiB mmap (virtual-memory
+  // limits on low-RAM phones); shrink until one succeeds.
+  var size int = gHeapSize
   gHeap = platArena(size)
+  while gHeap == 0 and size > 16777216
+    size = size / 2
+    gHeap = platArena(size)
+  end
+  gHeapSize = size
   if gHeap == 0
     platWrite(2, litBytes("runtime error: cannot allocate memory\n"), 38)
     platExit(1)
@@ -1663,6 +1672,7 @@ fun rt_init(initialStack int, userGlobals int, userGlobalsCount int)
   gGcReady = 1
   gOomError = strFromCstr(litBytes("out of memory"))
   gInbuf = gcAllocCommon(8192, 8, 1)
+  platStage(2)
 end
 
 // Worker thread entry (both platforms; see thread.born). Runs the

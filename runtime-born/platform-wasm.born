@@ -42,6 +42,9 @@ fun platInit()
   end
 end
 
+fun platStage(n int)
+end
+
 fun platWrite(fd int, buf int, len int)
   var p int = buf
   var left int = len

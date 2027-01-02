@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SITE = os.path.join(ROOT, "website")
 DIST = os.path.join(SITE, "dist")
 GITHUB = "https://github.com/nardjay/born-language"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 # ---------------------------------------------------------------- css/js
 
@@ -383,7 +383,7 @@ def page(title, desc, body, active):
 <button class="burger" aria-label="Menu">{icon('code')}</button>
 <nav class="links">{links}</nav></div></header>
 {body}
-<footer><div class="wrap"><span>Born {VERSION} — MIT license. Windows + Linux (x86-64) + WebAssembly.</span>
+<footer><div class="wrap"><span>Born {VERSION} — MIT license. Windows + Linux (x86-64), Android (ARM64), WebAssembly.</span>
 <nav><a href="tutorial.html">Tutorial</a><a href="docs.html">Docs</a>
 <a href="examples.html">Examples</a><a href="playground.html">Playground</a>
 <a href="download.html">Download</a>
@@ -453,16 +453,17 @@ def home():
     body = f"""
 <div class="hero"><div class="wrap">
 <div class="hero-grid"><div>
-<p class="eyebrow">Born {VERSION} · Windows + Linux · x86-64 · WebAssembly playground</p>
+<p class="eyebrow">Born {VERSION} · Windows + Linux · Android · WebAssembly playground</p>
 <h1>Readable code.<br>Native speed.</h1>
-<p class="lead">Born compiles straight to x86-64 machine code — a Windows
-<code>.exe</code> or a Linux executable — or to a WebAssembly module
+<p class="lead">Born compiles straight to native machine code — a Windows
+<code>.exe</code> or a Linux executable on x86-64, a signed Android
+APK on ARM64 (since 3.1.0) — or to a WebAssembly module
 for the browser. No interpreter, no VM, no runtime to install. The
 compiler and the runtime are written in Born itself.</p>
 <div class="btns">
 <a class="btn primary" href="download.html">Get started</a>
 <a class="btn" href="playground.html">Try the playground</a>
-<a class="btn" href="tutorial.html">Read the tutorial</a>
+<a class="btn" href="tutorial.html">Read the guide</a>
 <a class="btn" href="{GITHUB}">{icon('gh')}GitHub</a></div>
 </div><div>{codebox(HELLO, "hello.born")}</div></div>
 <div class="facts">
@@ -475,9 +476,11 @@ compiler and the runtime are written in Born itself.</p>
 
 <section><div class="wrap">
 <h2>Get started</h2>
-<p class="sub">There is no published release yet, so you build the
-compiler from source. One command, one binary, nothing else to install
-to write Born programs.</p>
+<p class="sub">Download a release zip from
+<a href="{GITHUB}/releases">GitHub Releases</a>, or build the compiler
+from source. One command, one binary, nothing else to install
+to write Born programs. New here? Start with the short
+<a href="tutorial.html">Born Guide</a>.</p>
 <div class="split"><div>
 {codebox(f"git clone {GITHUB}.git\ncd born-language\n./build.sh            # Linux\nbuild.bat             # Windows", "Build the compiler", "text")}
 </div><div>
@@ -599,7 +602,7 @@ error); the rest run in the browser playground.</p>
 <div><code>os</code> — arguments, environment, exit codes, run/capture processes, raw stdin/stdout</div>
 <div><code>bit</code> — bitwise operations</div>
 <div><code>gc</code> — garbage collector control and heap statistics</div>
-<div><code>gui</code> — dark desktop window: widgets, row/col layout, BMP/PNG images, menus, timers, pixel canvas</div>
+<div><code>gui</code> — dark window: widgets, row/col layout, BMP/PNG images, menus, timers, pixel canvas (desktop and Android)</div>
 <div><code>thread</code> — real OS threads: spawn/join, mutexes, channels</div>
 <div><code>server</code> — HTTP/1.1 and HTTPS server, dual-stack IPv6+IPv4, keep-alive, strict size limits</div>
 <div><code>born fmt</code> / <code>born check</code> — formatter and JSON diagnostics</div>
@@ -609,18 +612,23 @@ error); the rest run in the browser playground.</p>
 </div>
 <p class="sub" style="margin:28px 0 0">See it in use:
 <a href="examples.html">examples, a sample API client, a GUI counter app, concurrent HTTP and HTTPS API servers and two packages with an app</a>, or
-start with the <a href="tutorial.html">tutorial</a>.</p>
+start with the short <a href="tutorial.html">Born Guide</a>.</p>
 <div class="note"><strong>Where Born stands:</strong> CI runs on
 GitHub Actions (Linux and Windows) on every push and is green.
 Windows output is verified under Wine and in CI; a run on a physical
-Windows PC is still to do, and there is no GitHub Release yet. Memory
-is garbage-collected with a 512 MiB heap cap, and strings are bytes.
+Windows PC is still to do. Releases are on
+<a href="{GITHUB}/releases">GitHub Releases</a>.
+Android (3.1.0) builds signed ARM64 APKs with a minimal Java host
+shell; Born Notes was tested on a real OPPO A18 — UI working,
+keyboard working, no crash. Memory
+is garbage-collected with a 512 MiB heap cap (128 MiB on Android),
+and strings are bytes.
 The full list is in
 <a href="limitations.html">Limitations</a>.</div>
 </div></section>"""
     return page("Born — readable code, native speed",
                 "Born is a self-hosted programming language that compiles "
-                "directly to native x86-64 code for Windows and Linux, or to WebAssembly for the browser.",
+                "directly to native code for Windows, Linux, and Android (ARM64 APK), or to WebAssembly for the browser.",
                 body, "index.html")
 
 def doc_page(md_file, title, desc, active, search=False, extra=""):
@@ -682,7 +690,8 @@ def examples_page():
         parts.append("<h3>Sample app: GUI counter</h3><p class='sub'>A dark "
                      "desktop window in Born: buttons, text input, checkbox "
                      "and list, driven by the gui poll-event loop. Native "
-                     "Win32 on Windows, X11 on Linux. "
+                     "Win32 on Windows, X11 on Linux, software-rendered "
+                     "on Android. "
                      f'<a href="{GITHUB}/tree/main/examples/apps/gui-counter">'
                      "Source, README and screenshots on GitHub</a>.</p>"
                      + codebox(code, "examples/apps/gui-counter/main.born"))
@@ -725,17 +734,24 @@ def examples_page():
 def download_page():
     body = f"""
 <section><div class="wrap"><h2>Get Born</h2>
-<p class="sub">Born {VERSION} for Windows and Linux, x86-64 only, plus a
+<p class="sub">Born {VERSION} for Windows and Linux on x86-64,
+Android on ARM64 (signed APKs, since 3.1.0), plus a
 WebAssembly target you can try right now in the
 <a href="playground.html">playground</a>.
-There is no published GitHub Release yet and no official binary
-download, so for now you build the compiler from source. It is one
-command, and the result is one binary with no other installs needed
-to write Born programs.</p>
+Download a release zip from
+<a href="{GITHUB}/releases">GitHub Releases</a> and unzip it, or
+build the compiler from source. It is one command, and the result
+is one binary with no other installs needed to write Born
+programs. Then follow the short <a href="tutorial.html">Born
+Guide</a>: install, hello, a window app, an Android APK.</p>
 <div class="note"><strong>Honest status:</strong> Windows builds are
 verified under Wine; a run on a physical Windows PC is still to do.
-On Linux, programs that use the <code>net</code> module or
-<code>server.listenTls</code> also use the system OpenSSL
+Born Notes was tested on a real OPPO A18: UI working, keyboard
+working, no crash. Building an APK needs no Android SDK, Gradle, or Kotlin (the APK
+contains a minimal Java host shell, host glue only, with all app
+code in Born), and HTTPS on Android fails cleanly for now while
+plain HTTP works. On Linux, programs that use the <code>net</code>
+module or <code>server.listenTls</code> also use the system OpenSSL
 (<code>libssl.so.3</code>, present on most systems); plain HTTP
 server programs do not link it.</div>
 <h3>1. Get the source</h3>
@@ -750,27 +766,29 @@ build itself (see the self-hosting proof on the home page).</p>
 {codebox(HELLO, "hello.born")}
 {codebox("born build hello.born\n./hello          # Linux\nhello.exe        # Windows", "Shell", "text")}
 <h3>Compiler commands</h3>
-{codebox("born build main.born                 compile main.born\nborn build main.born -o app          name the output executable\nborn build main.born --target windows\nborn build main.born --target linux\nborn build main.born --target wasm     WebAssembly module (playground)\nborn check main.born                 check only, no executable\nborn fmt main.born                   format in the canonical style\nborn check --json main.born          machine-readable diagnostics\nborn init [name]                     create born.toml and main.born\nborn add <name>[@version]            add a registry package and install it\nborn add <git-url>[@ref]             add a git dependency and install it\nborn add --path <dir>                add a local path dependency\nborn search [text]                   list registry packages matching text\nborn install [--offline]             resolve dependencies, write born.lock\nborn build                           build the manifest package\nborn build main.born --debug         debug build + main.bdbg debug info\nborn debug main.born                 interactive debugger\nborn lsp                             language server on stdio (LSP)\nborn --version", "CLI", "text")}
-<p class="sub">Next: the <a href="tutorial.html">tutorial</a> teaches the
-whole language, and the <a href="docs.html">spec</a> is the complete
-reference. Source, issues and releases live on
+{codebox("born build main.born                 compile main.born\nborn build main.born -o app          name the output executable\nborn build main.born --target windows\nborn build main.born --target linux\nborn build main.born --target wasm     WebAssembly module (playground)\nborn build main.born --target android  signed Android APK (ARM64)\nborn build main.born --target android-console\n                                       ARM64 ELF for an Android shell\nborn check main.born                 check only, no executable\nborn fmt main.born                   format in the canonical style\nborn check --json main.born          machine-readable diagnostics\nborn init [name]                     create born.toml and main.born\nborn add <name>[@version]            add a registry package and install it\nborn add <git-url>[@ref]             add a git dependency and install it\nborn add --path <dir>                add a local path dependency\nborn search [text]                   list registry packages matching text\nborn install [--offline]             resolve dependencies, write born.lock\nborn build                           build the manifest package\nborn build main.born --debug         debug build + main.bdbg debug info\nborn debug main.born                 interactive debugger\nborn lsp                             language server on stdio (LSP)\nborn --version", "CLI", "text")}
+<p class="sub">Next: the short <a href="tutorial.html">Born Guide</a>
+teaches the basics step by step, and the <a href="docs.html">spec</a>
+is the complete reference. Source, issues and releases live on
 <a href="{GITHUB}">GitHub</a>.</p>
 </div></section>"""
     return page("Download — Born", "Build the Born compiler from source "
-                "for Windows or Linux.", body, "download.html")
+                "for Windows or Linux; build Android APKs and WebAssembly modules.", body, "download.html")
 
 FAQ = """
 <h2 id="faq">FAQ</h2>
 <h3>Is Born production-ready?</h3>
-<p>For your own tools and small apps, yes: self-hosted, 238/238 native tests
+<p>For your own tools and small apps, yes: self-hosted, 249/249 native tests
 (plus 127/127 applicable cases on the WebAssembly target),
 fuzz-tested, HTTPS client and server with verification, IPv6,
 Unicode strings, explicit errors, and a garbage
 collector that bounds long-running allocating programs. For large
-systems, read the limits above first: a 512 MiB heap cap with
+systems, read the limits above first: a 512 MiB heap cap (128 MiB
+on Android) with
 stop-the-world pauses, byte strings with code-point (not
-grapheme-cluster) Unicode tools, and no
-physical-Windows-PC verification yet.</p>
+grapheme-cluster) Unicode tools, no
+physical-Windows-PC verification yet. Android is device-tested
+on an OPPO A18; other Android devices are not yet tested.</p>
 <h3>Does Born handle Unicode?</h3>
 <p>Yes, since 2.11.0. Strings are byte strings (<code>len</code> counts
 bytes, UTF-8 passes through files, HTTP and JSON unchanged), and the
@@ -783,16 +801,31 @@ error naming the byte offset, never silently replaced.
 letters. A character is one code point, not a grapheme cluster, and
 there is no locale handling yet. Try the Unicode preset in the
 <a href="playground.html">playground</a>.</p>
-<h3>Why is there no download button?</h3>
-<p>There is no published GitHub Release yet, so a download button would
-be a dead end. Building from source is one command; see
-<a href="download.html">Download</a>.</p>
+<h3>Where do I download Born?</h3>
+<p>Release zips are on
+<a href="https://github.com/nardjay/born-language/releases">GitHub
+Releases</a>. Unzip, run <code>born --version</code>, then follow
+the <a href="tutorial.html">Born Guide</a>. Building from source
+is also one command; see <a href="download.html">Download</a>.</p>
 <h3>Does Born need C or C++ to run my programs?</h3>
 <p>No. The compiler and runtime are written in Born, and shipped
 programs contain no C-compiled code. A C++ compiler is only needed to
-build the bootstrap compiler the first time.</p>
+build the bootstrap compiler the first time. The one exception to
+"all Born" is the Android APK host: a minimal Java Activity shell
+(about 8.2 KB of dex) hosts the Born ARM64 library over JNI, as
+host glue only — the same role JavaScript plays in the playground.
+Your app code, the runtime, and the GUI rendering are Born, and
+building an APK needs no Java toolchain.</p>
 <h3>macOS, Android, ARM?</h3>
-<p>Not supported, by decision for now. Born targets Windows and Linux
+<p>Android on ARM64 is supported since 3.1.0:
+<code>born build main.born --target android</code> writes a signed
+APK (minimal Java host shell, all app code in Born, no Android SDK
+or Gradle needed to build), and <code>--target android-console</code>
+writes an ARM64 ELF. The soft keyboard is implemented through the
+shell; HTTPS on Android still fails cleanly (no app-accessible
+<code>libssl</code>) while plain HTTP works. Born Notes was tested
+on a real OPPO A18: UI and keyboard working, no crash. macOS is not
+supported, by decision for now. Born also targets Windows and Linux
 on x86-64 natively, plus WebAssembly for the browser console core.</p>
 <h3>Can I run Born in the browser?</h3>
 <p>Yes, since 2.7.0: the <a href="playground.html">playground</a> runs the
@@ -804,7 +837,10 @@ system that starts empty on every run.</p>
 <h3>Is there a GUI?</h3>
 <p>Yes, since 2.5.0: <code>import gui</code> opens one dark window
 with label, button, input, checkbox and list widgets and a poll-event
-loop — native Win32 on Windows, X11 on Linux. Since 2.13.0 it also
+loop — native Win32 on Windows, X11 on Linux, and software-rendered
+on Android since 3.1.0 (touch as the mouse, hardware keys and the
+soft keyboard forwarded by the Java host shell, ASCII bitmap font).
+Since 2.13.0 it also
 has row/col layout containers, BMP/PNG images decoded in Born, a
 menu bar, timers for animation, and a pixel canvas with key/mouse
 events for 2D games. No dialogs or multiple windows yet.</p>
@@ -1445,8 +1481,8 @@ are not supported on the WebAssembly target, <code>fs</code> reads and
 writes an in-memory file system that starts empty on every run,
 <code>ask</code> reads the standard-input box above, and a single
 sleep is capped at 5 seconds so a program cannot freeze the tab. For
-the full language, <a href="download.html">build Born for Windows or
-Linux</a> and compile to a native executable.</div>
+the full language, <a href="download.html">build Born for Windows,
+Linux, or Android</a> and compile to a native executable or APK.</div>
 <script src="playground.js"></script>
 </div>"""
     return page("Playground — Born",
@@ -1460,8 +1496,8 @@ def main():
     os.makedirs(DIST)
     pages = {
         "index.html": home(),
-        "tutorial.html": doc_page("TUTORIAL.md", "Tutorial — Born",
-            "Learn the whole Born language, end to end.", "tutorial.html"),
+        "tutorial.html": doc_page("TUTORIAL.md", "Born Guide — start here",
+            "Install Born, write hello, make a window app, build an Android APK. Short steps, copy-paste code.", "tutorial.html"),
         "docs.html": doc_page("SPEC.md", "Language spec — Born",
             "The complete Born language reference.", "docs.html", search=True),
         "examples.html": examples_page(),

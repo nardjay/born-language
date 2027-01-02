@@ -21,6 +21,9 @@ fun winScratch() int
   ret gWinScratch
 end
 
+fun platStage(n int)
+end
+
 fun platInit()
   gStdout = raw.call("kernel32.dll", "GetStdHandle", -11)
   gStdin = raw.call("kernel32.dll", "GetStdHandle", -10)
@@ -2115,6 +2118,15 @@ fun platGuiColorRef(color int) int
   var g int = raw.band(color, 65280)
   var b int = raw.band(color, 255)
   ret raw.bor(raw.bor(raw.shl(b, 16), g), r)
+end
+
+// Desktop windows use the requested logical size as-is.
+fun platGuiLogicalW() int
+  ret 0
+end
+
+fun platGuiLogicalH() int
+  ret 0
 end
 
 fun platGuiOpen(title int, w int, h int) int

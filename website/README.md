@@ -7,7 +7,11 @@ changelog.
 Static site, no framework and no dependencies. Pages are generated
 from the markdown docs in the repository root (`TUTORIAL.md`,
 `SPEC.md`, `LIMITATIONS.md`, `CHANGELOG.md`) plus the real programs
-in `examples/`, so the site stays in sync with the docs.
+in `examples/`, so the site stays in sync with the docs. The
+hand-written copy in `build.py` (home, download, FAQ) states the
+current release (3.1.0, including the Android ARM64 target with
+its minimal Java host shell and pending physical-device proof);
+keep it in sync with the markdown docs in the same change.
 
 The playground runs the real Born compiler in the browser:
 `website/born.wasm` is the Born compiler compiled to WebAssembly
