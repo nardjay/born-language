@@ -15,7 +15,7 @@ executable, an Android APK, or a real `.wasm` module.
 - Source files use the `.born` extension.
 - Born is open source under the MIT license (see `LICENSE`).
 
-This specification describes Born 3.1.0. Compatibility across
+This specification describes Born 3.3.0. Compatibility across
 releases is governed by [STABILITY.md](STABILITY.md): within
 3.x, programs that compile keep compiling with the same meaning.
 
@@ -91,7 +91,7 @@ do not start with a digit.
 
 String literals are written in double quotes. Source files are
 UTF-8, and a literal holds the UTF-8 bytes as written, so
-`"Kumusta 😀 ñ"` is a 15-byte, 11-character string (section 10.6
+`"Welcome 😀 ñ"` is a 15-byte, 11-character string (section 10.6
 for byte versus character counting). The escape sequences are:
 
 | Escape | Meaning        |
@@ -357,6 +357,31 @@ localx = { path = "../localx" }
 - Importing a package that is not a resolved dependency is a
   compile error naming the fix:
   `unknown package 'mathx' (add it to born.toml dependencies and run: born install)`.
+- Since 3.3.0 a git URL can be imported directly in code:
+  `import "https://github.com/user/repo"`, optionally with a ref
+  (`.../repo@v1.0.0`) and/or an alias (`as mylib`). This is sugar
+  over the package system above, not a second one. Any URL the
+  package system accepts works (`https://`, `http://`, `git@`,
+  `ssh://`, `file://`). The package name is the sanitized repo
+  basename (lowercased, non-`[a-z0-9_]` becomes `_`, leading
+  non-letters dropped; if nothing usable remains, or the result
+  collides with a standard module or keyword, an explicit
+  `as alias` is required), and it must match the fetched
+  package's `born.toml` name, exactly like `born add <url>`.
+  The first `born build`/`born check` fetches the repo into the
+  cache and pins commit + SHA-256 in `born.lock`: in the
+  project's lock when a `born.toml` exists, otherwise in a
+  `born.lock` beside the main source file (no `born.toml` is
+  created). Later builds verify the pin and work `--offline`
+  from the cache. A URL import with no pin yet is pinned and the
+  lock rewritten; a pin left by a removed URL import is dropped
+  when URL imports are in play; `born.toml` dependencies keep
+  the strict lock behavior. Transitive URL imports inside a
+  fetched package resolve the same way. Fetching never runs
+  package code. The editor/LSP never fetches: an unresolved URL
+  import there is a diagnostic telling you to run `born build`
+  or `born check`. `born install` resolves `born.toml`
+  dependencies; URL-import pins are maintained by build/check.
 - Package imports need the file system, so they do not resolve in
   the browser playground; namespaced file imports do.
 
@@ -928,12 +953,33 @@ import gc
 import gui
 import thread
 import server
+import crypto
+import db
+import regex
+import zip
+import csv
+import audio
+import notify
+import game
+import ffi
+import socket
+import stream
+import big
+import dec
 ```
 
 On the WebAssembly target (section 13.2), `net`, `gui`, `thread`,
-and `server` are unsupported and importing one is a compile error;
-the other modules work, with `fs`/`os` backed by the host's virtual
-file system.
+`server`, `audio`, `notify`, `ffi`, and `socket` are unsupported
+and importing one is a compile error; the other modules work,
+with `fs`/`os`/`stream` backed by the host's virtual file
+system. The 3.2.0 library pack (`crypto`, `db`, `regex`, `zip`,
+`csv`, `audio`, `notify`, `game`, `ffi`, sections 10.13-10.21)
+and the 3.3.0 additions (`socket`, `stream`, `big`, `dec`, plus
+`math`/`str`/`gc` extensions, sections 10.22-10.25) are written
+in Born in `runtime-born/` like the rest of the runtime. Every
+public function (276) is also listed with an example in
+[docs/STDLIB.md](docs/STDLIB.md), generated from the checker's
+signature table.
 
 ### 10.1 `fs` — files
 
@@ -995,6 +1041,16 @@ end
 | `math.round(x)`     | `int`                | Round to the nearest integer.    |
 | `math.sin(x)`       | `float`              | Sine of `x` radians.             |
 | `math.cos(x)`       | `float`              | Cosine of `x` radians.           |
+| `math.gcd(a, b)`    | `int`                | Greatest common divisor, non-negative. `gcd(0, 0)` is `0`. Since 3.3.0. |
+| `math.lcm(a, b)`    | `int`                | Least common multiple, non-negative. `lcm(0, b)` is `0`; overflow is a catchable error. Since 3.3.0. |
+| `math.sum(xs)`      | `float`              | Sum of a `list float`; empty is `0.0`. Since 3.3.0. |
+| `math.mean(xs)`     | `float`              | Mean of a `list float`; empty is a catchable error. Since 3.3.0. |
+| `math.median(xs)`   | `float`              | Median (middle value, or mean of the two middle values); the caller's list is not reordered. Empty is an error. Since 3.3.0. |
+| `math.variance(xs)` | `float`              | Population variance (divides by n). For a sample variance multiply by `n / (n - 1)`. Empty is an error. Since 3.3.0. |
+| `math.stddev(xs)`   | `float`              | Population standard deviation. Empty is an error. Since 3.3.0. |
+| `math.minOf(xs)` / `math.maxOf(xs)` | `float` | Smallest/largest value; empty is an error. Since 3.3.0. |
+| `math.fixed(x, decimals)` | `str`          | `x` with exactly `decimals` digits after the point (0..15), rounding half away from zero on the shortest decimal form: `math.fixed(2.675, 2)` is `"2.68"`. Since 3.3.0. |
+| `math.grouped(n)`   | `str`                | Integer with thousands separators: `math.grouped(1234567)` is `"1,234,567"`. Since 3.3.0. |
 | `math.PI`           | `float`              | The constant pi.                 |
 | `math.E`            | `float`              | The constant e.                  |
 
@@ -1196,9 +1252,15 @@ map Latin-1 letters. Nothing about the byte tools changed.
 A "character" in the `char*` tools is one Unicode code point, not
 a grapheme cluster: a combining mark counts separately from its
 base letter (the letter `e` followed by combining acute
-U+0301 is 2 characters), and a flag or family emoji built from several code
-points counts as several characters. There is no grapheme,
-normalization, or locale handling.
+U+0301 is 2 characters), and a flag or family emoji built from
+several code points counts as several characters. Since 3.3.0
+the `grapheme*` tools count user-perceived characters instead:
+combining marks, variation selectors, emoji modifiers and ZWJ
+sequences, regional-indicator flag pairs, Hangul jamo, spacing
+marks in the main Indic blocks, keycaps, tag characters, and
+CR LF stay in one cluster (a practical subset of Unicode
+UAX #29; rare scripts may split where full UAX #29 would join).
+There is no normalization or locale handling.
 
 Every `char*` tool (and `reverse`, `chars`, `indexOfChar`)
 requires the whole string to be valid UTF-8: overlong forms,
@@ -1238,6 +1300,12 @@ preserving the pre-2.11 behavior for non-UTF-8 data.
 | `str.reverse(s)`            | `str`       | `s` with its code points in reverse order (combining marks move too). Since 2.11.0. |
 | `str.chars(s)`              | `list str`  | `s` split into its code points, one 1-character string each. `chars("")` is `[]`. Since 2.11.0. |
 | `str.indexOfChar(s, sub)`   | `int`       | First character position of `sub` in `s`, or `-1`. Empty `sub` is `0`. Both must be valid UTF-8. Since 2.11.0. |
+| `str.padLeft(s, width, pad)` | `str`      | Pad on the left to `width` code points, repeating/truncating `pad`. Already wide enough returns `s`. Empty pad or negative width is an error. Since 3.3.0. |
+| `str.padRight(s, width, pad)` | `str`     | Pad on the right to `width` code points. Since 3.3.0. |
+| `str.center(s, width, pad)` | `str`       | Pad both sides to `width` code points; the extra pad goes on the right. Since 3.3.0. |
+| `str.graphemes(s)`          | `list str`  | `s` split into grapheme clusters. Invalid UTF-8 is an error like the `char*` tools. Since 3.3.0. |
+| `str.graphemeLen(s)`        | `int`       | Number of grapheme clusters in `s`. Since 3.3.0. |
+| `str.graphemeSlice(s, start, end)` | `str` | Clusters `start` up to `end`, clamped like `str.charSlice`. Since 3.3.0. |
 
 `str.upper`/`str.lower` map ASCII letters and the Latin-1
 letters À-Þ (U+00C0..U+00DE, except × U+00D7) to à-þ
@@ -1260,10 +1328,10 @@ start
   out str.trim("  hi  ")            // hi
   out str.replace("hello world", "world", "Born")
   out str.upper("born")             // BORN
-  var text = "Kumusta 😀 ñ"
-  out len(text)                     // 15 (bytes)
-  out str.charLen(text)             // 11 (code points)
-  out str.charAt(text, 8)           // 😀
+  var text = "Hello 😀 ñ"
+  out len(text)                     // 13 (bytes)
+  out str.charLen(text)             // 9 (code points)
+  out str.charAt(text, 6)           // 😀
   out str.upper("café ñandú")       // CAFÉ ÑANDÚ
 end
 ```
@@ -1350,6 +1418,25 @@ collection at a quiet moment or observe the heap.
 | `gc.heapUsed()`     | `int`   | Heap bytes ever bump-allocated (the high-water region collections manage; flat in a garbage-churning program once reuse starts). |
 | `gc.collections()`  | `int`   | Collections run so far.                       |
 | `gc.allocations()`  | `int`   | Heap allocations so far (including list/map growth extensions). |
+| `gc.pin(value)`     | `int`   | Pin a heap value (`str`, `list`, `map`, or record) against collection and return its data address for `ffi`. Since 3.3.0; UNSAFE, see below. |
+| `gc.unpin(addr)`    | `bool`  | Release one pin. `false` for a bad address or double unpin (an answer, not a failure). Since 3.3.0. |
+
+`gc.pin` keeps the value and everything it references alive
+across `gc.collect()` until the matching `gc.unpin`. Pinning the
+same object again returns the same address and increments a
+reference count; the object is released at the last unpin. The
+collector is non-moving, so a pinned address does not move. The
+returned address is the value's data address: for a `str`, the
+NUL-terminated bytes (byte length at `addr - 8`); for a `list`,
+the element array (8-byte slots; growing the list may move the
+array, so do not push while pinned); for a `map` or record, the
+object address (record fields are 8-byte slots in declaration
+order; maps are opaque). A scalar argument is a compile error.
+**Pinning is unsafe in the same way `ffi` is:** C must not use
+the address after the last unpin or write out of bounds.
+Pinning keeps memory alive; it does not make raw access safe.
+On WebAssembly `gc.pin`/`gc.unpin` work as roots in linear
+memory even though `ffi` itself is unsupported there.
 
 ### 10.10 `gui` — desktop window and widgets (since 2.5.0; layout, images, menus, timers, canvas since 2.13.0)
 
@@ -1697,6 +1784,344 @@ Rules and limits:
 - Request strings stay valid until the next `server.next` or
   `server.closeClient` on that client.
 
+### 10.13 `crypto` — hashes, random bytes, hex, base64 (since 3.2.0)
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `crypto.sha256(text)` | `str` | SHA-256 of the text bytes, lowercase hex. |
+| `crypto.sha256Bytes(bytes)` | `list int` | SHA-256 of a byte list, as 32 bytes. |
+| `crypto.hmac(key, msg)` | `str` | HMAC-SHA256 of `msg` under `key`, lowercase hex. |
+| `crypto.randomBytes(n)` | `list int` | `n` bytes (0..16777216) from the OS random source. |
+| `crypto.hexEncode(bytes)` | `str` | Bytes as lowercase hex. |
+| `crypto.hexDecode(text)` | `list int` | Hex (either case) as bytes. |
+| `crypto.base64Encode(text)` | `str` | Text bytes as canonical base64 with padding. |
+| `crypto.base64Decode(text)` | `str` | Base64 as text bytes. |
+| `crypto.base64EncodeBytes(bytes)` | `str` | Bytes as base64. |
+| `crypto.base64DecodeBytes(text)` | `list int` | Base64 as bytes. |
+
+This is hashing and encoding, not encryption: there is no cipher
+in 3.2.0, and a hash is not a password store by itself (use a
+slow password hash in your design; Born does not ship one yet).
+Byte-list inputs are validated (each value 0..255). Hex decoding
+rejects odd length and non-hex digits. Base64 decoding ignores
+ASCII whitespace, allows omitted padding, and rejects bad
+padding, bad length, invalid characters, and nonzero trailing
+bits. `randomBytes` uses the OS CSPRNG (`getrandom` on
+Linux/Android, `BCryptGenRandom` on Windows); on WebAssembly
+there is no host random source, so it fails clearly with
+`crypto.randomBytes: no OS random source on this target` instead
+of returning weak bytes.
+
+### 10.14 `db` — embedded persistent store (since 3.2.0)
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `db.open(path)` | `int` | Open (or create) a database file; returns a handle. |
+| `db.put(db, table, key, value)` | `bool` | Store `value` under `table`/`key` and persist it. |
+| `db.get(db, table, key)` | `str` | The stored value. A missing key is an error. |
+| `db.has(db, table, key)` | `bool` | Whether `table`/`key` exists. |
+| `db.delete(db, table, key)` | `bool` | Delete and persist; `false` when it did not exist. |
+| `db.keys(db, table)` | `list str` | Sorted keys in a table. |
+| `db.count(db, table)` | `int` | Number of keys in a table. |
+| `db.tables(db)` | `list str` | Sorted tables that hold at least one key. |
+| `db.close(db)` | — | Close the handle; later use is an error. |
+
+One file holds named tables of string keys to string values.
+Keys, values, and table names are binary-safe (any bytes, NUL
+included). The format is Born's own (`BORNDB1` magic plus
+CRC32-checked records); a truncated file, bad CRC, bad magic, or
+trailing garbage makes `db.open` fail with
+`db.open: corrupt database file '<path>'` instead of guessing.
+The whole database lives in memory while open and every mutation
+rewrites the file through a temporary file plus rename, so a
+crash leaves either the old or the new complete file. That makes
+`db` right for app data and settings, not huge datasets: `put`
+costs O(file size). At most 64 handles may be open; an invalid or
+closed handle is an error, never a crash. A handle is not
+thread-safe, and opening the same file twice gives two
+independent in-memory copies where the last writer wins — do not
+do that. On WebAssembly the store works on the virtual file
+system, but the rename step is copy+remove there, so it is not
+atomic.
+
+### 10.15 `regex` — regular expressions (since 3.2.0)
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `regex.match(pattern, text)` | `bool` | Whether the pattern matches anywhere in `text`. |
+| `regex.find(pattern, text)` | `str` | First match, or `""` when there is none. |
+| `regex.findAll(pattern, text)` | `list str` | All non-overlapping matches. |
+| `regex.replace(pattern, text, repl)` | `str` | `text` with every match replaced by the literal `repl`. |
+| `regex.split(pattern, text)` | `list str` | `text` split at every match. |
+
+Supported syntax: literals, `.` (any byte except newline),
+`*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}` and their lazy forms
+(`*?`, `+?`, `??`, `{m,n}?`), character classes with ranges and
+negation (`[a-z]`, `[^0-9]`), anchors `^` and `$` (`$` also
+matches before a final newline), groups `(...)`, non-capturing
+groups `(?:...)`, alternation `|`, and escapes `\d \w \s \D \W
+\S \n \r \t` plus escaped punctuation. Matching is search, not
+full match: anchor with `^...$` for a full match. Groups do not
+capture — `find`/`findAll`/`replace` use whole matches and the
+replacement is literal (no `$1`). Matching is byte-based, so
+UTF-8 text matches byte-wise and `.`/classes operate on bytes.
+Invalid patterns are catchable errors with specific messages
+(missing `)`, backwards class range, unknown escape, a
+quantifier with nothing to repeat, and so on); patterns are at
+most 10000 bytes. Backtracking is bounded by a step budget, so a
+catastrophic pattern fails with
+`regex: match step limit exceeded (pattern too expensive for this text)`
+instead of hanging. One Born gotcha: `{` starts string
+interpolation, so a repeat in a string literal must escape it —
+write `"a\{2,3}"` and `"^\\d\{3}-\\d\{4}$"`.
+
+### 10.16 `zip` — zip archives (since 3.2.0)
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `zip.write(path, names, contents)` | `bool` | Write an archive with deflate compression. |
+| `zip.list(path)` | `list str` | Entry names, in archive order. |
+| `zip.read(path, name)` | `str` | One entry's contents, CRC-verified, binary-safe. |
+| `zip.has(path, name)` | `bool` | Whether the archive holds an entry. |
+
+`zip.write` always deflates (fixed-Huffman LZ77), with a fixed
+1980-01-01 timestamp, so the same input produces the same bytes.
+Reading supports stored and deflated entries, including archives
+written by other tools, and verifies CRC32. Zip64, multi-disk,
+encrypted, and unknown-method archives are rejected with clear
+errors. Entry names are validated on write and on read: empty
+names, absolute paths, drive letters, backslashes, empty
+components, and `.`/`..` components are rejected, so a hostile
+archive cannot name a path outside your folder. Directory names
+ending in `/` are allowed when otherwise safe. Duplicate names
+on write, and `names`/`contents` length mismatch, are errors.
+At most 65535 entries. Contents are binary-safe.
+
+### 10.17 `csv` — CSV text (since 3.2.0)
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `csv.parse(text)` | `list list str` | Parse CSV text into rows of fields. |
+| `csv.write(rows)` | `str` | Rows as CSV text, CRLF row ends. |
+| `csv.parseLine(line)` | `list str` | Parse one CSV row. |
+| `csv.writeLine(row)` | `str` | One row as CSV text, no trailing newline. |
+
+RFC 4180 style: quoted fields may contain commas, doubled
+quotes, and embedded newlines; rows end with CRLF, LF, or a lone
+CR. Writing quotes a field only when it contains a comma, quote,
+CR, or LF. Empty input parses to zero rows, a trailing row
+terminator does not add an empty row, and a blank middle line is
+a row with one empty field. An unterminated quote and junk after
+a closing quote are catchable errors. `csv.parseLine("")` returns
+one empty field; a line with more than one row is an error
+telling you to use `csv.parse`.
+
+### 10.18 `audio` — tones and WAV playback (since 3.2.0)
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `audio.beep(freq, ms)` | `bool` | Play a tone: frequency 20..20000 Hz, duration 1..60000 ms. |
+| `audio.playWav(path)` | `bool` | Play a WAV file to completion. |
+
+Honest per platform, never fake success: Windows uses `Beep` /
+`PlaySoundA`; Linux renders/plays through `aplay` or `paplay`
+when installed and returns `false` when neither is available;
+an Android APK queues the request to the Java shell, which plays
+it asynchronously (`true` means queued, not heard), while
+android-console has no shell and returns `false`. A missing WAV
+file is a clear error. On WebAssembly `import audio` is a
+compile error. Where there is no audio output the call signals
+`audio.beep: no audio output available on this platform` (or the
+`playWav` form): catchable in `try`, `false` plus `lastError()`
+outside.
+
+### 10.19 `notify` — notifications (since 3.2.0)
+
+`notify.show(title, body)` returns `bool`. Title and body must
+not contain NUL bytes and must not both be empty. Linux uses
+`notify-send` when installed. An Android APK queues the request
+to the Java shell, which posts a real notification
+asynchronously (`true` means queued; Android 13+ also needs the
+user to grant the notification permission the APK requests).
+Windows and android-console have no honest one-call notification
+here and return `false` with
+`notify.show: notifications are not available on this platform`
+instead of faking it with a dialog. On WebAssembly
+`import notify` is a compile error.
+
+### 10.20 `game` — game math helpers (since 3.2.0)
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `game.clamp(x, lo, hi)` | `float` | `x` limited to the range; bounds may be in either order. |
+| `game.lerp(a, b, t)` | `float` | Linear interpolation; `t` is not clamped. |
+| `game.distance(x1, y1, x2, y2)` | `float` | Distance between two points. |
+| `game.rectHit(x1, y1, w1, h1, x2, y2, w2, h2)` | `bool` | Rectangles (corner + size) overlap with positive area; touching edges do not count. |
+| `game.circleHit(x1, y1, r1, x2, y2, r2)` | `bool` | Circles (center + radius) touch or overlap; negative radii count as 0. |
+
+Pure helpers, all platforms including WebAssembly. Integer
+arguments promote to `float` as usual.
+
+### 10.21 `ffi` — foreign functions, UNSAFE (since 3.2.0)
+
+`import ffi` loads a native shared library (`.dll` on Windows,
+`.so` on Linux/Android) and calls C functions in it:
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `ffi.load(path)` | `int` | Load a library; returns a handle. Failure is an error with the loader's message. |
+| `ffi.close(lib)` | `bool` | Unload the library. Pointers from it must not be used afterwards. |
+| `ffi.has(lib, name)` | `bool` | Whether the library exports `name`. |
+| `ffi.callInt(lib, name, args)` | `int` | Call with integer/pointer arguments (`list int`, max 8); integer/pointer return. |
+| `ffi.callVoid(lib, name, args)` | `bool` | Call a `void` C function with integer/pointer arguments. |
+| `ffi.callStr(lib, name, args)` | `str` | Call a function returning `char*`; the string is copied. NULL is an error. |
+| `ffi.callFloat(lib, name, args)` | `float` | Call with `double` arguments (`list float`, max 8) returning `double`. |
+| `ffi.cstr(text)` | `int` | Pointer to a NUL-terminated copy of `text`, for passing strings to C. |
+| `ffi.freeCstr(ptr)` | `bool` | Free a pointer from `ffi.cstr`. |
+| `ffi.readCstr(ptr)` | `str` | Copy a NUL-terminated C string at `ptr` into a Born string. |
+
+```text
+import ffi
+
+start
+  var lib = ffi.load("libc.so.6")   // "msvcrt.dll" on Windows
+  var text = ffi.cstr("hello Born")
+  out ffi.callInt(lib, "strlen", [text])   // 10
+  ffi.freeCstr(text)
+  ffi.close(lib)
+end
+```
+
+**This module is unsafe by design.** The library runs with the
+program's full privileges. Born cannot check that the signature
+you call matches the real C function: a wrong argument count or
+type, a bad pointer, use after `ffi.close`, or a crashing C
+function can crash the process or corrupt memory, outside every
+Born safety guarantee. Only load libraries you trust, with
+signatures you know. Born has no variadic or `any` type, so there
+is no literal `ffi.call(lib, name, args...)`: arguments travel as
+a list, and the typed variants above say how they are passed.
+Limits in 3.2.0: at most 8 arguments; no variadic C functions,
+no struct-by-value arguments or returns, no callbacks, and no
+mixed integer+`double` argument lists (`callFloat` is
+all-`double`, the others are all integer/pointer). At most 64
+libraries and 1024 live `ffi.cstr` strings; an invalid or closed
+handle is a clear error, never a crash, but raw pointers from C
+are only as safe as the C code. `ffi.readCstr` refuses a null
+pointer and a string with no NUL within 16 MiB. Loading uses
+`dlopen`/`dlsym` on Linux/Android and
+`LoadLibraryA`/`GetProcAddress` on Windows (ANSI paths/names,
+like the rest of the Windows runtime). In an Android APK the
+linker namespace and W^X rules decide what may load: system
+libraries and libraries packaged with the app work, an arbitrary
+`.so` in app storage usually does not. On WebAssembly
+`import ffi` is a compile error. See `examples/ffi.born`.
+
+
+### 10.22 `socket` — raw TCP and UDP (since 3.3.0)
+
+`import socket` is the low-level network layer under `net` and
+`server`: plain TCP and UDP sockets with no protocol on top.
+Data is a binary-safe `str` (NUL bytes included), the same
+representation `net`/`server` bodies use. Sockets are integer
+ids; at most 256 are open at once, and ids are reused after
+close. One socket id is not thread-safe: use it from one thread
+at a time (accepting in one thread while handling accepted
+sockets in others is the intended pattern).
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `socket.connect(host, port)` | `int` | TCP-connect to `host`:`port` (hostname, IPv4, or IPv6 literal); returns a socket id. |
+| `socket.listen(port)` | `int` | TCP listener on all interfaces (dual-stack IPv6+IPv4 where available). Port `0` picks a free port. |
+| `socket.accept(listener)` | `int` | Wait for one connection; returns its socket id. The listener timeout is inherited. |
+| `socket.send(id, data)` | `int` | Send all of `data`; returns the byte count. |
+| `socket.recv(id, maxBytes)` | `str` | Receive up to `maxBytes` (1..16777216). `""` means the peer closed cleanly. |
+| `socket.udpBind(port)` | `int` | UDP socket bound on all interfaces (dual-stack where available). Port `0` picks a free port. |
+| `socket.sendTo(id, host, port, data)` | `int` | Send one datagram (max 65507 bytes); returns the byte count. The host is resolved on every call; IP literals avoid repeated DNS cost. |
+| `socket.recvFrom(id, maxBytes)` | `str` | Receive one datagram (1..65536; longer datagrams truncate, as UDP does). |
+| `socket.fromHost(id)` | `str` | Sender host of the last `recvFrom` on this socket (`""` before the first). IPv4-mapped senders print as IPv4. |
+| `socket.fromPort(id)` | `int` | Sender port of the last `recvFrom` (`0` before the first). |
+| `socket.localPort(id)` | `int` | The local port this socket is bound to (the chosen port after binding `0`). |
+| `socket.setTimeout(id, ms)` | `bool` | Timeout for `recv`/`send`/`accept`/`recvFrom`. Default 30000 ms; `0` waits forever. |
+| `socket.close(id)` | `bool` | Close the socket. `false` for a bad or already-closed id (an answer, not a failure). |
+
+Failures are catchable errors (section 11.2): connect refused,
+DNS failure, a timeout (`socket.recv: timed out` — so `""` from
+`recv` unambiguously means clean close), a reset peer, or using
+the wrong kind of socket (`socket.send` on a listener or UDP
+socket, `socket.accept` on a non-listener, `socket.sendTo` on a
+TCP connection). There is no TLS in this module; use `net` and
+`server` for HTTPS. Windows, Linux, and Android are supported;
+on WebAssembly `import socket` is a compile error, like `net`.
+See `examples/socket.born`.
+
+### 10.23 `stream` — buffered file streams (since 3.3.0)
+
+`import stream` reads and writes files through 64 KiB buffers,
+so a large file can be processed a line at a time in flat
+memory instead of loading it whole with `fs.read`. Streams are
+integer ids; at most 64 are open at once, and ids are reused
+after close. One stream id is not thread-safe.
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `stream.openRead(path)` | `int` | Open a buffered reader. |
+| `stream.openWrite(path)` | `int` | Open a buffered writer, truncating the file. |
+| `stream.openAppend(path)` | `int` | Open a buffered writer appending to the file. |
+| `stream.readLine(id)` | `str` | Next line without its newline (a trailing CR is stripped, so CRLF works). At end of file returns `""` and `stream.eof` becomes true. |
+| `stream.readBytes(id, n)` | `list int` | Up to `n` bytes; fewer at end of file, empty at end of file. |
+| `stream.write(id, text)` | `bool` | Buffer `text` (binary-safe); flushes when the buffer fills. |
+| `stream.writeBytes(id, bytes)` | `bool` | Buffer bytes (each 0..255, validated). |
+| `stream.writeLine(id, text)` | `bool` | Buffer `text` plus `"\n"`. |
+| `stream.flush(id)` | `bool` | Write buffered output to the file now. |
+| `stream.eof(id)` | `bool` | Whether the reader has reached end of file with nothing buffered. This separates an empty line from the end of file. |
+| `stream.close(id)` | `bool` | Flush (writers) and close. `false` for a bad or already-closed id. A final-flush failure is an error/`false`, and the handle is still closed. |
+
+A final line without a newline is returned as-is; `eof` becomes
+true on the following read. Failures (missing file, wrong kind,
+bad id) are catchable errors with the usual sentinels outside
+`try`. Works on every target, including the WebAssembly
+virtual file system. See `examples/stream.born`.
+
+### 10.24 `big` — arbitrary-precision integers (since 3.3.0)
+
+`import big` does exact integer arithmetic on decimal strings,
+past the `int` range. A value is an optional sign plus digits;
+leading zeros and a leading `+` are accepted and normalized
+away. Results print exactly and round-trip through files and
+JSON. Invalid input and division by zero are catchable errors.
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `big.fromInt(v)` | `str` | The big value for an `int`. |
+| `big.add(a, b)` / `big.sub(a, b)` / `big.mul(a, b)` | `str` | Exact sum, difference, product. |
+| `big.div(a, b)` | `str` | Quotient, truncated toward zero like `int` division. |
+| `big.mod(a, b)` | `str` | Remainder, taking the dividend's sign. |
+| `big.cmp(a, b)` | `int` | `-1`, `0`, or `1`. |
+| `big.pow(a, exp)` | `str` | `a` to a non-negative `int` power. A result over 1000000 digits is an error. |
+
+The arithmetic is schoolbook digit work: exact for thousands of
+digits, not tuned for cryptography.
+
+### 10.25 `dec` — exact decimals (since 3.3.0)
+
+`import dec` does exact decimal arithmetic on strings, for
+money and other values binary floats cannot represent:
+`dec.add("0.1", "0.2")` is `"0.3"`. Accepted forms are `12`,
+`12.34`, `.5`, and `5.`, with an optional sign. Invalid input
+and division by zero are catchable errors.
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `dec.add(a, b)` / `dec.sub(a, b)` | `str` | Exact sum/difference; result scale is the larger input scale (`dec.sub("5", "5.00")` is `"0.00"`). |
+| `dec.mul(a, b)` | `str` | Exact product; result scale is the sum of input scales (`dec.mul("1.20", "3.0")` is `"3.600"`). |
+| `dec.div(a, b, scale)` | `str` | Quotient at `scale` digits after the point (0..10000), rounding half away from zero. |
+| `dec.round(a, scale)` | `str` | `a` rounded to `scale` digits, half away from zero. |
+| `dec.cmp(a, b)` | `int` | `-1`, `0`, or `1`. |
+
+See `examples/big-dec.born` for `big`, `dec`, statistics,
+formatting, padding, and grapheme clusters together.
+
 
 ## 11. Errors
 
@@ -1760,7 +2185,7 @@ exceed max(8 MiB, the live bytes measured at that
 collection), when an allocation cannot otherwise be satisfied
 (collect, retry, then a clean catchable `out of memory` error), or
 when the program calls `gc.collect()` (section 10.9). The heap
-region is 512 MiB (128 MiB on Android); a program whose live data
+region is 1 GiB since 3.3.0 (128 MiB on Android); a program whose live data
 plus fragmentation
 exceeds it fails with that same out-of-memory error. Because
 scanning is conservative, a stale word that merely looks like a
@@ -1780,7 +2205,7 @@ only a small live set therefore runs in bounded memory: the
 reference stress program (42M allocations of strings, lists, maps,
 and cyclic records with about 82 KB live) holds its heap flat at
 about 8.5 MiB. See LIMITATIONS.md for the stated costs. On the
-WebAssembly target the same collector and 512 MiB heap live inside
+WebAssembly target the same collector and 1 GiB heap live inside
 the module's linear memory (section 13.2); on Android the heap
 region is 128 MiB (section 13.5).
 
@@ -1925,8 +2350,8 @@ Born-lexer float-literal rounding difference for
 
 `born build main.born --target wasm` compiles the program to a
 WebAssembly module with the Born runtime core linked in
-(`runtime-born/main-wasm.born`: core + `fs`/`os` + `json` +
-`platform-wasm.born`). JavaScript is host glue only; there is no
+(`runtime-born/main-wasm.born`: core + `fs`/`os` + `json` + the
+3.2.0 library pack + the 3.3.0 `stream`/`big`/`dec` code + `platform-wasm.born`). JavaScript is host glue only; there is no
 JavaScript implementation of Born. The same backend compiles the
 Born compiler itself to the playground's `born.wasm`
 (4,513,128 bytes in 2.7.0), which compiles a hello program in the
@@ -1948,11 +2373,12 @@ Module shape:
   host `.html` page and `tools/wasm-host.mjs` (Node) implement
   this surface; the website playground implements the same surface
   in `playground.js`.
-- Linear memory: initial 1024 pages (64 MiB), maximum 9216 pages
-  (576 MiB), grown on demand. Layout: host scratch/null guard,
-  runtime data, user data, a 16 MiB shadow stack (locals, temps,
-  and GC roots live there, so the collector scans it exactly as it
-  scans native stacks), an arena region, then the 512 MiB GC heap
+- Linear memory: initial 2048 pages (128 MiB), maximum 17664
+  pages (1104 MiB), grown on demand. Layout: host scratch/null
+  guard, runtime data, user data, a 16 MiB shadow stack (locals,
+  temps, and GC roots live there, so the collector scans it
+  exactly as it scans native stacks), an arena region, then the
+  1 GiB GC heap
   of section 12. Values are `i64`/`f64`; pointers are offsets into
   linear memory. Tail calls use `return_call` where the native
   backend tail-calls. `try`/`fail` uses a fail flag checked after
@@ -1965,12 +2391,19 @@ Module shape:
 Semantics and limits, stated plainly:
 
 - **Unsupported modules.** `import net`, `import gui`,
-  `import thread`, and `import server` are compile errors on this
+  `import thread`, `import server`, `import audio`,
+  `import notify`, `import ffi`, and `import socket` (since
+  3.3.0) are compile errors on this
   target, with the exact message
   `module 'net' is not supported on the wasm target` (module name
   substituted). Both compilers produce the same error. Everything
   else — core language, `fs`, `os`, `json`, `math`, `time`, `str`,
-  `bit`, `gc` — works with native semantics.
+  `bit`, `gc`, the 3.2.0 library pack modules `crypto`, `db`,
+  `regex`, `zip`, `csv`, `game`, and the 3.3.0 modules `stream`,
+  `big`, and `dec` — works with native semantics,
+  with two stated exceptions: `crypto.randomBytes` fails clearly
+  (no host random source), and `db`/`zip` run on the virtual file
+  system where the `db` rename step is copy+remove, not atomic.
 - **`fs`/`os` are virtual.** Files live in the host's file system
   abstraction, not the real disk: in the playground (and the
   generated host page) that is an in-memory map that starts empty
@@ -1989,11 +2422,12 @@ Semantics and limits, stated plainly:
   call-depth checks still apply, but each Born call is also a
   host (browser/Node) call, so very deep recursion can hit the
   host stack first. The host glue maps that to the same clean
-  `runtime error: stack overflow`, exit code 1. Concretely, one
-  deep-recursion test case fails under Node's default stack and
-  passes with `--stack-size=8192` (129-deep recursion); the other
-  118 applicable program cases pass, and 23
-  `net`/`gui`/`thread`/`server` cases are skipped.
+  `runtime error: stack overflow`, exit code 1. Concretely, in
+  3.3.0 one deep-recursion test case needs `--stack-size=4096`;
+  all 139 applicable program cases pass with the larger stack,
+  and 34 cases importing
+  `net`/`gui`/`thread`/`server`/`audio`/`notify`/`ffi`/`socket`
+  or using `os.run`/`os.capture` are skipped.
 - **No preemption.** A program that loops forever runs forever:
   in the playground it freezes the tab (no Web Worker isolation
   yet). The same is true of a native program, but there the OS
@@ -2183,7 +2617,7 @@ quit (q)               exit the program now
   `--debug` is native-only: `--target wasm` with `--debug` is
   an error. A default release build is unchanged by the
   debugger's existence: same size and speed as before.
-- Very large programs can exceed the compiler's 512 MiB heap
+- Very large programs can exceed the compiler's 1 GiB heap
   in a debug build (the instrumented AST is much bigger); the
   Born compiler itself is past that limit today, while a
   generated 2,000-function program debug-builds in about two
@@ -2206,7 +2640,8 @@ shipped `born.exe` is Born-built and debugs directly.
 `born build main.born --target android` compiles the program to
 ARM64 machine code and packages it as a signed APK:
 `lib/arm64-v8a/libborn.so` stored 16 KiB-aligned, a binary
-manifest (minSdk 24, targetSdk 34, `INTERNET` permission),
+manifest (minSdk 24, targetSdk 34, `INTERNET` and
+`POST_NOTIFICATIONS` permissions),
 JAR/v1 and APK Signing Block v2 signatures (RSA-2048/SHA-256),
 all produced by the compiler itself. No Android SDK, Gradle,
 or Kotlin is needed at build time. The signing key is
@@ -2219,7 +2654,7 @@ it is a self-signed development key.
 The APK's host is a minimal Java Activity shell:
 `com.born.BornActivity`, a fullscreen `SurfaceView` plus a
 hidden `EditText` and a KB toggle button, shipped as a
-prebuilt `classes.dex` (about 8.2 KB, embedded in the
+prebuilt `classes.dex` (13,624 bytes, embedded in the
 compiler's APK builder) that hosts `libborn.so` over JNI
 (`nativeStart`, `nativeSurface`, `nativeTouch`, `nativeKey`,
 `nativeClose`). The Java is host glue only, the same role
@@ -2245,7 +2680,15 @@ threads work. The `gui` module software-renders on
 `ANativeWindow` with an embedded ASCII bitmap font; touch acts
 as the mouse, and the Java shell forwards hardware keys and
 the soft keyboard (the KB button toggles the IME; characters
-and backspace reach GUI text inputs). The soft keyboard is
+and backspace reach GUI text inputs). Since 3.2.0 the shell
+also polls request files in app internal storage for
+`notify.show` and `audio.beep`/`audio.playWav`: the runtime
+queues the request, the shell posts the notification (requesting
+the Android 13+ notification permission) or plays the tone/WAV,
+so `true` means queued asynchronously, not delivered or heard;
+this queue is not yet device-verified. `ffi` loads through
+bionic `dlopen`, subject to the APK linker namespace and W^X
+rules (section 10.21). The soft keyboard is
 device-tested on an OPPO A18 (Born Notes: UI and keyboard
 working, no crash); other Android devices are not yet tested. The
 C++ bootstrap compiler does not build this target and says so;

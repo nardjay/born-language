@@ -40,7 +40,7 @@
 #include <unistd.h>
 #endif
 
-static const char* kVersion = "Born 3.1.0";
+static const char* kVersion = "Born 3.3.0";
 // The raw module (raw memory / syscall / OS-call intrinsics) exists
 // only so the Born-written runtime (runtime-born/) can be compiled.
 // It is enabled solely by `born emit-runtime`; normal programs that
@@ -535,6 +535,10 @@ struct FileImport {
   int aliasLine = 1, aliasCol = 1;
   bool namespaced = false;
   bool package = false;
+  // Direct URL import: import "https://github.com/user/repo"
+  // (path is the full spec, optionally with @ref). Resolved
+  // through the package system by the CLI (see Loader).
+  bool url = false;
 };
 
 struct Program {
@@ -558,6 +562,59 @@ struct Program {
 };
 
 // ------------------------------------------------------------------ parser
+
+// Direct URL imports (3.3.0): import "https://github.com/u/r"
+// (optionally @ref, optionally `as alias`). Mirrors
+// isUrlImportSpec / urlImportAlias in src-born/common.born.
+static bool isUrlImportSpec(const std::string& path) {
+  return path.find("://") != std::string::npos ||
+         path.rfind("git@", 0) == 0;
+}
+static bool isStdModuleName(const std::string& name) {
+  static const std::set<std::string> modules = {
+      "fs", "net", "json", "math", "time", "str", "os", "bit", "gc",
+      "gui", "thread", "server", "crypto", "db", "regex", "zip",
+      "csv", "audio", "notify", "game", "ffi", "socket", "stream",
+      "raw"};
+  return modules.count(name) != 0;
+}
+// Default alias / package name for a URL import spec: the repo
+// basename without any @ref or .git, lowercased, with anything
+// outside [a-z0-9_] turned into "_" and leading non-letters
+// dropped. "" when nothing usable remains or the result would
+// collide with a standard module or keyword.
+static std::string urlImportAlias(const std::string& spec) {
+  std::string s = spec;
+  size_t lastSlash = s.rfind('/');
+  size_t at = s.rfind('@');
+  if (at != std::string::npos &&
+      (lastSlash == std::string::npos || at > lastSlash))
+    s = s.substr(0, at);
+  while (s.size() > 1 && s.back() == '/') s.pop_back();
+  if (s.size() >= 4 && s.substr(s.size() - 4) == ".git")
+    s = s.substr(0, s.size() - 4);
+  size_t cut = s.find_last_of("/:");
+  std::string base =
+      cut == std::string::npos ? s : s.substr(cut + 1);
+  std::string joined;
+  for (char c : base) {
+    char lower = (char)std::tolower((unsigned char)c);
+    if (std::islower((unsigned char)lower) ||
+        std::isdigit((unsigned char)lower) || lower == '_')
+      joined += lower;
+    else
+      joined += '_';
+  }
+  size_t startPos = 0;
+  while (startPos < joined.size() &&
+         !std::islower((unsigned char)joined[startPos]))
+    startPos++;
+  std::string result = joined.substr(startPos);
+  if (result.empty() || isStdModuleName(result) ||
+      kKeywords.count(result))
+    return "";
+  return result;
+}
 
 struct Parser {
   std::string file;
@@ -709,7 +766,18 @@ struct Parser {
           imp.path = path;
           imp.line = t.line; imp.col = t.col; imp.file = file;
           imp.aliasLine = t.line; imp.aliasCol = t.col;
-          if (!isBornFile) {
+          if (isUrlImportSpec(path)) {
+            // Direct URL import: the alias defaults to the
+            // sanitized repo name; `as alias` below may rename it.
+            imp.url = true;
+            imp.package = true;
+            imp.namespaced = true;
+            imp.alias = urlImportAlias(path);
+            if (imp.alias.empty() && !isKw("as"))
+              error(t, "cannot derive a module name from '" + path +
+                           "'; add an alias, like: import \"" + path +
+                           "\" as mylib");
+          } else if (!isBornFile) {
             // Not a file: a package import, import "mathx". A path
             // with a slash or a dot was meant as a file.
             bool packageName = !path.empty() &&
@@ -718,14 +786,12 @@ struct Parser {
               if (!std::islower((unsigned char)c) &&
                   !std::isdigit((unsigned char)c) && c != '_')
                 packageName = false;
-            if (!packageName) {
-              if (path.find_first_of("/\\.") != std::string::npos)
-                error(t, "imported file must be a .born file: import \"" + path + "\"");
-              error(t, "invalid package name '" + path +
-                           "' (package names are lowercase letters, "
-                           "digits, and underscores, starting with a "
-                           "letter)");
-            }
+            if (!packageName)
+              error(t, "imported file must be a .born file: import \"" +
+                           path +
+                           "\" (for a package write: import "
+                           "\"mathx\", or import a git URL directly: "
+                           "import \"https://github.com/user/mathx\")");
             imp.package = true;
             imp.namespaced = true;
             imp.alias = path;
@@ -742,7 +808,9 @@ struct Parser {
             take();
             static const std::set<std::string> stdModules = {
                 "fs", "net", "json", "math", "time", "str", "os",
-                "bit", "gc", "gui", "thread", "server", "raw"};
+                "bit", "gc", "gui", "thread", "server", "crypto",
+                "db", "regex", "zip", "csv", "audio", "notify",
+                "game", "ffi", "socket", "stream", "big", "dec", "raw"};
             if (stdModules.count(at.text))
               error(at, "import alias '" + at.text +
                             "' is a standard library module name; "
@@ -754,7 +822,9 @@ struct Parser {
           if (imp.namespaced) {
             static const std::set<std::string> stdModules = {
                 "fs", "net", "json", "math", "time", "str", "os",
-                "bit", "gc", "gui", "thread", "server", "raw"};
+                "bit", "gc", "gui", "thread", "server", "crypto",
+                "db", "regex", "zip", "csv", "audio", "notify",
+                "game", "ffi", "socket", "stream", "big", "dec", "raw"};
             if (stdModules.count(imp.alias))
               error(t, "import alias '" + imp.alias +
                            "' is a standard library module name; "
@@ -770,14 +840,14 @@ struct Parser {
           continue;
         }
         std::string mod = expectName("module");
-        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "thread", "server", "raw"};
+        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "thread", "server", "crypto", "db", "regex", "zip", "csv", "audio", "notify", "game", "ffi", "socket", "stream", "big", "dec", "raw"};
         if (mod == "raw" && !gAllowRaw)
           error(t, "module 'raw' is runtime-only (it exists so the Born "
                    "runtime itself can be written in Born); normal "
                    "programs cannot import it");
         if (!known.count(mod))
           error(t, "unknown module '" + mod +
-                       "' (modules are: fs, net, json, math, time, str, os, bit, gc, gui, thread, server; "
+                       "' (modules are: fs, net, json, math, time, str, os, bit, gc, gui, thread, server, crypto, db, regex, zip, csv, audio, notify, game, ffi, socket, stream, big, dec; "
                        "for your own file write: import \"helper.born\")");
         prog.imports.insert(mod);
         if (std::find(prog.importOrder.begin(), prog.importOrder.end(),
@@ -1288,7 +1358,7 @@ struct Parser {
       take();
       std::string name = t.text;
       // Module call or constant: fs.read(...), math.PI
-      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "thread", "server", "raw"};
+      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "thread", "server", "crypto", "db", "regex", "zip", "csv", "audio", "notify", "game", "ffi", "socket", "stream", "big", "dec", "raw"};
       if (modules.count(name) && cur().kind == Tok::Dot &&
           peekAt(1).kind == Tok::Ident) {
         take();  // dot
@@ -2001,6 +2071,118 @@ struct Checker {
       sigs["server.closeClient"] = {{T(TypeKind::Int)},
                                      T(TypeKind::Void)};
       sigs["server.close"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["crypto.sha256"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["crypto.sha256Bytes"] = {{listInt}, listInt};
+      sigs["crypto.hmac"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["crypto.randomBytes"] = {{T(TypeKind::Int)}, listInt};
+      sigs["crypto.hexEncode"] = {{listInt}, T(TypeKind::Str)};
+      sigs["crypto.hexDecode"] = {{T(TypeKind::Str)}, listInt};
+      sigs["crypto.base64Encode"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["crypto.base64Decode"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["crypto.base64EncodeBytes"] = {{listInt}, T(TypeKind::Str)};
+      sigs["crypto.base64DecodeBytes"] = {{T(TypeKind::Str)}, listInt};
+      sigs["db.open"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["db.put"] = {{T(TypeKind::Int), T(TypeKind::Str), T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["db.get"] = {{T(TypeKind::Int), T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["db.has"] = {{T(TypeKind::Int), T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["db.delete"] = {{T(TypeKind::Int), T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["db.keys"] = {{T(TypeKind::Int), T(TypeKind::Str)}, listStr};
+      sigs["db.count"] = {{T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["db.tables"] = {{T(TypeKind::Int)}, listStr};
+      sigs["db.close"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["regex.match"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["regex.find"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["regex.findAll"] = {{T(TypeKind::Str), T(TypeKind::Str)}, listStr};
+      sigs["regex.replace"] = {{T(TypeKind::Str), T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["regex.split"] = {{T(TypeKind::Str), T(TypeKind::Str)}, listStr};
+      sigs["zip.write"] = {{T(TypeKind::Str), listStr, listStr}, T(TypeKind::Bool)};
+      sigs["zip.list"] = {{T(TypeKind::Str)}, listStr};
+      sigs["zip.read"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["zip.has"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["csv.parse"] = {{T(TypeKind::Str)}, Type::listOf(listStr)};
+      sigs["csv.write"] = {{Type::listOf(listStr)}, T(TypeKind::Str)};
+      sigs["csv.parseLine"] = {{T(TypeKind::Str)}, listStr};
+      sigs["csv.writeLine"] = {{listStr}, T(TypeKind::Str)};
+      sigs["audio.beep"] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["audio.playWav"] = {{T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["notify.show"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["game.clamp"] = {{T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float)}, T(TypeKind::Float)};
+      sigs["game.lerp"] = {{T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float)}, T(TypeKind::Float)};
+      sigs["game.distance"] = {{T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float)}, T(TypeKind::Float)};
+      sigs["game.rectHit"] = {{T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float)}, T(TypeKind::Bool)};
+      sigs["game.circleHit"] = {{T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float), T(TypeKind::Float)}, T(TypeKind::Bool)};
+      sigs["ffi.load"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["ffi.close"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["ffi.has"] = {{T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["ffi.callInt"] = {{T(TypeKind::Int), T(TypeKind::Str), listInt}, T(TypeKind::Int)};
+      sigs["ffi.callVoid"] = {{T(TypeKind::Int), T(TypeKind::Str), listInt}, T(TypeKind::Bool)};
+      sigs["ffi.callStr"] = {{T(TypeKind::Int), T(TypeKind::Str), listInt}, T(TypeKind::Str)};
+      sigs["ffi.callFloat"] = {{T(TypeKind::Int), T(TypeKind::Str), Type::listOf(T(TypeKind::Float))}, T(TypeKind::Float)};
+      sigs["ffi.cstr"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["ffi.freeCstr"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["ffi.readCstr"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["gc.unpin"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      // Raw sockets and buffered streams (3.3.0). gc.pin is
+      // checked specially below (its argument is any heap value).
+      // Runtime: runtime-born/socket.born and the stream section
+      // of fs-os.born.
+      sigs["socket.connect"] = {{T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["socket.listen"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["socket.accept"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["socket.send"] = {{T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["socket.recv"] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["socket.udpBind"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["socket.sendTo"] = {{T(TypeKind::Int), T(TypeKind::Str), T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["socket.recvFrom"] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["socket.fromHost"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["socket.fromPort"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["socket.localPort"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["socket.setTimeout"] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["socket.close"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["stream.openRead"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["stream.openWrite"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["stream.openAppend"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["stream.readLine"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["stream.readBytes"] = {{T(TypeKind::Int), T(TypeKind::Int)}, listInt};
+      sigs["stream.write"] = {{T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["stream.writeBytes"] = {{T(TypeKind::Int), listInt}, T(TypeKind::Bool)};
+      sigs["stream.writeLine"] = {{T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["stream.flush"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["stream.eof"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["stream.close"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      // Exact big integers, decimals, statistics, formatting,
+      // padding, and grapheme clusters (3.3.0).
+      sigs["big.fromInt"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["big.add"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["big.sub"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["big.mul"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["big.div"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["big.mod"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["big.cmp"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["big.pow"] = {{T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["dec.add"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["dec.sub"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["dec.mul"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["dec.div"] = {{T(TypeKind::Str), T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["dec.round"] = {{T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["dec.cmp"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["math.gcd"] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["math.lcm"] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["math.sum"] = {{Type::listOf(T(TypeKind::Float))}, T(TypeKind::Float)};
+      sigs["math.mean"] = {{Type::listOf(T(TypeKind::Float))}, T(TypeKind::Float)};
+      sigs["math.median"] = {{Type::listOf(T(TypeKind::Float))}, T(TypeKind::Float)};
+      sigs["math.variance"] = {{Type::listOf(T(TypeKind::Float))}, T(TypeKind::Float)};
+      sigs["math.stddev"] = {{Type::listOf(T(TypeKind::Float))}, T(TypeKind::Float)};
+      sigs["math.minOf"] = {{Type::listOf(T(TypeKind::Float))}, T(TypeKind::Float)};
+      sigs["math.maxOf"] = {{Type::listOf(T(TypeKind::Float))}, T(TypeKind::Float)};
+      sigs["math.fixed"] = {{T(TypeKind::Float), T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["math.grouped"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["str.padLeft"] = {{T(TypeKind::Str), T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["str.padRight"] = {{T(TypeKind::Str), T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["str.center"] = {{T(TypeKind::Str), T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["str.graphemes"] = {{T(TypeKind::Str)}, listStr};
+      sigs["str.graphemeLen"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["str.graphemeSlice"] = {{T(TypeKind::Str), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Str)};
       // Runtime-only raw intrinsics (see gAllowRaw). raw.call and
       // raw.addr are variadic / generic and checked specially below.
       for (const char* f : {"load8", "load16", "load32", "load64"})
@@ -2273,6 +2455,27 @@ struct Checker {
           }
           break;
         }
+        if (key == "gc.pin") {
+          // gc.pin(value): pin a heap value (str, list, map, or
+          // record) against collection and return its data
+          // address as an int for ffi calls (UNSAFE, like ffi
+          // itself). The kind word for the runtime is derived
+          // from the type by each backend.
+          if (e->args.size() != 1)
+            errorAt(*e, "gc.pin takes 1 argument(s), got " +
+                            std::to_string(e->args.size()));
+          Type pinType = checkExpr(e->args[0], Type());
+          if (pinType.kind != TypeKind::Str &&
+              pinType.kind != TypeKind::List &&
+              pinType.kind != TypeKind::Map &&
+              pinType.kind != TypeKind::Record)
+            errorAt(*e->args[0],
+                    "gc.pin needs a heap value (str, list, map, or "
+                    "record), got " +
+                        pinType.str());
+          result = Type::simple(TypeKind::Int);
+          break;
+        }
         if (key == "thread.spawn") {
           // thread.spawn(worker, arg): worker is the bare name of a
           // fun(int) int function, not a value (Born has no function
@@ -2312,7 +2515,8 @@ struct Checker {
           result = Type::simple(TypeKind::Int);
           break;
         }
-        if (key == "raw.call" || key == "raw.callF" || key == "raw.addr" ||
+        if (key == "raw.call" || key == "raw.callF" || key == "raw.callAddr" ||
+            key == "raw.callAddrF" || key == "raw.addr" ||
             key == "raw.funcAddr") {
           if (key == "raw.addr") {
             if (e->args.size() != 1)
@@ -2327,6 +2531,27 @@ struct Checker {
               errorAt(*e, "raw.funcAddr needs one plain string literal, "
                           "like raw.funcAddr(\"rt_segv_handler\")");
             result = Type::simple(TypeKind::Int);
+            break;
+          }
+          if (key == "raw.callAddr" || key == "raw.callAddrF") {
+            if (e->args.size() < 1 || e->args.size() > 9)
+              errorAt(*e, "raw.callAddr needs a function pointer plus up to 8 arguments");
+            Type fnGot = checkExpr(e->args[0], Type::simple(TypeKind::Int));
+            if (fnGot.kind != TypeKind::Int)
+              errorAt(*e->args[0], "raw.callAddr function pointer must be int");
+            for (size_t i = 1; i < e->args.size(); i++) {
+              if (key == "raw.callAddrF") {
+                Type got = checkExpr(e->args[i], Type::simple(TypeKind::Float));
+                if (got.kind != TypeKind::Float && got.kind != TypeKind::Int)
+                  errorAt(*e->args[i], "raw.callAddrF arguments must be float");
+              } else {
+                Type got = checkExpr(e->args[i], Type::simple(TypeKind::Int));
+                if (got.kind != TypeKind::Int && got.kind != TypeKind::Bool)
+                  errorAt(*e->args[i], "raw.callAddr arguments must be int");
+              }
+            }
+            result = Type::simple(key == "raw.callAddrF" ? TypeKind::Float
+                                                         : TypeKind::Int);
             break;
           }
           // raw.call("dll", "Name", intArgs...) -- OS function call.
@@ -2973,6 +3198,13 @@ struct Loader {
   // the CLI package resolution before loading. Empty when there is
   // no manifest context (a package import is then an error).
   std::map<std::string, std::string> packages;
+  // Direct URL imports (3.3.0): in pending mode (build/check) an
+  // unresolved URL import records its spec here and loads as an
+  // empty stub namespace; the CLI resolves the specs through the
+  // package system (cache + born.lock), fills `packages` keyed by
+  // the exact spec, and reloads. Mirrors src-born/loader.born.
+  bool allowUrlPending = false;
+  std::vector<std::string> urlPending;
 
   struct Instance;
   struct FileNode;
@@ -3123,11 +3355,40 @@ struct Loader {
       std::string targetDisplay;
       if (imp.package) {
         auto it = packages.find(imp.path);
-        if (it == packages.end())
+        if (it == packages.end()) {
+          if (imp.url && allowUrlPending) {
+            if (std::find(urlPending.begin(), urlPending.end(),
+                          imp.path) == urlPending.end())
+              urlPending.push_back(imp.path);
+            std::string stubCanon = "url:" + imp.path;
+            InstancePtr stub;
+            auto sit = nsInstances.find(stubCanon);
+            if (sit != nsInstances.end()) {
+              stub = sit->second;
+            } else {
+              stub = std::make_shared<Instance>();
+              stub->firstAlias = imp.alias;
+              stub->entryCanon = stubCanon;
+              stub->prefix = imp.alias + "$" +
+                             hexPadded(fnv1a32(stubCanon), 8) + "$";
+              nsInstances[stubCanon] = stub;
+              instances.push_back(stub);
+            }
+            node->aliases[imp.alias] = stub;
+            node->aliasSites[imp.alias] = imp;
+            continue;
+          }
+          if (imp.url)
+            failAt(imp.file, imp.line, imp.col,
+                   "direct URL import '" + imp.path +
+                       "' is not resolved here; run born build or "
+                       "born check so it can be fetched into the "
+                       "package cache and pinned in born.lock");
           failAt(imp.file, imp.line, imp.col,
                  "unknown package '" + imp.path +
                      "' (add it to born.toml dependencies and run: "
                      "born install)");
+        }
         targetDisplay = it->second;
       } else {
         std::filesystem::path child = std::filesystem::path(imp.path);
@@ -3273,6 +3534,8 @@ struct Loader {
                             const std::string& file, int line, int col,
                             const std::string& wrongKind) {
     InstancePtr target = node->aliases[alias];
+    if (target->entryCanon.rfind("url:", 0) == 0)
+      return target->prefix + member;  // pending URL stub
     auto it = target->decls.find(member);
     if (it == target->decls.end())
       failAt(file, line, col,
@@ -7068,7 +7331,7 @@ struct CodeGen {
       for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
       return;
     }
-    if (fn == "call") {
+    if (fn == "call" || fn == "callF") {
       std::string dll = e->args[0]->text;
       std::string name = e->args[1]->text;
       int argc = (int)e->args.size() - 2;
@@ -7117,6 +7380,81 @@ struct CodeGen {
         if (argc > 0) a.addRegImm(RSP, argc * 8);
       }
       depth = depthBeforeArgs;
+      if (fn == "callF") {
+        a.bytes({0xF3, 0x0F, 0x5A, 0xC0});  // cvtss2sd xmm0, xmm0
+        a.movqRegXmm(RAX, 0);
+      }
+      for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
+      return;
+    }
+    if (fn == "callAddr" || fn == "callAddrF") {
+      // Call a C function by address (ffi): fn pointer first, then
+      // up to 8 integer/pointer args (callAddr) or double args
+      // (callAddrF, double return). Platform C ABI through r11;
+      // magic registers restored, mirroring codegen.born.
+      bool floatArgs = fn == "callAddrF";
+      genExpr(e->args[0]); push(RAX);
+      int argc = (int)e->args.size() - 1;
+      for (int i = 0; i < argc; i++) {
+        genExpr(e->args[i + 1]);
+        if (floatArgs && e->args[i + 1]->type.kind == TypeKind::Int)
+          convertIntToFloat();
+        push(RAX);
+      }
+      static const int linuxRegs[6] = {RDI, RSI, RDX, RCX, 8, 9};
+      static const int winRegs[4] = {RCX, RDX, 8, 9};
+      int depthBefore = depth - (argc + 1);
+      if (target == Target::Linux) {
+        int stackArgs = (!floatArgs && argc > 6) ? argc - 6 : 0;
+        if (stackArgs == 0) {
+          for (int i = 0; i < argc; i++) {
+            if (floatArgs) a.movqXmmRsp(i, (argc - 1 - i) * 8);
+            else a.loadRsp(linuxRegs[i], (argc - 1 - i) * 8);
+          }
+          a.loadRsp(11, argc * 8);
+          a.movRegImm64(RAX, floatArgs ? (uint64_t)argc : 0);
+          a.addRegImm(RSP, (argc + 1) * 8);
+          int pad = (depthBefore % 2 != 0) ? 8 : 0;
+          if (pad) a.subRegImm(RSP, pad);
+          a.bytes({0x41, 0xFF, 0xD3});  // call r11
+          if (pad) a.addRegImm(RSP, pad);
+        } else {
+          int total = stackArgs * 8 +
+                      (((depthBefore + stackArgs) % 2 != 0) ? 8 : 0);
+          a.subRegImm(RSP, total);
+          for (int i = 6; i < argc; i++) {
+            a.loadRsp(RAX, total + (argc - 1 - i) * 8);
+            a.store(RSP, (i - 6) * 8, RAX);
+          }
+          for (int i = 0; i < 6; i++)
+            a.loadRsp(linuxRegs[i], total + (argc - 1 - i) * 8);
+          a.loadRsp(11, total + argc * 8);
+          a.movRegImm64(RAX, 0);
+          a.bytes({0x41, 0xFF, 0xD3});
+          a.addRegImm(RSP, total);
+          a.addRegImm(RSP, (argc + 1) * 8);
+        }
+      } else {
+        int stackArgs = argc > 4 ? argc - 4 : 0;
+        int winPad =
+            ((depthBefore + argc + 1 + stackArgs) % 2 != 0) ? 8 : 0;
+        int total = 32 + stackArgs * 8 + winPad;
+        a.subRegImm(RSP, total);
+        for (int i = 4; i < argc; i++) {
+          a.loadRsp(RAX, total + (argc - 1 - i) * 8);
+          a.store(RSP, 32 + (i - 4) * 8, RAX);
+        }
+        for (int i = 0; i < argc && i < 4; i++) {
+          if (floatArgs) a.movqXmmRsp(i, total + (argc - 1 - i) * 8);
+          else a.loadRsp(winRegs[i], total + (argc - 1 - i) * 8);
+        }
+        a.loadRsp(11, total + argc * 8);
+        a.bytes({0x41, 0xFF, 0xD3});
+        a.addRegImm(RSP, total);
+        a.addRegImm(RSP, (argc + 1) * 8);
+      }
+      depth = depthBefore;
+      if (floatArgs) a.movqRegXmm(RAX, 0);
       for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
       return;
     }
@@ -7438,6 +7776,19 @@ struct CodeGen {
       a.cvttsd2si(RAX, 0);
       return;
     }
+    if (key == "gc.pin") {
+      // Pin a heap value: pass the object and a kind word derived
+      // from the checked type (0 str, 1 list, 2 map/record).
+      genExpr(e->args[0]);
+      push(RAX);
+      int kind = e->args[0]->type.kind == TypeKind::Str    ? 0
+                 : e->args[0]->type.kind == TypeKind::List ? 1
+                                                           : 2;
+      a.movRegImm64(RAX, (uint64_t)kind);
+      push(RAX);
+      callRuntime("rt_gc_pin", {false, false}, false);
+      return;
+    }
     if (key == "thread.spawn") {
       // The worker is a bare function name (checked); pass its
       // address and the int argument to the runtime.
@@ -7622,6 +7973,112 @@ struct CodeGen {
          Type::simple(TypeKind::Void)},
         {"server.close", "rt_server_close", {I},
          Type::simple(TypeKind::Void)},
+        {"crypto.sha256", "rt_crypto_sha256", {S}, S},
+        {"crypto.sha256Bytes", "rt_crypto_sha256_bytes", {Type::listOf(I)}, Type::listOf(I)},
+        {"crypto.hmac", "rt_crypto_hmac", {S, S}, S},
+        {"crypto.randomBytes", "rt_crypto_random_bytes", {I}, Type::listOf(I)},
+        {"crypto.hexEncode", "rt_crypto_hex_encode", {Type::listOf(I)}, S},
+        {"crypto.hexDecode", "rt_crypto_hex_decode", {S}, Type::listOf(I)},
+        {"crypto.base64Encode", "rt_crypto_base64_encode", {S}, S},
+        {"crypto.base64Decode", "rt_crypto_base64_decode", {S}, S},
+        {"crypto.base64EncodeBytes", "rt_crypto_base64_encode_bytes", {Type::listOf(I)}, S},
+        {"crypto.base64DecodeBytes", "rt_crypto_base64_decode_bytes", {S}, Type::listOf(I)},
+        {"db.open", "rt_db_open", {S}, I},
+        {"db.put", "rt_db_put", {I, S, S, S}, B},
+        {"db.get", "rt_db_get", {I, S, S}, S},
+        {"db.has", "rt_db_has", {I, S, S}, B},
+        {"db.delete", "rt_db_delete", {I, S, S}, B},
+        {"db.keys", "rt_db_keys", {I, S}, Type::listOf(S)},
+        {"db.count", "rt_db_count", {I, S}, I},
+        {"db.tables", "rt_db_tables", {I}, Type::listOf(S)},
+        {"db.close", "rt_db_close", {I}, Type::simple(TypeKind::Void)},
+        {"regex.match", "rt_regex_match", {S, S}, B},
+        {"regex.find", "rt_regex_find", {S, S}, S},
+        {"regex.findAll", "rt_regex_find_all", {S, S}, Type::listOf(S)},
+        {"regex.replace", "rt_regex_replace", {S, S, S}, S},
+        {"regex.split", "rt_regex_split", {S, S}, Type::listOf(S)},
+        {"zip.write", "rt_zip_write", {S, Type::listOf(S), Type::listOf(S)}, B},
+        {"zip.list", "rt_zip_list", {S}, Type::listOf(S)},
+        {"zip.read", "rt_zip_read", {S, S}, S},
+        {"zip.has", "rt_zip_has", {S, S}, B},
+        {"csv.parse", "rt_csv_parse", {S}, Type::listOf(Type::listOf(S))},
+        {"csv.write", "rt_csv_write", {Type::listOf(Type::listOf(S))}, S},
+        {"csv.parseLine", "rt_csv_parse_line", {S}, Type::listOf(S)},
+        {"csv.writeLine", "rt_csv_write_line", {Type::listOf(S)}, S},
+        {"audio.beep", "rt_audio_beep", {I, I}, B},
+        {"audio.playWav", "rt_audio_play_wav", {S}, B},
+        {"notify.show", "rt_notify_show", {S, S}, B},
+        {"game.clamp", "rt_game_clamp", {F, F, F}, F},
+        {"game.lerp", "rt_game_lerp", {F, F, F}, F},
+        {"game.distance", "rt_game_distance", {F, F, F, F}, F},
+        {"game.rectHit", "rt_game_rect_hit", {F, F, F, F, F, F, F, F}, B},
+        {"game.circleHit", "rt_game_circle_hit", {F, F, F, F, F, F}, B},
+        {"ffi.load", "rt_ffi_load", {S}, I},
+        {"ffi.close", "rt_ffi_close", {I}, B},
+        {"ffi.has", "rt_ffi_has", {I, S}, B},
+        {"ffi.callInt", "rt_ffi_call_int", {I, S, Type::listOf(I)}, I},
+        {"ffi.callVoid", "rt_ffi_call_void", {I, S, Type::listOf(I)}, B},
+        {"ffi.callStr", "rt_ffi_call_str", {I, S, Type::listOf(I)}, S},
+        {"ffi.callFloat", "rt_ffi_call_float", {I, S, Type::listOf(F)}, F},
+        {"ffi.cstr", "rt_ffi_cstr", {S}, I},
+        {"ffi.freeCstr", "rt_ffi_free_cstr", {I}, B},
+        {"ffi.readCstr", "rt_ffi_read_cstr", {I}, S},
+        {"gc.unpin", "rt_gc_unpin", {I}, B},
+        {"socket.connect", "rt_socket_connect", {S, I}, I},
+        {"socket.listen", "rt_socket_listen", {I}, I},
+        {"socket.accept", "rt_socket_accept", {I}, I},
+        {"socket.send", "rt_socket_send", {I, S}, I},
+        {"socket.recv", "rt_socket_recv", {I, I}, S},
+        {"socket.udpBind", "rt_socket_udp_bind", {I}, I},
+        {"socket.sendTo", "rt_socket_send_to", {I, S, I, S}, I},
+        {"socket.recvFrom", "rt_socket_recv_from", {I, I}, S},
+        {"socket.fromHost", "rt_socket_from_host", {I}, S},
+        {"socket.fromPort", "rt_socket_from_port", {I}, I},
+        {"socket.localPort", "rt_socket_local_port", {I}, I},
+        {"socket.setTimeout", "rt_socket_set_timeout", {I, I}, B},
+        {"socket.close", "rt_socket_close", {I}, B},
+        {"stream.openRead", "rt_stream_open_read", {S}, I},
+        {"stream.openWrite", "rt_stream_open_write", {S}, I},
+        {"stream.openAppend", "rt_stream_open_append", {S}, I},
+        {"stream.readLine", "rt_stream_read_line", {I}, S},
+        {"stream.readBytes", "rt_stream_read_bytes", {I, I}, Type::listOf(I)},
+        {"stream.write", "rt_stream_write", {I, S}, B},
+        {"stream.writeBytes", "rt_stream_write_bytes", {I, Type::listOf(I)}, B},
+        {"stream.writeLine", "rt_stream_write_line", {I, S}, B},
+        {"stream.flush", "rt_stream_flush", {I}, B},
+        {"stream.eof", "rt_stream_eof", {I}, B},
+        {"stream.close", "rt_stream_close", {I}, B},
+        {"big.fromInt", "rt_big_from_int", {I}, S},
+        {"big.add", "rt_big_add", {S, S}, S},
+        {"big.sub", "rt_big_sub", {S, S}, S},
+        {"big.mul", "rt_big_mul", {S, S}, S},
+        {"big.div", "rt_big_div", {S, S}, S},
+        {"big.mod", "rt_big_mod", {S, S}, S},
+        {"big.cmp", "rt_big_cmp", {S, S}, I},
+        {"big.pow", "rt_big_pow", {S, I}, S},
+        {"dec.add", "rt_dec_add", {S, S}, S},
+        {"dec.sub", "rt_dec_sub", {S, S}, S},
+        {"dec.mul", "rt_dec_mul", {S, S}, S},
+        {"dec.div", "rt_dec_div", {S, S, I}, S},
+        {"dec.round", "rt_dec_round", {S, I}, S},
+        {"dec.cmp", "rt_dec_cmp", {S, S}, I},
+        {"math.gcd", "rt_math_gcd", {I, I}, I},
+        {"math.lcm", "rt_math_lcm", {I, I}, I},
+        {"math.sum", "rt_math_sum", {Type::listOf(F)}, F},
+        {"math.mean", "rt_math_mean", {Type::listOf(F)}, F},
+        {"math.median", "rt_math_median", {Type::listOf(F)}, F},
+        {"math.variance", "rt_math_variance", {Type::listOf(F)}, F},
+        {"math.stddev", "rt_math_stddev", {Type::listOf(F)}, F},
+        {"math.minOf", "rt_math_min_of", {Type::listOf(F)}, F},
+        {"math.maxOf", "rt_math_max_of", {Type::listOf(F)}, F},
+        {"math.fixed", "rt_math_fixed", {F, I}, S},
+        {"math.grouped", "rt_math_grouped", {I}, S},
+        {"str.padLeft", "rt_str_pad_left", {S, I, S}, S},
+        {"str.padRight", "rt_str_pad_right", {S, I, S}, S},
+        {"str.center", "rt_str_center", {S, I, S}, S},
+        {"str.graphemes", "rt_str_graphemes", {S}, Type::listOf(S)},
+        {"str.graphemeLen", "rt_str_grapheme_len", {S}, I},
+        {"str.graphemeSlice", "rt_str_grapheme_slice", {S, I, I}, S},
     };
     for (auto& row : table) {
       if (key == row.key) {
@@ -7695,7 +8152,8 @@ struct CodeGen {
     a.jcc(0x7, slow);  // bump space exhausted (unsigned above)
     a.movRegReg(RAX, RDX);
     a.subRegReg(RAX, RCX);
-    a.addRegImm(RAX, 536870912);  // heapUsed = heap - base
+    a.loadRipRuntime(RCX, "gHeapSize");
+    a.addRegReg(RAX, RCX);  // heapUsed = heap - (heapEnd - heapSize)
     a.cmpRegImm(RAX, 8388608);
     a.jcc(0xE, bumpOk);  // heapUsed <= 8 MiB
     a.loadRipRuntime(RCX, "gGcLiveBytes");
@@ -10728,6 +11186,86 @@ struct WaGen {
         {"gc.heapUsed", "rt_gc_heap_used||i"},
         {"gc.collections", "rt_gc_collections||i"},
         {"gc.allocations", "rt_gc_allocations||i"},
+        {"crypto.sha256", "rt_crypto_sha256|i|i"},
+        {"crypto.sha256Bytes", "rt_crypto_sha256_bytes|i|i"},
+        {"crypto.hmac", "rt_crypto_hmac|ii|i"},
+        {"crypto.randomBytes", "rt_crypto_random_bytes|i|i"},
+        {"crypto.hexEncode", "rt_crypto_hex_encode|i|i"},
+        {"crypto.hexDecode", "rt_crypto_hex_decode|i|i"},
+        {"crypto.base64Encode", "rt_crypto_base64_encode|i|i"},
+        {"crypto.base64Decode", "rt_crypto_base64_decode|i|i"},
+        {"crypto.base64EncodeBytes", "rt_crypto_base64_encode_bytes|i|i"},
+        {"crypto.base64DecodeBytes", "rt_crypto_base64_decode_bytes|i|i"},
+        {"db.open", "rt_db_open|i|i"},
+        {"db.put", "rt_db_put|iiii|i"},
+        {"db.get", "rt_db_get|iii|i"},
+        {"db.has", "rt_db_has|iii|i"},
+        {"db.delete", "rt_db_delete|iii|i"},
+        {"db.keys", "rt_db_keys|ii|i"},
+        {"db.count", "rt_db_count|ii|i"},
+        {"db.tables", "rt_db_tables|i|i"},
+        {"db.close", "rt_db_close|i|v"},
+        {"regex.match", "rt_regex_match|ii|i"},
+        {"regex.find", "rt_regex_find|ii|i"},
+        {"regex.findAll", "rt_regex_find_all|ii|i"},
+        {"regex.replace", "rt_regex_replace|iii|i"},
+        {"regex.split", "rt_regex_split|ii|i"},
+        {"zip.write", "rt_zip_write|iii|i"},
+        {"zip.list", "rt_zip_list|i|i"},
+        {"zip.read", "rt_zip_read|ii|i"},
+        {"zip.has", "rt_zip_has|ii|i"},
+        {"csv.parse", "rt_csv_parse|i|i"},
+        {"csv.write", "rt_csv_write|i|i"},
+        {"csv.parseLine", "rt_csv_parse_line|i|i"},
+        {"csv.writeLine", "rt_csv_write_line|i|i"},
+        {"game.clamp", "rt_game_clamp|fff|f"},
+        {"game.lerp", "rt_game_lerp|fff|f"},
+        {"game.distance", "rt_game_distance|ffff|f"},
+        {"game.rectHit", "rt_game_rect_hit|ffffffff|i"},
+        {"game.circleHit", "rt_game_circle_hit|ffffff|i"},
+        {"gc.unpin", "rt_gc_unpin|i|i"},
+        {"stream.openRead", "rt_stream_open_read|i|i"},
+        {"stream.openWrite", "rt_stream_open_write|i|i"},
+        {"stream.openAppend", "rt_stream_open_append|i|i"},
+        {"stream.readLine", "rt_stream_read_line|i|i"},
+        {"stream.readBytes", "rt_stream_read_bytes|ii|i"},
+        {"stream.write", "rt_stream_write|ii|i"},
+        {"stream.writeBytes", "rt_stream_write_bytes|ii|i"},
+        {"stream.writeLine", "rt_stream_write_line|ii|i"},
+        {"stream.flush", "rt_stream_flush|i|i"},
+        {"stream.eof", "rt_stream_eof|i|i"},
+        {"stream.close", "rt_stream_close|i|i"},
+        {"big.fromInt", "rt_big_from_int|i|i"},
+        {"big.add", "rt_big_add|ii|i"},
+        {"big.sub", "rt_big_sub|ii|i"},
+        {"big.mul", "rt_big_mul|ii|i"},
+        {"big.div", "rt_big_div|ii|i"},
+        {"big.mod", "rt_big_mod|ii|i"},
+        {"big.cmp", "rt_big_cmp|ii|i"},
+        {"big.pow", "rt_big_pow|ii|i"},
+        {"dec.add", "rt_dec_add|ii|i"},
+        {"dec.sub", "rt_dec_sub|ii|i"},
+        {"dec.mul", "rt_dec_mul|ii|i"},
+        {"dec.div", "rt_dec_div|iii|i"},
+        {"dec.round", "rt_dec_round|ii|i"},
+        {"dec.cmp", "rt_dec_cmp|ii|i"},
+        {"math.gcd", "rt_math_gcd|ii|i"},
+        {"math.lcm", "rt_math_lcm|ii|i"},
+        {"math.sum", "rt_math_sum|i|f"},
+        {"math.mean", "rt_math_mean|i|f"},
+        {"math.median", "rt_math_median|i|f"},
+        {"math.variance", "rt_math_variance|i|f"},
+        {"math.stddev", "rt_math_stddev|i|f"},
+        {"math.minOf", "rt_math_min_of|i|f"},
+        {"math.maxOf", "rt_math_max_of|i|f"},
+        {"math.fixed", "rt_math_fixed|fi|i"},
+        {"math.grouped", "rt_math_grouped|i|i"},
+        {"str.padLeft", "rt_str_pad_left|iii|i"},
+        {"str.padRight", "rt_str_pad_right|iii|i"},
+        {"str.center", "rt_str_center|iii|i"},
+        {"str.graphemes", "rt_str_graphemes|i|i"},
+        {"str.graphemeLen", "rt_str_grapheme_len|i|i"},
+        {"str.graphemeSlice", "rt_str_grapheme_slice|iii|i"},
     };
     auto it = table.find(key);
     return it == table.end() ? "" : it->second;
@@ -10950,10 +11488,28 @@ struct WaGen {
       genFloatToInt();
       return;
     }
+    if (key == "gc.pin") {
+      // Pin a heap value in linear memory: object + kind word
+      // (0 str, 1 list, 2 map/record), like the native backend.
+      int base = acquireTemp();
+      tempDepth = base + 2;
+      genExpr(e->kids[0]);
+      storeTemp(base);
+      std::string pinType = e->kids[0]->typ;
+      int kind = pinType == "str" ? 0
+                 : pinType.rfind("list", 0) == 0 ? 1
+                                                 : 2;
+      i64Const(kind);
+      storeTemp(base + 1);
+      callRtAt("rt_gc_pin", base, "ii", "i", true);
+      tempDepth = base;
+      return;
+    }
     std::string info = moduleRt(key);
     if (info.empty()) {
       if (startsWith(key, "net.") || startsWith(key, "gui.") ||
-          startsWith(key, "thread.") || startsWith(key, "server.")) {
+          startsWith(key, "thread.") || startsWith(key, "server.") ||
+          startsWith(key, "socket.")) {
         std::string mod = key.substr(0, key.find('.'));
         fail(e->file, e->line, e->col,
              "module '" + mod + "' is not supported on the wasm target",
@@ -11136,7 +11692,7 @@ struct WaGen {
       i64Const(0);
       return;
     }
-    if (fn == "syscall" || fn == "call" || fn == "callPtr" ||
+    if (fn == "syscall" || fn == "call" || fn == "callF" || fn == "callAddr" || fn == "callAddrF" || fn == "callPtr" ||
         fn == "cloneCall") {
       for (auto& kid : e->kids) {
         if (kid->kind != "StrLit") {
@@ -11880,7 +12436,8 @@ struct WaGen {
   void checkUnsupported() {
     for (auto& entry : prog.imports) {
       if (entry == "net" || entry == "gui" || entry == "thread" ||
-          entry == "server") {
+          entry == "server" || entry == "audio" ||
+          entry == "notify" || entry == "ffi" || entry == "socket") {
         std::string file;
         int line = 1, col = 1;
         if (!prog.startBody.empty()) {
@@ -12355,12 +12912,13 @@ struct WaGen {
     ulebInto(payload, (int64_t)defined.size());
     for (auto& c : defined) ulebInto(payload, c->typeIdx);
     section(buf, 3, payload);
-    // Memory: initial 1024 pages, max 9216.
+    // Memory: initial 2048 pages (128 MiB), max 17664 pages
+    // (heap end 0x45000000; see platform-wasm.born memory map).
     payload.clear();
     ulebInto(payload, 1);
     payload.push_back(1);
-    ulebInto(payload, 1024);
-    ulebInto(payload, 9216);
+    ulebInto(payload, 2048);
+    ulebInto(payload, 17664);
     section(buf, 5, payload);
     // Globals: sp, fail flag, call depth (i32 mutable).
     payload.clear();
@@ -13767,7 +14325,8 @@ static bool validRegistryUrl(const std::string& url) {
 static bool isStdModuleOrKeyword(const std::string& name) {
   static const std::set<std::string> reserved = {
       "fs", "net", "json", "math", "time", "str", "os", "bit",
-      "gc", "gui", "thread", "server", "raw", "start", "end",
+      "gc", "gui", "thread", "server", "crypto", "db", "regex",
+      "zip", "csv", "audio", "notify", "game", "ffi", "socket", "stream", "big", "dec", "raw", "start", "end",
       "fun", "ret", "var", "fix", "type", "import", "as", "pub",
       "if", "else", "for", "while", "break", "continue", "in",
       "out", "ask", "try", "fail", "and", "or", "not", "true",
@@ -14616,15 +15175,68 @@ static std::string ensureGitPackage(const DepSpec& spec,
 
 enum class ResolveMode { Install, BuildCheck };
 
+// Extra git dependencies from direct URL imports in source code
+// (3.3.0), set by the CLI before resolvePackages. They resolve
+// through the same cache and born.lock as born.toml dependencies;
+// build/check pins a URL import that has no lock entry yet and
+// drops pins left by removed URL imports, while born.toml
+// dependencies keep the strict lock behavior. Mirrors
+// pkgSetExtraDeps in src-born/package.born.
+static std::vector<DepSpec> gExtraDeps;
+
+// Turn a direct URL import spec into a git dependency, or fail
+// with a clear error. The package name is the sanitized repo
+// basename and must match the fetched package's born.toml name,
+// exactly like `born add <url>`.
+static DepSpec pkgUrlDep(const std::string& spec,
+                         const std::string& file) {
+  std::string url = spec, ref;
+  for (size_t i = 0; i < spec.size(); i++) {
+    if (spec[i] != '@') continue;
+    std::string left = spec.substr(0, i);
+    std::string right = spec.substr(i + 1);
+    if (!validGitUrl(left) || !validGitRef(right)) continue;
+    size_t schemeEnd = left.find("://");
+    size_t pathStart = schemeEnd == std::string::npos
+                           ? left.find(':')
+                           : left.find('/', schemeEnd + 3);
+    if (pathStart == std::string::npos || pathStart + 1 >= left.size())
+      continue;
+    url = left;
+    ref = right;
+    break;
+  }
+  if (!validGitUrl(url))
+    fail(file, 0, 0,
+         "invalid git URL '" + spec +
+             "' in direct URL import (URLs start with https://, "
+             "http://, git@, ssh://, or file://; add a ref like: "
+             "import \"https://github.com/user/repo@v1.0.0\")",
+         "");
+  DepSpec dep;
+  dep.name = urlImportAlias(spec);
+  if (dep.name.empty())
+    fail(file, 0, 0,
+         "cannot tell a package name from the URL '" + url +
+             "'; the repository name must become a valid package "
+             "name (lowercase letters, digits, underscores)",
+         "");
+  dep.git = url;
+  dep.ref = ref;
+  dep.refKind = ref.empty() ? "" : "rev";
+  return dep;
+}
+
 // Resolve the root manifest's dependencies (transitively, flat),
 // fetching/verifying as the mode requires, and write born.lock
 // when installing or when build/check had to install because the
 // lock was missing.
-static PackageResolution resolvePackages(const std::string& manifestPath,
-                                         bool offline,
-                                         ResolveMode mode) {
+static PackageResolution resolvePackagesRoot(const Manifest& rootManifest,
+                                             const std::string& manifestPath,
+                                             bool offline,
+                                             ResolveMode mode) {
   PackageResolution result;
-  result.root = parseManifest(manifestPath);
+  result.root = rootManifest;
   std::string lockPath =
       (std::filesystem::path(result.root.dir) / "born.lock").string();
   std::error_code ec;
@@ -14643,6 +15255,11 @@ static PackageResolution resolvePackages(const std::string& manifestPath,
   std::vector<Request> queue;
   for (auto& dep : result.root.deps)
     queue.push_back({dep, result.root.dir, manifestPath});
+  std::set<std::string> extraNames;
+  for (auto& dep : gExtraDeps) {
+    extraNames.insert(dep.name);
+    queue.push_back({dep, result.root.dir, manifestPath});
+  }
   std::map<std::string, ResolvedPackage> resolved;
   std::map<std::string, std::string> identity;  // name -> source key
   for (size_t qi = 0; qi < queue.size(); qi++) {
@@ -14693,7 +15310,7 @@ static PackageResolution resolvePackages(const std::string& manifestPath,
         lockIt->second.ref == spec.ref)
       lockEntry = &lockIt->second;
     if (mode == ResolveMode::BuildCheck && lockExists &&
-        !lockEntry)
+        !lockEntry && !extraNames.count(spec.name))
       fail(lockPath, 0, 0,
            "package '" + spec.name +
                "' does not match born.lock (run: born install)",
@@ -14777,8 +15394,21 @@ static PackageResolution resolvePackages(const std::string& manifestPath,
     result.entryByName[pkg.spec.name] = pkg.entry;
   }
   if (mode == ResolveMode::BuildCheck && lockExists) {
+    bool lockDirty = false;
     for (auto& pkg : result.packages) {
-      const LockEntry& e = lockByName[pkg.spec.name];
+      auto eit = lockByName.find(pkg.spec.name);
+      if (eit == lockByName.end()) {
+        // A direct URL import with no pin yet: pin it now.
+        if (extraNames.count(pkg.spec.name)) {
+          lockDirty = true;
+          continue;
+        }
+        fail(lockPath, 0, 0,
+             "package '" + pkg.spec.name +
+                 "' does not match born.lock (run: born install)",
+             "");
+      }
+      const LockEntry& e = eit->second;
       if (e.source != pkg.source || e.ref != pkg.spec.ref ||
           e.commit != pkg.commit || e.sha256 != pkg.sha256)
         fail(lockPath, 0, 0,
@@ -14787,12 +15417,20 @@ static PackageResolution resolvePackages(const std::string& manifestPath,
              "");
     }
     for (auto& e : lock)
-      if (!resolved.count(e.name))
+      if (!resolved.count(e.name)) {
+        // A pin left by a removed URL import is dropped when
+        // URL imports are in play; otherwise strict.
+        if (!extraNames.empty()) {
+          lockDirty = true;
+          continue;
+        }
         fail(lockPath, 0, 0,
              "package '" + e.name +
                  "' does not match born.lock (run: born install)",
              "");
-    return result;
+      }
+    if (!lockDirty) return result;
+    // Fall through and rewrite born.lock with the new pin set.
   }
   bool writeLock = mode == ResolveMode::Install ||
                    !result.packages.empty();
@@ -14811,6 +15449,13 @@ static PackageResolution resolvePackages(const std::string& manifestPath,
       fail(lockPath, 0, 0, writeErr, "");
   }
   return result;
+}
+
+static PackageResolution resolvePackages(const std::string& manifestPath,
+                                         bool offline,
+                                         ResolveMode mode) {
+  return resolvePackagesRoot(parseManifest(manifestPath), manifestPath,
+                             offline, mode);
 }
 
 // Find born.toml at or above startDir (absolute), or "".
@@ -16217,6 +16862,7 @@ static int runMain(int argc, char** argv, bool json) {
   std::map<std::string, std::string> packages;
   std::string packageName;
   bool fromManifest = false;
+  std::string urlManifestPath;
   if (cmd == "build" || cmd == "check") {
     std::string manifestPath;
     if (sourcePath.empty()) {
@@ -16237,6 +16883,7 @@ static int runMain(int argc, char** argv, bool json) {
       PackageResolution res = resolvePackages(
           manifestPath, offline, ResolveMode::BuildCheck);
       packages = res.entryByName;
+      urlManifestPath = manifestPath;
       if (sourcePath.empty()) {
         sourcePath = packageEntry(res.root);
         packageName = res.root.name;
@@ -16275,10 +16922,58 @@ static int runMain(int argc, char** argv, bool json) {
   }
 
   if (cmd == "emit-runtime") gAllowRaw = true;
-  Loader loader;
-  loader.requireStart = cmd != "emit-runtime";
-  loader.packages = packages;
-  Program prog = loader.load(sourcePath, true, nullptr);
+  // Direct URL imports (3.3.0): load in pending mode, turn every
+  // unresolved URL import into a git dependency resolved through
+  // the package system (cache + born.lock pinning, --offline
+  // honored), then reload. Repeat, since a fetched package may
+  // itself URL-import another. Without a born.toml the lock is
+  // kept beside the main source file.
+  Program prog;
+  {
+    std::vector<std::string> urlSpecs;
+    for (int urlPass = 0;; urlPass++) {
+      Loader loader;
+      loader.requireStart = cmd != "emit-runtime";
+      loader.packages = packages;
+      loader.allowUrlPending = cmd == "build" || cmd == "check";
+      prog = loader.load(sourcePath, true, nullptr);
+      std::vector<std::string> fresh;
+      for (auto& spec : loader.urlPending)
+        if (std::find(urlSpecs.begin(), urlSpecs.end(), spec) ==
+            urlSpecs.end())
+          fresh.push_back(spec);
+      if (fresh.empty()) break;
+      if (urlPass >= 32)
+        fail(sourcePath, 0, 0,
+             "too many direct URL imports to resolve (limit 32 "
+             "rounds; use born add and born.toml dependencies "
+             "instead)",
+             "");
+      for (auto& spec : fresh) urlSpecs.push_back(spec);
+      std::vector<DepSpec> urlDeps;
+      for (auto& spec : urlSpecs)
+        urlDeps.push_back(pkgUrlDep(spec, sourcePath));
+      gExtraDeps = urlDeps;
+      PackageResolution res;
+      if (!urlManifestPath.empty()) {
+        res = resolvePackages(urlManifestPath, offline,
+                              ResolveMode::BuildCheck);
+      } else {
+        std::error_code ec;
+        std::filesystem::path srcDir =
+            std::filesystem::absolute(sourcePath, ec).parent_path();
+        Manifest synth;
+        synth.dir = srcDir.string();
+        synth.file = (srcDir / "born.toml").string();
+        res = resolvePackagesRoot(synth, synth.file, offline,
+                                  ResolveMode::BuildCheck);
+      }
+      gExtraDeps.clear();
+      packages = res.entryByName;
+      for (size_t i = 0; i < urlSpecs.size(); i++)
+        packages[urlSpecs[i]] = res.entryByName[urlDeps[i].name];
+    }
+  }
   if (cmd == "build") {
     // The output must not overwrite an imported file either.
     for (auto& kv : g_sourceLines) {

@@ -3120,7 +3120,7 @@ fun cgGenRawCall(e Node)
     cgRestoreMagic()
     ret
   end
-  if fn == "call"
+  if fn == "call" or fn == "callF"
     var dll = e.kids[0].sval
     var name = e.kids[1].sval
     var argc = len(e.kids) - 2
@@ -3202,6 +3202,128 @@ fun cgGenRawCall(e Node)
       end
     end
     cgDepth = depthBeforeArgs
+    if fn == "callF"
+      // C float return in xmm0: widen to double bits in rax.
+      asmBytes([243, 15, 90, 192])
+      asmMovqRegXmm(ASM_RAX, 0)
+    end
+    cgRestoreMagic()
+    ret
+  end
+  if fn == "callAddr" or fn == "callAddrF"
+    // Call a C function by address (ffi): fn pointer first, then
+    // up to 8 integer/pointer args (callAddr) or double args
+    // (callAddrF, double return in xmm0). Platform C ABI, like
+    // raw.call but through r11; magic registers are restored.
+    var floatArgs = fn == "callAddrF"
+    cgGenExpr(e.kids[0])
+    cgPush(ASM_RAX)
+    var argcA = len(e.kids) - 1
+    var iA = 0
+    while iA < argcA
+      cgGenExpr(e.kids[iA + 1])
+      if floatArgs and e.kids[iA + 1].typ == "int"
+        cgConvertIntToFloat()
+      end
+      cgPush(ASM_RAX)
+      iA += 1
+    end
+    var depthBeforeA = cgDepth - (argcA + 1)
+    if cgTarget != "windows"
+      var stackArgsA = 0
+      if not floatArgs and argcA > 6
+        stackArgsA = argcA - 6
+      end
+      if stackArgsA == 0
+        var jA = 0
+        while jA < argcA
+          if floatArgs
+            asmMovqXmmRsp(jA, (argcA - 1 - jA) * 8)
+          else
+            var linuxRegsA = [7, 6, 2, 1, 8, 9]
+            asmLoadRsp(linuxRegsA[jA], (argcA - 1 - jA) * 8)
+          end
+          jA += 1
+        end
+        asmLoadRsp(11, argcA * 8)
+        if floatArgs
+          asmMovRegImm64(ASM_RAX, argcA)
+        else
+          asmMovRegImm64(ASM_RAX, 0)
+        end
+        asmAddRegImm(ASM_RSP, (argcA + 1) * 8)
+        var padA = 0
+        if depthBeforeA % 2 != 0
+          padA = 8
+        end
+        if padA != 0
+          asmSubRegImm(ASM_RSP, padA)
+        end
+        asmBytes([65, 255, 211])
+        if padA != 0
+          asmAddRegImm(ASM_RSP, padA)
+        end
+      else
+        var padA2 = 0
+        if (depthBeforeA + stackArgsA) % 2 != 0
+          padA2 = 8
+        end
+        var totalA = stackArgsA * 8 + padA2
+        asmSubRegImm(ASM_RSP, totalA)
+        var kA = 6
+        while kA < argcA
+          asmLoadRsp(ASM_RAX, totalA + (argcA - 1 - kA) * 8)
+          asmStore(ASM_RSP, (kA - 6) * 8, ASM_RAX)
+          kA += 1
+        end
+        var linuxRegsA2 = [7, 6, 2, 1, 8, 9]
+        var jA2 = 0
+        while jA2 < 6
+          asmLoadRsp(linuxRegsA2[jA2], totalA + (argcA - 1 - jA2) * 8)
+          jA2 += 1
+        end
+        asmLoadRsp(11, totalA + argcA * 8)
+        asmMovRegImm64(ASM_RAX, 0)
+        asmBytes([65, 255, 211])
+        asmAddRegImm(ASM_RSP, totalA)
+        asmAddRegImm(ASM_RSP, (argcA + 1) * 8)
+      end
+    else
+      var stackArgsW = 0
+      if argcA > 4
+        stackArgsW = argcA - 4
+      end
+      var winPadA = 0
+      if (depthBeforeA + argcA + 1 + stackArgsW) % 2 != 0
+        winPadA = 8
+      end
+      var totalW = 32 + stackArgsW * 8 + winPadA
+      asmSubRegImm(ASM_RSP, totalW)
+      var kW = 4
+      while kW < argcA
+        asmLoadRsp(ASM_RAX, totalW + (argcA - 1 - kW) * 8)
+        asmStore(ASM_RSP, 32 + (kW - 4) * 8, ASM_RAX)
+        kW += 1
+      end
+      var winRegsA = [1, 2, 8, 9]
+      var jW = 0
+      while jW < argcA and jW < 4
+        if floatArgs
+          asmMovqXmmRsp(jW, totalW + (argcA - 1 - jW) * 8)
+        else
+          asmLoadRsp(winRegsA[jW], totalW + (argcA - 1 - jW) * 8)
+        end
+        jW += 1
+      end
+      asmLoadRsp(11, totalW + argcA * 8)
+      asmBytes([65, 255, 211])
+      asmAddRegImm(ASM_RSP, totalW)
+      asmAddRegImm(ASM_RSP, (argcA + 1) * 8)
+    end
+    cgDepth = depthBeforeA
+    if floatArgs
+      asmMovqRegXmm(ASM_RAX, 0)
+    end
     cgRestoreMagic()
     ret
   end
@@ -3553,12 +3675,39 @@ fun cgModRtInts(e Node, rtName str, count int, retType str)
   cgGenRuntimeCall(rtName, e.kids, params, retType)
 end
 
+// Module call with parameters encoded as a comma list, for the
+// library-pack calls with up to 8 parameters (game.rectHit).
+fun cgModRtS(e Node, rtName str, paramCsv str, retType str)
+  var params list str = []
+  if paramCsv != ""
+    params = str.split(paramCsv, ",")
+  end
+  cgGenRuntimeCall(rtName, e.kids, params, retType)
+end
+
 fun cgGenModuleCall(e Node)
   if e.name == "raw" or cgStartsWith(e.name, "raw.")
     cgGenRawCall(e)
     ret
   end
   var key = cgModuleKey(e)
+  if key == "gc.pin"
+    // Pin a heap value: pass the object plus a kind word from
+    // its type (0 str bytes, 1 list elements, 2 map/record).
+    var pinKind = 2
+    if e.kids[0].typ == "str"
+      pinKind = 0
+    else if isListType(e.kids[0].typ)
+      pinKind = 1
+    end
+    cgGenExpr(e.kids[0])
+    cgPush(ASM_RAX)
+    asmMovRegImm64(ASM_RAX, pinKind)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_gc_pin", [false, false], false)
+    cgRestoreMagic()
+    ret
+  end
   if key == "thread.spawn"
     // The worker is a bare function name (checked); pass its
     // address and the int argument to the runtime.
@@ -3955,6 +4104,218 @@ fun cgGenModuleCall(e Node)
     cgModRt(e, "rt_server_close_client", "int", "", "", "void")
   else if key == "server.close"
     cgModRt(e, "rt_server_close", "int", "", "", "void")
+  else if key == "crypto.sha256"
+    cgModRtS(e, "rt_crypto_sha256", "str", "str")
+  else if key == "crypto.sha256Bytes"
+    cgModRtS(e, "rt_crypto_sha256_bytes", "list int", "list int")
+  else if key == "crypto.hmac"
+    cgModRtS(e, "rt_crypto_hmac", "str,str", "str")
+  else if key == "crypto.randomBytes"
+    cgModRtS(e, "rt_crypto_random_bytes", "int", "list int")
+  else if key == "crypto.hexEncode"
+    cgModRtS(e, "rt_crypto_hex_encode", "list int", "str")
+  else if key == "crypto.hexDecode"
+    cgModRtS(e, "rt_crypto_hex_decode", "str", "list int")
+  else if key == "crypto.base64Encode"
+    cgModRtS(e, "rt_crypto_base64_encode", "str", "str")
+  else if key == "crypto.base64Decode"
+    cgModRtS(e, "rt_crypto_base64_decode", "str", "str")
+  else if key == "crypto.base64EncodeBytes"
+    cgModRtS(e, "rt_crypto_base64_encode_bytes", "list int", "str")
+  else if key == "crypto.base64DecodeBytes"
+    cgModRtS(e, "rt_crypto_base64_decode_bytes", "str", "list int")
+  else if key == "db.open"
+    cgModRtS(e, "rt_db_open", "str", "int")
+  else if key == "db.put"
+    cgModRtS(e, "rt_db_put", "int,str,str,str", "bool")
+  else if key == "db.get"
+    cgModRtS(e, "rt_db_get", "int,str,str", "str")
+  else if key == "db.has"
+    cgModRtS(e, "rt_db_has", "int,str,str", "bool")
+  else if key == "db.delete"
+    cgModRtS(e, "rt_db_delete", "int,str,str", "bool")
+  else if key == "db.keys"
+    cgModRtS(e, "rt_db_keys", "int,str", "list str")
+  else if key == "db.count"
+    cgModRtS(e, "rt_db_count", "int,str", "int")
+  else if key == "db.tables"
+    cgModRtS(e, "rt_db_tables", "int", "list str")
+  else if key == "db.close"
+    cgModRtS(e, "rt_db_close", "int", "void")
+  else if key == "regex.match"
+    cgModRtS(e, "rt_regex_match", "str,str", "bool")
+  else if key == "regex.find"
+    cgModRtS(e, "rt_regex_find", "str,str", "str")
+  else if key == "regex.findAll"
+    cgModRtS(e, "rt_regex_find_all", "str,str", "list str")
+  else if key == "regex.replace"
+    cgModRtS(e, "rt_regex_replace", "str,str,str", "str")
+  else if key == "regex.split"
+    cgModRtS(e, "rt_regex_split", "str,str", "list str")
+  else if key == "zip.write"
+    cgModRtS(e, "rt_zip_write", "str,list str,list str", "bool")
+  else if key == "zip.list"
+    cgModRtS(e, "rt_zip_list", "str", "list str")
+  else if key == "zip.read"
+    cgModRtS(e, "rt_zip_read", "str,str", "str")
+  else if key == "zip.has"
+    cgModRtS(e, "rt_zip_has", "str,str", "bool")
+  else if key == "csv.parse"
+    cgModRtS(e, "rt_csv_parse", "str", "list list str")
+  else if key == "csv.write"
+    cgModRtS(e, "rt_csv_write", "list list str", "str")
+  else if key == "csv.parseLine"
+    cgModRtS(e, "rt_csv_parse_line", "str", "list str")
+  else if key == "csv.writeLine"
+    cgModRtS(e, "rt_csv_write_line", "list str", "str")
+  else if key == "audio.beep"
+    cgModRtS(e, "rt_audio_beep", "int,int", "bool")
+  else if key == "audio.playWav"
+    cgModRtS(e, "rt_audio_play_wav", "str", "bool")
+  else if key == "notify.show"
+    cgModRtS(e, "rt_notify_show", "str,str", "bool")
+  else if key == "game.clamp"
+    cgModRtS(e, "rt_game_clamp", "float,float,float", "float")
+  else if key == "game.lerp"
+    cgModRtS(e, "rt_game_lerp", "float,float,float", "float")
+  else if key == "game.distance"
+    cgModRtS(e, "rt_game_distance", "float,float,float,float", "float")
+  else if key == "game.rectHit"
+    cgModRtS(e, "rt_game_rect_hit", "float,float,float,float,float,float,float,float", "bool")
+  else if key == "game.circleHit"
+    cgModRtS(e, "rt_game_circle_hit", "float,float,float,float,float,float", "bool")
+  else if key == "ffi.load"
+    cgModRtS(e, "rt_ffi_load", "str", "int")
+  else if key == "ffi.close"
+    cgModRtS(e, "rt_ffi_close", "int", "bool")
+  else if key == "ffi.has"
+    cgModRtS(e, "rt_ffi_has", "int,str", "bool")
+  else if key == "ffi.callInt"
+    cgModRtS(e, "rt_ffi_call_int", "int,str,list int", "int")
+  else if key == "ffi.callVoid"
+    cgModRtS(e, "rt_ffi_call_void", "int,str,list int", "bool")
+  else if key == "ffi.callStr"
+    cgModRtS(e, "rt_ffi_call_str", "int,str,list int", "str")
+  else if key == "ffi.callFloat"
+    cgModRtS(e, "rt_ffi_call_float", "int,str,list float", "float")
+  else if key == "ffi.cstr"
+    cgModRtS(e, "rt_ffi_cstr", "str", "int")
+  else if key == "ffi.freeCstr"
+    cgModRtS(e, "rt_ffi_free_cstr", "int", "bool")
+  else if key == "ffi.readCstr"
+    cgModRtS(e, "rt_ffi_read_cstr", "int", "str")
+  else if key == "gc.unpin"
+    cgModRtS(e, "rt_gc_unpin", "int", "bool")
+  else if key == "socket.connect"
+    cgModRtS(e, "rt_socket_connect", "str,int", "int")
+  else if key == "socket.listen"
+    cgModRtS(e, "rt_socket_listen", "int", "int")
+  else if key == "socket.accept"
+    cgModRtS(e, "rt_socket_accept", "int", "int")
+  else if key == "socket.send"
+    cgModRtS(e, "rt_socket_send", "int,str", "int")
+  else if key == "socket.recv"
+    cgModRtS(e, "rt_socket_recv", "int,int", "str")
+  else if key == "socket.udpBind"
+    cgModRtS(e, "rt_socket_udp_bind", "int", "int")
+  else if key == "socket.sendTo"
+    cgModRtS(e, "rt_socket_send_to", "int,str,int,str", "int")
+  else if key == "socket.recvFrom"
+    cgModRtS(e, "rt_socket_recv_from", "int,int", "str")
+  else if key == "socket.fromHost"
+    cgModRtS(e, "rt_socket_from_host", "int", "str")
+  else if key == "socket.fromPort"
+    cgModRtS(e, "rt_socket_from_port", "int", "int")
+  else if key == "socket.localPort"
+    cgModRtS(e, "rt_socket_local_port", "int", "int")
+  else if key == "socket.setTimeout"
+    cgModRtS(e, "rt_socket_set_timeout", "int,int", "bool")
+  else if key == "socket.close"
+    cgModRtS(e, "rt_socket_close", "int", "bool")
+  else if key == "stream.openRead"
+    cgModRtS(e, "rt_stream_open_read", "str", "int")
+  else if key == "stream.openWrite"
+    cgModRtS(e, "rt_stream_open_write", "str", "int")
+  else if key == "stream.openAppend"
+    cgModRtS(e, "rt_stream_open_append", "str", "int")
+  else if key == "stream.readLine"
+    cgModRtS(e, "rt_stream_read_line", "int", "str")
+  else if key == "stream.readBytes"
+    cgModRtS(e, "rt_stream_read_bytes", "int,int", "list int")
+  else if key == "stream.write"
+    cgModRtS(e, "rt_stream_write", "int,str", "bool")
+  else if key == "stream.writeBytes"
+    cgModRtS(e, "rt_stream_write_bytes", "int,list int", "bool")
+  else if key == "stream.writeLine"
+    cgModRtS(e, "rt_stream_write_line", "int,str", "bool")
+  else if key == "stream.flush"
+    cgModRtS(e, "rt_stream_flush", "int", "bool")
+  else if key == "stream.eof"
+    cgModRtS(e, "rt_stream_eof", "int", "bool")
+  else if key == "stream.close"
+    cgModRtS(e, "rt_stream_close", "int", "bool")
+  else if key == "big.fromInt"
+    cgModRtS(e, "rt_big_from_int", "int", "str")
+  else if key == "big.add"
+    cgModRtS(e, "rt_big_add", "str,str", "str")
+  else if key == "big.sub"
+    cgModRtS(e, "rt_big_sub", "str,str", "str")
+  else if key == "big.mul"
+    cgModRtS(e, "rt_big_mul", "str,str", "str")
+  else if key == "big.div"
+    cgModRtS(e, "rt_big_div", "str,str", "str")
+  else if key == "big.mod"
+    cgModRtS(e, "rt_big_mod", "str,str", "str")
+  else if key == "big.cmp"
+    cgModRtS(e, "rt_big_cmp", "str,str", "int")
+  else if key == "big.pow"
+    cgModRtS(e, "rt_big_pow", "str,int", "str")
+  else if key == "dec.add"
+    cgModRtS(e, "rt_dec_add", "str,str", "str")
+  else if key == "dec.sub"
+    cgModRtS(e, "rt_dec_sub", "str,str", "str")
+  else if key == "dec.mul"
+    cgModRtS(e, "rt_dec_mul", "str,str", "str")
+  else if key == "dec.div"
+    cgModRtS(e, "rt_dec_div", "str,str,int", "str")
+  else if key == "dec.round"
+    cgModRtS(e, "rt_dec_round", "str,int", "str")
+  else if key == "dec.cmp"
+    cgModRtS(e, "rt_dec_cmp", "str,str", "int")
+  else if key == "math.gcd"
+    cgModRtS(e, "rt_math_gcd", "int,int", "int")
+  else if key == "math.lcm"
+    cgModRtS(e, "rt_math_lcm", "int,int", "int")
+  else if key == "math.sum"
+    cgModRtS(e, "rt_math_sum", "list float", "float")
+  else if key == "math.mean"
+    cgModRtS(e, "rt_math_mean", "list float", "float")
+  else if key == "math.median"
+    cgModRtS(e, "rt_math_median", "list float", "float")
+  else if key == "math.variance"
+    cgModRtS(e, "rt_math_variance", "list float", "float")
+  else if key == "math.stddev"
+    cgModRtS(e, "rt_math_stddev", "list float", "float")
+  else if key == "math.minOf"
+    cgModRtS(e, "rt_math_min_of", "list float", "float")
+  else if key == "math.maxOf"
+    cgModRtS(e, "rt_math_max_of", "list float", "float")
+  else if key == "math.fixed"
+    cgModRtS(e, "rt_math_fixed", "float,int", "str")
+  else if key == "math.grouped"
+    cgModRtS(e, "rt_math_grouped", "int", "str")
+  else if key == "str.padLeft"
+    cgModRtS(e, "rt_str_pad_left", "str,int,str", "str")
+  else if key == "str.padRight"
+    cgModRtS(e, "rt_str_pad_right", "str,int,str", "str")
+  else if key == "str.center"
+    cgModRtS(e, "rt_str_center", "str,int,str", "str")
+  else if key == "str.graphemes"
+    cgModRtS(e, "rt_str_graphemes", "str", "list str")
+  else if key == "str.graphemeLen"
+    cgModRtS(e, "rt_str_grapheme_len", "str", "int")
+  else if key == "str.graphemeSlice"
+    cgModRtS(e, "rt_str_grapheme_slice", "str,int,int", "str")
   else
     cgInternal("unmapped module call " + key)
   end
@@ -4035,7 +4396,8 @@ fun cgGenRecordAlloc(sizeBytes int, noscanFlag int)
   asmJcc(7, slow)
   asmMovRegReg(ASM_RAX, ASM_RDX)
   asmSubRegReg(ASM_RAX, ASM_RCX)
-  asmAddRegImm(ASM_RAX, 536870912)
+  asmLoadRipRuntime(ASM_RCX, "gHeapSize")
+  asmAddRegReg(ASM_RAX, ASM_RCX)
   asmCmpRegImm(ASM_RAX, 8388608)
   asmJcc(14, bumpOk)
   asmLoadRipRuntime(ASM_RCX, "gGcLiveBytes")
