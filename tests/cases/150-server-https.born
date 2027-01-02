@@ -1,0 +1,59 @@
+import net
+import os
+import server
+import thread
+
+var srv int = 0
+
+fun handle(client int) int
+  while server.next(client)
+    if server.path(client) == "/echo"
+      server.respond(client, 200, "text/plain", server.body(client))
+    else
+      server.respond(client, 200, "text/plain", "hello {server.method(client)} {server.header(client, "x-test")}")
+    end
+  end
+  server.closeClient(client)
+  ret 0
+end
+
+fun acceptor(n int) int
+  var ids list int = []
+  var i = 0
+  while i < n
+    var c = server.accept(srv)
+    push(ids, thread.spawn(handle, c))
+    i += 1
+  end
+  i = 0
+  while i < n
+    thread.join(ids[i])
+    i += 1
+  end
+  ret n
+end
+
+start
+  var cert = os.env("BORN_TEST_TLS_CERT")
+  var key = os.env("BORN_TEST_TLS_KEY")
+  var port = 0
+  var p = 18281
+  while p < 18291 and srv == 0
+    try
+      srv = server.listenTls(p, cert, key)
+      port = p
+    else err
+      srv = 0
+      p += 1
+    end
+  end
+  var acc = thread.spawn(acceptor, 3)
+  out net.get("https://127.0.0.1:{port}/")
+  out net.status()
+  out net.post("https://[::1]:{port}/echo", "ping6")
+  var headers map str str = map()
+  headers["X-Test"] = "born"
+  out net.getH("https://localhost:{port}/", headers)
+  out thread.join(acc)
+  server.close(srv)
+end

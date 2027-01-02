@@ -1,0 +1,8 @@
+server.listenTls: port must be between 1 and 65535
+server.listenTls: certificate file path is empty or contains control characters
+server.listenTls: cannot read certificate file 'no-such-cert.pem'
+server.listenTls: cannot read key file 'no-such-key.pem'
+server.listenTls: invalid certificate file 'bad.pem' (expected a PEM certificate, leaf first)
+server.listenTls: invalid key file 'bad.pem' (expected an unencrypted PEM private key)
+server.listenTls: certificate and key do not match
+tls6 ok

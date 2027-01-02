@@ -1,0 +1,34 @@
+// str.upper/str.lower (2.11.0): ASCII plus Latin-1 letters
+// À-Þ <-> à-þ, except ×/÷. ß and ÿ have no one-code-point
+// Latin-1 partner and stay unchanged, as do Greek, CJK, and
+// emoji. Invalid UTF-8 bytes pass through unchanged and the
+// byte length never changes; upper/lower never fail. Before
+// 2.11.0 only ASCII letters changed.
+import str
+
+start
+  out str.upper("café ñandú")
+  out str.lower("CAFÉ ÑANDÚ")
+  out str.upper("àáâãäåæçèéêëìíîïðñòóôõöøùúûüýþ")
+  out str.lower("ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞ")
+  out str.upper("ß ÿ × ÷")
+  out str.lower("ß ÿ × ÷")
+  out str.upper("αβγ 你好 😀")
+  out str.lower("ΑΒΓ 你好 😀")
+  out str.upper("Born 2.11")
+  out str.lower("Born 2.11")
+  out len(str.upper("café"))
+  out str.upper("") == ""
+  // Invalid bytes pass through; ASCII around them still maps.
+  var bad = "a" + str.char(255) + "b" + str.char(195) + "c"
+  out len(str.upper(bad))
+  out str.byte(str.upper(bad), 0)
+  out str.byte(str.upper(bad), 1)
+  out str.byte(str.upper(bad), 2)
+  out str.byte(str.upper(bad), 3)
+  out str.byte(str.upper(bad), 4)
+  out str.validUtf8(str.upper(bad))
+  // A truncated sequence at the end passes through too.
+  var trunc = "ok" + str.char(240) + str.char(159)
+  out str.upper(trunc) == "OK" + str.char(240) + str.char(159)
+end

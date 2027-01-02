@@ -1,0 +1,140 @@
+// Invalid UTF-8 (2.11.0): str.validUtf8 reports it, and the
+// str.char* tools raise a catchable runtime error naming the
+// function and the byte offset of the first bad sequence.
+// Overlong forms, surrogate encodings, code points above
+// U+10FFFF, stray continuation bytes, and truncated sequences
+// are all invalid; the boundary code points are valid.
+import str
+
+fun bytesOf(codes list int) str
+  var s = ""
+  for c in codes
+    s += str.char(c)
+  end
+  ret s
+end
+
+start
+  // Valid boundaries.
+  out str.validUtf8("")
+  out str.validUtf8("plain ascii")
+  out str.validUtf8(bytesOf([0]))
+  out str.validUtf8(bytesOf([194, 128]))
+  out str.validUtf8(bytesOf([223, 191]))
+  out str.validUtf8(bytesOf([224, 160, 128]))
+  out str.validUtf8(bytesOf([237, 159, 191]))
+  out str.validUtf8(bytesOf([238, 128, 128]))
+  out str.validUtf8(bytesOf([239, 191, 191]))
+  out str.validUtf8(bytesOf([240, 144, 128, 128]))
+  out str.validUtf8(bytesOf([244, 143, 191, 191]))
+  out str.charLen(bytesOf([244, 143, 191, 191]))
+  // Invalid sequences.
+  out str.validUtf8(bytesOf([128]))
+  out str.validUtf8(bytesOf([191]))
+  out str.validUtf8(bytesOf([192, 128]))
+  out str.validUtf8(bytesOf([193, 191]))
+  out str.validUtf8(bytesOf([224, 128, 128]))
+  out str.validUtf8(bytesOf([224, 159, 191]))
+  out str.validUtf8(bytesOf([237, 160, 128]))
+  out str.validUtf8(bytesOf([237, 191, 191]))
+  out str.validUtf8(bytesOf([240, 128, 128, 128]))
+  out str.validUtf8(bytesOf([240, 143, 191, 191]))
+  out str.validUtf8(bytesOf([244, 144, 128, 128]))
+  out str.validUtf8(bytesOf([245, 128, 128, 128]))
+  out str.validUtf8(bytesOf([255]))
+  out str.validUtf8(bytesOf([195, 40]))
+  out str.validUtf8(bytesOf([226, 130]))
+  out str.validUtf8(bytesOf([240, 159, 152]))
+  out str.validUtf8(bytesOf([97, 98, 255, 99]))
+  // Catchable errors name the function and byte offset.
+  var bad = "ok" + str.char(255) + "x"
+  try
+    out str.charLen(bad)
+  else err
+    out err
+  end
+  try
+    out str.charAt(bad, 0)
+  else err
+    out err
+  end
+  try
+    out str.codePointAt(bad, 1)
+  else err
+    out err
+  end
+  try
+    out str.charSlice(bad, 0, 1)
+  else err
+    out err
+  end
+  try
+    out str.reverse(bad)
+  else err
+    out err
+  end
+  try
+    out len(str.chars(bad))
+  else err
+    out err
+  end
+  try
+    out str.indexOfChar(bad, "x")
+  else err
+    out err
+  end
+  try
+    out str.indexOfChar("abc", bad)
+  else err
+    out err
+  end
+  // The offset counts bytes, not characters.
+  try
+    out str.charLen("éé" + str.char(128))
+  else err
+    out err
+  end
+  // Index and code point range errors.
+  try
+    out str.charAt("abc", 3)
+  else err
+    out err
+  end
+  try
+    out str.charAt("abc", -1)
+  else err
+    out err
+  end
+  try
+    out str.charAt("", 0)
+  else err
+    out err
+  end
+  try
+    out str.codePointAt("😀", 1)
+  else err
+    out err
+  end
+  try
+    out str.fromCodePoint(-1)
+  else err
+    out err
+  end
+  try
+    out str.fromCodePoint(1114112)
+  else err
+    out err
+  end
+  try
+    out str.fromCodePoint(55296)
+  else err
+    out err
+  end
+  try
+    out str.fromCodePoint(57343)
+  else err
+    out err
+  end
+  out str.codePointAt(str.fromCodePoint(55295), 0)
+  out str.codePointAt(str.fromCodePoint(57344), 0)
+end

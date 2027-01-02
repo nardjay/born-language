@@ -1,0 +1,66 @@
+import fs
+import os
+import server
+
+start
+  var cert = os.env("BORN_TEST_TLS_CERT")
+  var key = os.env("BORN_TEST_TLS_KEY")
+  try
+    var a = server.listenTls(0, cert, key)
+    out "unexpected port"
+    server.close(a)
+  else err
+    out err
+  end
+  try
+    var b = server.listenTls(18271, "", key)
+    out "unexpected empty cert"
+    server.close(b)
+  else err
+    out err
+  end
+  try
+    var c = server.listenTls(18271, "no-such-cert.pem", key)
+    out "unexpected missing cert"
+    server.close(c)
+  else err
+    out err
+  end
+  try
+    var d = server.listenTls(18271, cert, "no-such-key.pem")
+    out "unexpected missing key"
+    server.close(d)
+  else err
+    out err
+  end
+  fs.write("bad.pem", "not a pem file\n")
+  try
+    var e = server.listenTls(18271, "bad.pem", key)
+    out "unexpected bad cert"
+    server.close(e)
+  else err
+    out err
+  end
+  try
+    var f = server.listenTls(18271, cert, "bad.pem")
+    out "unexpected bad key"
+    server.close(f)
+  else err
+    out err
+  end
+  fs.write("other.key", "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgM1xBGPAkPg5/KPEB\n+0wLMrVQH5S8c2LvcXsJ2UeQPbWhRANCAASaJsZCR8LegYgfkeuVxKtG3Ij9H6YG\nfaRbuhzbkANgm9YF0YqAqhwAAKmulSVi+HSH3ny6Sy28w7IGqRN/NYYY\n-----END PRIVATE KEY-----\n")
+  try
+    var g = server.listenTls(18271, cert, "other.key")
+    out "unexpected mismatch"
+    server.close(g)
+  else err
+    out err
+  end
+  try
+    var h = server.listenTls6(18271, cert, key)
+    out "tls6 ok"
+    server.close(h)
+  else err
+    out "tls6 failed: {err}"
+  end
+end

@@ -1,0 +1,27 @@
+import net
+import str
+
+fun probe(url str) str
+  try
+    var page = net.get(url)
+    ret "unexpected success"
+  else err
+    ret err
+  end
+end
+
+start
+  out probe("http://[::1/")
+  out probe("http://[::1]x/")
+  out probe("http://[12345::]/")
+  out probe("http://[::1::2]/")
+  out probe("http://::1/")
+  out probe("http://[fe80::1%25eth0]/")
+  out probe("http://[1:2:3:4:5:6:7]/")
+  var last = probe("https://[::ffff:127.0.0.1]:1/")
+  if str.contains(last, "::ffff:127.0.0.1")
+    out "caught v4-mapped connect"
+  else
+    out last
+  end
+end

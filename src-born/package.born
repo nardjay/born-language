@@ -7,6 +7,9 @@
 //   version = "0.1.0"
 //   main = "main.born"
 //
+//   [registry]
+//   url = "https://example.com/born/index.json"
+//
 //   [dependencies]
 //   mathx = { git = "https://github.com/user/mathx", tag = "v1.0.0" }
 //   textx = { git = "https://github.com/user/textx", branch = "main" }
@@ -28,6 +31,17 @@
 // Installing never executes package code: the only external
 // program run is git, always through os.run/os.capture argv
 // lists, never a shell, with validated URLs and refs.
+//
+// Since 2.14.0 a registry index (JSON: name -> versions ->
+// git/tag/rev/subdir/sha256/description, SPEC section 3.4) can
+// name packages: `born add mathx[@1.0.0]` and `born search
+// mathx` resolve through it, then write an ordinary git
+// dependency into born.toml, so born.lock hashing and offline
+// cache reuse are unchanged. The index is fetched over HTTPS
+// with curl/wget (argv lists, verified TLS; file:// for a
+// local index, http:// only for loopback development). The
+// registry URL comes from $BORN_REGISTRY, else [registry] url
+// in born.toml, else the default index in the Born repository.
 
 import bit
 import fs
@@ -43,6 +57,7 @@ type PkgDep
   ref str
   refKind str
   path str
+  subdir str
   line int
 end
 
@@ -52,6 +67,7 @@ type PkgManifest
   main str
   dir str
   path str
+  registryUrl str
   deps list PkgDep
 end
 
@@ -322,6 +338,104 @@ fun pkgCheckRef(ref str, file str, line int)
   end
 end
 
+// A package folder inside a git repository (monorepo layout):
+// a relative path that cannot escape the checkout.
+fun pkgValidSubdir(subdir str) bool
+  if subdir == "" or loadIsAbsolute(subdir)
+    ret false
+  end
+  for i in 0..len(subdir)
+    var b = str.byte(subdir, i)
+    if b <= 32 or b == 127 or b == 92
+      ret false
+    end
+  end
+  var norm = loadNormalize(subdir)
+  if norm == "." or norm == ".." or str.startsWith(norm, "../")
+    ret false
+  end
+  ret norm == subdir
+end
+
+// The host part of an http(s) URL, without port or userinfo,
+// or "" when there is none.
+fun pkgUrlHost(url str) str
+  var scheme = str.indexOf(url, "://")
+  if scheme < 0
+    ret ""
+  end
+  var rest = str.slice(url, scheme + 3, len(url))
+  var endPos = len(rest)
+  for i in 0..len(rest)
+    var b = str.byte(rest, i)
+    if b == 47 or b == 63 or b == 35
+      endPos = i
+      break
+    end
+  end
+  var authority = str.slice(rest, 0, endPos)
+  var at = -1
+  for i in 0..len(authority)
+    if str.byte(authority, i) == 64
+      at = i
+    end
+  end
+  if at >= 0
+    authority = str.slice(authority, at + 1, len(authority))
+  end
+  if str.startsWith(authority, "[")
+    var close = str.indexOf(authority, "]")
+    if close < 0
+      ret ""
+    end
+    ret str.slice(authority, 0, close + 1)
+  end
+  var colon = str.indexOf(authority, ":")
+  if colon >= 0
+    authority = str.slice(authority, 0, colon)
+  end
+  ret str.lower(authority)
+end
+
+// Registry indexes are fetched over HTTPS; file:// names a
+// local index (tests, private mirrors on disk) and http:// is
+// accepted only for loopback development servers.
+fun pkgValidRegistryUrl(url str) bool
+  if len(url) == 0 or str.byte(url, 0) == 45
+    ret false
+  end
+  for i in 0..len(url)
+    var b = str.byte(url, i)
+    if b <= 32 or b == 127
+      ret false
+    end
+  end
+  if str.startsWith(url, "file://")
+    ret len(url) > 7
+  end
+  if str.startsWith(url, "https://")
+    ret pkgUrlHost(url) != ""
+  end
+  if str.startsWith(url, "http://")
+    var host = pkgUrlHost(url)
+    ret host == "127.0.0.1" or host == "localhost" or host == "[::1]"
+  end
+  ret false
+end
+
+fun pkgReservedName(name str) bool
+  if isModuleName(name) or isKeyword(name)
+    ret true
+  end
+  ret name == "as" or name == "pub" or name == "int" or name == "float" or name == "bool" or name == "list" or name == "map"
+end
+
+fun pkgCheckRegistryUrl(url str, file str, line int)
+  if not pkgValidRegistryUrl(url)
+    pkgFailAt(file, line, "invalid registry URL '" + url + "' (use https://... for a registry index, file://... for a local index, or http://127.0.0.1/... for local development)")
+  end
+end
+
 // A directory basename turned into a package name: lowercase,
 // anything outside [a-z0-9_] becomes "_", leading non-letters
 // are dropped, and an empty result falls back to "app".
@@ -589,7 +703,7 @@ end
 
 fun pkgParseDepTable(name str, value str, file str, line int) PkgDep
   var dep = PkgDep { name: name, kind: "", url: "", ref: "",
-    refKind: "", path: "", line: line }
+    refKind: "", path: "", subdir: "", line: line }
   var v = str.trim(value)
   if len(v) < 2 or str.byte(v, 0) != 123 or str.byte(v, len(v) - 1) != 125
     pkgFailAt(file, line, "dependency '" + name + "' must be a git URL string or a table like \{ git = \"...\", tag = \"v1.0.0\" } or \{ path = \"../" + name + "\" }")
@@ -604,8 +718,8 @@ fun pkgParseDepTable(name str, value str, file str, line int) PkgDep
       end
       var key = str.trim(str.slice(entry, 0, eq))
       var rawVal = str.slice(entry, eq + 1, len(entry))
-      if key != "git" and key != "tag" and key != "branch" and key != "rev" and key != "path"
-        pkgFailAt(file, line, "unknown key '" + key + "' for dependency '" + name + "' in born.toml (keys are git, tag, branch, rev, path)")
+      if key != "git" and key != "tag" and key != "branch" and key != "rev" and key != "path" and key != "subdir"
+        pkgFailAt(file, line, "unknown key '" + key + "' for dependency '" + name + "' in born.toml (keys are git, tag, branch, rev, path, subdir)")
       end
       if has(seen, key)
         pkgFailAt(file, line, "key '" + key + "' is given twice for dependency '" + name + "' in born.toml")
@@ -619,6 +733,8 @@ fun pkgParseDepTable(name str, value str, file str, line int) PkgDep
         dep.url = val
       else if key == "path"
         dep.path = val
+      else if key == "subdir"
+        dep.subdir = val
       else
         if dep.ref != ""
           pkgFailAt(file, line, "dependency '" + name + "' gives more than one of tag, branch, rev in born.toml")
@@ -633,6 +749,12 @@ fun pkgParseDepTable(name str, value str, file str, line int) PkgDep
   end
   if dep.path != "" and dep.ref != ""
     pkgFailAt(file, line, "dependency '" + name + "' is a path dependency and cannot give a tag, branch, or rev in born.toml")
+  end
+  if dep.path != "" and dep.subdir != ""
+    pkgFailAt(file, line, "dependency '" + name + "' is a path dependency and cannot give a subdir in born.toml (point path at the package folder itself)")
+  end
+  if dep.subdir != "" and not pkgValidSubdir(dep.subdir)
+    pkgFailAt(file, line, "dependency '" + name + "' has an invalid subdir '" + dep.subdir + "' in born.toml (subdir is a relative folder inside the git repository, like \"packages/" + name + "\")")
   end
   if dep.path != ""
     dep.kind = "path"
@@ -658,11 +780,12 @@ fun pkgParseManifest(path str, requireName bool) PkgManifest
   end
   var deps list PkgDep = []
   var manifest = PkgManifest { name: "", version: "", main: "",
-    dir: dir, path: path, deps: deps }
+    dir: dir, path: path, registryUrl: "", deps: deps }
   var text = pkgReadText(path)
   var section = ""
   var seenPackage = false
   var seenDeps = false
+  var seenRegistry = false
   var seenKeys map str bool = map()
   var depNames map str bool = map()
   var lines = splitLines(text)
@@ -674,13 +797,19 @@ fun pkgParseManifest(path str, requireName bool) PkgManifest
     end
     if str.startsWith(line, "[")
       var squashed = str.replace(str.replace(line, " ", ""), "\t", "")
-      if squashed == "[package]" or squashed == "[dependencies]"
+      if squashed == "[package]" or squashed == "[dependencies]" or squashed == "[registry]"
         if squashed == "[package]"
           if seenPackage
             pkgFailAt(path, lineNo, "[package] is given twice in born.toml")
           end
           seenPackage = true
           section = "package"
+        else if squashed == "[registry]"
+          if seenRegistry
+            pkgFailAt(path, lineNo, "[registry] is given twice in born.toml")
+          end
+          seenRegistry = true
+          section = "registry"
         else
           if seenDeps
             pkgFailAt(path, lineNo, "[dependencies] is given twice in born.toml")
@@ -690,7 +819,7 @@ fun pkgParseManifest(path str, requireName bool) PkgManifest
         end
         continue
       end
-      pkgFailAt(path, lineNo, "unknown section '" + line + "' in born.toml (sections are [package] and [dependencies])")
+      pkgFailAt(path, lineNo, "unknown section '" + line + "' in born.toml (sections are [package], [registry], and [dependencies])")
     end
     var eq = str.indexOf(line, "=")
     if eq < 0
@@ -702,7 +831,7 @@ fun pkgParseManifest(path str, requireName bool) PkgManifest
       pkgFailAt(path, lineNo, "invalid key '" + key + "' in born.toml")
     end
     if section == ""
-      pkgFailAt(path, lineNo, "key '" + key + "' is outside any section in born.toml (write [package] or [dependencies] first)")
+      pkgFailAt(path, lineNo, "key '" + key + "' is outside any section in born.toml (write [package], [registry], or [dependencies] first)")
     end
     if section == "package"
       if key != "name" and key != "version" and key != "main"
@@ -727,6 +856,16 @@ fun pkgParseManifest(path str, requireName bool) PkgManifest
         pkgValidateMainPath(path, lineNo, val)
         manifest.main = val
       end
+    else if section == "registry"
+      if key != "url"
+        pkgFailAt(path, lineNo, "unknown key '" + key + "' in [registry] in born.toml (the only key is url)")
+      end
+      if manifest.registryUrl != ""
+        pkgFailAt(path, lineNo, "key 'url' is given twice in [registry] in born.toml")
+      end
+      var regUrl = pkgTomlStringValue(value, path, lineNo, "[registry] url")
+      pkgCheckRegistryUrl(regUrl, path, lineNo)
+      manifest.registryUrl = regUrl
     else
       if not isPackageName(key)
         pkgFailAt(path, lineNo, "invalid dependency name '" + key + "' in born.toml (package names are [a-z][a-z0-9_]*)")
@@ -740,7 +879,7 @@ fun pkgParseManifest(path str, requireName bool) PkgManifest
         var url = pkgTomlStringValue(value, path, lineNo, "dependency '" + key + "'")
         pkgCheckUrl(url, path, lineNo)
         push(manifest.deps, PkgDep { name: key, kind: "git",
-          url: url, ref: "", refKind: "", path: "", line: lineNo })
+          url: url, ref: "", refKind: "", path: "", subdir: "", line: lineNo })
       else
         push(manifest.deps, pkgParseDepTable(key, value, path, lineNo))
       end
@@ -1262,7 +1401,10 @@ fun pkgResolveDep(dep PkgDep, declaringDir str)
     identity = "path\t" + loadCanonical(dir)
   else
     source = "git " + dep.url
-    identity = "git\t" + dep.url + "\t" + dep.ref
+    if dep.subdir != ""
+      source = source + "#" + dep.subdir
+    end
+    identity = "git\t" + dep.url + "\t" + dep.ref + "\t" + dep.subdir
   end
   if containsStr(pkgChain, dep.name)
     var chain = pkgChain
@@ -1293,8 +1435,15 @@ fun pkgResolveDep(dep PkgDep, declaringDir str)
         lockCommit = lockEntry.commit
       end
     end
-    dir = pkgEnsureGitDep(dep, lockCommit)
-    commit = pkgGitHead(dir)
+    var cloneDir = pkgEnsureGitDep(dep, lockCommit)
+    commit = pkgGitHead(cloneDir)
+    dir = cloneDir
+    if dep.subdir != ""
+      dir = loadNormalize(pkgJoin(cloneDir, dep.subdir))
+      if not fs.isDir(dir)
+        pkgFail("package '" + dep.name + "' subdir '" + dep.subdir + "' does not exist in " + dep.url + " at '" + dep.ref + "' (looked for " + dir + ")")
+      end
+    end
   end
   var manifestPath = pkgJoin(dir, "born.toml")
   if not pkgExistsFile(manifestPath)
@@ -1472,6 +1621,10 @@ fun pkgManifestText(manifest PkgManifest) str
   if manifest.main != ""
     push(parts, "main = \"" + pkgTomlEscape(manifest.main) + "\"\n")
   end
+  if manifest.registryUrl != ""
+    push(parts, "\n[registry]\n")
+    push(parts, "url = \"" + pkgTomlEscape(manifest.registryUrl) + "\"\n")
+  end
   if len(manifest.deps) > 0
     var names list str = []
     var byName map str PkgDep = map()
@@ -1485,14 +1638,19 @@ fun pkgManifestText(manifest PkgManifest) str
       var dep = byName[name]
       if dep.kind == "path"
         push(parts, name + " = \{ path = \"" + pkgTomlEscape(dep.path) + "\" }\n")
-      else if dep.ref != ""
-        var refKind = dep.refKind
-        if refKind == ""
-          refKind = "rev"
-        end
-        push(parts, name + " = \{ git = \"" + pkgTomlEscape(dep.url) + "\", " + refKind + " = \"" + pkgTomlEscape(dep.ref) + "\" }\n")
       else
-        push(parts, name + " = \{ git = \"" + pkgTomlEscape(dep.url) + "\" }\n")
+        var line = name + " = \{ git = \"" + pkgTomlEscape(dep.url) + "\""
+        if dep.ref != ""
+          var refKind = dep.refKind
+          if refKind == ""
+            refKind = "rev"
+          end
+          line = line + ", " + refKind + " = \"" + pkgTomlEscape(dep.ref) + "\""
+        end
+        if dep.subdir != ""
+          line = line + ", subdir = \"" + pkgTomlEscape(dep.subdir) + "\""
+        end
+        push(parts, line + " }\n")
       end
     end
   end
@@ -1501,6 +1659,887 @@ end
 
 fun pkgCwdName() str
   ret pkgSanitizeName(pkgBaseOf(loadCanonical(".")))
+end
+
+// ------------------------------------------------------------------ registry
+//
+// A registry is one JSON index file (SPEC section 3.4):
+//
+//   {
+//     "version": 1,
+//     "packages": {
+//       "mathx": {
+//         "description": "Small math helpers",
+//         "versions": {
+//           "1.0.0": { "git": "https://github.com/user/mathx",
+//                      "tag": "v1.0.0", "sha256": "<64 hex>" }
+//         }
+//       }
+//     }
+//   }
+//
+// A version entry needs git and at most one of tag/rev (the
+// default ref is the tag "v<version>"); subdir names the
+// package folder inside a monorepo, sha256 optionally pins the
+// born.lock hash of the package files, and description may
+// also be given per version. Unknown keys, duplicate keys,
+// invalid names/versions/URLs/refs, and trailing text are all
+// malformed-index errors: a registry is untrusted input until
+// the lock hash verifies what was actually installed.
+
+fix pkgRegistryDefault = "https://raw.githubusercontent.com/nardjay/born-language/main/registry/index.json"
+
+type RegVersion
+  version str
+  git str
+  ref str
+  refKind str
+  subdir str
+  sha256 str
+  description str
+end
+
+type RegPackage
+  name str
+  description str
+  versions list RegVersion
+end
+
+var regText = ""
+var regPos = 0
+var regUrl = ""
+var regPackages list RegPackage = []
+var pkgRegVersion = ""
+var pkgRegSha256 = ""
+
+fun regFail(msg str)
+  compileError(regUrl, 0, 0, "registry index at " + regUrl + " is malformed: " + msg)
+end
+
+// Semantic versions: MAJOR.MINOR.PATCH with optional
+// -prerelease and +build (build is ignored for precedence).
+fun pkgValidVersionId(id str, numericNoLeadingZero bool) bool
+  if id == ""
+    ret false
+  end
+  var allDigits = true
+  for i in 0..len(id)
+    var b = str.byte(id, i)
+    if not isDigitByte(b)
+      allDigits = false
+    end
+    if not isAlnumByte(b) and b != 45
+      ret false
+    end
+  end
+  if numericNoLeadingZero and allDigits and len(id) > 1 and str.byte(id, 0) == 48
+    ret false
+  end
+  ret true
+end
+
+fun pkgValidVersion(v str) bool
+  var core = v
+  var plus = str.indexOf(v, "+")
+  if plus >= 0
+    core = str.slice(v, 0, plus)
+    var build = str.slice(v, plus + 1, len(v))
+    if build == ""
+      ret false
+    end
+    for id in str.split(build, ".")
+      if not pkgValidVersionId(id, false)
+        ret false
+      end
+    end
+  end
+  var dash = str.indexOf(core, "-")
+  if dash >= 0
+    var pre = str.slice(core, dash + 1, len(core))
+    core = str.slice(core, 0, dash)
+    if pre == ""
+      ret false
+    end
+    for id in str.split(pre, ".")
+      if not pkgValidVersionId(id, true)
+        ret false
+      end
+    end
+  end
+  var parts = str.split(core, ".")
+  if len(parts) != 3
+    ret false
+  end
+  for part in parts
+    if part == "" or len(part) > 9
+      ret false
+    end
+    if len(part) > 1 and str.byte(part, 0) == 48
+      ret false
+    end
+    for i in 0..len(part)
+      if not isDigitByte(str.byte(part, i))
+        ret false
+      end
+    end
+  end
+  ret true
+end
+
+fun pkgVersionCore(v str) list int
+  var core = v
+  var plus = str.indexOf(core, "+")
+  if plus >= 0
+    core = str.slice(core, 0, plus)
+  end
+  var dash = str.indexOf(core, "-")
+  if dash >= 0
+    core = str.slice(core, 0, dash)
+  end
+  var nums list int = []
+  for part in str.split(core, ".")
+    push(nums, int(part))
+  end
+  ret nums
+end
+
+fun pkgVersionPre(v str) str
+  var core = v
+  var plus = str.indexOf(core, "+")
+  if plus >= 0
+    core = str.slice(core, 0, plus)
+  end
+  var dash = str.indexOf(core, "-")
+  if dash < 0
+    ret ""
+  end
+  ret str.slice(core, dash + 1, len(core))
+end
+
+fun pkgIsNumericId(id str) bool
+  if id == ""
+    ret false
+  end
+  for i in 0..len(id)
+    if not isDigitByte(str.byte(id, i))
+      ret false
+    end
+  end
+  ret true
+end
+
+// -1, 0, or 1 by semantic-version precedence.
+fun pkgCompareVersion(a str, b str) int
+  var ca = pkgVersionCore(a)
+  var cb = pkgVersionCore(b)
+  for i in 0..3
+    if ca[i] != cb[i]
+      if ca[i] < cb[i]
+        ret -1
+      end
+      ret 1
+    end
+  end
+  var pa = pkgVersionPre(a)
+  var pb = pkgVersionPre(b)
+  if pa == "" and pb == ""
+    ret 0
+  end
+  if pa == ""
+    ret 1
+  end
+  if pb == ""
+    ret -1
+  end
+  var idsA = str.split(pa, ".")
+  var idsB = str.split(pb, ".")
+  var shared = len(idsA)
+  if len(idsB) < shared
+    shared = len(idsB)
+  end
+  for i in 0..shared
+    var ia = idsA[i]
+    var ib = idsB[i]
+    if ia == ib
+      continue
+    end
+    var na = pkgIsNumericId(ia)
+    var nb = pkgIsNumericId(ib)
+    if na and nb
+      if len(ia) != len(ib)
+        if len(ia) < len(ib)
+          ret -1
+        end
+        ret 1
+      end
+      if ia < ib
+        ret -1
+      end
+      ret 1
+    end
+    if na
+      ret -1
+    end
+    if nb
+      ret 1
+    end
+    if ia < ib
+      ret -1
+    end
+    ret 1
+  end
+  if len(idsA) == len(idsB)
+    ret 0
+  end
+  if len(idsA) < len(idsB)
+    ret -1
+  end
+  ret 1
+end
+
+fun regSkipWs()
+  while regPos < len(regText)
+    var b = str.byte(regText, regPos)
+    if b == 32 or b == 9 or b == 10 or b == 13
+      regPos += 1
+    else
+      break
+    end
+  end
+end
+
+fun regPeek() int
+  regSkipWs()
+  if regPos >= len(regText)
+    ret -1
+  end
+  ret str.byte(regText, regPos)
+end
+
+fun regExpect(ch int, what str)
+  if regPeek() != ch
+    regFail("expected " + what + " at byte " + str(regPos))
+  end
+  regPos += 1
+end
+
+fun regParseString() str
+  if regPeek() != 34
+    regFail("expected a string at byte " + str(regPos))
+  end
+  regPos += 1
+  var parts list str = []
+  while regPos < len(regText)
+    var b = str.byte(regText, regPos)
+    if b == 34
+      regPos += 1
+      ret str.join(parts, "")
+    end
+    if b < 32
+      regFail("control character in a string at byte " + str(regPos))
+    end
+    if b == 92
+      if regPos + 1 >= len(regText)
+        regFail("unterminated string")
+      end
+      var e = str.byte(regText, regPos + 1)
+      regPos += 2
+      if e == 34
+        push(parts, "\"")
+      else if e == 92
+        push(parts, "\\")
+      else if e == 47
+        push(parts, "/")
+      else if e == 98
+        push(parts, str.char(8))
+      else if e == 102
+        push(parts, str.char(12))
+      else if e == 110
+        push(parts, "\n")
+      else if e == 114
+        push(parts, "\r")
+      else if e == 116
+        push(parts, "\t")
+      else if e == 117
+        if regPos + 4 > len(regText)
+          regFail("bad unicode escape in a string")
+        end
+        var cp = 0
+        for j in 0..4
+          var d = pkgHexDigit(str.byte(regText, regPos + j))
+          if d < 0
+            regFail("bad unicode escape in a string")
+          end
+          cp = cp * 16 + d
+        end
+        regPos += 4
+        if cp >= 55296 and cp <= 56319 and regPos + 6 <= len(regText) and str.byte(regText, regPos) == 92 and str.byte(regText, regPos + 1) == 117
+          var lo = 0
+          var loOk = true
+          for j in 0..4
+            var d = pkgHexDigit(str.byte(regText, regPos + 2 + j))
+            if d < 0
+              loOk = false
+            else
+              lo = lo * 16 + d
+            end
+          end
+          if loOk and lo >= 56320 and lo <= 57343
+            cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+            regPos += 6
+          end
+        end
+        if cp > 1114111 or (cp >= 55296 and cp <= 57343)
+          regFail("bad unicode escape in a string")
+        end
+        push(parts, pkgUtf8(cp))
+      else
+        regFail("unknown escape in a string at byte " + str(regPos - 2))
+      end
+      continue
+    end
+    push(parts, str.slice(regText, regPos, regPos + 1))
+    regPos += 1
+  end
+  regFail("unterminated string")
+  ret ""
+end
+
+fun regStringValue(what str) str
+  if regPeek() != 34
+    regFail(what + " must be a string")
+  end
+  ret regParseString()
+end
+
+// Skip (and syntax-check) any JSON value, for values whose
+// type is checked by the caller afterwards.
+fun regSkipValue(depth int)
+  if depth > 32
+    regFail("JSON is nested too deeply")
+  end
+  var b = regPeek()
+  if b == 34
+    regParseString()
+    ret
+  end
+  if b == 123
+    regPos += 1
+    if regPeek() == 125
+      regPos += 1
+      ret
+    end
+    while true
+      regParseString()
+      regExpect(58, "':'")
+      regSkipValue(depth + 1)
+      var next = regPeek()
+      if next == 44
+        regPos += 1
+        continue
+      end
+      if next == 125
+        regPos += 1
+        ret
+      end
+      regFail("expected ',' or '\}' at byte " + str(regPos))
+    end
+  end
+  if b == 91
+    regPos += 1
+    if regPeek() == 93
+      regPos += 1
+      ret
+    end
+    while true
+      regSkipValue(depth + 1)
+      var next = regPeek()
+      if next == 44
+        regPos += 1
+        continue
+      end
+      if next == 93
+        regPos += 1
+        ret
+      end
+      regFail("expected ',' or ']' at byte " + str(regPos))
+    end
+  end
+  var startPos = regPos
+  while regPos < len(regText)
+    var c = str.byte(regText, regPos)
+    if isAlnumByte(c) or c == 45 or c == 43 or c == 46
+      regPos += 1
+    else
+      break
+    end
+  end
+  var token = str.slice(regText, startPos, regPos)
+  if token == "true" or token == "false" or token == "null"
+    ret
+  end
+  if token == "" or not pkgIsNumericId(str.replace(str.replace(str.replace(token, "-", ""), "+", ""), ".", ""))
+    regFail("bad JSON value at byte " + str(startPos))
+  end
+end
+
+// One-line, length-capped description for search output.
+fun regCleanDescription(desc str) str
+  var parts list str = []
+  var lastSpace = true
+  for i in 0..len(desc)
+    var b = str.byte(desc, i)
+    if b <= 32 or b == 127
+      if not lastSpace
+        push(parts, " ")
+        lastSpace = true
+      end
+    else
+      push(parts, str.slice(desc, i, i + 1))
+      lastSpace = false
+    end
+    if len(parts) >= 200
+      break
+    end
+  end
+  ret str.trim(str.join(parts, ""))
+end
+
+fun regParseVersionEntry(pkgName str, version str) RegVersion
+  var entry = RegVersion { version: version, git: "", ref: "",
+    refKind: "", subdir: "", sha256: "", description: "" }
+  regExpect(123, "'\{' for package '" + pkgName + "' version " + version)
+  var seen map str bool = map()
+  if regPeek() == 125
+    regPos += 1
+  else
+    while true
+      var key = regParseString()
+      if has(seen, key)
+        regFail("key '" + key + "' is given twice for package '" + pkgName + "' version " + version)
+      end
+      seen[key] = true
+      regExpect(58, "':'")
+      var what = "package '" + pkgName + "' version " + version + " key '" + key + "'"
+      if key == "git"
+        entry.git = regStringValue(what)
+      else if key == "tag" or key == "rev"
+        var ref = regStringValue(what)
+        if entry.ref != ""
+          regFail("package '" + pkgName + "' version " + version + " gives both tag and rev")
+        end
+        entry.ref = ref
+        entry.refKind = key
+      else if key == "subdir"
+        entry.subdir = regStringValue(what)
+      else if key == "sha256"
+        entry.sha256 = str.lower(regStringValue(what))
+      else if key == "description"
+        entry.description = regCleanDescription(regStringValue(what))
+      else
+        regFail("unknown key '" + key + "' for package '" + pkgName + "' version " + version + " (keys are git, tag, rev, subdir, sha256, description)")
+      end
+      var next = regPeek()
+      if next == 44
+        regPos += 1
+        continue
+      end
+      if next == 125
+        regPos += 1
+        break
+      end
+      regFail("expected ',' or '\}' at byte " + str(regPos))
+    end
+  end
+  if entry.git == ""
+    regFail("package '" + pkgName + "' version " + version + " has no git URL")
+  end
+  if not pkgValidUrl(entry.git)
+    regFail("package '" + pkgName + "' version " + version + " has an invalid git URL '" + entry.git + "' (URLs start with https://, http://, git@, ssh://, or file://)")
+  end
+  if entry.ref != "" and not pkgValidRef(entry.ref)
+    regFail("package '" + pkgName + "' version " + version + " has an invalid " + entry.refKind + " ref '" + entry.ref + "'")
+  end
+  if entry.subdir != "" and not pkgValidSubdir(entry.subdir)
+    regFail("package '" + pkgName + "' version " + version + " has an invalid subdir '" + entry.subdir + "' (subdir is a relative folder inside the git repository)")
+  end
+  if entry.sha256 != ""
+    var shaOk = len(entry.sha256) == 64
+    if shaOk
+      for i in 0..64
+        if pkgHexDigit(str.byte(entry.sha256, i)) < 0
+          shaOk = false
+        end
+      end
+    end
+    if not shaOk
+      regFail("package '" + pkgName + "' version " + version + " sha256 must be 64 hex digits")
+    end
+  end
+  ret entry
+end
+
+fun regParsePackage(pkgName str) RegPackage
+  var noVersions list RegVersion = []
+  var pkg = RegPackage { name: pkgName, description: "",
+    versions: noVersions }
+  regExpect(123, "'\{' for package '" + pkgName + "'")
+  var seen map str bool = map()
+  var seenVersions = false
+  if regPeek() == 125
+    regPos += 1
+  else
+    while true
+      var key = regParseString()
+      if has(seen, key)
+        regFail("key '" + key + "' is given twice for package '" + pkgName + "'")
+      end
+      seen[key] = true
+      regExpect(58, "':'")
+      if key == "description"
+        pkg.description = regCleanDescription(regStringValue("package '" + pkgName + "' description"))
+      else if key == "versions"
+        seenVersions = true
+        regExpect(123, "'\{' for package '" + pkgName + "' versions")
+        var versionNames map str bool = map()
+        if regPeek() == 125
+          regPos += 1
+        else
+          while true
+            var version = regParseString()
+            if has(versionNames, version)
+              regFail("version " + version + " is given twice for package '" + pkgName + "'")
+            end
+            versionNames[version] = true
+            if not pkgValidVersion(version)
+              regFail("package '" + pkgName + "' has an invalid version '" + version + "' (versions are MAJOR.MINOR.PATCH, like 1.0.0)")
+            end
+            regExpect(58, "':'")
+            push(pkg.versions, regParseVersionEntry(pkgName, version))
+            if len(pkg.versions) > 1000
+              regFail("package '" + pkgName + "' lists too many versions (limit 1000)")
+            end
+            var next = regPeek()
+            if next == 44
+              regPos += 1
+              continue
+            end
+            if next == 125
+              regPos += 1
+              break
+            end
+            regFail("expected ',' or '\}' at byte " + str(regPos))
+          end
+        end
+      else
+        regFail("unknown key '" + key + "' for package '" + pkgName + "' (keys are description, versions)")
+      end
+      var next = regPeek()
+      if next == 44
+        regPos += 1
+        continue
+      end
+      if next == 125
+        regPos += 1
+        break
+      end
+      regFail("expected ',' or '\}' at byte " + str(regPos))
+    end
+  end
+  if not seenVersions or len(pkg.versions) == 0
+    regFail("package '" + pkgName + "' lists no versions")
+  end
+  // Newest first, so versions[0] is the default pick.
+  var i = 1
+  while i < len(pkg.versions)
+    var j = i
+    while j > 0 and pkgCompareVersion(pkg.versions[j].version, pkg.versions[j - 1].version) > 0
+      var tmp = pkg.versions[j]
+      pkg.versions[j] = pkg.versions[j - 1]
+      pkg.versions[j - 1] = tmp
+      j -= 1
+    end
+    i += 1
+  end
+  if pkg.description == "" and pkg.versions[0].description != ""
+    pkg.description = pkg.versions[0].description
+  end
+  ret pkg
+end
+
+fun pkgParseRegistry(text str, url str)
+  regText = text
+  regPos = 0
+  regUrl = url
+  var noPackages list RegPackage = []
+  regPackages = noPackages
+  if len(text) > 4194304
+    regFail("index is too large (limit 4 MiB)")
+  end
+  regExpect(123, "'\{' at the start of the index")
+  var seen map str bool = map()
+  var seenPackages = false
+  if regPeek() == 125
+    regPos += 1
+  else
+    while true
+      var key = regParseString()
+      if has(seen, key)
+        regFail("key '" + key + "' is given twice")
+      end
+      seen[key] = true
+      regExpect(58, "':'")
+      if key == "version"
+        var startPos = regPos
+        regSkipValue(0)
+        var token = str.trim(str.slice(regText, startPos, regPos))
+        if token != "1"
+          regFail("unsupported registry index version '" + token + "' (this Born reads version 1)")
+        end
+      else if key == "packages"
+        seenPackages = true
+        regExpect(123, "'\{' for packages")
+        var names map str bool = map()
+        if regPeek() == 125
+          regPos += 1
+        else
+          while true
+            var name = regParseString()
+            if has(names, name)
+              regFail("package '" + name + "' is given twice")
+            end
+            names[name] = true
+            if not isPackageName(name)
+              regFail("invalid package name '" + name + "' (package names are [a-z][a-z0-9_]*)")
+            end
+            if pkgReservedName(name)
+              regFail("package name '" + name + "' collides with a Born standard library module or keyword")
+            end
+            regExpect(58, "':'")
+            push(regPackages, regParsePackage(name))
+            if len(regPackages) > 10000
+              regFail("index lists too many packages (limit 10000)")
+            end
+            var next = regPeek()
+            if next == 44
+              regPos += 1
+              continue
+            end
+            if next == 125
+              regPos += 1
+              break
+            end
+            regFail("expected ',' or '\}' at byte " + str(regPos))
+          end
+        end
+      else
+        regFail("unknown key '" + key + "' (keys are version, packages)")
+      end
+      var next = regPeek()
+      if next == 44
+        regPos += 1
+        continue
+      end
+      if next == 125
+        regPos += 1
+        break
+      end
+      regFail("expected ',' or '\}' at byte " + str(regPos))
+    end
+  end
+  if not seenPackages
+    regFail("index has no packages object")
+  end
+  if regPeek() != -1
+    regFail("unexpected text after the index at byte " + str(regPos))
+  end
+  var i = 1
+  while i < len(regPackages)
+    var j = i
+    while j > 0 and regPackages[j].name < regPackages[j - 1].name
+      var tmp = regPackages[j]
+      regPackages[j] = regPackages[j - 1]
+      regPackages[j - 1] = tmp
+      j -= 1
+    end
+    i += 1
+  end
+end
+
+fun pkgRegistryUrlFor(manifestRegistryUrl str) str
+  var env = os.env("BORN_REGISTRY")
+  if env != ""
+    ret env
+  end
+  if manifestRegistryUrl != ""
+    ret manifestRegistryUrl
+  end
+  ret pkgRegistryDefault
+end
+
+fun pkgRegistryFilePath(url str) str
+  var rest = str.slice(url, 7, len(url))
+  if str.startsWith(rest, "localhost/")
+    rest = str.slice(rest, 9, len(rest))
+  end
+  var parts list str = []
+  var i = 0
+  while i < len(rest)
+    var b = str.byte(rest, i)
+    if b == 37
+      if i + 2 >= len(rest)
+        compileError(url, 0, 0, "invalid registry URL '" + url + "' (bad % escape)")
+      end
+      var hi = pkgHexDigit(str.byte(rest, i + 1))
+      var lo = pkgHexDigit(str.byte(rest, i + 2))
+      if hi < 0 or lo < 0
+        compileError(url, 0, 0, "invalid registry URL '" + url + "' (bad % escape)")
+      end
+      push(parts, str.char(hi * 16 + lo))
+      i += 3
+    else
+      push(parts, str.slice(rest, i, i + 1))
+      i += 1
+    end
+  end
+  var path = str.join(parts, "")
+  if len(path) >= 3 and str.byte(path, 0) == 47 and str.byte(path, 1) != 47 and str.byte(path, 2) == 58
+    path = str.slice(path, 1, len(path))
+  end
+  ret path
+end
+
+// Fetch the index text. HTTPS goes through curl (or wget),
+// always an argv list with verified TLS and no shell; the
+// Born compiler binary itself links no TLS library for this,
+// exactly as git fetching already uses the system git.
+fun pkgFetchRegistry(url str, offline bool) str
+  pkgCheckRegistryUrl(url, url, 0)
+  if str.startsWith(url, "file://")
+    var path = pkgRegistryFilePath(url)
+    if not pkgExistsFile(path)
+      compileError(url, 0, 0, "cannot read registry index file " + path + " (from " + url + ")")
+    end
+    var size = -1
+    try
+      size = fs.size(path)
+    else err
+      size = -1
+    end
+    if size > 4194304
+      compileError(url, 0, 0, "registry index at " + url + " is malformed: index is too large (limit 4 MiB)")
+    end
+    var text = ""
+    var failed = false
+    try
+      text = fs.read(path)
+    else err
+      failed = true
+    end
+    if failed
+      compileError(url, 0, 0, "cannot read registry index file " + path + " (from " + url + ")")
+    end
+    ret text
+  end
+  if offline
+    compileError(url, 0, 0, "registry at " + url + " needs the network and --offline was given (use a file:// registry for a local index, or drop --offline; installed packages still build offline from the cache)")
+  end
+  var redir = "=https"
+  var text = pkgTryCaptureGit(["curl", "-fsSL", "--max-time", "30", "--connect-timeout", "10", "--max-filesize", "4194304", "--proto", "=https,http", "--proto-redir", redir, "-A", "born-registry/1", "--", url])
+  if pkgCaptureErr != ""
+    text = pkgTryCaptureGit(["wget", "-q", "-O", "-", "--timeout=30", "--tries=1", url])
+  end
+  if pkgCaptureErr != ""
+    compileError(url, 0, 0, "cannot fetch registry index from " + url + " (check the URL and your connection; HTTPS registries are fetched with curl or wget, which must be on PATH)")
+  end
+  if len(text) > 4194304
+    compileError(url, 0, 0, "registry index at " + url + " is malformed: index is too large (limit 4 MiB)")
+  end
+  ret text
+end
+
+fun pkgLoadRegistry(manifestRegistryUrl str, offline bool) str
+  var url = pkgRegistryUrlFor(manifestRegistryUrl)
+  pkgParseRegistry(pkgFetchRegistry(url, offline), url)
+  ret url
+end
+
+// born search [text]: one encoded line per match,
+// name <tab> versions-newest-first <tab> description.
+fun pkgSearchRegistry(query str, offline bool) list str
+  var manifestRegistryUrl = ""
+  var manifestPath = pkgFindManifestCwd()
+  if manifestPath != ""
+    manifestRegistryUrl = pkgParseManifest(manifestPath, false).registryUrl
+  end
+  pkgLoadRegistry(manifestRegistryUrl, offline)
+  var needle = str.lower(query)
+  var lines list str = []
+  for pkg in regPackages
+    if needle != "" and not str.contains(str.lower(pkg.name), needle) and not str.contains(str.lower(pkg.description), needle)
+      continue
+    end
+    var versions list str = []
+    for entry in pkg.versions
+      push(versions, entry.version)
+    end
+    push(lines, pkg.name + "\t" + str.join(versions, ", ") + "\t" + pkg.description)
+  end
+  ret lines
+end
+
+// Resolve name[@version] through the registry into an ordinary
+// git dependency. Sets pkgRegVersion and pkgRegSha256.
+fun pkgRegistryDep(name str, wantedVersion str, manifestRegistryUrl str, offline bool) PkgDep
+  var url = pkgLoadRegistry(manifestRegistryUrl, offline)
+  var found = -1
+  for i in 0..len(regPackages)
+    if regPackages[i].name == name
+      found = i
+    end
+  end
+  if found < 0
+    var hint = ""
+    var suggestions list str = []
+    for pkg in regPackages
+      if str.contains(pkg.name, name) or str.contains(name, pkg.name)
+        push(suggestions, pkg.name)
+      end
+    end
+    if len(suggestions) > 0
+      hint = " (similar: " + str.join(suggestions, ", ") + ")"
+    end
+    compileError(url, 0, 0, "package '" + name + "' not found in registry " + url + hint + " (try: born search " + name + ")")
+  end
+  var pkg = regPackages[found]
+  var chosen = pkg.versions[0]
+  if wantedVersion != ""
+    var matched = false
+    for entry in pkg.versions
+      if entry.version == wantedVersion
+        chosen = entry
+        matched = true
+      end
+    end
+    if not matched
+      var available list str = []
+      for entry in pkg.versions
+        push(available, entry.version)
+      end
+      compileError(url, 0, 0, "package '" + name + "' has no version " + wantedVersion + " in registry " + url + " (available: " + str.join(available, ", ") + ")")
+    end
+  end
+  pkgRegVersion = chosen.version
+  pkgRegSha256 = chosen.sha256
+  var ref = chosen.ref
+  var refKind = chosen.refKind
+  if ref == ""
+    ref = "v" + chosen.version
+    refKind = "tag"
+  end
+  ret PkgDep { name: name, kind: "git", url: chosen.git,
+    ref: ref, refKind: refKind, path: "", subdir: chosen.subdir,
+    line: 0 }
 end
 
 // born init [name]: create born.toml in the working directory
@@ -1521,7 +2560,7 @@ fun pkgInit(nameArg str) str
   end
   var noDeps list PkgDep = []
   var manifest = PkgManifest { name: name, version: "0.1.0",
-    main: "main.born", dir: ".", path: "born.toml", deps: noDeps }
+    main: "main.born", dir: ".", path: "born.toml", registryUrl: "", deps: noDeps }
   pkgWriteText("born.toml", pkgManifestText(manifest))
   if not fs.exists("main.born")
     pkgWriteText("main.born", "start\n  out \"hello\"\nend\n")
@@ -1595,15 +2634,95 @@ fun pkgNameFromUrl(url str) str
   ret name
 end
 
-// born add <git-url>[@ref] | born add --path <dir>: create
-// born.toml when absent, add or update the dependency, then
-// install. Returns the installed package count. Rewriting the
-// manifest is canonical (comments and layout are not kept).
-fun pkgAdd(spec str, pathDir str, offline bool) int
+// Snapshot/restore for registry adds: a failed registry add
+// (fetch, install, or registry hash mismatch) leaves born.toml
+// and born.lock exactly as they were.
+var pkgSnapManifestExists = false
+var pkgSnapManifestText = ""
+var pkgSnapLockExists = false
+var pkgSnapLockText = ""
+
+fun pkgSnapshot(manifestPath str, manifestDir str)
+  pkgSnapManifestExists = pkgExistsFile(manifestPath)
+  pkgSnapManifestText = ""
+  if pkgSnapManifestExists
+    try
+      pkgSnapManifestText = fs.read(manifestPath)
+    else err
+      pkgSnapManifestText = ""
+    end
+  end
+  var lockPath = pkgJoin(manifestDir, "born.lock")
+  pkgSnapLockExists = pkgExistsFile(lockPath)
+  pkgSnapLockText = ""
+  if pkgSnapLockExists
+    try
+      pkgSnapLockText = fs.read(lockPath)
+    else err
+      pkgSnapLockText = ""
+    end
+  end
+end
+
+fun pkgRestoreOne(path str, existed bool, text str)
+  if existed
+    try
+      fs.write(path, text)
+    else err
+      var ignored = err
+    end
+  else
+    try
+      fs.remove(path)
+    else err
+      var ignored = err
+    end
+  end
+end
+
+fun pkgRestore(manifestPath str, manifestDir str)
+  pkgRestoreOne(manifestPath, pkgSnapManifestExists, pkgSnapManifestText)
+  pkgRestoreOne(pkgJoin(manifestDir, "born.lock"), pkgSnapLockExists, pkgSnapLockText)
+end
+
+// Is this `born add` argument a registry name[@version]
+// rather than a git URL? URLs contain "://" or start git@.
+fun pkgIsRegistrySpec(spec str) bool
+  if str.contains(spec, "://") or str.startsWith(spec, "git@")
+    ret false
+  end
+  var name = spec
+  var at = str.indexOf(spec, "@")
+  if at >= 0
+    name = str.slice(spec, 0, at)
+  end
+  if name == ""
+    ret false
+  end
+  for i in 0..len(name)
+    var b = str.byte(name, i)
+    if not isAlnumByte(b) and b != 95
+      ret false
+    end
+  end
+  ret isAlnumByte(str.byte(name, 0))
+end
+
+// born add <name>[@version] | born add <git-url>[@ref] |
+// born add --path <dir>: create born.toml when absent, add or
+// update the dependency, then install. Returns the message to
+// print. Rewriting the manifest is canonical (comments and
+// layout are not kept). A registry add refuses a name that
+// collides with the root package or with an existing
+// dependency from a different source (same git URL with a new
+// version is an upgrade), verifies the registry sha256 when
+// the index lists one, and restores born.toml/born.lock on
+// any failure.
+fun pkgAdd(spec str, pathDir str, offline bool) str
   pkgErrFile = "born.toml"
   var manifestPath = pkgFindManifestCwd()
   var manifest = PkgManifest { name: "", version: "", main: "",
-    dir: ".", path: "born.toml", deps: [] }
+    dir: ".", path: "born.toml", registryUrl: "", deps: [] }
   if manifestPath == ""
     manifest.name = pkgCwdName()
     manifest.version = "0.1.0"
@@ -1619,7 +2738,8 @@ fun pkgAdd(spec str, pathDir str, offline bool) int
   end
   pkgErrFile = manifest.path
   var dep = PkgDep { name: "", kind: "", url: "", ref: "",
-    refKind: "", path: "", line: 0 }
+    refKind: "", path: "", subdir: "", line: 0 }
+  var registryAdd = false
   if pathDir != ""
     var depDir = loadNormalize(str.replace(pathDir, "\\", "/"))
     var depManifestPath = pkgJoin(depDir, "born.toml")
@@ -1634,6 +2754,25 @@ fun pkgAdd(spec str, pathDir str, offline bool) int
     else
       dep.path = pkgRelativePath(loadCanonical(manifest.dir), loadCanonical(depDir))
     end
+  else if pkgIsRegistrySpec(spec)
+    registryAdd = true
+    var name = spec
+    var wantedVersion = ""
+    var at = str.indexOf(spec, "@")
+    if at >= 0
+      name = str.slice(spec, 0, at)
+      wantedVersion = str.slice(spec, at + 1, len(spec))
+      if not pkgValidVersion(wantedVersion)
+        pkgFail("invalid version '" + wantedVersion + "' in '" + spec + "' (versions are MAJOR.MINOR.PATCH, like: born add " + name + "@1.0.0)")
+      end
+    end
+    if not isPackageName(name)
+      pkgFail("invalid package name '" + name + "' (package names are [a-z][a-z0-9_]*; for a git dependency write the full URL, like: born add https://github.com/user/" + name + "@v1.0.0)")
+    end
+    if pkgReservedName(name)
+      pkgFail("package name '" + name + "' collides with a Born standard library module or keyword")
+    end
+    dep = pkgRegistryDep(name, wantedVersion, manifest.registryUrl, offline)
   else
     pkgSplitAddSpec(spec)
     pkgCheckUrl(pkgAddUrl, manifest.path, 0)
@@ -1646,6 +2785,18 @@ fun pkgAdd(spec str, pathDir str, offline bool) int
       dep.refKind = "rev"
     end
   end
+  if registryAdd
+    if dep.name == manifest.name
+      pkgFail("package '" + dep.name + "' collides with this package's own name in born.toml; rename one of them")
+    end
+    for existing in manifest.deps
+      if existing.name == dep.name and (existing.kind != "git" or existing.url != dep.url)
+        var existingSource = existing.kind + " " + existing.url + existing.path
+        pkgFail("package '" + dep.name + "' is already a dependency from a different source (" + existingSource + ") in born.toml; edit born.toml by hand to switch sources, so a registry entry cannot silently replace it")
+      end
+    end
+    pkgSnapshot(manifest.path, manifest.dir)
+  end
   var replaced = false
   for i in 0..len(manifest.deps)
     if manifest.deps[i].name == dep.name
@@ -1657,8 +2808,31 @@ fun pkgAdd(spec str, pathDir str, offline bool) int
     push(manifest.deps, dep)
   end
   pkgWriteText(manifest.path, pkgManifestText(manifest))
+  var count = 0
+  if registryAdd
+    try
+      var project = pkgResolveManifest(manifest, offline, true)
+      count = project.count
+    else err
+      pkgRestore(manifest.path, manifest.dir)
+      fail err
+    end
+    if pkgRegSha256 != ""
+      var installedSha = ""
+      for resolved in pkgResolved
+        if resolved.name == dep.name
+          installedSha = resolved.sha256
+        end
+      end
+      if installedSha != pkgRegSha256
+        pkgRestore(manifest.path, manifest.dir)
+        pkgFail("package '" + dep.name + "' " + pkgRegVersion + " hash mismatch: the registry lists sha256 " + pkgRegSha256 + " but the installed files hash to " + installedSha + "; born.toml and born.lock were restored, nothing was added")
+      end
+    end
+    ret "added " + dep.name + "@" + pkgRegVersion + " from registry\nok: " + str(count) + " package(s) installed"
+  end
   var project = pkgResolveManifest(manifest, offline, true)
-  ret project.count
+  ret "added " + dep.name + "\nok: " + str(project.count) + " package(s) installed"
 end
 
 // born install [--offline]: resolve and fetch the working

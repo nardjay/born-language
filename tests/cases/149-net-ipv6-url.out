@@ -1,0 +1,8 @@
+net: invalid URL 'http://[::1/'
+net: invalid URL 'http://[::1]x/'
+net: invalid URL 'http://[12345::]/'
+net: invalid URL 'http://[::1::2]/'
+net: invalid URL 'http://::1/'
+net: invalid URL 'http://[fe80::1%25eth0]/'
+net: invalid URL 'http://[1:2:3:4:5:6:7]/'
+caught v4-mapped connect

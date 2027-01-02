@@ -1,0 +1,37 @@
+// UTF-8 round-trips (2.11.0): JSON \u escapes including
+// surrogate pairs, json.quote/escape of emoji text, files, and
+// interpolation all preserve emoji, Tagalog, and CJK bytes.
+import str
+import json
+import fs
+
+start
+  var doc = "\{\"face\": \"\\ud83d\\ude00\", \"e\": \"\\u00e9\", \"cjk\": \"\\u4f60\\u597d\", \"lone\": \"\\ud83dX\", \"loneLow\": \"\\ude00\", \"nul\": \"a\\u0000b\"\}"
+  out json.valid(doc)
+  out json.get(doc, "face")
+  out str.charLen(json.get(doc, "face"))
+  out str.codePointAt(json.get(doc, "face"), 0)
+  out json.get(doc, "e")
+  out json.get(doc, "cjk")
+  out str.charLen(json.get(doc, "cjk"))
+  // A lone surrogate has no UTF-8 encoding: U+FFFD replacement.
+  out json.get(doc, "lone")
+  out str.codePointAt(json.get(doc, "lone"), 0)
+  out str.codePointAt(json.get(doc, "loneLow"), 0)
+  out len(json.get(doc, "nul"))
+  out str.charLen(json.get(doc, "nul"))
+  // quote/escape keep UTF-8 bytes as they are.
+  var text = "Kumusta 😀 你好 ñ"
+  out json.quote(text)
+  var round = "\{\"v\": " + json.quote(text) + "\}"
+  out json.get(round, "v") == text
+  out str.charLen(json.get(round, "v"))
+  // File round-trip.
+  out fs.write("unicode.txt", text)
+  var back = fs.read("unicode.txt")
+  out back == text
+  out len(back)
+  out str.charLen(back)
+  out fs.size("unicode.txt")
+  out "interp {text} {str.charLen(text)}"
+end

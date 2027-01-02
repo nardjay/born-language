@@ -40,7 +40,7 @@
 #include <unistd.h>
 #endif
 
-static const char* kVersion = "Born 2.8.0";
+static const char* kVersion = "Born 3.0.0";
 // The raw module (raw memory / syscall / OS-call intrinsics) exists
 // only so the Born-written runtime (runtime-born/) can be compiled.
 // It is enabled solely by `born emit-runtime`; normal programs that
@@ -1873,6 +1873,16 @@ struct Checker {
       sigs["str.slice"] = {{T(TypeKind::Str), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Str)};
       sigs["str.indexOf"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Int)};
       sigs["str.repeat"] = {{T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["str.charLen"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["str.charAt"] = {{T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["str.codePointAt"] = {{T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["str.charSlice"] = {{T(TypeKind::Str), T(TypeKind::Int), T(TypeKind::Int)},
+                               T(TypeKind::Str)};
+      sigs["str.fromCodePoint"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["str.validUtf8"] = {{T(TypeKind::Str)}, T(TypeKind::Bool)};
+      sigs["str.reverse"] = {{T(TypeKind::Str)}, T(TypeKind::Str)};
+      sigs["str.chars"] = {{T(TypeKind::Str)}, listStr};
+      sigs["str.indexOfChar"] = {{T(TypeKind::Str), T(TypeKind::Str)}, T(TypeKind::Int)};
       sigs["fs.readBytes"] = {{T(TypeKind::Str)}, listInt};
       sigs["fs.writeBytes"] = {{T(TypeKind::Str), listInt}, T(TypeKind::Bool)};
       sigs["fs.appendBytes"] = {{T(TypeKind::Str), listInt}, T(TypeKind::Bool)};
@@ -1889,6 +1899,8 @@ struct Checker {
       sigs["os.name"] = {{}, T(TypeKind::Str)};
       sigs["os.err"] = {{T(TypeKind::Str)}, T(TypeKind::Void)};
       sigs["os.cwd"] = {{}, T(TypeKind::Str)};
+      sigs["os.writeStdout"] = {{T(TypeKind::Str)}, T(TypeKind::Void)};
+      sigs["os.readStdin"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
       sigs["os.run"] = {{listStr}, T(TypeKind::Int)};
       sigs["os.capture"] = {{listStr}, T(TypeKind::Str)};
       for (const char* f : {"and", "or", "xor", "shl", "shr", "ushr"})
@@ -1917,6 +1929,42 @@ struct Checker {
       sigs["gui.close"] = {{}, T(TypeKind::Void)};
       sigs["gui.width"] = {{}, T(TypeKind::Int)};
       sigs["gui.height"] = {{}, T(TypeKind::Int)};
+      sigs["gui.row"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.col"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.add"] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.x"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.y"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.w"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.h"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.setPos"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.redraw"] = {{}, T(TypeKind::Void)};
+      sigs["gui.loadImage"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["gui.image"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.imageWidth"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.imageHeight"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.setImage"] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.menu"] = {{T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["gui.menuItem"] = {{T(TypeKind::Int), T(TypeKind::Str)}, T(TypeKind::Int)};
+      sigs["gui.menuSeparator"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.menuClicked"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["gui.timer"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.stopTimer"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.timerFired"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["gui.canvas"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.canvasClear"] = {{T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.canvasRect"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.canvasCircle"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.canvasLine"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.canvasPixel"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.canvasPixelAt"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["gui.canvasText"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Str), T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["gui.mouseX"] = {{}, T(TypeKind::Int)};
+      sigs["gui.mouseY"] = {{}, T(TypeKind::Int)};
+      sigs["gui.mouseDown"] = {{}, T(TypeKind::Bool)};
+      sigs["gui.key"] = {{}, T(TypeKind::Int)};
+      sigs["gui.keyPressed"] = {{}, T(TypeKind::Bool)};
+      sigs["gui.keyHeld"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["gui.imagePixelAt"] = {{T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
       // thread.spawn is checked specially below (its first argument
       // is a bare function name, not a value).
       sigs["thread.join"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
@@ -1933,6 +1981,13 @@ struct Checker {
       sigs["thread.recv"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
       sigs["thread.close"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
       sigs["server.listen"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["server.listen6"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["server.listenTls"] = {{T(TypeKind::Int), T(TypeKind::Str),
+                                   T(TypeKind::Str)},
+                                  T(TypeKind::Int)};
+      sigs["server.listenTls6"] = {{T(TypeKind::Int), T(TypeKind::Str),
+                                    T(TypeKind::Str)},
+                                   T(TypeKind::Int)};
       sigs["server.accept"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
       sigs["server.next"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
       sigs["server.method"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
@@ -7434,6 +7489,15 @@ struct CodeGen {
         {"str.slice", "rt_str_slice", {S, I, I}, S},
         {"str.indexOf", "rt_str_index_of", {S, S}, I},
         {"str.repeat", "rt_str_repeat", {S, I}, S},
+        {"str.charLen", "rt_str_char_len", {S}, I},
+        {"str.charAt", "rt_str_char_at", {S, I}, S},
+        {"str.codePointAt", "rt_str_code_point_at", {S, I}, I},
+        {"str.charSlice", "rt_str_char_slice", {S, I, I}, S},
+        {"str.fromCodePoint", "rt_str_from_code_point", {I}, S},
+        {"str.validUtf8", "rt_str_valid_utf8", {S}, B},
+        {"str.reverse", "rt_str_reverse", {S}, S},
+        {"str.chars", "rt_str_chars", {S}, Type::listOf(S)},
+        {"str.indexOfChar", "rt_str_index_of_char", {S, S}, I},
         {"fs.readBytes", "rt_fs_read_bytes", {S}, Type::listOf(I)},
         {"fs.writeBytes", "rt_fs_write_bytes", {S, Type::listOf(I)}, B},
         {"fs.appendBytes", "rt_fs_append_bytes", {S, Type::listOf(I)}, B},
@@ -7450,6 +7514,8 @@ struct CodeGen {
         {"os.name", "rt_os_name", {}, S},
         {"os.err", "rt_os_err", {S}, Type::simple(TypeKind::Void)},
         {"os.cwd", "rt_os_cwd", {}, S},
+        {"os.writeStdout", "rt_os_write_stdout", {S}, Type::simple(TypeKind::Void)},
+        {"os.readStdin", "rt_os_read_stdin", {I}, S},
         {"os.run", "rt_os_run", {Type::listOf(S)}, I},
         {"os.capture", "rt_os_capture", {Type::listOf(S)}, S},
         {"bit.and", "rt_bit_and", {I, I}, I},
@@ -7483,6 +7549,42 @@ struct CodeGen {
         {"gui.close", "rt_gui_close", {}, Type::simple(TypeKind::Void)},
         {"gui.width", "rt_gui_width", {}, I},
         {"gui.height", "rt_gui_height", {}, I},
+        {"gui.row", "rt_gui_row", {I, I, I, I}, I},
+        {"gui.col", "rt_gui_col", {I, I, I, I}, I},
+        {"gui.add", "rt_gui_add", {I, I}, Type::simple(TypeKind::Void)},
+        {"gui.x", "rt_gui_x", {I}, I},
+        {"gui.y", "rt_gui_y", {I}, I},
+        {"gui.w", "rt_gui_w", {I}, I},
+        {"gui.h", "rt_gui_h", {I}, I},
+        {"gui.setPos", "rt_gui_set_pos", {I, I, I}, Type::simple(TypeKind::Void)},
+        {"gui.redraw", "rt_gui_redraw", {}, Type::simple(TypeKind::Void)},
+        {"gui.loadImage", "rt_gui_load_image", {S}, I},
+        {"gui.image", "rt_gui_image", {I, I, I, I, I}, I},
+        {"gui.imageWidth", "rt_gui_image_width", {I}, I},
+        {"gui.imageHeight", "rt_gui_image_height", {I}, I},
+        {"gui.setImage", "rt_gui_set_image", {I, I}, Type::simple(TypeKind::Void)},
+        {"gui.menu", "rt_gui_menu", {S}, I},
+        {"gui.menuItem", "rt_gui_menu_item", {I, S}, I},
+        {"gui.menuSeparator", "rt_gui_menu_separator", {I}, I},
+        {"gui.menuClicked", "rt_gui_menu_clicked", {I}, B},
+        {"gui.timer", "rt_gui_timer", {I}, I},
+        {"gui.stopTimer", "rt_gui_stop_timer", {I}, Type::simple(TypeKind::Void)},
+        {"gui.timerFired", "rt_gui_timer_fired", {I}, B},
+        {"gui.canvas", "rt_gui_canvas", {I, I, I, I}, I},
+        {"gui.canvasClear", "rt_gui_canvas_clear", {I, I}, Type::simple(TypeKind::Void)},
+        {"gui.canvasRect", "rt_gui_canvas_rect", {I, I, I, I, I, I}, Type::simple(TypeKind::Void)},
+        {"gui.canvasCircle", "rt_gui_canvas_circle", {I, I, I, I, I}, Type::simple(TypeKind::Void)},
+        {"gui.canvasLine", "rt_gui_canvas_line", {I, I, I, I, I, I}, Type::simple(TypeKind::Void)},
+        {"gui.canvasPixel", "rt_gui_canvas_pixel", {I, I, I, I}, Type::simple(TypeKind::Void)},
+        {"gui.canvasPixelAt", "rt_gui_canvas_pixel_at", {I, I, I}, I},
+        {"gui.canvasText", "rt_gui_canvas_text", {I, I, I, S, I}, Type::simple(TypeKind::Void)},
+        {"gui.mouseX", "rt_gui_mouse_x", {}, I},
+        {"gui.mouseY", "rt_gui_mouse_y", {}, I},
+        {"gui.mouseDown", "rt_gui_mouse_down", {}, B},
+        {"gui.key", "rt_gui_key", {}, I},
+        {"gui.keyPressed", "rt_gui_key_pressed", {}, B},
+        {"gui.keyHeld", "rt_gui_key_held", {I}, B},
+        {"gui.imagePixelAt", "rt_gui_image_pixel_at", {I, I, I}, I},
         {"thread.join", "rt_thread_join", {I}, I},
         {"thread.detach", "rt_thread_detach", {I},
          Type::simple(TypeKind::Void)},
@@ -7503,6 +7605,9 @@ struct CodeGen {
         {"thread.close", "rt_thread_close", {I},
          Type::simple(TypeKind::Void)},
         {"server.listen", "rt_server_listen", {I}, I},
+        {"server.listen6", "rt_server_listen6", {I}, I},
+        {"server.listenTls", "rt_server_listen_tls", {I, S, S}, I},
+        {"server.listenTls6", "rt_server_listen_tls6", {I, S, S}, I},
         {"server.accept", "rt_server_accept", {I}, I},
         {"server.next", "rt_server_next", {I}, B},
         {"server.method", "rt_server_method", {I}, S},
@@ -10590,12 +10695,23 @@ struct WaGen {
         {"str.slice", "rt_str_slice|iii|i"},
         {"str.indexOf", "rt_str_index_of|ii|i"},
         {"str.repeat", "rt_str_repeat|ii|i"},
+        {"str.charLen", "rt_str_char_len|i|i"},
+        {"str.charAt", "rt_str_char_at|ii|i"},
+        {"str.codePointAt", "rt_str_code_point_at|ii|i"},
+        {"str.charSlice", "rt_str_char_slice|iii|i"},
+        {"str.fromCodePoint", "rt_str_from_code_point|i|i"},
+        {"str.validUtf8", "rt_str_valid_utf8|i|i"},
+        {"str.reverse", "rt_str_reverse|i|i"},
+        {"str.chars", "rt_str_chars|i|i"},
+        {"str.indexOfChar", "rt_str_index_of_char|ii|i"},
         {"os.args", "rt_os_args||i"},
         {"os.exit", "rt_os_exit|i|v"},
         {"os.env", "rt_os_env|i|i"},
         {"os.name", "rt_os_name||i"},
         {"os.err", "rt_os_err|i|v"},
         {"os.cwd", "rt_os_cwd||i"},
+        {"os.writeStdout", "rt_os_write_stdout|i|v"},
+        {"os.readStdin", "rt_os_read_stdin|i|i"},
         {"os.run", "rt_os_run|i|i"},
         {"os.capture", "rt_os_capture|i|i"},
         {"bit.and", "rt_bit_and|ii|i"},
@@ -13065,14 +13181,18 @@ static void printJsonErrorMessage(const std::string& msg) {
 static void printUsage() {
   printf("%s\n\n", kVersion);
   printf("Usage:\n");
-  printf("  born build [file.born] [-o <output>] [--target windows|linux|wasm] [--offline] [--json]\n");
+  printf("  born build [file.born] [-o <output>] [--target windows|linux|wasm] [--debug] [--offline] [--json]\n");
+  printf("  born debug [file.born] [--break <line|file:line|function>] [--offline] [-- <program args>]\n");
   printf("  born check [file.born] [--offline] [--json]\n");
   printf("  born fmt <file.born> [--check] [--json]\n");
   printf("  born init [name] [--json]\n");
+  printf("  born add <name>[@version] [--offline] [--json]\n");
   printf("  born add <git-url>[@ref] [--offline] [--json]\n");
   printf("  born add --path <dir> [--offline] [--json]\n");
+  printf("  born search [text] [--offline] [--json]\n");
   printf("  born install [--offline] [--json]\n");
   printf("  born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]\n");
+  printf("  born lsp\n");
   printf("  born --version\n\n");
   printf("build compiles a Born program directly to a native executable:\n");
   printf("a Windows .exe with --target windows, a Linux ELF with --target linux,\n");
@@ -13082,11 +13202,22 @@ static void printUsage() {
   printf("current folder (or above it) and build names the executable after\n");
   printf("the package. Dependencies in born.toml are resolved and verified\n");
   printf("against born.lock before compiling; --offline never fetches.\n");
-  printf("init creates a package, add adds a dependency and installs it, and\n");
-  printf("install fetches dependencies into the cache and writes born.lock.\n");
+  printf("init creates a package, add adds a dependency (by registry\n");
+  printf("name, git URL, or local path) and installs it, search lists\n");
+  printf("registry packages, and install fetches dependencies into the\n");
+  printf("cache and writes born.lock. The registry index URL comes from\n");
+  printf("$BORN_REGISTRY, else [registry] url in born.toml, else the\n");
+  printf("default Born registry.\n");
   printf("check reports compile errors without building. fmt rewrites a\n");
   printf("file in the canonical style (--check only reports). --json prints\n");
   printf("machine-readable diagnostics for tools and AI.\n");
+  printf("lsp runs the Born language server on stdio (diagnostics,\n");
+  printf("completion, hover, definition, symbols, formatting) for editors\n");
+  printf("that speak the Language Server Protocol; see editors/vscode/.\n");
+  printf("build --debug writes an instrumented executable plus a .bdbg\n");
+  printf("debug-info file beside it; debug builds and runs one under the\n");
+  printf("Born debugger prompt (break/step/next/print/backtrace, help\n");
+  printf("inside). Debug builds are native only (no wasm target).\n");
 }
 
 // Do two paths name the same file? equivalent() catches symlinks and
@@ -13227,10 +13358,15 @@ static std::string wasmHtmlPath(const std::string& outputPath) {
 // is a folder with a born.toml; dependencies are git URLs (fetched
 // with the system git into $BORN_CACHE or ~/.born/cache) or local
 // paths. Installing never runs package code: the only external
-// program run here is git, always through an argv array (fork/exec
-// on Linux, CreateProcess on Windows), never a shell. Every
-// package is hashed with SHA-256 (implemented below) into
-// born.lock and verified before build/check compiles anything.
+// programs run here are git and, for a registry index over HTTPS,
+// curl/wget, always through an argv array (fork/exec on Linux,
+// CreateProcess on Windows), never a shell. Every package is
+// hashed with SHA-256 (implemented below) into born.lock and
+// verified before build/check compiles anything. Since 2.14.0
+// `born add name[@version]` and `born search` resolve through a
+// JSON registry index (SPEC section 3.4) and then write an
+// ordinary git dependency, so lock hashing and offline cache
+// reuse are unchanged. This mirrors src-born/package.born.
 
 struct Sha256 {
   uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -13385,6 +13521,9 @@ BORN_DLLIMPORT BornBool BORN_STDCALL ReadFile(BornHandle h, void* buf,
                                                   BornDword* got,
                                                   void* overlapped);
 BORN_DLLIMPORT BornHandle BORN_STDCALL GetStdHandle(BornDword which);
+BORN_DLLIMPORT BornDword BORN_STDCALL GetModuleFileNameA(void* module,
+                                                            char* path,
+                                                            BornDword size);
 }
 static std::string winQuoteArg(const std::string& arg) {
   if (!arg.empty() &&
@@ -13576,6 +13715,63 @@ static bool validGitRef(const std::string& ref) {
       return false;
   return true;
 }
+// A package folder inside a git repository (monorepo layout):
+// a relative path that cannot escape the checkout.
+static bool validSubdir(const std::string& subdir) {
+  if (subdir.empty()) return false;
+  for (unsigned char c : subdir)
+    if (c <= ' ' || c == 0x7f || c == '\\') return false;
+  std::filesystem::path p(subdir);
+  if (p.is_absolute()) return false;
+  std::string norm = p.lexically_normal().generic_string();
+  return norm == subdir && norm != "." && norm != ".." &&
+         norm.rfind("../", 0) != 0;
+}
+// The host part of an http(s) URL, without port or userinfo.
+static std::string urlHost(const std::string& url) {
+  size_t scheme = url.find("://");
+  if (scheme == std::string::npos) return "";
+  std::string rest = url.substr(scheme + 3);
+  size_t end = rest.find_first_of("/?#");
+  std::string authority = rest.substr(0, end);
+  size_t at = authority.rfind('@');
+  if (at != std::string::npos) authority = authority.substr(at + 1);
+  if (!authority.empty() && authority[0] == '[') {
+    size_t close = authority.find(']');
+    if (close == std::string::npos) return "";
+    authority = authority.substr(0, close + 1);
+  } else {
+    size_t colon = authority.find(':');
+    if (colon != std::string::npos) authority = authority.substr(0, colon);
+  }
+  for (char& c : authority) c = (char)std::tolower((unsigned char)c);
+  return authority;
+}
+// Registry indexes are fetched over HTTPS; file:// names a
+// local index and http:// is loopback development only.
+static bool validRegistryUrl(const std::string& url) {
+  if (url.empty() || url[0] == '-') return false;
+  for (unsigned char c : url)
+    if (c <= ' ' || c == 0x7f) return false;
+  if (url.rfind("file://", 0) == 0) return url.size() > 7;
+  if (url.rfind("https://", 0) == 0) return !urlHost(url).empty();
+  if (url.rfind("http://", 0) == 0) {
+    std::string host = urlHost(url);
+    return host == "127.0.0.1" || host == "localhost" ||
+           host == "[::1]";
+  }
+  return false;
+}
+static bool isStdModuleOrKeyword(const std::string& name) {
+  static const std::set<std::string> reserved = {
+      "fs", "net", "json", "math", "time", "str", "os", "bit",
+      "gc", "gui", "thread", "server", "raw", "start", "end",
+      "fun", "ret", "var", "fix", "type", "import", "as", "pub",
+      "if", "else", "for", "while", "break", "continue", "in",
+      "out", "ask", "try", "fail", "and", "or", "not", "true",
+      "false", "int", "float", "bool", "list", "map"};
+  return reserved.count(name) != 0;
+}
 static std::string trimWs(const std::string& s) {
   size_t a = 0, b = s.size();
   while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) a++;
@@ -13591,6 +13787,7 @@ struct DepSpec {
   std::string ref;      // tag/branch/rev value, may be empty
   std::string refKind;  // "tag", "branch", "rev", or empty
   std::string path;     // local path as written, or empty
+  std::string subdir;   // package folder inside the git repo
   int line = 0;
 };
 struct Manifest {
@@ -13599,6 +13796,7 @@ struct Manifest {
   std::string name;
   std::string version;
   std::string main;  // [package] main, may be empty
+  std::string registryUrl;  // [registry] url, may be empty
   std::vector<DepSpec> deps;
 };
 struct LockEntry {
@@ -13794,11 +13992,12 @@ static Manifest parseManifest(const std::string& manifestPath) {
         toml.error(line, "bad section header in " + manifestPath +
                              ", like: [package]");
       section = trimWs(s.substr(1, s.size() - 2));
-      if (section != "package" && section != "dependencies")
+      if (section != "package" && section != "dependencies" &&
+          section != "registry")
         toml.error(line, "unknown section [" + section + "] in " +
                              manifestPath +
-                             " (sections are [package] and "
-                             "[dependencies])");
+                             " (sections are [package], [registry], "
+                             "and [dependencies])");
       if (!seenSections.insert(section).second)
         toml.error(line, "section [" + section + "] is given twice in " +
                              manifestPath);
@@ -13806,7 +14005,7 @@ static Manifest parseManifest(const std::string& manifestPath) {
     }
     if (section.empty())
       toml.error(line, "key outside any section in " + manifestPath +
-                           "; put it under [package] or "
+                           "; put it under [package], [registry], or "
                            "[dependencies]");
     std::string key, value;
     std::map<std::string, std::string> table;
@@ -13823,6 +14022,23 @@ static Manifest parseManifest(const std::string& manifestPath) {
     }
     toml.parseKeyValue(toml.lines[i], line, key, value,
                        section == "dependencies" ? &table : nullptr);
+    if (section == "registry") {
+      if (key != "url")
+        toml.error(line, "unknown key '" + key +
+                             "' in [registry] in " + manifestPath +
+                             " (the only key is url)");
+      if (!seenKeys.insert("registry:" + key).second)
+        toml.error(line, "key 'url' is given twice in [registry] in " +
+                             manifestPath);
+      if (!validRegistryUrl(value))
+        toml.error(line, "invalid registry URL '" + value +
+                             "' (use https://... for a registry "
+                             "index, file://... for a local index, or "
+                             "http://127.0.0.1/... for local "
+                             "development)");
+      m.registryUrl = value;
+      continue;
+    }
     if (section == "package") {
       if (key != "name" && key != "version" && key != "main")
         toml.error(line, "unknown key '" + key + "' in [package] in " +
@@ -13858,6 +14074,7 @@ static Manifest parseManifest(const std::string& manifestPath) {
       for (auto& kv : table) {
         if (kv.first == "git") dep.git = kv.second;
         else if (kv.first == "path") dep.path = kv.second;
+        else if (kv.first == "subdir") dep.subdir = kv.second;
         else if (kv.first == "tag" || kv.first == "branch" ||
                  kv.first == "rev") {
           if (!dep.refKind.empty())
@@ -13872,7 +14089,7 @@ static Manifest parseManifest(const std::string& manifestPath) {
                                "' for dependency '" + key + "' in " +
                                manifestPath +
                                " (keys are git, tag, branch, rev, "
-                               "path)");
+                               "path, subdir)");
         }
       }
     }
@@ -13881,6 +14098,19 @@ static Manifest parseManifest(const std::string& manifestPath) {
                            "' cannot combine path with git/tag/branch/"
                            "rev in " +
                            manifestPath);
+    if (!dep.path.empty() && !dep.subdir.empty())
+      toml.error(line, "dependency '" + key +
+                           "' is a path dependency and cannot give a "
+                           "subdir in " +
+                           manifestPath +
+                           " (point path at the package folder "
+                           "itself)");
+    if (!dep.subdir.empty() && !validSubdir(dep.subdir))
+      toml.error(line, "dependency '" + key +
+                           "' has an invalid subdir '" + dep.subdir +
+                           "' in " + manifestPath +
+                           " (subdir is a relative folder inside the "
+                           "git repository)");
     if (dep.path.empty() && dep.git.empty())
       toml.error(line, "dependency '" + key +
                            "' needs a git URL or a path in " +
@@ -14439,7 +14669,9 @@ static PackageResolution resolvePackages(const std::string& manifestPath,
               .string();
       dir = cacheDir;
       source = "git " + spec.git;
-      key = "git " + spec.git + "@" + spec.refKind + ":" + spec.ref;
+      if (!spec.subdir.empty()) source += "#" + spec.subdir;
+      key = "git " + spec.git + "@" + spec.refKind + ":" + spec.ref +
+            "#" + spec.subdir;
     }
     auto existing = identity.find(spec.name);
     if (existing != identity.end()) {
@@ -14478,6 +14710,18 @@ static PackageResolution resolvePackages(const std::string& manifestPath,
       pkg.commit = ensureGitPackage(spec, dir, offline,
                                     mode == ResolveMode::Install,
                                     lockEntry, lockExists);
+      if (!spec.subdir.empty()) {
+        dir = (std::filesystem::path(dir) / spec.subdir)
+                  .lexically_normal()
+                  .string();
+        pkg.dir = dir;
+        if (!std::filesystem::is_directory(dir, ec))
+          fail(req.declaringManifest, spec.line, 1,
+               "package '" + spec.name + "' subdir '" + spec.subdir +
+                   "' does not exist in " + spec.git + " at '" +
+                   spec.ref + "' (looked for " + dir + ")",
+               sourceLineOf(req.declaringManifest, spec.line));
+      }
     }
     std::string depManifestPath =
         (std::filesystem::path(dir) / "born.toml").string();
@@ -14630,10 +14874,13 @@ static int pkgInit(const std::string& givenName, bool json) {
 static std::string depLine(const DepSpec& dep) {
   if (!dep.path.empty())
     return dep.name + " = { path = " + tomlQuote(dep.path) + " }";
-  if (dep.ref.empty())
-    return dep.name + " = { git = " + tomlQuote(dep.git) + " }";
-  return dep.name + " = { git = " + tomlQuote(dep.git) + ", " +
-         dep.refKind + " = " + tomlQuote(dep.ref) + " }";
+  std::string line =
+      dep.name + " = { git = " + tomlQuote(dep.git);
+  if (!dep.ref.empty())
+    line += ", " + dep.refKind + " = " + tomlQuote(dep.ref);
+  if (!dep.subdir.empty())
+    line += ", subdir = " + tomlQuote(dep.subdir);
+  return line + " }";
 }
 
 // Add or replace one dependency line in a born.toml, preserving
@@ -14686,6 +14933,776 @@ static void upsertDependency(const std::string& manifestPath,
     fail(manifestPath, 0, 0, writeErr, "");
 }
 
+// ------------------------------------------------------------------ registry
+//
+// A registry is one JSON index file (SPEC section 3.4): name ->
+// versions -> git/tag/rev/subdir/sha256/description. This
+// mirrors the registry code in src-born/package.born, including
+// error messages; keep the two in step.
+
+static const char* kRegistryDefault =
+    "https://raw.githubusercontent.com/nardjay/born-language/"
+    "main/registry/index.json";
+
+struct RegVersion {
+  std::string version, git, ref, refKind, subdir, sha256,
+      description;
+};
+struct RegPackage {
+  std::string name, description;
+  std::vector<RegVersion> versions;  // newest first
+};
+
+static std::vector<std::string> splitChar(const std::string& s,
+                                          char sep) {
+  std::vector<std::string> parts;
+  size_t start = 0;
+  for (;;) {
+    size_t at = s.find(sep, start);
+    if (at == std::string::npos) {
+      parts.push_back(s.substr(start));
+      return parts;
+    }
+    parts.push_back(s.substr(start, at - start));
+    start = at + 1;
+  }
+}
+static bool validVersionId(const std::string& id,
+                           bool numericNoLeadingZero) {
+  if (id.empty()) return false;
+  bool allDigits = true;
+  for (unsigned char c : id) {
+    if (!std::isdigit(c)) allDigits = false;
+    if (!std::isalnum(c) && c != '-') return false;
+  }
+  return !(numericNoLeadingZero && allDigits && id.size() > 1 &&
+           id[0] == '0');
+}
+// Semantic versions: MAJOR.MINOR.PATCH with optional
+// -prerelease and +build (build ignored for precedence).
+static bool validVersion(const std::string& v) {
+  std::string core = v;
+  size_t plus = v.find('+');
+  if (plus != std::string::npos) {
+    core = v.substr(0, plus);
+    std::string build = v.substr(plus + 1);
+    if (build.empty()) return false;
+    for (auto& id : splitChar(build, '.'))
+      if (!validVersionId(id, false)) return false;
+  }
+  size_t dash = core.find('-');
+  if (dash != std::string::npos) {
+    std::string pre = core.substr(dash + 1);
+    core = core.substr(0, dash);
+    if (pre.empty()) return false;
+    for (auto& id : splitChar(pre, '.'))
+      if (!validVersionId(id, true)) return false;
+  }
+  auto parts = splitChar(core, '.');
+  if (parts.size() != 3) return false;
+  for (auto& part : parts) {
+    if (part.empty() || part.size() > 9) return false;
+    if (part.size() > 1 && part[0] == '0') return false;
+    for (unsigned char c : part)
+      if (!std::isdigit(c)) return false;
+  }
+  return true;
+}
+static std::string versionPre(const std::string& v) {
+  std::string core = v.substr(0, v.find('+'));
+  size_t dash = core.find('-');
+  return dash == std::string::npos ? "" : core.substr(dash + 1);
+}
+static bool isNumericId(const std::string& id) {
+  if (id.empty()) return false;
+  for (unsigned char c : id)
+    if (!std::isdigit(c)) return false;
+  return true;
+}
+static int compareVersion(const std::string& a,
+                          const std::string& b) {
+  auto coreOf = [](const std::string& v) {
+    std::string core = v.substr(0, v.find('+'));
+    core = core.substr(0, core.find('-'));
+    std::vector<long> nums;
+    for (auto& part : splitChar(core, '.'))
+      nums.push_back(std::stol(part));
+    return nums;
+  };
+  auto ca = coreOf(a), cb = coreOf(b);
+  for (int i = 0; i < 3; i++)
+    if (ca[i] != cb[i]) return ca[i] < cb[i] ? -1 : 1;
+  std::string pa = versionPre(a), pb = versionPre(b);
+  if (pa.empty() && pb.empty()) return 0;
+  if (pa.empty()) return 1;
+  if (pb.empty()) return -1;
+  auto idsA = splitChar(pa, '.'), idsB = splitChar(pb, '.');
+  size_t shared = std::min(idsA.size(), idsB.size());
+  for (size_t i = 0; i < shared; i++) {
+    if (idsA[i] == idsB[i]) continue;
+    bool na = isNumericId(idsA[i]), nb = isNumericId(idsB[i]);
+    if (na && nb) {
+      if (idsA[i].size() != idsB[i].size())
+        return idsA[i].size() < idsB[i].size() ? -1 : 1;
+      return idsA[i] < idsB[i] ? -1 : 1;
+    }
+    if (na) return -1;
+    if (nb) return 1;
+    return idsA[i] < idsB[i] ? -1 : 1;
+  }
+  if (idsA.size() == idsB.size()) return 0;
+  return idsA.size() < idsB.size() ? -1 : 1;
+}
+static std::string cleanDescription(const std::string& desc) {
+  std::string out;
+  bool lastSpace = true;
+  for (unsigned char c : desc) {
+    if (c <= ' ' || c == 0x7f) {
+      if (!lastSpace) {
+        out += ' ';
+        lastSpace = true;
+      }
+    } else {
+      out += (char)c;
+      lastSpace = false;
+    }
+    if (out.size() >= 200) break;
+  }
+  return trimWs(out);
+}
+
+struct RegistryParser {
+  std::string text, url;
+  size_t pos = 0;
+  [[noreturn]] void failAt(const std::string& msg) const {
+    fail(url, 0, 0,
+         "registry index at " + url + " is malformed: " + msg, "");
+  }
+  void skipWs() {
+    while (pos < text.size() &&
+           (text[pos] == ' ' || text[pos] == '\t' ||
+            text[pos] == '\n' || text[pos] == '\r'))
+      pos++;
+  }
+  int peek() {
+    skipWs();
+    return pos < text.size() ? (unsigned char)text[pos] : -1;
+  }
+  void expect(char ch, const std::string& what) {
+    if (peek() != ch)
+      failAt("expected " + what + " at byte " +
+             std::to_string(pos));
+    pos++;
+  }
+  static void appendUtf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) out += (char)cp;
+    else if (cp < 0x800) {
+      out += (char)(0xC0 | (cp >> 6));
+      out += (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+      out += (char)(0xE0 | (cp >> 12));
+      out += (char)(0x80 | ((cp >> 6) & 0x3F));
+      out += (char)(0x80 | (cp & 0x3F));
+    } else {
+      out += (char)(0xF0 | (cp >> 18));
+      out += (char)(0x80 | ((cp >> 12) & 0x3F));
+      out += (char)(0x80 | ((cp >> 6) & 0x3F));
+      out += (char)(0x80 | (cp & 0x3F));
+    }
+  }
+  uint32_t parseHex4() {
+    if (pos + 4 > text.size())
+      failAt("bad unicode escape in a string");
+    uint32_t cp = 0;
+    for (int i = 0; i < 4; i++) {
+      char c = text[pos + i];
+      cp <<= 4;
+      if (c >= '0' && c <= '9') cp += c - '0';
+      else if (c >= 'a' && c <= 'f') cp += c - 'a' + 10;
+      else if (c >= 'A' && c <= 'F') cp += c - 'A' + 10;
+      else failAt("bad unicode escape in a string");
+    }
+    pos += 4;
+    return cp;
+  }
+  std::string parseString() {
+    if (peek() != '"')
+      failAt("expected a string at byte " + std::to_string(pos));
+    pos++;
+    std::string out;
+    while (pos < text.size()) {
+      unsigned char c = (unsigned char)text[pos];
+      if (c == '"') {
+        pos++;
+        return out;
+      }
+      if (c < 0x20)
+        failAt("control character in a string at byte " +
+               std::to_string(pos));
+      if (c != '\\') {
+        out += (char)c;
+        pos++;
+        continue;
+      }
+      if (pos + 1 >= text.size()) failAt("unterminated string");
+      char e = text[pos + 1];
+      pos += 2;
+      switch (e) {
+        case '"': out += '"'; break;
+        case '\\': out += '\\'; break;
+        case '/': out += '/'; break;
+        case 'b': out += '\b'; break;
+        case 'f': out += '\f'; break;
+        case 'n': out += '\n'; break;
+        case 'r': out += '\r'; break;
+        case 't': out += '\t'; break;
+        case 'u': {
+          uint32_t cp = parseHex4();
+          if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= text.size() &&
+              text[pos] == '\\' && text[pos + 1] == 'u') {
+            size_t save = pos;
+            pos += 2;
+            uint32_t lo = 0;
+            bool ok = true;
+            for (int i = 0; i < 4; i++) {
+              char h = text[pos + i];
+              lo <<= 4;
+              if (h >= '0' && h <= '9') lo += h - '0';
+              else if (h >= 'a' && h <= 'f') lo += h - 'a' + 10;
+              else if (h >= 'A' && h <= 'F') lo += h - 'A' + 10;
+              else ok = false;
+            }
+            if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
+              cp = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00);
+              pos += 4;
+            } else pos = save;
+          }
+          if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            failAt("bad unicode escape in a string");
+          appendUtf8(out, cp);
+          break;
+        }
+        default:
+          failAt("unknown escape in a string at byte " +
+                 std::to_string(pos - 2));
+      }
+    }
+    failAt("unterminated string");
+  }
+  std::string stringValue(const std::string& what) {
+    if (peek() != '"') failAt(what + " must be a string");
+    return parseString();
+  }
+  void skipValue(int depth) {
+    if (depth > 32) failAt("JSON is nested too deeply");
+    int b = peek();
+    if (b == '"') {
+      parseString();
+      return;
+    }
+    if (b == '{') {
+      pos++;
+      if (peek() == '}') {
+        pos++;
+        return;
+      }
+      for (;;) {
+        parseString();
+        expect(':', "':'");
+        skipValue(depth + 1);
+        int next = peek();
+        if (next == ',') {
+          pos++;
+          continue;
+        }
+        if (next == '}') {
+          pos++;
+          return;
+        }
+        failAt("expected ',' or '}' at byte " +
+               std::to_string(pos));
+      }
+    }
+    if (b == '[') {
+      pos++;
+      if (peek() == ']') {
+        pos++;
+        return;
+      }
+      for (;;) {
+        skipValue(depth + 1);
+        int next = peek();
+        if (next == ',') {
+          pos++;
+          continue;
+        }
+        if (next == ']') {
+          pos++;
+          return;
+        }
+        failAt("expected ',' or ']' at byte " +
+               std::to_string(pos));
+      }
+    }
+    size_t start = pos;
+    while (pos < text.size() &&
+           (std::isalnum((unsigned char)text[pos]) ||
+            text[pos] == '-' || text[pos] == '+' ||
+            text[pos] == '.'))
+      pos++;
+    std::string token = text.substr(start, pos - start);
+    if (token == "true" || token == "false" || token == "null")
+      return;
+    std::string digits;
+    for (char c : token)
+      if (c != '-' && c != '+' && c != '.') digits += c;
+    if (token.empty() || !isNumericId(digits))
+      failAt("bad JSON value at byte " + std::to_string(start));
+  }
+  // Object body loop helper: calls fn(key) after each key and
+  // ':'; the caller consumes the value.
+  template <typename Fn>
+  void objectBody(Fn&& fn) {
+    if (peek() == '}') {
+      pos++;
+      return;
+    }
+    for (;;) {
+      std::string key = parseString();
+      expect(':', "':'");
+      fn(key);
+      int next = peek();
+      if (next == ',') {
+        pos++;
+        continue;
+      }
+      if (next == '}') {
+        pos++;
+        return;
+      }
+      failAt("expected ',' or '}' at byte " + std::to_string(pos));
+    }
+  }
+  RegVersion parseVersionEntry(const std::string& pkgName,
+                               const std::string& version) {
+    RegVersion entry;
+    entry.version = version;
+    expect('{', "'{' for package '" + pkgName + "' version " +
+                    version);
+    std::set<std::string> seen;
+    objectBody([&](const std::string& key) {
+      if (!seen.insert(key).second)
+        failAt("key '" + key + "' is given twice for package '" +
+               pkgName + "' version " + version);
+      std::string what = "package '" + pkgName + "' version " +
+                         version + " key '" + key + "'";
+      if (key == "git") entry.git = stringValue(what);
+      else if (key == "tag" || key == "rev") {
+        std::string ref = stringValue(what);
+        if (!entry.ref.empty())
+          failAt("package '" + pkgName + "' version " + version +
+                 " gives both tag and rev");
+        entry.ref = ref;
+        entry.refKind = key;
+      } else if (key == "subdir") entry.subdir = stringValue(what);
+      else if (key == "sha256") {
+        entry.sha256 = stringValue(what);
+        for (char& c : entry.sha256)
+          c = (char)std::tolower((unsigned char)c);
+      } else if (key == "description")
+        entry.description = cleanDescription(stringValue(what));
+      else
+        failAt("unknown key '" + key + "' for package '" + pkgName +
+               "' version " + version +
+               " (keys are git, tag, rev, subdir, sha256, "
+               "description)");
+    });
+    if (entry.git.empty())
+      failAt("package '" + pkgName + "' version " + version +
+             " has no git URL");
+    if (!validGitUrl(entry.git))
+      failAt("package '" + pkgName + "' version " + version +
+             " has an invalid git URL '" + entry.git +
+             "' (URLs start with https://, http://, git@, ssh://, "
+             "or file://)");
+    if (!entry.ref.empty() && !validGitRef(entry.ref))
+      failAt("package '" + pkgName + "' version " + version +
+             " has an invalid " + entry.refKind + " ref '" +
+             entry.ref + "'");
+    if (!entry.subdir.empty() && !validSubdir(entry.subdir))
+      failAt("package '" + pkgName + "' version " + version +
+             " has an invalid subdir '" + entry.subdir +
+             "' (subdir is a relative folder inside the git "
+             "repository)");
+    if (!entry.sha256.empty()) {
+      bool ok = entry.sha256.size() == 64;
+      if (ok)
+        for (unsigned char c : entry.sha256)
+          if (!std::isxdigit(c)) ok = false;
+      if (!ok)
+        failAt("package '" + pkgName + "' version " + version +
+               " sha256 must be 64 hex digits");
+    }
+    return entry;
+  }
+  RegPackage parsePackage(const std::string& pkgName) {
+    RegPackage pkg;
+    pkg.name = pkgName;
+    expect('{', "'{' for package '" + pkgName + "'");
+    std::set<std::string> seen;
+    bool seenVersions = false;
+    objectBody([&](const std::string& key) {
+      if (!seen.insert(key).second)
+        failAt("key '" + key + "' is given twice for package '" +
+               pkgName + "'");
+      if (key == "description") {
+        pkg.description = cleanDescription(
+            stringValue("package '" + pkgName + "' description"));
+      } else if (key == "versions") {
+        seenVersions = true;
+        expect('{', "'{' for package '" + pkgName + "' versions");
+        std::set<std::string> versionNames;
+        objectBody([&](const std::string& version) {
+          if (!versionNames.insert(version).second)
+            failAt("version " + version +
+                   " is given twice for package '" + pkgName + "'");
+          if (!validVersion(version))
+            failAt("package '" + pkgName +
+                   "' has an invalid version '" + version +
+                   "' (versions are MAJOR.MINOR.PATCH, like "
+                   "1.0.0)");
+          pkg.versions.push_back(
+              parseVersionEntry(pkgName, version));
+          if (pkg.versions.size() > 1000)
+            failAt("package '" + pkgName +
+                   "' lists too many versions (limit 1000)");
+        });
+      } else {
+        failAt("unknown key '" + key + "' for package '" + pkgName +
+               "' (keys are description, versions)");
+      }
+    });
+    if (!seenVersions || pkg.versions.empty())
+      failAt("package '" + pkgName + "' lists no versions");
+    std::sort(pkg.versions.begin(), pkg.versions.end(),
+              [](const RegVersion& a, const RegVersion& b) {
+                return compareVersion(a.version, b.version) > 0;
+              });
+    if (pkg.description.empty() &&
+        !pkg.versions[0].description.empty())
+      pkg.description = pkg.versions[0].description;
+    return pkg;
+  }
+  std::vector<RegPackage> parse() {
+    std::vector<RegPackage> packages;
+    if (text.size() > 4194304)
+      failAt("index is too large (limit 4 MiB)");
+    expect('{', "'{' at the start of the index");
+    std::set<std::string> seen;
+    bool seenPackages = false;
+    objectBody([&](const std::string& key) {
+      if (!seen.insert(key).second)
+        failAt("key '" + key + "' is given twice");
+      if (key == "version") {
+        size_t start = pos;
+        skipValue(0);
+        std::string token = trimWs(text.substr(start, pos - start));
+        if (token != "1")
+          failAt("unsupported registry index version '" + token +
+                 "' (this Born reads version 1)");
+      } else if (key == "packages") {
+        seenPackages = true;
+        expect('{', "'{' for packages");
+        std::set<std::string> names;
+        objectBody([&](const std::string& name) {
+          if (!names.insert(name).second)
+            failAt("package '" + name + "' is given twice");
+          if (!isPackageName(name))
+            failAt("invalid package name '" + name +
+                   "' (package names are [a-z][a-z0-9_]*)");
+          if (isStdModuleOrKeyword(name))
+            failAt("package name '" + name +
+                   "' collides with a Born standard library module "
+                   "or keyword");
+          packages.push_back(parsePackage(name));
+          if (packages.size() > 10000)
+            failAt("index lists too many packages (limit 10000)");
+        });
+      } else {
+        failAt("unknown key '" + key +
+               "' (keys are version, packages)");
+      }
+    });
+    if (!seenPackages) failAt("index has no packages object");
+    if (peek() != -1)
+      failAt("unexpected text after the index at byte " +
+             std::to_string(pos));
+    std::sort(packages.begin(), packages.end(),
+              [](const RegPackage& a, const RegPackage& b) {
+                return a.name < b.name;
+              });
+    return packages;
+  }
+};
+
+static std::string registryUrlFor(
+    const std::string& manifestRegistryUrl) {
+  const char* env = getenv("BORN_REGISTRY");
+  if (env && *env) return env;
+  if (!manifestRegistryUrl.empty()) return manifestRegistryUrl;
+  return kRegistryDefault;
+}
+static std::string registryFilePath(const std::string& url) {
+  std::string rest = url.substr(7);
+  if (rest.rfind("localhost/", 0) == 0) rest = rest.substr(9);
+  std::string path;
+  for (size_t i = 0; i < rest.size(); i++) {
+    if (rest[i] == '%') {
+      auto hexVal = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+      };
+      if (i + 2 >= rest.size() || hexVal(rest[i + 1]) < 0 ||
+          hexVal(rest[i + 2]) < 0)
+        fail(url, 0, 0,
+             "invalid registry URL '" + url + "' (bad % escape)",
+             "");
+      path += (char)(hexVal(rest[i + 1]) * 16 + hexVal(rest[i + 2]));
+      i += 2;
+    } else path += rest[i];
+  }
+  if (path.size() >= 3 && path[0] == '/' && path[1] != '/' &&
+      path[2] == ':')
+    path = path.substr(1);
+  return path;
+}
+// Fetch the index text. HTTPS goes through curl (or wget),
+// always an argv array with verified TLS and no shell, exactly
+// as git fetching already uses the system git.
+static std::string fetchRegistry(const std::string& url,
+                                 bool offline) {
+  if (!validRegistryUrl(url))
+    fail(url, 0, 0,
+         "invalid registry URL '" + url +
+             "' (use https://... for a registry index, file://... "
+             "for a local index, or http://127.0.0.1/... for local "
+             "development)",
+         "");
+  if (url.rfind("file://", 0) == 0) {
+    std::string path = registryFilePath(url);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec))
+      fail(url, 0, 0,
+           "cannot read registry index file " + path + " (from " +
+               url + ")",
+           "");
+    auto size = std::filesystem::file_size(path, ec);
+    if (!ec && size > 4194304)
+      fail(url, 0, 0,
+           "registry index at " + url +
+               " is malformed: index is too large (limit 4 MiB)",
+           "");
+    std::string text, err;
+    if (!readFileText(path, text, err))
+      fail(url, 0, 0,
+           "cannot read registry index file " + path + " (from " +
+               url + ")",
+           "");
+    return text;
+  }
+  if (offline)
+    fail(url, 0, 0,
+         "registry at " + url +
+             " needs the network and --offline was given (use a "
+             "file:// registry for a local index, or drop "
+             "--offline; installed packages still build offline "
+             "from the cache)",
+         "");
+  ProcessResult r = runProcess(
+      {"curl", "-fsSL", "--max-time", "30", "--connect-timeout",
+       "10", "--max-filesize", "4194304", "--proto",
+       "=https,http", "--proto-redir", "=https", "-A",
+       "born-registry/1", "--", url},
+      true);
+  if (!r.started || r.exitCode != 0)
+    r = runProcess({"wget", "-q", "-O", "-", "--timeout=30",
+                    "--tries=1", url},
+                   true);
+  if (!r.started || r.exitCode != 0)
+    fail(url, 0, 0,
+         "cannot fetch registry index from " + url +
+             " (check the URL and your connection; HTTPS "
+             "registries are fetched with curl or wget, which "
+             "must be on PATH)",
+         "");
+  if (r.out.size() > 4194304)
+    fail(url, 0, 0,
+         "registry index at " + url +
+             " is malformed: index is too large (limit 4 MiB)",
+         "");
+  return r.out;
+}
+static std::vector<RegPackage> loadRegistry(
+    const std::string& manifestRegistryUrl, bool offline,
+    std::string& urlOut) {
+  urlOut = registryUrlFor(manifestRegistryUrl);
+  RegistryParser parser;
+  parser.text = fetchRegistry(urlOut, offline);
+  parser.url = urlOut;
+  return parser.parse();
+}
+
+static int pkgSearch(const std::string& query, bool offline,
+                     bool json) {
+  std::string manifestRegistryUrl;
+  std::string manifestPath = findManifestUpward(".");
+  if (!manifestPath.empty())
+    manifestRegistryUrl = parseManifest(manifestPath).registryUrl;
+  std::string url;
+  auto packages = loadRegistry(manifestRegistryUrl, offline, url);
+  std::string needle = query;
+  for (char& c : needle) c = (char)std::tolower((unsigned char)c);
+  struct Match {
+    std::string name, versions, description;
+    std::vector<std::string> versionList;
+  };
+  std::vector<Match> matches;
+  for (auto& pkg : packages) {
+    std::string lowerName = pkg.name, lowerDesc = pkg.description;
+    for (char& c : lowerName)
+      c = (char)std::tolower((unsigned char)c);
+    for (char& c : lowerDesc)
+      c = (char)std::tolower((unsigned char)c);
+    if (!needle.empty() &&
+        lowerName.find(needle) == std::string::npos &&
+        lowerDesc.find(needle) == std::string::npos)
+      continue;
+    Match m;
+    m.name = pkg.name;
+    m.description = pkg.description;
+    for (auto& entry : pkg.versions) {
+      if (!m.versions.empty()) m.versions += ", ";
+      m.versions += entry.version;
+      m.versionList.push_back(entry.version);
+    }
+    matches.push_back(m);
+  }
+  if (json) {
+    std::string out = "{\"ok\":true,\"packages\":[";
+    bool first = true;
+    for (auto& m : matches) {
+      if (!first) out += ",";
+      first = false;
+      out += "{\"name\":\"" + jsonEscape(m.name) +
+             "\",\"versions\":[";
+      bool firstVersion = true;
+      for (auto& v : m.versionList) {
+        if (!firstVersion) out += ",";
+        firstVersion = false;
+        out += "\"" + jsonEscape(v) + "\"";
+      }
+      out += "],\"description\":\"" + jsonEscape(m.description) +
+             "\"}";
+    }
+    out += "]}";
+    printf("%s\n", out.c_str());
+    return 0;
+  }
+  if (matches.empty()) {
+    if (query.empty()) printf("registry lists no packages\n");
+    else printf("no packages match '%s'\n", query.c_str());
+    return 0;
+  }
+  for (auto& m : matches) {
+    if (!m.description.empty())
+      printf("%s %s - %s\n", m.name.c_str(), m.versions.c_str(),
+             m.description.c_str());
+    else
+      printf("%s %s\n", m.name.c_str(), m.versions.c_str());
+  }
+  return 0;
+}
+
+// Resolve name[@version] through the registry into an ordinary
+// git dependency.
+static DepSpec registryDep(const std::string& name,
+                           const std::string& wantedVersion,
+                           const std::string& manifestRegistryUrl,
+                           bool offline, std::string& versionOut,
+                           std::string& sha256Out) {
+  std::string url;
+  auto packages = loadRegistry(manifestRegistryUrl, offline, url);
+  const RegPackage* found = nullptr;
+  for (auto& pkg : packages)
+    if (pkg.name == name) found = &pkg;
+  if (!found) {
+    std::string hint;
+    std::vector<std::string> suggestions;
+    for (auto& pkg : packages)
+      if (pkg.name.find(name) != std::string::npos ||
+          name.find(pkg.name) != std::string::npos)
+        suggestions.push_back(pkg.name);
+    if (!suggestions.empty()) {
+      hint = " (similar: ";
+      for (size_t i = 0; i < suggestions.size(); i++) {
+        if (i) hint += ", ";
+        hint += suggestions[i];
+      }
+      hint += ")";
+    }
+    fail(url, 0, 0,
+         "package '" + name + "' not found in registry " + url +
+             hint + " (try: born search " + name + ")",
+         "");
+  }
+  const RegVersion* chosen = &found->versions[0];
+  if (!wantedVersion.empty()) {
+    bool matched = false;
+    for (auto& entry : found->versions)
+      if (entry.version == wantedVersion) {
+        chosen = &entry;
+        matched = true;
+      }
+    if (!matched) {
+      std::string available;
+      for (auto& entry : found->versions) {
+        if (!available.empty()) available += ", ";
+        available += entry.version;
+      }
+      fail(url, 0, 0,
+           "package '" + name + "' has no version " +
+               wantedVersion + " in registry " + url +
+               " (available: " + available + ")",
+           "");
+    }
+  }
+  versionOut = chosen->version;
+  sha256Out = chosen->sha256;
+  DepSpec dep;
+  dep.name = name;
+  dep.git = chosen->git;
+  dep.ref = chosen->ref;
+  dep.refKind = chosen->refKind;
+  if (dep.ref.empty()) {
+    dep.ref = "v" + chosen->version;
+    dep.refKind = "tag";
+  }
+  dep.subdir = chosen->subdir;
+  return dep;
+}
+static bool isRegistrySpec(const std::string& spec) {
+  if (spec.find("://") != std::string::npos ||
+      spec.rfind("git@", 0) == 0)
+    return false;
+  std::string name = spec.substr(0, spec.find('@'));
+  if (name.empty()) return false;
+  for (unsigned char c : name)
+    if (!std::isalnum(c) && c != '_') return false;
+  return std::isalnum((unsigned char)name[0]) != 0;
+}
+
 static int pkgInstall(bool offline, bool json) {
   std::string manifestPath = findManifestUpward(".");
   if (manifestPath.empty())
@@ -14701,24 +15718,130 @@ static int pkgInstall(bool offline, bool json) {
   return 0;
 }
 
-// born add <git-url>[@ref] | born add --path <dir>
+// born add <name>[@version] | born add <git-url>[@ref] |
+// born add --path <dir>. A registry add refuses a name that
+// collides with the root package or with an existing
+// dependency from a different source (same git URL with a new
+// version is an upgrade), verifies the registry sha256 when
+// the index lists one, and restores born.toml/born.lock on
+// any failure.
 static int pkgAdd(const std::string& arg, bool isPath, bool offline,
                   bool json) {
+  bool registryAdd = !isPath && isRegistrySpec(arg);
+  std::string manifestPath = findManifestUpward(".");
+  Manifest rootManifest;
+  bool haveRoot = !manifestPath.empty();
+  if (haveRoot) rootManifest = parseManifest(manifestPath);
+  // Snapshot for registry rollback, before anything is written.
+  std::string snapManifestPath =
+      haveRoot ? manifestPath : "born.toml";
+  std::filesystem::path snapDir =
+      std::filesystem::path(snapManifestPath).parent_path();
+  std::string snapLockPath =
+      (snapDir / "born.lock").string();
+  if (snapDir.empty()) snapLockPath = "born.lock";
+  auto readIfExists = [](const std::string& path, bool& exists) {
+    std::error_code ec;
+    exists = std::filesystem::is_regular_file(path, ec);
+    std::string text, err;
+    if (exists) readFileText(path, text, err);
+    return text;
+  };
+  bool snapManifestExists = false, snapLockExists = false;
+  std::string snapManifestText =
+      readIfExists(snapManifestPath, snapManifestExists);
+  std::string snapLockText =
+      readIfExists(snapLockPath, snapLockExists);
+  auto rollback = [&]() {
+    auto restoreOne = [](const std::string& path, bool exists,
+                         const std::string& text) {
+      std::error_code ec;
+      if (exists) {
+        std::string err;
+        writeFileAtomic(path, text, err);
+      } else {
+        std::filesystem::remove(path, ec);
+      }
+    };
+    restoreOne(snapManifestPath, snapManifestExists,
+               snapManifestText);
+    restoreOne(snapLockPath, snapLockExists, snapLockText);
+  };
   DepSpec dep;
+  std::string regVersion, regSha256;
   if (isPath) {
     std::filesystem::path dir(arg);
-    std::string manifestPath = (dir / "born.toml").string();
+    std::string depManifestPath = (dir / "born.toml").string();
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(manifestPath, ec))
-      fail(manifestPath, 0, 0,
+    if (!std::filesystem::is_regular_file(depManifestPath, ec))
+      fail(depManifestPath, 0, 0,
            "no born.toml in " + arg +
                "; a path dependency must be a package folder",
            "");
-    Manifest m = parseManifest(manifestPath);
+    Manifest m = parseManifest(depManifestPath);
     dep.name = m.name;
     dep.path = arg;
     while (dep.path.size() > 1 && dep.path.back() == '/')
       dep.path.pop_back();
+  } else if (registryAdd) {
+    std::string name = arg, wantedVersion;
+    size_t at = arg.find('@');
+    if (at != std::string::npos) {
+      name = arg.substr(0, at);
+      wantedVersion = arg.substr(at + 1);
+      if (!validVersion(wantedVersion))
+        fail("born.toml", 0, 0,
+             "invalid version '" + wantedVersion + "' in '" + arg +
+                 "' (versions are MAJOR.MINOR.PATCH, like: born "
+                 "add " +
+                 name + "@1.0.0)",
+             "");
+    }
+    if (!isPackageName(name))
+      fail("born.toml", 0, 0,
+           "invalid package name '" + name +
+               "' (package names are [a-z][a-z0-9_]*; for a git "
+               "dependency write the full URL, like: born add "
+               "https://github.com/user/" +
+               name + "@v1.0.0)",
+           "");
+    if (isStdModuleOrKeyword(name))
+      fail("born.toml", 0, 0,
+           "package name '" + name +
+               "' collides with a Born standard library module or "
+               "keyword",
+           "");
+    dep = registryDep(name, wantedVersion,
+                      haveRoot ? rootManifest.registryUrl : "",
+                      offline, regVersion, regSha256);
+    std::string rootName = haveRoot
+                               ? rootManifest.name
+                               : sanitizePackageName(cwdBasename());
+    if (dep.name == rootName)
+      fail("born.toml", 0, 0,
+           "package '" + dep.name +
+               "' collides with this package's own name in "
+               "born.toml; rename one of them",
+           "");
+    if (haveRoot)
+      for (auto& existing : rootManifest.deps)
+        if (existing.name == dep.name &&
+            (existing.path.empty() == false ||
+             existing.git != dep.git)) {
+          std::string existingSource =
+              existing.path.empty()
+                  ? "git " + existing.git
+                  : "path " + existing.path;
+          fail("born.toml", 0, 0,
+               "package '" + dep.name +
+                   "' is already a dependency from a different "
+                   "source (" +
+                   existingSource +
+                   ") in born.toml; edit born.toml by hand to "
+                   "switch sources, so a registry entry cannot "
+                   "silently replace it",
+               "");
+        }
   } else {
     // Split url@ref: the '@' whose left side is a valid git URL
     // with a path and whose right side is a valid ref. This keeps
@@ -14766,7 +15889,6 @@ static int pkgAdd(const std::string& arg, bool isPath, bool offline,
   }
   // Edit the nearest manifest at or above the current folder;
   // create one here if there is none.
-  std::string manifestPath = findManifestUpward(".");
   if (manifestPath.empty()) {
     std::string name = sanitizePackageName(cwdBasename());
     if (!isPackageName(name))
@@ -14793,15 +15915,139 @@ static int pkgAdd(const std::string& arg, bool isPath, bool offline,
       if (!ec && !rel.empty()) dep.path = rel.generic_string();
     }
   }
-  upsertDependency(manifestPath, dep);
-  PackageResolution res =
-      resolvePackages(manifestPath, offline, ResolveMode::Install);
+  PackageResolution res;
+  try {
+    upsertDependency(manifestPath, dep);
+    res = resolvePackages(manifestPath, offline,
+                          ResolveMode::Install);
+  } catch (...) {
+    if (registryAdd) rollback();
+    throw;
+  }
+  if (registryAdd && !regSha256.empty()) {
+    std::string installedSha;
+    for (auto& pkg : res.packages)
+      if (pkg.spec.name == dep.name) installedSha = pkg.sha256;
+    if (installedSha != regSha256) {
+      rollback();
+      fail("born.toml", 0, 0,
+           "package '" + dep.name + "' " + regVersion +
+               " hash mismatch: the registry lists sha256 " +
+               regSha256 + " but the installed files hash to " +
+               installedSha +
+               "; born.toml and born.lock were restored, nothing "
+               "was added",
+           "");
+    }
+  }
   if (json) printJsonOk();
   else {
-    printf("added %s\n", dep.name.c_str());
+    if (registryAdd)
+      printf("added %s@%s from registry\n", dep.name.c_str(),
+             regVersion.c_str());
+    else
+      printf("added %s\n", dep.name.c_str());
     printf("ok: %zu package(s) installed\n", res.packages.size());
   }
   return 0;
+}
+
+// `born lsp`, `born debug`, and `born build --debug` in the C++
+// bootstrap: the language server and the debugger are written in
+// Born (src-born/lsp.born, src-born/debug.born) and ship in the
+// Born-built compiler. The bootstrap delegates to a Born-built
+// compiler when one is available -- $BORN_COMPILER first, then
+// the legacy $BORN_LSP_COMPILER, then born-born2 / born-born
+// beside this executable (the self-host build layout) -- and
+// otherwise says plainly how to get one. Delegation replaces
+// this process on Linux and forwards the standard streams on
+// Windows, so the editor or terminal talks to the real tool
+// either way, and debug info emitted through either entry point
+// is byte-identical.
+static std::string ownExePath() {
+#ifdef _WIN32
+  char buf[4096];
+  BornDword n = GetModuleFileNameA(nullptr, buf, sizeof(buf));
+  if (n == 0 || n >= sizeof(buf)) return "";
+  return std::string(buf, n);
+#else
+  char buf[4096];
+  ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return "";
+  buf[n] = '\0';
+  return std::string(buf);
+#endif
+}
+static int delegateToBornCompiler(const std::vector<std::string>& args,
+                                  const std::string& what) {
+  std::vector<std::string> candidates;
+  if (const char* env = getenv("BORN_COMPILER"); env && *env)
+    candidates.push_back(env);
+  if (const char* env = getenv("BORN_LSP_COMPILER"); env && *env)
+    candidates.push_back(env);
+  std::string own = ownExePath();
+  std::filesystem::path ownDir =
+      own.empty() ? std::filesystem::path(".")
+                  : std::filesystem::path(own).parent_path();
+#ifdef _WIN32
+  candidates.push_back((ownDir / "born-born2.exe").string());
+  candidates.push_back((ownDir / "born-born.exe").string());
+#else
+  candidates.push_back((ownDir / "born-born2").string());
+  candidates.push_back((ownDir / "born-born").string());
+#endif
+  std::error_code ec;
+  std::filesystem::path ownCanon =
+      own.empty() ? std::filesystem::path()
+                  : std::filesystem::weakly_canonical(
+                        std::filesystem::absolute(own, ec), ec);
+  for (const std::string& cand : candidates) {
+    std::filesystem::path candPath(cand);
+    if (!std::filesystem::is_regular_file(candPath, ec)) continue;
+    std::filesystem::path candCanon = std::filesystem::weakly_canonical(
+        std::filesystem::absolute(candPath, ec), ec);
+    if (!ownCanon.empty() && candCanon == ownCanon) continue;
+#ifdef _WIN32
+    std::string cmdLine = winQuoteArg(cand);
+    for (const std::string& arg : args) cmdLine += " " + winQuoteArg(arg);
+    BornStartupInfoA startup{};
+    startup.cb = sizeof(startup);
+    startup.flags = 0x100;  // STARTF_USESTDHANDLES
+    startup.stdInput = GetStdHandle((BornDword)-10);
+    startup.stdOutput = GetStdHandle((BornDword)-11);
+    startup.stdError = GetStdHandle((BornDword)-12);
+    BornProcessInformation info{};
+    std::vector<char> mutableCmd(cmdLine.begin(), cmdLine.end());
+    mutableCmd.push_back('\0');
+    if (!CreateProcessA(nullptr, mutableCmd.data(), nullptr, nullptr, 1, 0,
+                        nullptr, nullptr, &startup, &info))
+      continue;
+    WaitForSingleObject(info.process, 0xFFFFFFFFu);
+    BornDword code = 1;
+    GetExitCodeProcess(info.process, &code);
+    CloseHandle(info.thread);
+    CloseHandle(info.process);
+    return (int)code;
+#else
+    if (access(cand.c_str(), X_OK) != 0) continue;
+    fflush(nullptr);
+    std::vector<char*> execArgs;
+    execArgs.push_back(const_cast<char*>(cand.c_str()));
+    for (const std::string& arg : args)
+      execArgs.push_back(const_cast<char*>(arg.c_str()));
+    execArgs.push_back(nullptr);
+    execv(cand.c_str(), execArgs.data());
+    // execv only returns on failure; try the next candidate.
+#endif
+  }
+  fprintf(stderr,
+          "born %s: this tool is part of the Born-built compiler, "
+          "and this C++ bootstrap could not find one.\n"
+          "Build it with: born build src-born/main.born -o born-born\n"
+          "(then born-born %s, or keep born-born beside this "
+          "executable, or set BORN_COMPILER to its path).\n",
+          what.c_str(), what.c_str());
+  return 2;
 }
 
 static int runMain(int argc, char** argv, bool json) {
@@ -14828,9 +16074,28 @@ static int runMain(int argc, char** argv, bool json) {
     return 0;
   }
   if (cmd == "--help" || cmd == "help" || cmd == "-h") { printUsage(); return 0; }
+  if (cmd == "lsp") {
+    if (argc > 2)
+      return cliFail(std::string("unknown option '") + argv[2] +
+                     "' for born lsp");
+    return delegateToBornCompiler({"lsp"}, "lsp");
+  }
+  if (cmd == "debug" ||
+      (cmd == "build" && [&] {
+         for (int i = 2; i < argc; i++) {
+           std::string arg = argv[i];
+           if (arg == "-o" || arg == "--target") { i++; continue; }
+           if (arg == "--debug") return true;
+         }
+         return false;
+       }())) {
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; i++) args.push_back(argv[i]);
+    return delegateToBornCompiler(args, cmd);
+  }
   if (cmd != "build" && cmd != "check" && cmd != "fmt" &&
       cmd != "emit-runtime" && cmd != "init" && cmd != "add" &&
-      cmd != "install")
+      cmd != "install" && cmd != "search")
     return cliFail("unknown command '" + cmd + "'", true);
   std::string positional;  // source file, package name, or git URL
   std::string outputPath;
@@ -14867,7 +16132,7 @@ static int runMain(int argc, char** argv, bool json) {
       addPath = argv[++i];
     } else if (arg == "--offline") {
       if (cmd != "build" && cmd != "check" && cmd != "install" &&
-          cmd != "add")
+          cmd != "add" && cmd != "search")
         return cliFail("unknown option '--offline' for born " + cmd);
       offline = true;
     } else if (arg == "--json") {
@@ -14889,10 +16154,13 @@ static int runMain(int argc, char** argv, bool json) {
                      "' for born install");
     return pkgInstall(offline, json);
   }
+  if (cmd == "search") return pkgSearch(positional, offline, json);
   if (cmd == "add") {
     if (addPath.empty() && positional.empty())
       return cliFail(
-          "born add needs a git URL or --path <dir>", true);
+          "born add needs a package name, a git URL, or --path "
+          "<dir>",
+          true);
     return pkgAdd(addPath.empty() ? positional : addPath,
                   !addPath.empty(), offline, json);
   }

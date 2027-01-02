@@ -46,6 +46,23 @@ import "parser.born"
 // False only for emit-runtime: the runtime entry file has no start
 // block (C++ Loader.requireStart).
 var loadRequireStart bool = true
+
+// In-memory source overrides, keyed by canonical path, for the
+// language server (src-born/lsp.born): an editor buffer that has
+// not been saved yet is checked as if it were the file on disk,
+// so imports resolve relative to the real path. The CLI never
+// sets these; with no overrides the loader reads from disk
+// exactly as before.
+var loadSourceOverrides map str str = map()
+
+fun loadSetSourceOverride(canonPath str, text str)
+  loadSourceOverrides[canonPath] = text
+end
+
+fun loadClearSourceOverrides()
+  var empty map str str = map()
+  loadSourceOverrides = empty
+end
 var loadStackCanon list str = []
 var loadStackDisplay list str = []
 var loadStackCount = 0
@@ -173,6 +190,27 @@ end
 fun loadReadFileText(path str) bool
   loadReadSrc = ""
   loadReadErr = ""
+  var canon = loadCanonical(path)
+  if has(loadSourceOverrides, canon)
+    var text = loadSourceOverrides[canon]
+    if len(text) > maxSourceBytes
+      loadReadErr = path + " is too large (source limit is 64 MiB)"
+      ret false
+    end
+    var nulAt = str.indexOf(text, str.char(0))
+    if nulAt >= 0
+      var nulLine = 1
+      for i in 0..nulAt
+        if str.byte(text, i) == 10
+          nulLine += 1
+        end
+      end
+      loadReadErr = path + " contains a NUL byte at line " + str(nulLine) + " (Born source is plain text)"
+      ret false
+    end
+    loadReadSrc = text
+    ret true
+  end
   if not fs.exists(path)
     loadReadErr = "cannot open " + path
     ret false

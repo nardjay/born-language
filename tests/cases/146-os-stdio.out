@@ -1,0 +1,6 @@
+no-newline!
+[hello]
+[ world]
+[rest-bytes]
+eof=0
+os.readStdin: maxBytes must be positive

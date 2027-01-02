@@ -1,12 +1,16 @@
 // Born compiler CLI, ported from src/born.cpp (printError /
 // printJsonError / printUsage / runMain / main). Commands:
 //   born init [name]
-//   born add <git-url>[@ref] | born add --path <dir>
+//   born add <name>[@version] | born add <git-url>[@ref] |
+//     born add --path <dir>
+//   born search [text] [--offline]
 //   born install [--offline]
-//   born build [file.born] [-o <output>] [--target windows|linux|wasm] [--offline] [--json]
+//   born build [file.born] [-o <output>] [--target windows|linux|wasm] [--debug] [--offline] [--json]
+//   born debug [file.born] [--break <spec>] [--offline] [-- <program args>]
 //   born check [file.born] [--offline] [--json]
 //   born fmt <file.born> [--check] [--json]
 //   born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]
+//   born lsp                 language server on stdio (LSP)
 //   born --version
 // Exit codes match the C++ compiler: 0 success, 1 compile or file
 // error, 2 CLI usage error. --json prints exactly one JSON object
@@ -27,7 +31,13 @@
 //              target is "linux" or "windows");
 //              cgEmitRuntimeJson(prog, target) -> str (runtime JSON)
 //   fmt:       formatSource(src) -> str
-//   package:   pkgInit / pkgAdd / pkgInstall /
+//   debug:     dbgTransform(prog, breakSpecs, target, sourcePath,
+//              version) -> .bdbg text; instruments the checked
+//              program in place for born debug / build --debug
+//              (SPEC 13.4). The prompt itself is
+//              debug-runtime.born, embedded via the generated
+//              debug-data.born (tools/gen_debug_data.py).
+//   package:   pkgInit / pkgAdd / pkgInstall / pkgSearchRegistry /
 //              pkgResolveManifestPath / pkgFindManifestForFile /
 //              pkgFindManifestCwd / pkgEntryFor (born.toml
 //              packages; resolution sets the loader package map
@@ -54,6 +64,7 @@
 import fs
 import os
 import str
+import time
 import "common.born"
 import "lexer.born"
 import "parser.born"
@@ -66,8 +77,10 @@ import "wasm.born"
 import "runtime-data.born"
 import "fmt.born"
 import "package.born"
+import "lsp.born"
+import "debug.born"
 
-fix BORN_VERSION = "2.8.0"
+fix BORN_VERSION = "3.0.0"
 
 type CliDiag
   file str
@@ -80,7 +93,7 @@ type CliDiag
 end
 
 fun cliPrintUsage()
-  out "Born {BORN_VERSION}\n\nUsage:\n  born init [name] [--json]\n  born add <git-url>[@ref] [--offline] [--json]\n  born add --path <dir> [--offline] [--json]\n  born install [--offline] [--json]\n  born build [file.born] [-o <output>] [--target windows|linux|wasm] [--offline] [--json]\n  born check [file.born] [--offline] [--json]\n  born fmt <file.born> [--check] [--json]\n  born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux,\nor a WebAssembly module with --target wasm (plus a host .html page).\nThe default target is the operating system the compiler runs on.\nWith no file, build and check use the package in born.toml\n(found upward from the working directory) and build writes an\nexecutable named after the package. Dependencies in born.toml\nare resolved for build and check (born.lock is verified);\ninit creates a package, add adds a dependency, and install\nfetches dependencies and writes born.lock. --offline forbids\nfetching. check reports compile errors without building. fmt\nrewrites a file in the canonical style (--check only reports).\n--json prints machine-readable diagnostics for tools and AI."
+  out "Born {BORN_VERSION}\n\nUsage:\n  born init [name] [--json]\n  born add <name>[@version] [--offline] [--json]\n  born add <git-url>[@ref] [--offline] [--json]\n  born add --path <dir> [--offline] [--json]\n  born search [text] [--offline] [--json]\n  born install [--offline] [--json]\n  born build [file.born] [-o <output>] [--target windows|linux|wasm] [--debug] [--offline] [--json]\n  born debug [file.born] [--break <line|file:line|function>] [--offline] [-- <program args>]\n  born check [file.born] [--offline] [--json]\n  born fmt <file.born> [--check] [--json]\n  born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]\n  born lsp\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux,\nor a WebAssembly module with --target wasm (plus a host .html page).\nThe default target is the operating system the compiler runs on.\nWith no file, build and check use the package in born.toml\n(found upward from the working directory) and build writes an\nexecutable named after the package. Dependencies in born.toml\nare resolved for build and check (born.lock is verified);\ninit creates a package, add adds a dependency (by registry\nname, git URL, or local path), search lists registry packages,\nand install fetches dependencies and writes born.lock. The\nregistry index URL comes from $BORN_REGISTRY, else [registry]\nurl in born.toml, else the default Born registry. --offline\nforbids fetching. check reports compile errors without building. fmt\nrewrites a file in the canonical style (--check only reports).\n--json prints machine-readable diagnostics for tools and AI.\nlsp runs the Born language server on stdio (diagnostics,\ncompletion, hover, definition, symbols, formatting) for editors\nthat speak the Language Server Protocol; see editors/vscode/.\nbuild --debug writes an instrumented executable plus a .bdbg\ndebug-info file beside it; debug builds and runs one under the\nBorn debugger prompt (break/step/next/print/backtrace, help\ninside). Debug builds are native only (no wasm target)."
 end
 
 fun cliTruncate(s str, cap int) str
@@ -642,10 +655,11 @@ fun cliReadSource(path str) str
   ret text
 end
 
-// born init / add / install. Success prints one line (or the
-// usual JSON ok object); package errors fail through
-// compileError and are reported by the caller like compile
-// errors, usage errors exit 2.
+// born init / add / search / install. Success prints the
+// command message (or the usual JSON ok object; search prints
+// one line per package, or a JSON packages array); package
+// errors fail through compileError and are reported by the
+// caller like compile errors, usage errors exit 2.
 fun cliRunPackageCmd(cmd str, args list str, jsonMode bool) int
   var jsonOut = jsonMode
   var nameArg = ""
@@ -664,13 +678,15 @@ fun cliRunPackageCmd(cmd str, args list str, jsonMode bool) int
         ret cliFail(jsonOut, "--path needs a directory", false)
       end
       if pathDir != "" or spec != ""
-        ret cliFail(jsonOut, "born add takes either a git URL or --path <dir>, not both", false)
+        ret cliFail(jsonOut, "born add takes either a package name, a git URL, or --path <dir>, not both", false)
       end
       i += 1
       pathDir = args[i]
     else if len(arg) > 0 and str.byte(arg, 0) != 45 and cmd == "init" and nameArg == ""
       nameArg = arg
     else if len(arg) > 0 and str.byte(arg, 0) != 45 and cmd == "add" and spec == "" and pathDir == ""
+      spec = arg
+    else if len(arg) > 0 and str.byte(arg, 0) != 45 and cmd == "search" and spec == ""
       spec = arg
     else
       ret cliFail(jsonOut, "unknown option '" + arg + "' for born " + cmd, false)
@@ -686,15 +702,50 @@ fun cliRunPackageCmd(cmd str, args list str, jsonMode bool) int
     end
     ret 0
   end
+  if cmd == "search"
+    var lines = pkgSearchRegistry(spec, offline)
+    if jsonOut
+      var items list str = []
+      for line in lines
+        var fields = str.split(line, "\t")
+        var versions list str = []
+        for version in str.split(fields[1], ", ")
+          push(versions, "\"" + cliJsonEscape(version) + "\"")
+        end
+        push(items, "\{\"name\":\"" + cliJsonEscape(fields[0]) + "\",\"versions\":[" + str.join(versions, ",") + "],\"description\":\"" + cliJsonEscape(fields[2]) + "\"\}")
+      end
+      out "\{\"ok\":true,\"packages\":[" + str.join(items, ",") + "]\}"
+    else if len(lines) == 0
+      if spec == ""
+        out "registry lists no packages"
+      else
+        out "no packages match '" + spec + "'"
+      end
+    else
+      for line in lines
+        var fields = str.split(line, "\t")
+        if fields[2] != ""
+          out fields[0] + " " + fields[1] + " - " + fields[2]
+        else
+          out fields[0] + " " + fields[1]
+        end
+      end
+    end
+    ret 0
+  end
   if cmd == "add" and spec == "" and pathDir == ""
-    ret cliFail(jsonOut, "born add needs a git URL or --path <dir>", true)
+    ret cliFail(jsonOut, "born add needs a package name, a git URL, or --path <dir>", true)
   end
-  var count = 0
   if cmd == "add"
-    count = pkgAdd(spec, pathDir, offline)
-  else
-    count = pkgInstall(offline)
+    var msg = pkgAdd(spec, pathDir, offline)
+    if jsonOut
+      cliPrintJsonOk()
+    else
+      out msg
+    end
+    ret 0
   end
+  var count = pkgInstall(offline)
   if jsonOut
     cliPrintJsonOk()
   else
@@ -721,23 +772,59 @@ fun cliRun(args list str, jsonMode bool) int
     cliPrintUsage()
     ret 0
   end
-  if cmd == "init" or cmd == "add" or cmd == "install"
+  if cmd == "init" or cmd == "add" or cmd == "install" or cmd == "search"
     ret cliRunPackageCmd(cmd, args, jsonOut)
   end
-  if cmd != "build" and cmd != "check" and cmd != "fmt" and cmd != "emit-runtime"
+  if cmd == "lsp"
+    if len(args) > 1
+      ret cliFail(jsonOut, "unknown option '" + args[1] + "' for born lsp", false)
+    end
+    lspVersion = BORN_VERSION
+    var lspCode = 1
+    try
+      lspCode = lspRun()
+    else err
+      os.err("born lsp: " + err)
+      lspCode = 1
+    end
+    ret lspCode
+  end
+  if cmd != "build" and cmd != "check" and cmd != "fmt" and cmd != "emit-runtime" and cmd != "debug"
     ret cliFail(jsonOut, "unknown command '" + cmd + "'", true)
   end
   var sourcePath = ""
   var outputPath = ""
   var fmtCheck = false
   var offline = false
+  var debugBuild = false
+  var breakSpecs list str = []
+  var progArgs list str = []
+  var seenDashDash = false
   // The default target is the operating system the compiler runs
   // on, which is the target this binary was built for.
   var target = os.name()
   var i = 1
   while i < len(args)
     var arg = args[i]
-    if arg == "-o"
+    if seenDashDash
+      push(progArgs, arg)
+    else if arg == "--" and cmd == "debug"
+      seenDashDash = true
+    else if arg == "--debug"
+      if cmd != "build"
+        ret cliFail(jsonOut, "unknown option '--debug' for born " + cmd, false)
+      end
+      debugBuild = true
+    else if arg == "--break"
+      if cmd != "debug"
+        ret cliFail(jsonOut, "unknown option '--break' for born " + cmd, false)
+      end
+      if i + 1 >= len(args)
+        ret cliFail(jsonOut, "--break needs a line, file:line, or function name", false)
+      end
+      i += 1
+      push(breakSpecs, args[i])
+    else if arg == "-o"
       if cmd != "build" and cmd != "emit-runtime"
         ret cliFail(jsonOut, "unknown option '-o' for born " + cmd, false)
       end
@@ -762,7 +849,7 @@ fun cliRun(args list str, jsonMode bool) int
       end
     else if arg == "--json"
       jsonOut = true
-    else if arg == "--offline" and (cmd == "build" or cmd == "check")
+    else if arg == "--offline" and (cmd == "build" or cmd == "check" or cmd == "debug")
       offline = true
     else if arg == "--check" and cmd == "fmt"
       fmtCheck = true
@@ -773,8 +860,14 @@ fun cliRun(args list str, jsonMode bool) int
     end
     i += 1
   end
-  if sourcePath == "" and cmd != "build" and cmd != "check"
+  if sourcePath == "" and cmd != "build" and cmd != "check" and cmd != "debug"
     ret cliFail(jsonOut, "missing source file", true)
+  end
+  if cmd == "debug" and jsonOut
+    ret cliFail(false, "born debug does not support --json (the program owns stdout)", false)
+  end
+  if debugBuild and target == "wasm"
+    ret cliFail(jsonOut, "--debug is not supported for --target wasm (debug builds are native linux/windows)", false)
   end
 
   if cmd == "fmt"
@@ -826,11 +919,11 @@ fun cliRun(args list str, jsonMode bool) int
   // gives the package map for package imports. No manifest
   // means no packages. emit-runtime never resolves packages.
   var packageName = ""
-  if cmd == "build" or cmd == "check"
+  if cmd == "build" or cmd == "check" or cmd == "debug"
     if sourcePath == ""
       var manifestPath = pkgFindManifestCwd()
       if manifestPath == ""
-        ret cliFail(jsonOut, "missing source file (and no born.toml found; run: born init, or born build <file.born>)", true)
+        ret cliFail(jsonOut, "missing source file (and no born.toml found; run: born init, or born " + cmd + " <file.born>)", true)
       end
       var project = pkgResolveManifestPath(manifestPath, offline, false)
       loadSetPackageMap(project.packages)
@@ -882,9 +975,13 @@ fun cliRun(args list str, jsonMode bool) int
     end
   end
 
+  if cmd == "debug"
+    outputPath = cliDebugTempPath()
+  end
+
   gAllowRaw = cmd == "emit-runtime"
   var prog = loadProgramEx(sourcePath, cmd != "emit-runtime")
-  if cmd == "build"
+  if cmd == "build" or cmd == "debug"
     // The output must not overwrite an imported file either.
     var files = keys(gSourceLines)
     sort(files)
@@ -904,7 +1001,16 @@ fun cliRun(args list str, jsonMode bool) int
     end
     ret 0
   end
-  optimizeProgram(prog)
+  var bdbgText = ""
+  if debugBuild or cmd == "debug"
+    // Instrumented build: transform, check the merged program
+    // again, and skip the optimizer so stepping is exact.
+    bdbgText = dbgTransform(prog, breakSpecs, target, sourcePath, BORN_VERSION)
+    checkProgram(prog)
+  else
+    cgDebugTrapName = ""
+    optimizeProgram(prog)
+  end
   if cmd == "emit-runtime"
     var jsonOut = ""
     if target == "wasm"
@@ -932,6 +1038,12 @@ fun cliRun(args list str, jsonMode bool) int
     compileError(outputPath, 0, 0, "cannot write " + outputPath)
     ret 1
   end
+  if bdbgText != ""
+    if not cliTryWriteText(outputPath + ".bdbg", bdbgText)
+      compileError(outputPath + ".bdbg", 0, 0, "cannot write " + outputPath + ".bdbg")
+      ret 1
+    end
+  end
   if target == "wasm"
     // Minimal host page beside the .wasm: glue only (instantiate,
     // stdout, virtual FS); the program itself is Born WebAssembly.
@@ -947,10 +1059,61 @@ fun cliRun(args list str, jsonMode bool) int
   if os.name() == "linux"
     fs.chmod(outputPath, 493)
   end
+  if cmd == "debug"
+    var runCmd list str = [outputPath]
+    for progArg in progArgs
+      push(runCmd, progArg)
+    end
+    var runCode = 1
+    var runFailed = false
+    try
+      runCode = os.run(runCmd)
+    else err
+      os.err("born debug: cannot run " + outputPath + ": " + err)
+      runFailed = true
+    end
+    fs.remove(outputPath)
+    fs.remove(outputPath + ".bdbg")
+    if runFailed
+      ret 1
+    end
+    ret runCode
+  end
   if jsonOut
     cliPrintJsonOk()
   end
   ret 0
+end
+
+// Temporary executable path for born debug, in TMPDIR/TEMP/TMP
+// or the working directory, unique enough for concurrent runs.
+fun cliDebugTempPath() str
+  var dir = os.env("TMPDIR")
+  if dir == ""
+    dir = os.env("TEMP")
+  end
+  if dir == ""
+    dir = os.env("TMP")
+  end
+  if dir == ""
+    dir = "."
+  end
+  var suffix = ""
+  if os.name() == "windows"
+    suffix = ".exe"
+  end
+  var attempt = 0
+  while true
+    var path = dir + "/born-debug-" + str(time.millis()) + "-" + str(attempt) + suffix
+    if not fs.exists(path)
+      if dir == "."
+        ret "./" + str.slice(path, 2, len(path))
+      end
+      ret path
+    end
+    attempt += 1
+  end
+  ret ""
 end
 
 start
@@ -962,7 +1125,7 @@ start
   var i = 0
   while i < len(args)
     var arg = args[i]
-    if arg == "-o" or arg == "--target" or arg == "--path"
+    if arg == "-o" or arg == "--target" or arg == "--path" or arg == "--break"
       i += 2
       continue
     end

@@ -1,0 +1,20 @@
+import os
+
+start
+  os.writeStdout("no-newline")
+  os.writeStdout("!\n")
+  var first = os.readStdin(5)
+  out "[{first}]"
+  var line = ask
+  out "[{line}]"
+  var rest = os.readStdin(100)
+  out "[{rest}]"
+  var eof = os.readStdin(10)
+  out "eof={len(eof)}"
+  try
+    var bad = os.readStdin(0)
+    out "bad {bad}"
+  else err
+    out err
+  end
+end

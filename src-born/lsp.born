@@ -1,0 +1,3024 @@
+// Born language server (`born lsp`), written in Born (2.9.0).
+//
+// Speaks the Language Server Protocol over stdio with
+// Content-Length framing: initialize / initialized / shutdown /
+// exit, textDocument/didOpen / didChange (full sync) / didSave /
+// didClose with publishDiagnostics from the real checker,
+// completion, hover, definition, documentSymbol, and formatting
+// (the real `born fmt` formatter). Diagnostics run the same
+// loader + checker as `born check`, with open editor buffers
+// registered as loader source overrides so unsaved text is
+// checked in place and imports resolve relative to the real
+// file. Package imports resolve offline from born.toml /
+// born.lock; the server never fetches from the network (run
+// `born install` first, exactly like `born build --offline`).
+//
+// Positions: the Born lexer counts columns in bytes. The server
+// negotiates positionEncoding like the spec says: utf-16 by
+// default, utf-8 only when the client offers utf-8 without
+// utf-16. Byte columns from the checker and from symbol scans
+// are converted through the line text, decoding UTF-8, so a
+// diagnostic after an emoji or an accented character still
+// lands on the right character in both encodings.
+//
+// Robustness: header blocks are capped at 64 KiB, message bodies
+// at 64 MiB, JSON nesting at 128 and JSON nodes at 2,000,000.
+// Malformed JSON gets a -32700 parse error, an unknown request
+// method -32601, requests before initialize -32002, requests
+// after shutdown -32600, and a handler failure -32603; the
+// server keeps running after every one of those. A header block
+// without a valid Content-Length cannot be resynchronized
+// reliably, so it gets a parse error and the server tries the
+// next block, giving up after 100 bad blocks in a row. EOF on
+// stdin ends the server (exit code 0 after shutdown, else 1);
+// the exit notification does the same, per the spec.
+//
+// Known limits, stated plainly: the checker stops at the first
+// error, so one diagnostic is published per check (in the file
+// the error belongs to, which may be an imported file).
+// Completion / hover / definition / symbols are lexical scans
+// of the document and its imports (they keep working while the
+// code does not parse yet), so inferred local types come from
+// the declaration text, not from full type inference. A file
+// with no top-level start block is checked as a module (no
+// missing-start error); a file with one is checked as a program.
+
+import fs
+import os
+import str
+import "common.born"
+import "lexer.born"
+import "parser.born"
+import "checker.born"
+import "loader.born"
+import "fmt.born"
+import "package.born"
+
+fix lspMaxBody = 67108864
+fix lspMaxHeader = 65536
+
+var lspVersion = "2.11.0"
+var lspEncoding = "utf-16"
+var lspInitialized = false
+var lspShutdown = false
+var lspHierSymbols = false
+var lspBadHeaders = 0
+var lspCurIdJson = "null"
+var lspCurHasId = false
+var lspErrorCode = 0
+var lspErrorMsg = ""
+var lspDiagUris list str = []
+var lspPkgCacheKey = ""
+var lspPkgCacheErr = ""
+var lspPkgCacheMap map str str = map()
+var lspPkgCacheReady = false
+
+type LspDoc
+  uri str
+  path str
+  text str
+  version int
+end
+
+var lspDocs list LspDoc = []
+
+// ------------------------------------------------------------------ JSON
+
+type LspJson
+  kind str
+  sval str
+  ival int
+  bval bool
+  kids list LspJson
+  keys list str
+end
+
+fun lspJMake(kind str) LspJson
+  var kids list LspJson = []
+  var keys list str = []
+  ret LspJson { kind: kind, sval: "", ival: 0, bval: false, kids: kids, keys: keys }
+end
+
+fun lspJNull() LspJson
+  ret lspJMake("null")
+end
+
+var lspJText = ""
+var lspJPos = 0
+var lspJErr = false
+var lspJNodes = 0
+
+fun lspJPeek() int
+  if lspJPos < len(lspJText)
+    ret str.byte(lspJText, lspJPos)
+  end
+  ret 0
+end
+
+fun lspJSkipWs()
+  while lspJPos < len(lspJText)
+    var c = str.byte(lspJText, lspJPos)
+    if c == 32 or c == 9 or c == 10 or c == 13
+      lspJPos += 1
+    else
+      break
+    end
+  end
+end
+
+fun lspHexVal(c int) int
+  if c >= 48 and c <= 57
+    ret c - 48
+  end
+  if c >= 97 and c <= 102
+    ret c - 87
+  end
+  if c >= 65 and c <= 70
+    ret c - 55
+  end
+  ret -1
+end
+
+// Encode one Unicode code point as UTF-8 bytes.
+fun lspUtf8Encode(cp int) str
+  if cp < 128
+    ret str.char(cp)
+  end
+  if cp < 2048
+    ret str.char(192 + cp / 64) + str.char(128 + cp % 64)
+  end
+  if cp < 65536
+    ret str.char(224 + cp / 4096) + str.char(128 + (cp / 64) % 64) + str.char(128 + cp % 64)
+  end
+  ret str.char(240 + cp / 262144) + str.char(128 + (cp / 4096) % 64) + str.char(128 + (cp / 64) % 64) + str.char(128 + cp % 64)
+end
+
+fun lspJParseHex4() int
+  if lspJPos + 4 > len(lspJText)
+    lspJErr = true
+    ret 0
+  end
+  var v = 0
+  for i in 0..4
+    var h = lspHexVal(str.byte(lspJText, lspJPos + i))
+    if h < 0
+      lspJErr = true
+      ret 0
+    end
+    v = v * 16 + h
+  end
+  lspJPos += 4
+  ret v
+end
+
+// Parse a JSON string; lspJPos is at the opening quote. Segment
+// slices are joined once at the end so a multi-megabyte document
+// text stays linear instead of quadratic.
+fun lspJParseString() str
+  lspJPos += 1
+  var parts list str = []
+  var segStart = lspJPos
+  while lspJPos < len(lspJText)
+    var c = str.byte(lspJText, lspJPos)
+    if c == 34
+      push(parts, str.slice(lspJText, segStart, lspJPos))
+      lspJPos += 1
+      ret str.join(parts, "")
+    end
+    if c < 32
+      lspJErr = true
+      ret ""
+    end
+    if c != 92
+      lspJPos += 1
+      continue
+    end
+    push(parts, str.slice(lspJText, segStart, lspJPos))
+    lspJPos += 1
+    if lspJPos >= len(lspJText)
+      lspJErr = true
+      ret ""
+    end
+    var e = str.byte(lspJText, lspJPos)
+    lspJPos += 1
+    if e == 34
+      push(parts, "\"")
+    else if e == 92
+      push(parts, "\\")
+    else if e == 47
+      push(parts, "/")
+    else if e == 98
+      push(parts, str.char(8))
+    else if e == 102
+      push(parts, str.char(12))
+    else if e == 110
+      push(parts, "\n")
+    else if e == 114
+      push(parts, "\r")
+    else if e == 116
+      push(parts, "\t")
+    else if e == 117
+      var cp = lspJParseHex4()
+      if lspJErr
+        ret ""
+      end
+      if cp >= 55296 and cp <= 56319
+        // High surrogate: combine with a following low surrogate
+        // when present, else replace with U+FFFD.
+        var combined = 65533
+        if lspJPos + 6 <= len(lspJText) and str.byte(lspJText, lspJPos) == 92 and str.byte(lspJText, lspJPos + 1) == 117
+          var savePos = lspJPos
+          lspJPos += 2
+          var lo = lspJParseHex4()
+          if not lspJErr and lo >= 56320 and lo <= 57343
+            combined = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+          else
+            lspJErr = false
+            lspJPos = savePos
+          end
+        end
+        push(parts, lspUtf8Encode(combined))
+      else if cp >= 56320 and cp <= 57343
+        push(parts, lspUtf8Encode(65533))
+      else
+        push(parts, lspUtf8Encode(cp))
+      end
+    else
+      lspJErr = true
+      ret ""
+    end
+    segStart = lspJPos
+  end
+  lspJErr = true
+  ret ""
+end
+
+fun lspJParseNumber() LspJson
+  var startPos = lspJPos
+  if lspJPeek() == 45
+    lspJPos += 1
+  end
+  if lspJPeek() == 48
+    lspJPos += 1
+  else if lspJPeek() >= 49 and lspJPeek() <= 57
+    while isDigitByte(lspJPeek())
+      lspJPos += 1
+    end
+  else
+    lspJErr = true
+    ret lspJNull()
+  end
+  var isInt = true
+  if lspJPeek() == 46
+    isInt = false
+    lspJPos += 1
+    if not isDigitByte(lspJPeek())
+      lspJErr = true
+      ret lspJNull()
+    end
+    while isDigitByte(lspJPeek())
+      lspJPos += 1
+    end
+  end
+  if lspJPeek() == 101 or lspJPeek() == 69
+    isInt = false
+    lspJPos += 1
+    if lspJPeek() == 43 or lspJPeek() == 45
+      lspJPos += 1
+    end
+    if not isDigitByte(lspJPeek())
+      lspJErr = true
+      ret lspJNull()
+    end
+    while isDigitByte(lspJPeek())
+      lspJPos += 1
+    end
+  end
+  var v = lspJMake("num")
+  v.sval = str.slice(lspJText, startPos, lspJPos)
+  if isInt
+    var neg = str.startsWith(v.sval, "-")
+    var digits = v.sval
+    if neg
+      digits = str.slice(digits, 1, len(digits))
+    end
+    var n = 0
+    for i in 0..len(digits)
+      if n < 461168601842738790
+        n = n * 10 + (str.byte(digits, i) - 48)
+      end
+    end
+    if neg
+      n = 0 - n
+    end
+    v.ival = n
+  end
+  ret v
+end
+
+fun lspJParseValue(depth int) LspJson
+  lspJNodes += 1
+  if lspJNodes > 2000000 or depth > 128
+    lspJErr = true
+    ret lspJNull()
+  end
+  lspJSkipWs()
+  var c = lspJPeek()
+  if c == 123
+    lspJPos += 1
+    var obj = lspJMake("obj")
+    lspJSkipWs()
+    if lspJPeek() == 125
+      lspJPos += 1
+      ret obj
+    end
+    while true
+      lspJSkipWs()
+      if lspJPeek() != 34
+        lspJErr = true
+        ret lspJNull()
+      end
+      var key = lspJParseString()
+      if lspJErr
+        ret lspJNull()
+      end
+      lspJSkipWs()
+      if lspJPeek() != 58
+        lspJErr = true
+        ret lspJNull()
+      end
+      lspJPos += 1
+      var val = lspJParseValue(depth + 1)
+      if lspJErr
+        ret lspJNull()
+      end
+      push(obj.keys, key)
+      push(obj.kids, val)
+      lspJSkipWs()
+      if lspJPeek() == 44
+        lspJPos += 1
+        continue
+      end
+      if lspJPeek() == 125
+        lspJPos += 1
+        ret obj
+      end
+      lspJErr = true
+      ret lspJNull()
+    end
+  end
+  if c == 91
+    lspJPos += 1
+    var arr = lspJMake("arr")
+    lspJSkipWs()
+    if lspJPeek() == 93
+      lspJPos += 1
+      ret arr
+    end
+    while true
+      var item = lspJParseValue(depth + 1)
+      if lspJErr
+        ret lspJNull()
+      end
+      push(arr.kids, item)
+      lspJSkipWs()
+      if lspJPeek() == 44
+        lspJPos += 1
+        continue
+      end
+      if lspJPeek() == 93
+        lspJPos += 1
+        ret arr
+      end
+      lspJErr = true
+      ret lspJNull()
+    end
+  end
+  if c == 34
+    var s = lspJParseString()
+    if lspJErr
+      ret lspJNull()
+    end
+    var v = lspJMake("str")
+    v.sval = s
+    ret v
+  end
+  if c == 116 and str.slice(lspJText, lspJPos, lspJPos + 4) == "true"
+    lspJPos += 4
+    var v = lspJMake("bool")
+    v.bval = true
+    ret v
+  end
+  if c == 102 and str.slice(lspJText, lspJPos, lspJPos + 5) == "false"
+    lspJPos += 5
+    ret lspJMake("bool")
+  end
+  if c == 110 and str.slice(lspJText, lspJPos, lspJPos + 4) == "null"
+    lspJPos += 4
+    ret lspJNull()
+  end
+  if c == 45 or isDigitByte(c)
+    ret lspJParseNumber()
+  end
+  lspJErr = true
+  ret lspJNull()
+end
+
+fun lspJParse(text str) LspJson
+  lspJText = text
+  lspJPos = 0
+  lspJErr = false
+  lspJNodes = 0
+  var v = lspJParseValue(0)
+  if lspJErr
+    ret lspJNull()
+  end
+  lspJSkipWs()
+  if lspJPos != len(lspJText)
+    lspJErr = true
+    ret lspJNull()
+  end
+  ret v
+end
+
+fun lspJHas(v LspJson, key str) bool
+  if v.kind != "obj"
+    ret false
+  end
+  ret containsStr(v.keys, key)
+end
+
+fun lspJGet(v LspJson, key str) LspJson
+  if v.kind == "obj"
+    var i = len(v.keys) - 1
+    while i >= 0
+      if v.keys[i] == key
+        ret v.kids[i]
+      end
+      i -= 1
+    end
+  end
+  ret lspJNull()
+end
+
+fun lspJStr(v LspJson, key str) str
+  var got = lspJGet(v, key)
+  if got.kind == "str"
+    ret got.sval
+  end
+  ret ""
+end
+
+fun lspJInt(v LspJson, key str, fallback int) int
+  var got = lspJGet(v, key)
+  if got.kind == "num"
+    ret got.ival
+  end
+  ret fallback
+end
+
+// JSON string quoting. Invalid UTF-8 bytes (a checker message can
+// carry them from a source name) become U+FFFD so the output is
+// always valid JSON.
+fun lspQuote(s str) str
+  var parts list str = []
+  push(parts, "\"")
+  var hex = "0123456789abcdef"
+  var i = 0
+  while i < len(s)
+    var c = str.byte(s, i)
+    if c == 34
+      push(parts, "\\\"")
+      i += 1
+      continue
+    end
+    if c == 92
+      push(parts, "\\\\")
+      i += 1
+      continue
+    end
+    if c == 10
+      push(parts, "\\n")
+      i += 1
+      continue
+    end
+    if c == 13
+      push(parts, "\\r")
+      i += 1
+      continue
+    end
+    if c == 9
+      push(parts, "\\t")
+      i += 1
+      continue
+    end
+    if c < 32
+      push(parts, "\\u00" + str.slice(hex, c / 16, c / 16 + 1) + str.slice(hex, c % 16, c % 16 + 1))
+      i += 1
+      continue
+    end
+    if c < 128
+      push(parts, str.slice(s, i, i + 1))
+      i += 1
+      continue
+    end
+    var seqLen = 0
+    var cp = 0
+    var minCp = 0
+    if c >= 194 and c <= 223
+      seqLen = 2
+      cp = c % 32
+      minCp = 128
+    else if c >= 224 and c <= 239
+      seqLen = 3
+      cp = c % 16
+      minCp = 2048
+    else if c >= 240 and c <= 244
+      seqLen = 4
+      cp = c % 8
+      minCp = 65536
+    end
+    var valid = seqLen > 0 and i + seqLen <= len(s)
+    if valid
+      for j in 1..seqLen
+        var cc = str.byte(s, i + j)
+        if cc < 128 or cc >= 192
+          valid = false
+          break
+        end
+        cp = cp * 64 + (cc - 128)
+      end
+    end
+    if valid and (cp < minCp or cp > 1114111 or (cp >= 55296 and cp <= 57343))
+      valid = false
+    end
+    if valid
+      push(parts, str.slice(s, i, i + seqLen))
+      i += seqLen
+    else
+      push(parts, "\\ufffd")
+      i += 1
+    end
+  end
+  push(parts, "\"")
+  ret str.join(parts, "")
+end
+
+fun lspIdToJson(id LspJson) str
+  if id.kind == "num"
+    ret id.sval
+  end
+  if id.kind == "str"
+    ret lspQuote(id.sval)
+  end
+  ret "null"
+end
+
+// ------------------------------------------------------------------ text
+
+fun lspTrim(s str) str
+  ret str.trim(s)
+end
+
+fun lspIndentOf(line str) int
+  var n = 0
+  while n < len(line) and (str.byte(line, n) == 32 or str.byte(line, n) == 9)
+    n += 1
+  end
+  ret n
+end
+
+fun lspIsIdentByte(c int) bool
+  ret isAlnumByte(c) or c == 95
+end
+
+// The line with any // comment removed, string literals kept.
+fun lspStripComment(line str) str
+  var inStr = false
+  var i = 0
+  while i < len(line)
+    var c = str.byte(line, i)
+    if inStr
+      if c == 92
+        i += 2
+        continue
+      end
+      if c == 34
+        inStr = false
+      end
+      i += 1
+      continue
+    end
+    if c == 34
+      inStr = true
+      i += 1
+      continue
+    end
+    if c == 47 and i + 1 < len(line) and str.byte(line, i + 1) == 47
+      ret str.slice(line, 0, i)
+    end
+    i += 1
+  end
+  ret line
+end
+
+fun lspCodeLine(line str) str
+  ret lspTrim(lspStripComment(line))
+end
+
+fun lspStartsWord(s str, word str) bool
+  if not str.startsWith(s, word)
+    ret false
+  end
+  if len(s) == len(word)
+    ret true
+  end
+  ret not lspIsIdentByte(str.byte(s, len(word)))
+end
+
+fun lspFirstWord(s str) str
+  var i = 0
+  while i < len(s) and lspIsIdentByte(str.byte(s, i))
+    i += 1
+  end
+  ret str.slice(s, 0, i)
+end
+
+fun lspLinesOf(text str) list str
+  var lines = splitLines(text)
+  for i in 0..len(lines)
+    if str.endsWith(lines[i], "\r")
+      lines[i] = str.slice(lines[i], 0, len(lines[i]) - 1)
+    end
+  end
+  ret lines
+end
+
+fun lspLineAt(lines list str, idx int) str
+  if idx >= 0 and idx < len(lines)
+    ret lines[idx]
+  end
+  ret ""
+end
+
+// Decode the UTF-8 sequence at byte i. Returns the code point,
+// or -1 for an invalid byte; lspSeqLen gets the byte length.
+var lspSeqLen = 1
+
+fun lspDecodeUtf8(s str, i int) int
+  lspSeqLen = 1
+  if i < 0 or i >= len(s)
+    ret -1
+  end
+  var c = str.byte(s, i)
+  if c < 128
+    ret c
+  end
+  var seqLen = 0
+  var cp = 0
+  var minCp = 0
+  if c >= 194 and c <= 223
+    seqLen = 2
+    cp = c % 32
+    minCp = 128
+  else if c >= 224 and c <= 239
+    seqLen = 3
+    cp = c % 16
+    minCp = 2048
+  else if c >= 240 and c <= 244
+    seqLen = 4
+    cp = c % 8
+    minCp = 65536
+  else
+    ret -1
+  end
+  if i + seqLen > len(s)
+    ret -1
+  end
+  for j in 1..seqLen
+    var cc = str.byte(s, i + j)
+    if cc < 128 or cc >= 192
+      ret -1
+    end
+    cp = cp * 64 + (cc - 128)
+  end
+  if cp < minCp or cp > 1114111 or (cp >= 55296 and cp <= 57343)
+    ret -1
+  end
+  lspSeqLen = seqLen
+  ret cp
+end
+
+// Byte column (0-based) in a line -> LSP character units.
+fun lspByteToUnits(line str, byteCol int) int
+  var col = byteCol
+  if col < 0
+    col = 0
+  end
+  if col > len(line)
+    col = len(line)
+  end
+  if lspEncoding == "utf-8"
+    ret col
+  end
+  var units = 0
+  var i = 0
+  while i < col
+    var cp = lspDecodeUtf8(line, i)
+    if cp < 0
+      units += 1
+      i += 1
+    else
+      if cp >= 65536
+        units += 2
+      else
+        units += 1
+      end
+      i += lspSeqLen
+    end
+  end
+  ret units
+end
+
+// LSP character units -> byte column (0-based) in a line. A
+// position inside a surrogate pair or past the end clamps to the
+// nearest character boundary.
+fun lspUnitsToByte(line str, units int) int
+  if units <= 0
+    ret 0
+  end
+  if lspEncoding == "utf-8"
+    if units > len(line)
+      ret len(line)
+    end
+    ret units
+  end
+  var count = 0
+  var i = 0
+  while i < len(line)
+    if count >= units
+      ret i
+    end
+    var cp = lspDecodeUtf8(line, i)
+    if cp < 0
+      count += 1
+      i += 1
+    else
+      if cp >= 65536
+        count += 2
+      else
+        count += 1
+      end
+      i += lspSeqLen
+    end
+  end
+  ret len(line)
+end
+
+fun lspPosJson(line str, lineIdx int, byteCol int) str
+  ret "\{\"line\":" + str(lineIdx) + ",\"character\":" + str(lspByteToUnits(line, byteCol)) + "\}"
+end
+
+fun lspRangeJson(lines list str, startLine int, startCol int, endLine int, endCol int) str
+  var sLine = startLine
+  var eLine = endLine
+  if sLine < 0
+    sLine = 0
+  end
+  if eLine < sLine
+    eLine = sLine
+  end
+  ret "\{\"start\":" + lspPosJson(lspLineAt(lines, sLine), sLine, startCol) + ",\"end\":" + lspPosJson(lspLineAt(lines, eLine), eLine, endCol) + "\}"
+end
+
+// Word at a byte column, plus a qualifier before a dot
+// (fs.read -> qualifier fs, word read). Results in globals.
+var lspWord = ""
+var lspWordStart = 0
+var lspWordEnd = 0
+var lspQualifier = ""
+
+fun lspWordAt(line str, byteCol int) bool
+  lspWord = ""
+  lspQualifier = ""
+  var col = byteCol
+  if col < 0
+    col = 0
+  end
+  if col > len(line)
+    col = len(line)
+  end
+  var startPos = col
+  while startPos > 0 and lspIsIdentByte(str.byte(line, startPos - 1))
+    startPos -= 1
+  end
+  var endPos = col
+  while endPos < len(line) and lspIsIdentByte(str.byte(line, endPos))
+    endPos += 1
+  end
+  if endPos == startPos
+    ret false
+  end
+  lspWord = str.slice(line, startPos, endPos)
+  lspWordStart = startPos
+  lspWordEnd = endPos
+  if startPos >= 2 and str.byte(line, startPos - 1) == 46
+    var qEnd = startPos - 1
+    var qStart = qEnd
+    while qStart > 0 and lspIsIdentByte(str.byte(line, qStart - 1))
+      qStart -= 1
+    end
+    if qEnd > qStart
+      lspQualifier = str.slice(line, qStart, qEnd)
+    end
+  end
+  ret true
+end
+
+// ------------------------------------------------------------------ URIs
+
+fun lspPercentDecode(s str) str
+  var parts list str = []
+  var segStart = 0
+  var i = 0
+  while i < len(s)
+    if str.byte(s, i) == 37 and i + 2 < len(s)
+      var hi = lspHexVal(str.byte(s, i + 1))
+      var lo = lspHexVal(str.byte(s, i + 2))
+      if hi >= 0 and lo >= 0
+        push(parts, str.slice(s, segStart, i))
+        push(parts, str.char(hi * 16 + lo))
+        i += 3
+        segStart = i
+        continue
+      end
+    end
+    i += 1
+  end
+  push(parts, str.slice(s, segStart, len(s)))
+  ret str.join(parts, "")
+end
+
+fun lspUriToPath(uri str) str
+  if str.startsWith(uri, "file://")
+    var rest = str.slice(uri, 7, len(uri))
+    // file:///path and file://localhost/path; a non-local host
+    // is kept as a UNC-style //host/path.
+    if str.startsWith(rest, "localhost/")
+      rest = str.slice(rest, 9, len(rest))
+    end
+    var path = lspPercentDecode(rest)
+    // /C:/... -> C:/... on Windows drive URIs.
+    if len(path) >= 3 and str.byte(path, 0) == 47 and str.byte(path, 2) == 58 and isAlphaByte(str.byte(path, 1))
+      path = str.slice(path, 1, len(path))
+    end
+    ret path
+  end
+  if str.startsWith(uri, "untitled:")
+    ret "untitled.born"
+  end
+  ret ""
+end
+
+fun lspPathToUri(path str) str
+  var p = str.replace(path, "\\", "/")
+  if not str.startsWith(p, "/")
+    var cwd = str.replace(os.cwd(), "\\", "/")
+    if cwd != ""
+      p = cwd + "/" + p
+    else
+      p = "/" + p
+    end
+  end
+  p = loadNormalize(p)
+  var parts list str = []
+  push(parts, "file://")
+  var hex = "0123456789ABCDEF"
+  for i in 0..len(p)
+    var c = str.byte(p, i)
+    var keep = isAlnumByte(c) or c == 47 or c == 45 or c == 46 or c == 95 or c == 126 or c == 58
+    if keep
+      push(parts, str.slice(p, i, i + 1))
+    else
+      push(parts, "%" + str.slice(hex, c / 16, c / 16 + 1) + str.slice(hex, c % 16, c % 16 + 1))
+    end
+  end
+  ret str.join(parts, "")
+end
+
+// ------------------------------------------------------------------ symbols
+
+type LspSym
+  name str
+  kind str
+  detail str
+  typeName str
+  doc str
+  file str
+  uri str
+  line int
+  col int
+  endCol int
+  declLine int
+  endLine int
+  container str
+  isPub bool
+  scopeStart int
+  scopeEnd int
+end
+
+fun lspMakeSym(name str, kind str) LspSym
+  ret LspSym { name: name, kind: kind, detail: "", typeName: "", doc: "", file: "", uri: "", line: 0, col: 0, endCol: 0, declLine: 0, endLine: 0, container: "", isPub: false, scopeStart: 0, scopeEnd: 0 }
+end
+
+type LspImport
+  kind str
+  target str
+  alias str
+  line int
+  col int
+end
+
+// The line where the block opened at declLine closes. Born is
+// line-based: block openers are lines starting with fun / type /
+// start / if / for / while / try, and a line that is exactly
+// "end" (or starts "end " / "end)") closes one. Strings and
+// comments are stripped first so an "end" inside a string or a
+// comment never counts.
+fun lspBlockEnd(lines list str, declLine int) int
+  var depth = 0
+  var i = declLine
+  while i < len(lines)
+    var code = lspCodeLine(lines[i])
+    if code == "end" or str.startsWith(code, "end ") or str.startsWith(code, "end)")
+      depth -= 1
+      if depth <= 0
+        ret i
+      end
+    else if lspStartsWord(code, "fun") or lspStartsWord(code, "type") or lspStartsWord(code, "start") or lspStartsWord(code, "if") or lspStartsWord(code, "for") or lspStartsWord(code, "while") or lspStartsWord(code, "try") or lspStartsWord(code, "pub")
+      depth += 1
+    end
+    i += 1
+  end
+  ret len(lines) - 1
+end
+
+fun lspDocComment(lines list str, declLine int) str
+  var parts list str = []
+  var i = declLine - 1
+  while i >= 0
+    var t = lspTrim(lines[i])
+    if not str.startsWith(t, "//")
+      break
+    end
+    var text = lspTrim(str.slice(t, 2, len(t)))
+    var next list str = []
+    push(next, text)
+    for part in parts
+      push(next, part)
+    end
+    parts = next
+    i -= 1
+  end
+  ret str.join(parts, "\n")
+end
+
+// Split on commas that are not inside parentheses or strings.
+fun lspSplitTop(s str) list str
+  var parts list str = []
+  var depth = 0
+  var inStr = false
+  var segStart = 0
+  var i = 0
+  while i < len(s)
+    var c = str.byte(s, i)
+    if inStr
+      if c == 92
+        i += 2
+        continue
+      end
+      if c == 34
+        inStr = false
+      end
+    else if c == 34
+      inStr = true
+    else if c == 40 or c == 91
+      depth += 1
+    else if c == 41 or c == 93
+      depth -= 1
+    else if c == 44 and depth == 0
+      push(parts, lspTrim(str.slice(s, segStart, i)))
+      segStart = i + 1
+    end
+    i += 1
+  end
+  var last = lspTrim(str.slice(s, segStart, len(s)))
+  if last != "" or len(parts) > 0
+    push(parts, last)
+  end
+  ret parts
+end
+
+fun lspInferType(init str) str
+  var s = lspTrim(init)
+  if s == ""
+    ret ""
+  end
+  var c = str.byte(s, 0)
+  if c == 34
+    ret "str"
+  end
+  if lspStartsWord(s, "true") or lspStartsWord(s, "false")
+    ret "bool"
+  end
+  if isDigitByte(c) or (c == 45 and len(s) > 1 and isDigitByte(str.byte(s, 1)))
+    if str.contains(s, ".") and not str.contains(s, "..")
+      ret "float"
+    end
+    ret "int"
+  end
+  if c == 91
+    var inner = lspTrim(str.slice(s, 1, len(s)))
+    if inner == "" or str.startsWith(inner, "]")
+      ret ""
+    end
+    var elem = lspInferType(inner)
+    if elem != ""
+      ret "list " + elem
+    end
+    ret ""
+  end
+  // Record literal: Name \{ ... \}
+  var word = lspFirstWord(s)
+  if word != "" and isUpperByte(str.byte(word, 0))
+    var rest = lspTrim(str.slice(s, len(word), len(s)))
+    if str.startsWith(rest, "\{")
+      ret word
+    end
+  end
+  ret ""
+end
+
+// Parse "name [type] [= init]" after a var/fix keyword. Results
+// in globals; returns the declared/inferred type ("" unknown).
+var lspDeclName = ""
+var lspDeclType = ""
+var lspDeclInit = ""
+
+fun lspParseVarDecl(rest str) bool
+  lspDeclName = lspFirstWord(rest)
+  lspDeclType = ""
+  lspDeclInit = ""
+  if lspDeclName == ""
+    ret false
+  end
+  var tail = lspTrim(str.slice(rest, len(lspDeclName), len(rest)))
+  var eq = str.indexOf(tail, " = ")
+  var typePart = ""
+  if eq >= 0
+    typePart = lspTrim(str.slice(tail, 0, eq))
+    lspDeclInit = lspTrim(str.slice(tail, eq + 3, len(tail)))
+  else if str.startsWith(tail, "= ")
+    lspDeclInit = lspTrim(str.slice(tail, 2, len(tail)))
+  else if tail == "="
+    lspDeclInit = ""
+  else
+    typePart = tail
+  end
+  if typePart != "" and not str.contains(typePart, "(")
+    lspDeclType = typePart
+  end
+  if lspDeclType == ""
+    lspDeclType = lspInferType(lspDeclInit)
+  end
+  ret true
+end
+
+fun lspScanImports(text str) list LspImport
+  var result list LspImport = []
+  var lines = lspLinesOf(text)
+  for i in 0..len(lines)
+    if lspIndentOf(lines[i]) != 0
+      continue
+    end
+    var code = lspCodeLine(lines[i])
+    if not lspStartsWord(code, "import")
+      continue
+    end
+    var rest = lspTrim(str.slice(code, 6, len(code)))
+    var imp = LspImport { kind: "std", target: "", alias: "", line: i, col: 0 }
+    if str.startsWith(rest, "\"")
+      // Quoted target: file path or package name.
+      var j = 1
+      var targetParts list str = []
+      var segStart = 1
+      while j < len(rest) and str.byte(rest, j) != 34
+        if str.byte(rest, j) == 92 and j + 1 < len(rest)
+          push(targetParts, str.slice(rest, segStart, j))
+          push(targetParts, str.slice(rest, j + 1, j + 2))
+          j += 2
+          segStart = j
+          continue
+        end
+        j += 1
+      end
+      push(targetParts, str.slice(rest, segStart, j))
+      imp.target = str.join(targetParts, "")
+      var tail = ""
+      if j + 1 < len(rest)
+        tail = lspTrim(str.slice(rest, j + 1, len(rest)))
+      end
+      if lspStartsWord(tail, "as")
+        imp.alias = lspFirstWord(lspTrim(str.slice(tail, 2, len(tail))))
+      end
+      if str.endsWith(imp.target, ".born")
+        imp.kind = "file"
+      else
+        imp.kind = "package"
+        if imp.alias == ""
+          imp.alias = imp.target
+        end
+      end
+    else
+      imp.target = lspFirstWord(rest)
+    end
+    if imp.target != ""
+      push(result, imp)
+    end
+  end
+  ret result
+end
+
+fun lspHasStart(text str) bool
+  var lines = lspLinesOf(text)
+  for i in 0..len(lines)
+    if lspIndentOf(lines[i]) == 0 and lspCodeLine(lines[i]) == "start"
+      ret true
+    end
+  end
+  ret false
+end
+
+// Lexical symbol scan of one file: top-level declarations, record
+// fields, function parameters, and locals. Works on code that
+// does not parse yet, which is the normal state while typing.
+fun lspScanSymbols(path str, uri str, text str) list LspSym
+  var result list LspSym = []
+  var lines = lspLinesOf(text)
+  var container = ""
+  var containerKind = ""
+  var containerEnd = -1
+  for i in 0..len(lines)
+    var raw = lines[i]
+    var code = lspCodeLine(raw)
+    if code == ""
+      continue
+    end
+    var indent = lspIndentOf(raw)
+    if indent == 0
+      container = ""
+      containerKind = ""
+      containerEnd = -1
+      var rest = code
+      var isPub = false
+      if lspStartsWord(rest, "pub")
+        isPub = true
+        rest = lspTrim(str.slice(rest, 3, len(rest)))
+      end
+      if lspStartsWord(rest, "fun")
+        var afterFun = lspTrim(str.slice(rest, 3, len(rest)))
+        var name = lspFirstWord(afterFun)
+        if name == ""
+          continue
+        end
+        var sym = lspMakeSym(name, "fun")
+        sym.isPub = isPub
+        sym.file = path
+        sym.uri = uri
+        sym.line = i
+        sym.declLine = i
+        sym.endLine = lspBlockEnd(lines, i)
+        sym.col = str.indexOf(raw, name)
+        sym.endCol = sym.col + len(name)
+        sym.doc = lspDocComment(lines, i)
+        var parenOpen = str.indexOf(afterFun, "(")
+        var parenClose = -1
+        if parenOpen >= 0
+          var depth = 0
+          for j in parenOpen..len(afterFun)
+            var bc = str.byte(afterFun, j)
+            if bc == 40
+              depth += 1
+            else if bc == 41
+              depth -= 1
+              if depth == 0
+                parenClose = j
+                break
+              end
+            end
+          end
+        end
+        var paramsText = ""
+        var retType = ""
+        if parenOpen >= 0 and parenClose > parenOpen
+          paramsText = str.slice(afterFun, parenOpen + 1, parenClose)
+          retType = lspTrim(str.slice(afterFun, parenClose + 1, len(afterFun)))
+        end
+        sym.typeName = retType
+        sym.detail = "fun " + name + "(" + paramsText + ")"
+        if retType != ""
+          sym.detail = sym.detail + " " + retType
+        end
+        push(result, sym)
+        container = name
+        containerKind = "fun"
+        containerEnd = sym.endLine
+        if lspTrim(paramsText) != ""
+          for param in lspSplitTop(paramsText)
+            var pName = lspFirstWord(param)
+            if pName == ""
+              continue
+            end
+            var pType = lspTrim(str.slice(param, len(pName), len(param)))
+            var pSym = lspMakeSym(pName, "param")
+            pSym.file = path
+            pSym.uri = uri
+            pSym.line = i
+            pSym.declLine = i
+            pSym.endLine = i
+            pSym.col = str.indexOf(raw, pName)
+            pSym.endCol = pSym.col + len(pName)
+            pSym.typeName = pType
+            pSym.detail = pName + " " + pType
+            pSym.container = name
+            pSym.scopeStart = i
+            pSym.scopeEnd = sym.endLine
+            push(result, pSym)
+          end
+        end
+        continue
+      end
+      if lspStartsWord(rest, "type")
+        var name = lspFirstWord(lspTrim(str.slice(rest, 4, len(rest))))
+        if name == ""
+          continue
+        end
+        var sym = lspMakeSym(name, "type")
+        sym.isPub = isPub
+        sym.file = path
+        sym.uri = uri
+        sym.line = i
+        sym.declLine = i
+        sym.endLine = lspBlockEnd(lines, i)
+        sym.col = str.indexOf(raw, name)
+        sym.endCol = sym.col + len(name)
+        sym.typeName = name
+        sym.detail = "type " + name
+        sym.doc = lspDocComment(lines, i)
+        push(result, sym)
+        container = name
+        containerKind = "type"
+        containerEnd = sym.endLine
+        continue
+      end
+      if lspStartsWord(rest, "var") or lspStartsWord(rest, "fix")
+        var kw = lspFirstWord(rest)
+        if lspParseVarDecl(lspTrim(str.slice(rest, len(kw), len(rest))))
+          var sym = lspMakeSym(lspDeclName, kw)
+          sym.isPub = isPub
+          sym.file = path
+          sym.uri = uri
+          sym.line = i
+          sym.declLine = i
+          sym.endLine = i
+          sym.col = str.indexOf(raw, lspDeclName)
+          sym.endCol = sym.col + len(lspDeclName)
+          sym.typeName = lspDeclType
+          sym.detail = kw + " " + lspDeclName
+          if lspDeclType != ""
+            sym.detail = sym.detail + " " + lspDeclType
+          end
+          sym.doc = lspDocComment(lines, i)
+          push(result, sym)
+        end
+        continue
+      end
+      if code == "start"
+        var sym = lspMakeSym("start", "start")
+        sym.file = path
+        sym.uri = uri
+        sym.line = i
+        sym.declLine = i
+        sym.endLine = lspBlockEnd(lines, i)
+        sym.col = 0
+        sym.endCol = 5
+        sym.detail = "start"
+        push(result, sym)
+        container = "start"
+        containerKind = "start"
+        containerEnd = sym.endLine
+        continue
+      end
+      continue
+    end
+    // Indented lines: fields inside a type, locals inside a
+    // function or the start block.
+    if container == "" or i > containerEnd
+      continue
+    end
+    if containerKind == "type"
+      var fName = lspFirstWord(code)
+      if fName != "" and not isKeyword(fName)
+        var fType = lspTrim(str.slice(code, len(fName), len(code)))
+        var sym = lspMakeSym(fName, "field")
+        sym.file = path
+        sym.uri = uri
+        sym.line = i
+        sym.declLine = i
+        sym.endLine = i
+        sym.col = str.indexOf(raw, fName)
+        sym.endCol = sym.col + len(fName)
+        sym.typeName = fType
+        sym.detail = fName + " " + fType
+        sym.container = container
+        push(result, sym)
+      end
+      continue
+    end
+    if lspStartsWord(code, "var") or lspStartsWord(code, "fix")
+      var kw = lspFirstWord(code)
+      if lspParseVarDecl(lspTrim(str.slice(code, len(kw), len(code))))
+        var sym = lspMakeSym(lspDeclName, "local")
+        sym.file = path
+        sym.uri = uri
+        sym.line = i
+        sym.declLine = i
+        sym.endLine = i
+        sym.col = str.indexOf(raw, lspDeclName)
+        sym.endCol = sym.col + len(lspDeclName)
+        sym.typeName = lspDeclType
+        sym.detail = kw + " " + lspDeclName
+        if lspDeclType != ""
+          sym.detail = sym.detail + " " + lspDeclType
+        end
+        sym.container = container
+        sym.scopeStart = i
+        sym.scopeEnd = containerEnd
+        push(result, sym)
+      end
+      continue
+    end
+    if lspStartsWord(code, "for")
+      var afterFor = lspTrim(str.slice(code, 3, len(code)))
+      var loopName = lspFirstWord(afterFor)
+      if loopName != ""
+        var sym = lspMakeSym(loopName, "local")
+        sym.file = path
+        sym.uri = uri
+        sym.line = i
+        sym.declLine = i
+        sym.endLine = i
+        sym.col = str.indexOf(raw, loopName)
+        sym.endCol = sym.col + len(loopName)
+        sym.detail = "for " + loopName
+        sym.container = container
+        sym.scopeStart = i
+        sym.scopeEnd = containerEnd
+        push(result, sym)
+      end
+      continue
+    end
+    if lspStartsWord(code, "else")
+      var errName = lspFirstWord(lspTrim(str.slice(code, 4, len(code))))
+      if errName != "" and errName != "if"
+        var sym = lspMakeSym(errName, "local")
+        sym.file = path
+        sym.uri = uri
+        sym.line = i
+        sym.declLine = i
+        sym.endLine = i
+        sym.col = str.indexOf(raw, errName)
+        sym.endCol = sym.col + len(errName)
+        sym.typeName = "str"
+        sym.detail = errName + " str"
+        sym.container = container
+        sym.scopeStart = i
+        sym.scopeEnd = containerEnd
+        push(result, sym)
+      end
+      continue
+    end
+  end
+  ret result
+end
+
+// ------------------------------------------------------------------ docs
+
+fun lspKeywords() list str
+  var result = ["start", "end", "fun", "ret", "var", "fix", "if", "else", "for", "while", "break", "continue", "import", "type", "out", "ask", "and", "or", "not", "true", "false", "try", "fail", "pub", "as"]
+  ret result
+end
+
+fun lspKeywordDoc(word str) str
+  if word == "start"
+    ret "The program entry block: start ... end. Exactly one, in the main file."
+  end
+  if word == "end"
+    ret "Closes the current block. Every block in Born closes with end."
+  end
+  if word == "fun"
+    ret "Declares a function: fun name(param type) returnType ... end. At most 8 parameters."
+  end
+  if word == "ret"
+    ret "Returns a value from a function, or an exit code from start."
+  end
+  if word == "var"
+    ret "Declares a mutable variable. The type is inferred from the value when not written."
+  end
+  if word == "fix"
+    ret "Declares a constant that cannot be reassigned."
+  end
+  if word == "if"
+    ret "Conditional block: if cond ... else if cond ... else ... end."
+  end
+  if word == "else"
+    ret "The other branch of if, or the error branch of try: else err ... end."
+  end
+  if word == "for"
+    ret "Loop over a range (for i in 1..10, 1..=10 inclusive) or a list (for x in xs)."
+  end
+  if word == "while"
+    ret "Loop while the condition holds: while cond ... end."
+  end
+  if word == "break"
+    ret "Leaves the innermost loop."
+  end
+  if word == "continue"
+    ret "Skips to the next iteration of the innermost loop."
+  end
+  if word == "import"
+    ret "Imports a standard module (import fs), a file (import \"helper.born\"), a namespace (import \"mathx.born\" as mathx), or a package (import \"mathx\")."
+  end
+  if word == "type"
+    ret "Declares a record type with named fields: type Player / name str / hp int / end."
+  end
+  if word == "out"
+    ret "Prints a value plus a newline to standard output."
+  end
+  if word == "ask"
+    ret "Reads one line from standard input, with an optional prompt: var name = ask \"name? \". Empty string at end of input."
+  end
+  if word == "and" or word == "or" or word == "not"
+    ret "Logical operator. and/or short-circuit."
+  end
+  if word == "true" or word == "false"
+    ret "Boolean literal."
+  end
+  if word == "try"
+    ret "Runs a block and catches failures: try ... else err ... end. Library failures raise here instead of returning a sentinel."
+  end
+  if word == "fail"
+    ret "Raises an error with a message; caught by the nearest try."
+  end
+  if word == "pub"
+    ret "Exports a top-level declaration from a namespace or package: pub fun / pub type / pub var / pub fix. Contextual word, not a keyword."
+  end
+  if word == "as"
+    ret "Names a namespace import: import \"mathx.born\" as mathx, then mathx.describe(1). Contextual word, not a keyword."
+  end
+  ret ""
+end
+
+fun lspModuleDoc(mod str) str
+  if mod == "fs"
+    ret "Files and paths: read/write/append, bytes, list, size, mkdir, join/dirname/basename, chmod."
+  end
+  if mod == "net"
+    ret "HTTP and HTTPS client with certificate verification, redirects, and custom headers."
+  end
+  if mod == "json"
+    ret "JSON text: valid, get/getInt/getFloat/getBool from a top-level object, escape/quote."
+  end
+  if mod == "math"
+    ret "sqrt, pow, sin, cos, floor, ceil, round."
+  end
+  if mod == "time"
+    ret "now/millis timestamps, sleep, date."
+  end
+  if mod == "str"
+    ret "Byte-string tools: split/join/trim/contains/replace/case/byte/char/slice/indexOf/repeat. UTF-8 passes through unchanged."
+  end
+  if mod == "os"
+    ret "Process and environment: args, env, exit, err, name, cwd, run/capture, writeStdout/readStdin."
+  end
+  if mod == "bit"
+    ret "Bit operations as functions: and/or/xor/not/shl/shr/ushr. Shift counts must be 0..63."
+  end
+  if mod == "gc"
+    ret "Garbage collector control and heap statistics. Never required; memory is managed automatically."
+  end
+  if mod == "gui"
+    ret "One dark desktop window: widgets, row/col layout, BMP/PNG images, menus, timers, and a pixel canvas, with a poll-event loop."
+  end
+  if mod == "thread"
+    ret "Real OS threads: spawn/join/detach, mutexes, bounded int channels."
+  end
+  if mod == "server"
+    ret "HTTP/1.1 server with keep-alive and strict size limits; one thread per client."
+  end
+  ret ""
+end
+
+var lspStdDocs map str str = map()
+var lspStdDocsReady = false
+
+fun lspInitStdDocs()
+  if lspStdDocsReady
+    ret
+  end
+  lspStdDocsReady = true
+  lspStdDocs["fs.read"] = "Read a whole file as text. Failure raises in try, else returns \"\" with lastError() set."
+  lspStdDocs["fs.write"] = "Write text to a file, replacing it. Returns true on success."
+  lspStdDocs["fs.append"] = "Append text to a file, creating it if needed."
+  lspStdDocs["fs.exists"] = "Whether a path exists."
+  lspStdDocs["fs.remove"] = "Delete a file."
+  lspStdDocs["fs.list"] = "Names inside a directory."
+  lspStdDocs["fs.readBytes"] = "Read a whole file as a list of bytes (0..255)."
+  lspStdDocs["fs.writeBytes"] = "Write a list of bytes to a file, replacing it."
+  lspStdDocs["fs.appendBytes"] = "Append a list of bytes to a file."
+  lspStdDocs["fs.size"] = "File size in bytes."
+  lspStdDocs["fs.isDir"] = "Whether a path is a directory."
+  lspStdDocs["fs.mkdir"] = "Create a directory."
+  lspStdDocs["fs.join"] = "Join two path parts with a separator."
+  lspStdDocs["fs.dirname"] = "Directory part of a path."
+  lspStdDocs["fs.basename"] = "Final component of a path."
+  lspStdDocs["fs.chmod"] = "Set file permission bits (for example 493 for rwxr-xr-x)."
+  lspStdDocs["os.args"] = "Command-line arguments after the program name."
+  lspStdDocs["os.exit"] = "Exit the process immediately with a code."
+  lspStdDocs["os.env"] = "Environment variable value, or \"\" when unset."
+  lspStdDocs["os.name"] = "Target the program was built for: \"windows\", \"linux\", or \"wasm\"."
+  lspStdDocs["os.err"] = "Print text plus a newline to standard error."
+  lspStdDocs["os.cwd"] = "Current working directory."
+  lspStdDocs["os.run"] = "Run a program directly, no shell: a list str, program first. Returns the exit code."
+  lspStdDocs["os.capture"] = "Like os.run, but stdout is captured and returned. Nonzero exit is a failure."
+  lspStdDocs["os.writeStdout"] = "Write exactly these bytes to standard output, no newline added. For protocols that frame messages themselves (since 2.9.0)."
+  lspStdDocs["os.readStdin"] = "Read at most maxBytes raw bytes from standard input (capped at 1 MiB per call). Returns \"\" at end of input and may return fewer bytes than asked; loop for an exact count. Shares the buffer with ask (since 2.9.0)."
+  lspStdDocs["str.split"] = "Parts of s separated by sep. Empty sep splits into single bytes."
+  lspStdDocs["str.join"] = "Join parts with sep between them. Linear; prefer it over repeated +=."
+  lspStdDocs["str.trim"] = "s without leading/trailing ASCII whitespace."
+  lspStdDocs["str.contains"] = "Whether sub occurs in s."
+  lspStdDocs["str.replace"] = "s with every from replaced by to."
+  lspStdDocs["str.upper"] = "ASCII and Latin-1 upper case (since 2.11.0); other code points and invalid bytes unchanged. Never fails."
+  lspStdDocs["str.lower"] = "ASCII and Latin-1 lower case (since 2.11.0); other code points and invalid bytes unchanged. Never fails."
+  lspStdDocs["str.charLen"] = "Number of Unicode code points in s (UTF-8). Invalid UTF-8 is a catchable runtime error. len(s) counts bytes."
+  lspStdDocs["str.charAt"] = "The i-th code point of s as a 1-character string. Out of range or invalid UTF-8 is a catchable runtime error."
+  lspStdDocs["str.codePointAt"] = "The code point at character index i in s. Out of range or invalid UTF-8 is a catchable runtime error."
+  lspStdDocs["str.charSlice"] = "Characters start up to end of s, clamped like str.slice. Invalid UTF-8 is a catchable runtime error."
+  lspStdDocs["str.fromCodePoint"] = "One-character string for a code point 0..1114111, excluding surrogates 55296..57343."
+  lspStdDocs["str.validUtf8"] = "Whether s is valid UTF-8. Never fails."
+  lspStdDocs["str.reverse"] = "s with its code points reversed (not grapheme clusters). Invalid UTF-8 is a catchable runtime error."
+  lspStdDocs["str.chars"] = "s split into its code points, one 1-character string each. Invalid UTF-8 is a catchable runtime error."
+  lspStdDocs["str.indexOfChar"] = "Character index of the first sub in s, or -1. Empty sub is 0. Both must be valid UTF-8."
+  lspStdDocs["str.startsWith"] = "Whether s starts with pre."
+  lspStdDocs["str.endsWith"] = "Whether s ends with suf."
+  lspStdDocs["str.byte"] = "Byte at position i (0..255). Out of range is a runtime error."
+  lspStdDocs["str.char"] = "One-byte string for a code 0..255."
+  lspStdDocs["str.slice"] = "Bytes start up to end, clamped to the string; never fails on range."
+  lspStdDocs["str.indexOf"] = "First position of sub in s, or -1."
+  lspStdDocs["str.repeat"] = "s repeated n times."
+  lspStdDocs["json.valid"] = "Whether text is valid JSON."
+  lspStdDocs["json.get"] = "String value of key in the top-level JSON object text. Non-string values return their JSON text."
+  lspStdDocs["json.getInt"] = "Integer value of key in the top-level JSON object."
+  lspStdDocs["json.getFloat"] = "Floating point value of key in the top-level JSON object."
+  lspStdDocs["json.getBool"] = "Boolean value of key in the top-level JSON object."
+  lspStdDocs["json.escape"] = "text with JSON special characters escaped."
+  lspStdDocs["json.quote"] = "text escaped and wrapped in double quotes, as a JSON string."
+  lspStdDocs["math.sqrt"] = "Square root."
+  lspStdDocs["math.pow"] = "base raised to exp."
+  lspStdDocs["math.sin"] = "Sine of radians."
+  lspStdDocs["math.cos"] = "Cosine of radians."
+  lspStdDocs["math.floor"] = "Largest int at or below x."
+  lspStdDocs["math.ceil"] = "Smallest int at or above x."
+  lspStdDocs["math.round"] = "Nearest int to x."
+  lspStdDocs["time.now"] = "Current Unix time in seconds."
+  lspStdDocs["time.millis"] = "Current Unix time in milliseconds."
+  lspStdDocs["time.sleep"] = "Sleep for the given milliseconds."
+  lspStdDocs["time.date"] = "Current date as text."
+  lspStdDocs["net.get"] = "HTTP/HTTPS GET; returns the response body. Certificates are always verified."
+  lspStdDocs["net.post"] = "HTTP/HTTPS POST with a text body; returns the response body."
+  lspStdDocs["net.getH"] = "GET with custom headers (a map str str)."
+  lspStdDocs["net.postH"] = "POST with custom headers (a map str str)."
+  lspStdDocs["net.status"] = "Status code of the most recent response, or 0 before any."
+  lspStdDocs["net.header"] = "Header of the most recent response (case-insensitive), or \"\"."
+  lspStdDocs["bit.and"] = "Bitwise AND."
+  lspStdDocs["bit.or"] = "Bitwise OR."
+  lspStdDocs["bit.xor"] = "Bitwise XOR."
+  lspStdDocs["bit.not"] = "Bitwise NOT (all 64 bits flipped)."
+  lspStdDocs["bit.shl"] = "Shift left; count must be 0..63."
+  lspStdDocs["bit.shr"] = "Arithmetic shift right (sign extends); count must be 0..63."
+  lspStdDocs["bit.ushr"] = "Logical shift right (zeros enter); count must be 0..63."
+  lspStdDocs["gc.collect"] = "Run a full garbage collection now."
+  lspStdDocs["gc.liveBytes"] = "Live heap bytes measured at the last collection."
+  lspStdDocs["gc.heapUsed"] = "Heap bytes ever bump-allocated."
+  lspStdDocs["gc.collections"] = "Collections run so far."
+  lspStdDocs["gc.allocations"] = "Heap allocations so far."
+  lspStdDocs["thread.spawn"] = "Start a thread running a bare fun(int) int function name with one int argument. Returns the thread id."
+  lspStdDocs["thread.join"] = "Wait for a thread and return its result."
+  lspStdDocs["thread.detach"] = "Let a thread run without joining it."
+  lspStdDocs["thread.mutex"] = "Create a mutex; returns its id."
+  lspStdDocs["thread.lock"] = "Lock a mutex."
+  lspStdDocs["thread.unlock"] = "Unlock a mutex."
+  lspStdDocs["thread.channel"] = "Create a bounded int channel with the given capacity."
+  lspStdDocs["thread.send"] = "Send an int on a channel; blocks while full."
+  lspStdDocs["thread.recv"] = "Receive an int from a channel; blocks while empty."
+  lspStdDocs["server.listen"] = "Listen for HTTP on a port (dual-stack IPv6+IPv4); returns the server id."
+  lspStdDocs["server.listen6"] = "Listen for HTTP on a port, IPv6 only; returns the server id."
+  lspStdDocs["server.listenTls"] = "Listen for HTTPS on a port (dual-stack) with PEM cert and key files; returns the server id."
+  lspStdDocs["server.listenTls6"] = "Listen for HTTPS on a port, IPv6 only, with PEM cert and key files; returns the server id."
+  lspStdDocs["server.accept"] = "Accept the next client; returns the client id."
+  lspStdDocs["server.next"] = "Read the next request from a client; false when it disconnects."
+  lspStdDocs["server.method"] = "Method of the current request."
+  lspStdDocs["server.path"] = "Path of the current request."
+  lspStdDocs["server.body"] = "Body of the current request."
+  lspStdDocs["server.header"] = "Header of the current request, or \"\"."
+  lspStdDocs["server.respond"] = "Respond to the current request: client, status, content type, body."
+  lspStdDocs["server.closeClient"] = "Close a client connection and free its id."
+  lspStdDocs["server.close"] = "Close a listening server; existing clients keep working."
+  lspStdDocs["gui.window"] = "Open the window (client area w x h). One window per program."
+  lspStdDocs["gui.poll"] = "Wait for the next GUI event; false when the window closed."
+  lspStdDocs["gui.button"] = "Create a button; returns the widget id."
+  lspStdDocs["gui.label"] = "Create a multi-line label; returns the widget id."
+  lspStdDocs["gui.input"] = "Create a single-line text input; returns the widget id."
+  lspStdDocs["gui.row"] = "Row layout container: x, y, padding, gap. Add widgets with gui.add."
+  lspStdDocs["gui.col"] = "Column layout container: x, y, padding, gap. Add widgets with gui.add."
+  lspStdDocs["gui.add"] = "Place a widget in a row/col container; the container positions it."
+  lspStdDocs["gui.x"] = "A widget's current x position."
+  lspStdDocs["gui.y"] = "A widget's current y position."
+  lspStdDocs["gui.w"] = "A widget's current width (containers auto-size)."
+  lspStdDocs["gui.h"] = "A widget's current height (containers auto-size)."
+  lspStdDocs["gui.setPos"] = "Move a widget; a container's children follow."
+  lspStdDocs["gui.redraw"] = "Redraw the whole window now (after canvas drawing)."
+  lspStdDocs["gui.loadImage"] = "Decode a BMP or PNG file; returns an image id. Works before gui.window."
+  lspStdDocs["gui.image"] = "Show a loaded image scaled to w x h; returns the widget id."
+  lspStdDocs["gui.imageWidth"] = "Pixel width of a loaded image."
+  lspStdDocs["gui.imageHeight"] = "Pixel height of a loaded image."
+  lspStdDocs["gui.setImage"] = "Swap the image shown by an image widget."
+  lspStdDocs["gui.menu"] = "Add a menu to the menu bar (top 28 px); returns the menu id."
+  lspStdDocs["gui.menuItem"] = "Add an item to a menu; returns the item id."
+  lspStdDocs["gui.menuSeparator"] = "Add a separator line to a menu."
+  lspStdDocs["gui.menuClicked"] = "Whether the last poll chose this menu item."
+  lspStdDocs["gui.timer"] = "Repeating timer every ms; wakes gui.poll. Returns the timer id."
+  lspStdDocs["gui.stopTimer"] = "Stop a timer."
+  lspStdDocs["gui.timerFired"] = "Whether this timer fired in the last poll."
+  lspStdDocs["gui.canvas"] = "Pixel canvas widget for 2D drawing; returns the widget id."
+  lspStdDocs["gui.canvasClear"] = "Fill a canvas with a 0xRRGGBB color and drop its text."
+  lspStdDocs["gui.canvasRect"] = "Filled rectangle on a canvas: id, x, y, w, h, color."
+  lspStdDocs["gui.canvasCircle"] = "Filled circle on a canvas: id, cx, cy, r, color."
+  lspStdDocs["gui.canvasLine"] = "Line on a canvas: id, x1, y1, x2, y2, color."
+  lspStdDocs["gui.canvasPixel"] = "One pixel on a canvas: id, x, y, color."
+  lspStdDocs["gui.canvasPixelAt"] = "Canvas pixel color at x, y, or -1 outside."
+  lspStdDocs["gui.canvasText"] = "Text on a canvas: id, x, y, text, color."
+  lspStdDocs["gui.mouseX"] = "Last known mouse x in the window."
+  lspStdDocs["gui.mouseY"] = "Last known mouse y in the window."
+  lspStdDocs["gui.mouseDown"] = "Whether the left mouse button is held."
+  lspStdDocs["gui.key"] = "Key code of the last poll's key event, or 0."
+  lspStdDocs["gui.keyPressed"] = "Whether the last key event was a press (not release)."
+  lspStdDocs["gui.keyHeld"] = "Whether a key code is currently held down."
+  lspStdDocs["gui.imagePixelAt"] = "Loaded image pixel as A<<24|R<<16|G<<8|B, or -1 outside."
+end
+
+fun lspStdDoc(key str) str
+  lspInitStdDocs()
+  if has(lspStdDocs, key)
+    ret lspStdDocs[key]
+  end
+  ret ""
+end
+
+// Signature text for a standard library member, from the same
+// table the checker uses, so it cannot drift from the language.
+fun lspStdSig(key str) str
+  if key == "thread.spawn"
+    ret "thread.spawn(worker fun(int) int, arg int) int"
+  end
+  chkInitModuleSigs()
+  if not has(chkModuleSigs, key)
+    ret ""
+  end
+  var sig = chkModuleSigs[key]
+  var arrow = str.indexOf(sig, ">")
+  var params = str.slice(sig, 0, arrow)
+  var retType = str.slice(sig, arrow + 1, len(sig))
+  var paramText = ""
+  if params != ""
+    paramText = str.join(str.split(params, ","), ", ")
+  end
+  var text = key + "(" + paramText + ")"
+  if retType != "void"
+    text = text + " " + retType
+  end
+  ret text
+end
+
+fun lspStdMembers(mod str) list str
+  chkInitModuleSigs()
+  var result list str = []
+  var prefix = mod + "."
+  for key in keys(chkModuleSigs)
+    if str.startsWith(key, prefix)
+      push(result, str.slice(key, len(prefix), len(key)))
+    end
+  end
+  if mod == "thread" and not containsStr(result, "spawn")
+    push(result, "spawn")
+  end
+  sort(result)
+  ret result
+end
+
+fun lspStdModules() list str
+  var result = ["fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "thread", "server"]
+  ret result
+end
+
+fun lspBuiltinSig(name str) str
+  if name == "len"
+    ret "len(x) int"
+  end
+  if name == "push"
+    ret "push(xs list T, value T)"
+  end
+  if name == "has"
+    ret "has(m map str T, key str) bool"
+  end
+  if name == "erase"
+    ret "erase(m map str T, key str) bool"
+  end
+  if name == "keys"
+    ret "keys(m map str T) list str"
+  end
+  if name == "sort"
+    ret "sort(xs list T)"
+  end
+  if name == "int" or name == "float" or name == "str"
+    ret name + "(x) " + name
+  end
+  if name == "map"
+    ret "map() map str T"
+  end
+  if name == "lastError"
+    ret "lastError() str"
+  end
+  ret ""
+end
+
+fun lspBuiltinDoc(name str) str
+  if name == "len"
+    ret "Length of a str (bytes), list, or map."
+  end
+  if name == "push"
+    ret "Append a value to a list."
+  end
+  if name == "has"
+    ret "Whether a map has a key."
+  end
+  if name == "erase"
+    ret "Remove a key from a map; true when it was present."
+  end
+  if name == "keys"
+    ret "Map keys in insertion order."
+  end
+  if name == "sort"
+    ret "Sort a list int / float / str / bool in place."
+  end
+  if name == "int" or name == "float" or name == "str"
+    ret "Convert a value to " + name + "."
+  end
+  if name == "map"
+    ret "Create an empty map; needs a declared map type: var m map str int = map()."
+  end
+  if name == "lastError"
+    ret "Message of the most recent library failure outside try, or \"\"."
+  end
+  ret ""
+end
+
+fun lspBuiltins() list str
+  var result = ["len", "push", "has", "erase", "keys", "sort", "int", "float", "str", "map", "lastError"]
+  ret result
+end
+
+// ------------------------------------------------------------------ documents
+
+fun lspFindDoc(uri str) int
+  for i in 0..len(lspDocs)
+    if lspDocs[i].uri == uri
+      ret i
+    end
+  end
+  ret -1
+end
+
+fun lspDocByUri(uri str) LspDoc
+  var idx = lspFindDoc(uri)
+  if idx >= 0
+    ret lspDocs[idx]
+  end
+  ret LspDoc { uri: uri, path: lspUriToPath(uri), text: "", version: 0 }
+end
+
+fun lspOpenTextForPath(path str) str
+  var canon = loadCanonical(path)
+  for doc in lspDocs
+    if doc.path != "" and loadCanonical(doc.path) == canon
+      ret doc.text
+    end
+  end
+  ret ""
+end
+
+fun lspHasOpenPath(path str) bool
+  var canon = loadCanonical(path)
+  for doc in lspDocs
+    if doc.path != "" and loadCanonical(doc.path) == canon
+      ret true
+    end
+  end
+  ret false
+end
+
+fun lspReadFileText(path str) str
+  if lspHasOpenPath(path)
+    ret lspOpenTextForPath(path)
+  end
+  if path == "" or not fs.exists(path) or fs.isDir(path)
+    ret ""
+  end
+  var size = -1
+  try
+    size = fs.size(path)
+  else err
+    size = -1
+  end
+  if size < 0 or size > maxSourceBytes
+    ret ""
+  end
+  var text = ""
+  try
+    text = fs.read(path)
+  else err
+    text = ""
+  end
+  ret text
+end
+
+// Package resolution for a document, offline only. Cached by
+// manifest path; lspPkgCacheErr carries the failure message the
+// way born check would report it.
+fun lspPackageMapFor(docPath str) map str str
+  var empty map str str = map()
+  if docPath == "" or docPath == "untitled.born"
+    lspPkgCacheErr = ""
+    ret empty
+  end
+  var manifestPath = pkgFindManifestForFile(docPath)
+  if manifestPath == ""
+    lspPkgCacheErr = ""
+    ret empty
+  end
+  if lspPkgCacheReady and lspPkgCacheKey == manifestPath
+    ret lspPkgCacheMap
+  end
+  lspPkgCacheKey = manifestPath
+  lspPkgCacheReady = true
+  lspPkgCacheErr = ""
+  lspPkgCacheMap = empty
+  try
+    var project = pkgResolveManifestPath(manifestPath, true, false)
+    lspPkgCacheMap = project.packages
+  else err
+    lspPkgCacheErr = err
+  end
+  ret lspPkgCacheMap
+end
+
+fun lspResolveImportPath(doc LspDoc, imp LspImport) str
+  if imp.kind == "file"
+    if loadIsAbsolute(imp.target)
+      ret loadNormalize(imp.target)
+    end
+    var dir = loadDirname(doc.path)
+    if dir == ""
+      ret loadNormalize(imp.target)
+    end
+    ret loadNormalize(dir + "/" + imp.target)
+  end
+  if imp.kind == "package"
+    var packages = lspPackageMapFor(doc.path)
+    if has(packages, imp.target)
+      ret packages[imp.target]
+    end
+  end
+  ret ""
+end
+
+// Symbols visible through one import: plain file imports share
+// every top-level declaration; namespace and package imports
+// share only pub declarations (plus fields of pub types).
+fun lspImportSymbols(doc LspDoc, imp LspImport) list LspSym
+  var result list LspSym = []
+  var path = lspResolveImportPath(doc, imp)
+  if path == ""
+    ret result
+  end
+  var text = lspReadFileText(path)
+  if text == "" and not lspHasOpenPath(path)
+    ret result
+  end
+  var scanned = lspScanSymbols(path, lspPathToUri(path), text)
+  var pubTypes map str bool = map()
+  for sym in scanned
+    if sym.kind == "type" and sym.isPub
+      pubTypes[sym.name] = true
+    end
+  end
+  for sym in scanned
+    if sym.kind == "param" or sym.kind == "local" or sym.kind == "start"
+      continue
+    end
+    if imp.alias != ""
+      if sym.kind == "field"
+        if not has(pubTypes, sym.container)
+          continue
+        end
+      else if not sym.isPub
+        continue
+      end
+    end
+    push(result, sym)
+  end
+  ret result
+end
+
+fun lspPlainImportSymbols(doc LspDoc) list LspSym
+  var result list LspSym = []
+  for imp in lspScanImports(doc.text)
+    if imp.kind == "file" and imp.alias == ""
+      for sym in lspImportSymbols(doc, imp)
+        push(result, sym)
+      end
+    end
+  end
+  ret result
+end
+
+fun lspAliasImport(doc LspDoc, alias str) LspImport
+  for imp in lspScanImports(doc.text)
+    if imp.alias == alias and imp.kind != "std"
+      ret imp
+    end
+  end
+  ret LspImport { kind: "", target: "", alias: "", line: 0, col: 0 }
+end
+
+fun lspImportedModules(doc LspDoc) list str
+  var result list str = []
+  for imp in lspScanImports(doc.text)
+    if imp.kind == "std"
+      pushUniqueStr(result, imp.target)
+    end
+  end
+  ret result
+end
+
+// Find a symbol by name: locals/params whose scope covers the
+// line first, then top-level declarations in the document, then
+// plain-imported declarations. Returns kind "" when not found.
+fun lspFindSymbol(doc LspDoc, name str, lineIdx int) LspSym
+  var own = lspScanSymbols(doc.path, doc.uri, doc.text)
+  var best = lspMakeSym("", "")
+  var bestScope = -1
+  for sym in own
+    if sym.name != name
+      continue
+    end
+    if sym.kind == "param" or sym.kind == "local"
+      if lineIdx >= sym.scopeStart and lineIdx <= sym.scopeEnd and sym.scopeStart >= bestScope
+        best = sym
+        bestScope = sym.scopeStart
+      end
+    end
+  end
+  if best.name != ""
+    ret best
+  end
+  for sym in own
+    if sym.name == name and sym.kind != "field" and sym.kind != "param" and sym.kind != "local"
+      ret sym
+    end
+  end
+  for sym in lspPlainImportSymbols(doc)
+    if sym.name == name and sym.kind != "field"
+      ret sym
+    end
+  end
+  ret lspMakeSym("", "")
+end
+
+fun lspRecordFields(doc LspDoc, typeName str) list LspSym
+  var result list LspSym = []
+  var own = lspScanSymbols(doc.path, doc.uri, doc.text)
+  for sym in own
+    if sym.kind == "field" and sym.container == typeName
+      push(result, sym)
+    end
+  end
+  if len(result) > 0
+    ret result
+  end
+  for sym in lspPlainImportSymbols(doc)
+    if sym.kind == "field" and sym.container == typeName
+      push(result, sym)
+    end
+  end
+  if len(result) > 0
+    ret result
+  end
+  for imp in lspScanImports(doc.text)
+    if imp.alias != ""
+      for sym in lspImportSymbols(doc, imp)
+        if sym.kind == "field" and sym.container == typeName
+          push(result, sym)
+        end
+      end
+    end
+  end
+  ret result
+end
+
+// ------------------------------------------------------------------ diagnostics
+
+fun lspSend(body str)
+  os.writeStdout("Content-Length: " + str(len(body)) + "\r\n\r\n" + body)
+end
+
+fun lspNotify(method str, paramsJson str)
+  lspSend("\{\"jsonrpc\":\"2.0\",\"method\":" + lspQuote(method) + ",\"params\":" + paramsJson + "\}")
+end
+
+fun lspPublish(uri str, diagnosticsJson str, version int, hasVersion bool)
+  var params = "\{\"uri\":" + lspQuote(uri) + ",\"diagnostics\":" + diagnosticsJson
+  if hasVersion
+    params = params + ",\"version\":" + str(version)
+  end
+  params = params + "\}"
+  lspNotify("textDocument/publishDiagnostics", params)
+  if diagnosticsJson != "[]"
+    if not containsStr(lspDiagUris, uri)
+      push(lspDiagUris, uri)
+    end
+  end
+end
+
+fun lspClearStaleDiagnostics(keepUri str)
+  var kept list str = []
+  for uri in lspDiagUris
+    if uri == keepUri
+      push(kept, uri)
+    else
+      lspPublish(uri, "[]", 0, false)
+    end
+  end
+  lspDiagUris = kept
+end
+
+// Run the real loader + checker over the open buffer and publish
+// the first error (the checker stops there), in the file it
+// belongs to. No error publishes an empty list, which is how the
+// client clears the squiggle after a fix.
+fun lspCheckDocument(doc LspDoc)
+  if doc.path == ""
+    lspPublish(doc.uri, "[]", doc.version, true)
+    ret
+  end
+  loadClearSourceOverrides()
+  for open in lspDocs
+    if open.path != ""
+      loadSetSourceOverride(loadCanonical(open.path), open.text)
+    end
+  end
+  var packages = lspPackageMapFor(doc.path)
+  loadSetPackageMap(packages)
+  gAllowRaw = false
+  var errText = ""
+  if lspPkgCacheErr != ""
+    errText = lspPkgCacheErr
+  else
+    try
+      var prog = loadProgramEx(doc.path, lspHasStart(doc.text))
+      checkProgram(prog)
+    else err
+      errText = err
+    end
+  end
+  loadClearSourceOverrides()
+  if errText == ""
+    lspClearStaleDiagnostics(doc.uri)
+    lspPublish(doc.uri, "[]", doc.version, true)
+    ret
+  end
+  var eFile = errFile(errText)
+  var eLine = errLine(errText)
+  var eCol = errCol(errText)
+  var message = errMsg(errText)
+  var suggestion = errSuggestion(errText)
+  if suggestion != "" and not str.contains(message, "did you mean")
+    message = message + " (did you mean '" + suggestion + "'?)"
+  end
+  var targetUri = doc.uri
+  var targetLines = lspLinesOf(doc.text)
+  var targetVersion = doc.version
+  var hasVersion = true
+  if eFile != "" and loadCanonical(eFile) != loadCanonical(doc.path)
+    targetUri = lspPathToUri(eFile)
+    hasVersion = false
+    var errText2 = lspReadFileText(eFile)
+    if errText2 != ""
+      targetLines = lspLinesOf(errText2)
+    else
+      var emptyLines list str = []
+      push(emptyLines, sourceLineOf(eFile, eLine))
+      targetLines = emptyLines
+      eLine = 1
+    end
+  end
+  var lineIdx = eLine - 1
+  if lineIdx < 0
+    lineIdx = 0
+  end
+  if lineIdx >= len(targetLines)
+    lineIdx = len(targetLines) - 1
+  end
+  if lineIdx < 0
+    lineIdx = 0
+  end
+  var lineText = lspLineAt(targetLines, lineIdx)
+  var colByte = eCol - 1
+  if colByte < 0
+    colByte = 0
+  end
+  if colByte > len(lineText)
+    colByte = len(lineText)
+  end
+  var endByte = colByte + 1
+  if lspWordAt(lineText, colByte)
+    colByte = lspWordStart
+    endByte = lspWordEnd
+  end
+  if endByte > len(lineText)
+    endByte = len(lineText)
+  end
+  if endByte <= colByte and colByte < len(lineText)
+    endByte = colByte + 1
+  end
+  var range = lspRangeJson(targetLines, lineIdx, colByte, lineIdx, endByte)
+  var diag = "\{\"range\":" + range + ",\"severity\":1,\"source\":\"born\",\"message\":" + lspQuote(message) + "\}"
+  lspClearStaleDiagnostics(targetUri)
+  if targetUri != doc.uri
+    lspPublish(doc.uri, "[]", doc.version, true)
+  end
+  lspPublish(targetUri, "[" + diag + "]", targetVersion, hasVersion)
+end
+
+// ------------------------------------------------------------------ requests
+
+var lspReqDoc = LspDoc { uri: "", path: "", text: "", version: 0 }
+var lspReqLines list str = []
+var lspReqLine = 0
+var lspReqByteCol = 0
+
+fun lspParsePositionParams(params LspJson) bool
+  var td = lspJGet(params, "textDocument")
+  var uri = lspJStr(td, "uri")
+  if uri == ""
+    ret false
+  end
+  var idx = lspFindDoc(uri)
+  if idx >= 0
+    lspReqDoc = lspDocs[idx]
+  else
+    var path = lspUriToPath(uri)
+    lspReqDoc = LspDoc { uri: uri, path: path, text: lspReadFileText(path), version: 0 }
+  end
+  lspReqLines = lspLinesOf(lspReqDoc.text)
+  var pos = lspJGet(params, "position")
+  lspReqLine = lspJInt(pos, "line", 0)
+  if lspReqLine < 0
+    lspReqLine = 0
+  end
+  if lspReqLine >= len(lspReqLines)
+    lspReqLine = len(lspReqLines) - 1
+  end
+  if lspReqLine < 0
+    lspReqLine = 0
+  end
+  var units = lspJInt(pos, "character", 0)
+  lspReqByteCol = lspUnitsToByte(lspLineAt(lspReqLines, lspReqLine), units)
+  ret true
+end
+
+fun lspSetError(code int, message str)
+  lspErrorCode = code
+  lspErrorMsg = message
+end
+
+// CompletionItemKind numbers from the LSP spec.
+fun lspCompletionKind(kind str) int
+  if kind == "fun"
+    ret 3
+  end
+  if kind == "field"
+    ret 5
+  end
+  if kind == "var" or kind == "local" or kind == "param"
+    ret 6
+  end
+  if kind == "type"
+    ret 22
+  end
+  if kind == "fix"
+    ret 21
+  end
+  if kind == "module" or kind == "alias"
+    ret 9
+  end
+  if kind == "keyword"
+    ret 14
+  end
+  ret 1
+end
+
+fun lspCompletionItem(label str, kind str, detail str, doc str, insertText str, isSnippet bool) str
+  var item = "\{\"label\":" + lspQuote(label) + ",\"kind\":" + str(lspCompletionKind(kind))
+  if detail != ""
+    item = item + ",\"detail\":" + lspQuote(detail)
+  end
+  if doc != ""
+    item = item + ",\"documentation\":\{\"kind\":\"markdown\",\"value\":" + lspQuote(doc) + "\}"
+  end
+  if insertText != ""
+    item = item + ",\"insertText\":" + lspQuote(insertText)
+    if isSnippet
+      item = item + ",\"insertTextFormat\":2"
+    end
+  end
+  ret item + "\}"
+end
+
+fun lspKeywordSnippet(word str) str
+  if word == "start"
+    ret "start\n  $0\nend"
+  end
+  if word == "fun"
+    ret "fun ${1:name}(${2:params}) ${3:ret}\n  $0\nend"
+  end
+  if word == "if"
+    ret "if ${1:cond}\n  $0\nend"
+  end
+  if word == "for"
+    ret "for ${1:i} in ${2:1..10}\n  $0\nend"
+  end
+  if word == "while"
+    ret "while ${1:cond}\n  $0\nend"
+  end
+  if word == "try"
+    ret "try\n  $0\nelse err\nend"
+  end
+  if word == "type"
+    ret "type ${1:Name}\n  ${2:field} ${3:int}\nend"
+  end
+  ret ""
+end
+
+fun lspHandleCompletion(params LspJson) str
+  if not lspParsePositionParams(params)
+    ret "\{\"isIncomplete\":false,\"items\":[]\}"
+  end
+  var doc = lspReqDoc
+  var lineText = lspLineAt(lspReqLines, lspReqLine)
+  var prefix = str.slice(lineText, 0, lspReqByteCol)
+  // Member context: qualifier.partial right before the cursor.
+  var partialStart = len(prefix)
+  while partialStart > 0 and lspIsIdentByte(str.byte(prefix, partialStart - 1))
+    partialStart -= 1
+  end
+  var items list str = []
+  var seen map str bool = map()
+  if partialStart >= 2 and str.byte(prefix, partialStart - 1) == 46
+    var qEnd = partialStart - 1
+    var qStart = qEnd
+    while qStart > 0 and lspIsIdentByte(str.byte(prefix, qStart - 1))
+      qStart -= 1
+    end
+    var qualifier = str.slice(prefix, qStart, qEnd)
+    if qualifier != ""
+      var imported = lspImportedModules(doc)
+      if containsStr(lspStdModules(), qualifier)
+        for member in lspStdMembers(qualifier)
+          var key = qualifier + "." + member
+          var detail = lspStdSig(key)
+          if not containsStr(imported, qualifier)
+            detail = detail + "  (import " + qualifier + ")"
+          end
+          push(items, lspCompletionItem(member, "fun", detail, lspStdDoc(key), "", false))
+        end
+        ret "\{\"isIncomplete\":false,\"items\":[" + str.join(items, ",") + "]\}"
+      end
+      var imp = lspAliasImport(doc, qualifier)
+      if imp.kind != ""
+        for sym in lspImportSymbols(doc, imp)
+          if sym.kind == "field"
+            continue
+          end
+          if has(seen, sym.name)
+            continue
+          end
+          seen[sym.name] = true
+          push(items, lspCompletionItem(sym.name, sym.kind, sym.detail, sym.doc, "", false))
+        end
+        ret "\{\"isIncomplete\":false,\"items\":[" + str.join(items, ",") + "]\}"
+      end
+      var owner = lspFindSymbol(doc, qualifier, lspReqLine)
+      if owner.name != "" and owner.typeName != ""
+        for field in lspRecordFields(doc, owner.typeName)
+          push(items, lspCompletionItem(field.name, "field", field.detail, "", "", false))
+        end
+        ret "\{\"isIncomplete\":false,\"items\":[" + str.join(items, ",") + "]\}"
+      end
+      ret "\{\"isIncomplete\":false,\"items\":[]\}"
+    end
+  end
+  // General context: keywords, builtins, types, modules, aliases,
+  // and every name in scope.
+  for word in lspKeywords()
+    var snippet = lspKeywordSnippet(word)
+    push(items, lspCompletionItem(word, "keyword", "keyword", lspKeywordDoc(word), snippet, snippet != ""))
+    seen[word] = true
+  end
+  for name in lspBuiltins()
+    push(items, lspCompletionItem(name, "fun", lspBuiltinSig(name), lspBuiltinDoc(name), "", false))
+    seen[name] = true
+  end
+  var builtinTypes = ["int", "float", "bool", "str", "list", "map"]
+  for typeName in builtinTypes
+    push(items, lspCompletionItem(typeName, "type", "built-in type", "", "", false))
+    seen[typeName] = true
+  end
+  var importedMods = lspImportedModules(doc)
+  for mod in lspStdModules()
+    var detail = "module"
+    if not containsStr(importedMods, mod)
+      detail = "module (import " + mod + ")"
+    end
+    push(items, lspCompletionItem(mod, "module", detail, lspModuleDoc(mod), "", false))
+    seen[mod] = true
+  end
+  for imp in lspScanImports(doc.text)
+    if imp.alias != "" and not has(seen, imp.alias)
+      seen[imp.alias] = true
+      push(items, lspCompletionItem(imp.alias, "alias", "namespace " + imp.target, "", "", false))
+    end
+  end
+  var own = lspScanSymbols(doc.path, doc.uri, doc.text)
+  for sym in own
+    if sym.kind == "field" or sym.kind == "start"
+      continue
+    end
+    if sym.kind == "param" or sym.kind == "local"
+      if lspReqLine < sym.scopeStart or lspReqLine > sym.scopeEnd
+        continue
+      end
+    end
+    var seenKey = sym.kind + ":" + sym.name
+    if has(seen, seenKey)
+      continue
+    end
+    seen[seenKey] = true
+    push(items, lspCompletionItem(sym.name, sym.kind, sym.detail, sym.doc, "", false))
+  end
+  for sym in lspPlainImportSymbols(doc)
+    if sym.kind == "field"
+      continue
+    end
+    var seenKey = sym.kind + ":" + sym.name
+    if has(seen, seenKey)
+      continue
+    end
+    seen[seenKey] = true
+    push(items, lspCompletionItem(sym.name, sym.kind, sym.detail, sym.doc, "", false))
+  end
+  ret "\{\"isIncomplete\":false,\"items\":[" + str.join(items, ",") + "]\}"
+end
+
+fun lspHoverResult(signature str, doc str, lines list str, lineIdx int, startCol int, endCol int) str
+  var value = "```born\n" + signature + "\n```"
+  if doc != ""
+    value = value + "\n\n" + doc
+  end
+  ret "\{\"contents\":\{\"kind\":\"markdown\",\"value\":" + lspQuote(value) + "\},\"range\":" + lspRangeJson(lines, lineIdx, startCol, lineIdx, endCol) + "\}"
+end
+
+fun lspSymbolHover(sym LspSym, doc LspDoc) str
+  var text = sym.detail
+  var docText = sym.doc
+  if sym.kind == "type"
+    var fields = lspRecordFields(doc, sym.name)
+    if len(fields) == 0 and sym.file != doc.path
+      var impDoc = LspDoc { uri: sym.uri, path: sym.file, text: lspReadFileText(sym.file), version: 0 }
+      fields = lspRecordFields(impDoc, sym.name)
+    end
+    var fieldLines list str = []
+    for field in fields
+      push(fieldLines, "  " + field.detail)
+    end
+    if len(fieldLines) > 0
+      text = text + "\n" + str.join(fieldLines, "\n") + "\nend"
+    end
+  end
+  if sym.kind == "field" and sym.container != ""
+    if docText != ""
+      docText = docText + "\n\n"
+    end
+    docText = docText + "Field of " + sym.container + "."
+  end
+  ret text + "\t" + docText
+end
+
+fun lspHandleHover(params LspJson) str
+  if not lspParsePositionParams(params)
+    ret "null"
+  end
+  var doc = lspReqDoc
+  var lineText = lspLineAt(lspReqLines, lspReqLine)
+  if not lspWordAt(lineText, lspReqByteCol)
+    ret "null"
+  end
+  var word = lspWord
+  var qualifier = lspQualifier
+  var startCol = lspWordStart
+  var endCol = lspWordEnd
+  if qualifier != ""
+    if containsStr(lspStdModules(), qualifier)
+      var key = qualifier + "." + word
+      var sig = lspStdSig(key)
+      if sig != ""
+        ret lspHoverResult(sig, lspStdDoc(key), lspReqLines, lspReqLine, startCol, endCol)
+      end
+      ret "null"
+    end
+    var imp = lspAliasImport(doc, qualifier)
+    if imp.kind != ""
+      for sym in lspImportSymbols(doc, imp)
+        if sym.name == word and sym.kind != "field"
+          var packed = lspSymbolHover(sym, doc)
+          var tab = str.indexOf(packed, "\t")
+          ret lspHoverResult(str.slice(packed, 0, tab), str.slice(packed, tab + 1, len(packed)), lspReqLines, lspReqLine, startCol, endCol)
+        end
+      end
+      ret "null"
+    end
+    var owner = lspFindSymbol(doc, qualifier, lspReqLine)
+    if owner.name != "" and owner.typeName != ""
+      for field in lspRecordFields(doc, owner.typeName)
+        if field.name == word
+          ret lspHoverResult(field.detail, "Field of " + owner.typeName + ".", lspReqLines, lspReqLine, startCol, endCol)
+        end
+      end
+    end
+    ret "null"
+  end
+  if isKeyword(word) or word == "pub" or word == "as"
+    ret lspHoverResult(word, lspKeywordDoc(word), lspReqLines, lspReqLine, startCol, endCol)
+  end
+  if containsStr(lspStdModules(), word)
+    ret lspHoverResult("import " + word, lspModuleDoc(word), lspReqLines, lspReqLine, startCol, endCol)
+  end
+  var sym = lspFindSymbol(doc, word, lspReqLine)
+  if sym.name != ""
+    var packed = lspSymbolHover(sym, doc)
+    var tab = str.indexOf(packed, "\t")
+    ret lspHoverResult(str.slice(packed, 0, tab), str.slice(packed, tab + 1, len(packed)), lspReqLines, lspReqLine, startCol, endCol)
+  end
+  if containsStr(lspBuiltins(), word)
+    ret lspHoverResult(lspBuiltinSig(word), lspBuiltinDoc(word), lspReqLines, lspReqLine, startCol, endCol)
+  end
+  if word == "int" or word == "float" or word == "bool" or word == "str" or word == "list" or word == "map"
+    ret lspHoverResult(word, "Built-in type.", lspReqLines, lspReqLine, startCol, endCol)
+  end
+  ret "null"
+end
+
+fun lspLocationJson(sym LspSym) str
+  var lines = lspLinesOf(lspReadFileText(sym.file))
+  if sym.uri == lspReqDoc.uri
+    lines = lspReqLines
+  end
+  ret "\{\"uri\":" + lspQuote(sym.uri) + ",\"range\":" + lspRangeJson(lines, sym.line, sym.col, sym.line, sym.endCol) + "\}"
+end
+
+fun lspHandleDefinition(params LspJson) str
+  if not lspParsePositionParams(params)
+    ret "null"
+  end
+  var doc = lspReqDoc
+  var lineText = lspLineAt(lspReqLines, lspReqLine)
+  // Cursor inside an import path jumps to that file.
+  var code = lspCodeLine(lineText)
+  if lspStartsWord(code, "import") and str.contains(lineText, "\"")
+    for imp in lspScanImports(doc.text)
+      if imp.line == lspReqLine and imp.kind != "std"
+        var path = lspResolveImportPath(doc, imp)
+        if path != ""
+          var emptyLines list str = []
+          push(emptyLines, "")
+          ret "\{\"uri\":" + lspQuote(lspPathToUri(path)) + ",\"range\":" + lspRangeJson(emptyLines, 0, 0, 0, 0) + "\}"
+        end
+      end
+    end
+  end
+  if not lspWordAt(lineText, lspReqByteCol)
+    ret "null"
+  end
+  var word = lspWord
+  var qualifier = lspQualifier
+  if qualifier != ""
+    if containsStr(lspStdModules(), qualifier)
+      ret "null"
+    end
+    var imp = lspAliasImport(doc, qualifier)
+    if imp.kind != ""
+      for sym in lspImportSymbols(doc, imp)
+        if sym.name == word and sym.kind != "field"
+          ret lspLocationJson(sym)
+        end
+      end
+      ret "null"
+    end
+    var owner = lspFindSymbol(doc, qualifier, lspReqLine)
+    if owner.name != "" and owner.typeName != ""
+      for field in lspRecordFields(doc, owner.typeName)
+        if field.name == word
+          ret lspLocationJson(field)
+        end
+      end
+    end
+    ret "null"
+  end
+  var sym = lspFindSymbol(doc, word, lspReqLine)
+  if sym.name != ""
+    ret lspLocationJson(sym)
+  end
+  ret "null"
+end
+
+// SymbolKind numbers from the LSP spec.
+fun lspSymbolKind(kind str) int
+  if kind == "fun" or kind == "start"
+    ret 12
+  end
+  if kind == "type"
+    ret 23
+  end
+  if kind == "field"
+    ret 8
+  end
+  if kind == "fix"
+    ret 14
+  end
+  ret 13
+end
+
+fun lspHandleDocumentSymbol(params LspJson) str
+  var td = lspJGet(params, "textDocument")
+  var uri = lspJStr(td, "uri")
+  if uri == ""
+    ret "[]"
+  end
+  var doc = lspDocByUri(uri)
+  if lspFindDoc(uri) < 0
+    doc.text = lspReadFileText(doc.path)
+  end
+  var lines = lspLinesOf(doc.text)
+  var scanned = lspScanSymbols(doc.path, doc.uri, doc.text)
+  var parts list str = []
+  for sym in scanned
+    if sym.kind == "param" or sym.kind == "local" or sym.kind == "field"
+      continue
+    end
+    var endCol = len(lspLineAt(lines, sym.endLine))
+    if lspHierSymbols
+      var item = "\{\"name\":" + lspQuote(sym.name) + ",\"detail\":" + lspQuote(sym.detail) + ",\"kind\":" + str(lspSymbolKind(sym.kind)) + ",\"range\":" + lspRangeJson(lines, sym.declLine, 0, sym.endLine, endCol) + ",\"selectionRange\":" + lspRangeJson(lines, sym.line, sym.col, sym.line, sym.endCol)
+      if sym.kind == "type"
+        var children list str = []
+        for field in scanned
+          if field.kind == "field" and field.container == sym.name
+            push(children, "\{\"name\":" + lspQuote(field.name) + ",\"detail\":" + lspQuote(field.detail) + ",\"kind\":8,\"range\":" + lspRangeJson(lines, field.declLine, 0, field.endLine, len(lspLineAt(lines, field.endLine))) + ",\"selectionRange\":" + lspRangeJson(lines, field.line, field.col, field.line, field.endCol) + "\}")
+          end
+        end
+        item = item + ",\"children\":[" + str.join(children, ",") + "]"
+      end
+      push(parts, item + "\}")
+    else
+      push(parts, "\{\"name\":" + lspQuote(sym.name) + ",\"kind\":" + str(lspSymbolKind(sym.kind)) + ",\"location\":\{\"uri\":" + lspQuote(doc.uri) + ",\"range\":" + lspRangeJson(lines, sym.line, sym.col, sym.line, sym.endCol) + "\}\}")
+      if sym.kind == "type"
+        for field in scanned
+          if field.kind == "field" and field.container == sym.name
+            push(parts, "\{\"name\":" + lspQuote(field.name) + ",\"kind\":8,\"location\":\{\"uri\":" + lspQuote(doc.uri) + ",\"range\":" + lspRangeJson(lines, field.line, field.col, field.line, field.endCol) + "\},\"containerName\":" + lspQuote(sym.name) + "\}")
+          end
+        end
+      end
+    end
+  end
+  ret "[" + str.join(parts, ",") + "]"
+end
+
+fun lspHandleFormatting(params LspJson) str
+  var td = lspJGet(params, "textDocument")
+  var uri = lspJStr(td, "uri")
+  if uri == ""
+    ret "[]"
+  end
+  var doc = lspDocByUri(uri)
+  if lspFindDoc(uri) < 0
+    doc.text = lspReadFileText(doc.path)
+  end
+  // Never reformat a broken file; the diagnostic already says
+  // why. Returning no edits keeps format-on-save quiet.
+  var parseOk = true
+  try
+    parseProgramEx(doc.path, lexTokenize(doc.path, doc.text), true, false)
+  else err
+    parseOk = false
+  end
+  if not parseOk
+    ret "[]"
+  end
+  var formatted = formatSource(doc.text)
+  if formatted == doc.text
+    ret "[]"
+  end
+  var lines = lspLinesOf(doc.text)
+  var lastLine = len(lines) - 1
+  if lastLine < 0
+    lastLine = 0
+  end
+  var range = lspRangeJson(lines, 0, 0, lastLine, len(lspLineAt(lines, lastLine)))
+  ret "[\{\"range\":" + range + ",\"newText\":" + lspQuote(formatted) + "\}]"
+end
+
+// ------------------------------------------------------------------ dispatch
+
+fun lspRespond(resultJson str)
+  lspSend("\{\"jsonrpc\":\"2.0\",\"id\":" + lspCurIdJson + ",\"result\":" + resultJson + "\}")
+end
+
+fun lspRespondError(code int, message str)
+  lspSend("\{\"jsonrpc\":\"2.0\",\"id\":" + lspCurIdJson + ",\"error\":\{\"code\":" + str(code) + ",\"message\":" + lspQuote(message) + "\}\}")
+end
+
+fun lspHandleInitialize(params LspJson) str
+  var caps = lspJGet(params, "capabilities")
+  var general = lspJGet(caps, "general")
+  var encodings = lspJGet(general, "positionEncodings")
+  var offersUtf16 = false
+  var offersUtf8 = false
+  if encodings.kind == "arr"
+    for enc in encodings.kids
+      if enc.kind == "str" and enc.sval == "utf-16"
+        offersUtf16 = true
+      end
+      if enc.kind == "str" and enc.sval == "utf-8"
+        offersUtf8 = true
+      end
+    end
+  end
+  if offersUtf8 and not offersUtf16
+    lspEncoding = "utf-8"
+  else
+    lspEncoding = "utf-16"
+  end
+  var textDoc = lspJGet(caps, "textDocument")
+  var docSymbol = lspJGet(textDoc, "documentSymbol")
+  var hier = lspJGet(docSymbol, "hierarchicalDocumentSymbolSupport")
+  lspHierSymbols = hier.kind == "bool" and hier.bval
+  var result = "\{\"capabilities\":\{"
+  result = result + "\"positionEncoding\":" + lspQuote(lspEncoding) + ","
+  result = result + "\"textDocumentSync\":\{\"openClose\":true,\"change\":1,\"save\":\{\"includeText\":false\}\},"
+  result = result + "\"completionProvider\":\{\"triggerCharacters\":[\".\"]\},"
+  result = result + "\"hoverProvider\":true,"
+  result = result + "\"definitionProvider\":true,"
+  result = result + "\"documentSymbolProvider\":true,"
+  result = result + "\"documentFormattingProvider\":true"
+  result = result + "\},\"serverInfo\":\{\"name\":\"born-lsp\",\"version\":" + lspQuote(lspVersion) + "\}\}"
+  ret result
+end
+
+fun lspHandleDidOpen(params LspJson)
+  var td = lspJGet(params, "textDocument")
+  var uri = lspJStr(td, "uri")
+  if uri == ""
+    ret
+  end
+  var doc = LspDoc { uri: uri, path: lspUriToPath(uri), text: lspJStr(td, "text"), version: lspJInt(td, "version", 0) }
+  var idx = lspFindDoc(uri)
+  if idx >= 0
+    lspDocs[idx] = doc
+  else
+    push(lspDocs, doc)
+  end
+  lspPkgCacheReady = false
+  lspCheckDocument(doc)
+end
+
+fun lspHandleDidChange(params LspJson)
+  var td = lspJGet(params, "textDocument")
+  var uri = lspJStr(td, "uri")
+  var idx = lspFindDoc(uri)
+  if idx < 0
+    ret
+  end
+  var changes = lspJGet(params, "contentChanges")
+  if changes.kind != "arr" or len(changes.kids) == 0
+    ret
+  end
+  // Full sync: the last change carries the whole new text. A
+  // change with a range would be incremental, which this server
+  // does not advertise; ignore ranged changes rather than guess.
+  var last = changes.kids[len(changes.kids) - 1]
+  if lspJHas(last, "range")
+    ret
+  end
+  var doc = lspDocs[idx]
+  doc.text = lspJStr(last, "text")
+  doc.version = lspJInt(td, "version", doc.version)
+  lspDocs[idx] = doc
+  lspCheckDocument(doc)
+end
+
+fun lspHandleDidSave(params LspJson)
+  var td = lspJGet(params, "textDocument")
+  var uri = lspJStr(td, "uri")
+  var idx = lspFindDoc(uri)
+  if idx < 0
+    ret
+  end
+  var doc = lspDocs[idx]
+  if lspJHas(params, "text")
+    doc.text = lspJStr(params, "text")
+    lspDocs[idx] = doc
+  end
+  lspPkgCacheReady = false
+  lspCheckDocument(doc)
+end
+
+fun lspHandleDidClose(params LspJson)
+  var td = lspJGet(params, "textDocument")
+  var uri = lspJStr(td, "uri")
+  var idx = lspFindDoc(uri)
+  if idx >= 0
+    var kept list LspDoc = []
+    for i in 0..len(lspDocs)
+      if i != idx
+        push(kept, lspDocs[i])
+      end
+    end
+    lspDocs = kept
+  end
+  lspClearStaleDiagnostics(uri)
+  lspPublish(uri, "[]", 0, false)
+  var keptUris list str = []
+  for diagUri in lspDiagUris
+    if diagUri != uri
+      push(keptUris, diagUri)
+    end
+  end
+  lspDiagUris = keptUris
+end
+
+// Dispatch one message body. Returns -1 to keep serving, or the
+// process exit code for the exit notification.
+fun lspDispatch(body str) int
+  var msg = lspJParse(body)
+  if lspJErr or msg.kind != "obj"
+    lspCurIdJson = "null"
+    lspCurHasId = true
+    lspRespondError(-32700, "parse error: invalid JSON")
+    ret -1
+  end
+  var methodVal = lspJGet(msg, "method")
+  lspCurHasId = lspJHas(msg, "id")
+  lspCurIdJson = lspIdToJson(lspJGet(msg, "id"))
+  if methodVal.kind != "str"
+    if lspCurHasId
+      lspRespondError(-32600, "invalid request: method must be a string")
+    end
+    ret -1
+  end
+  var method = methodVal.sval
+  var params = lspJGet(msg, "params")
+  if method == "exit"
+    if lspShutdown
+      ret 0
+    end
+    ret 1
+  end
+  if not lspInitialized
+    if method == "initialize" and lspCurHasId
+      lspInitialized = true
+      lspRespond(lspHandleInitialize(params))
+      ret -1
+    end
+    if lspCurHasId
+      lspRespondError(-32002, "server not initialized")
+    end
+    ret -1
+  end
+  if lspShutdown
+    if lspCurHasId
+      lspRespondError(-32600, "invalid request: server is shut down")
+    end
+    ret -1
+  end
+  lspErrorCode = 0
+  lspErrorMsg = ""
+  var result = ""
+  var handled = true
+  try
+    if method == "initialize"
+      lspSetError(-32600, "invalid request: already initialized")
+    else if method == "initialized" or method == "$/cancelRequest" or method == "workspace/didChangeConfiguration" or method == "workspace/didChangeWatchedFiles" or method == "$/setTrace"
+      result = ""
+    else if method == "shutdown"
+      lspShutdown = true
+      result = "null"
+    else if method == "textDocument/didOpen"
+      lspHandleDidOpen(params)
+    else if method == "textDocument/didChange"
+      lspHandleDidChange(params)
+    else if method == "textDocument/didSave"
+      lspHandleDidSave(params)
+    else if method == "textDocument/didClose"
+      lspHandleDidClose(params)
+    else if method == "textDocument/completion"
+      result = lspHandleCompletion(params)
+    else if method == "textDocument/hover"
+      result = lspHandleHover(params)
+    else if method == "textDocument/definition"
+      result = lspHandleDefinition(params)
+    else if method == "textDocument/documentSymbol"
+      result = lspHandleDocumentSymbol(params)
+    else if method == "textDocument/formatting"
+      result = lspHandleFormatting(params)
+    else
+      handled = false
+    end
+  else err
+    os.err("born lsp: internal error in " + method + ": " + err)
+    if lspCurHasId
+      lspRespondError(-32603, "internal error: " + err)
+    end
+    ret -1
+  end
+  if not handled
+    if lspCurHasId
+      lspRespondError(-32601, "method not found: " + method)
+    end
+    ret -1
+  end
+  if lspCurHasId
+    if lspErrorCode != 0
+      lspRespondError(lspErrorCode, lspErrorMsg)
+    else if result == ""
+      lspRespond("null")
+    else
+      lspRespond(result)
+    end
+  end
+  ret -1
+end
+
+// Parse a header block. Returns the Content-Length, or -1 when
+// missing/invalid. Header names are case-insensitive; other
+// headers (Content-Type) are ignored.
+fun lspContentLength(header str) int
+  var found = -1
+  for line in str.split(header, "\n")
+    var t = lspTrim(line)
+    var colon = str.indexOf(t, ":")
+    if colon < 0
+      continue
+    end
+    var name = str.lower(lspTrim(str.slice(t, 0, colon)))
+    if name != "content-length"
+      continue
+    end
+    var value = lspTrim(str.slice(t, colon + 1, len(t)))
+    if value == ""
+      ret -1
+    end
+    var n = 0
+    for i in 0..len(value)
+      var c = str.byte(value, i)
+      if not isDigitByte(c)
+        ret -1
+      end
+      n = n * 10 + (c - 48)
+      if n > lspMaxBody
+        ret -1
+      end
+    end
+    if found >= 0 and found != n
+      ret -1
+    end
+    found = n
+  end
+  ret found
+end
+
+fun lspRun() int
+  var buffer = ""
+  while true
+    var headerEnd = -1
+    var termLen = 0
+    var crlf = str.indexOf(buffer, "\r\n\r\n")
+    var lf = str.indexOf(buffer, "\n\n")
+    if crlf >= 0 and (lf < 0 or crlf <= lf)
+      headerEnd = crlf
+      termLen = 4
+    else if lf >= 0
+      headerEnd = lf
+      termLen = 2
+    end
+    if headerEnd < 0
+      if len(buffer) > lspMaxHeader
+        os.err("born lsp: header block too large, giving up")
+        ret 1
+      end
+      var chunk = os.readStdin(65536)
+      if chunk == ""
+        if lspShutdown
+          ret 0
+        end
+        ret 1
+      end
+      buffer = buffer + chunk
+      continue
+    end
+    if headerEnd > lspMaxHeader
+      os.err("born lsp: header block too large, giving up")
+      ret 1
+    end
+    var header = str.slice(buffer, 0, headerEnd)
+    var bodyStart = headerEnd + termLen
+    var contentLength = lspContentLength(header)
+    if contentLength < 0
+      lspCurIdJson = "null"
+      lspCurHasId = true
+      lspRespondError(-32700, "parse error: missing or invalid Content-Length")
+      buffer = str.slice(buffer, bodyStart, len(buffer))
+      lspBadHeaders += 1
+      if lspBadHeaders > 100
+        os.err("born lsp: too many malformed header blocks, giving up")
+        ret 1
+      end
+      continue
+    end
+    if len(buffer) - bodyStart < contentLength
+      var need = contentLength - (len(buffer) - bodyStart)
+      var want = need
+      if want > 65536
+        want = 65536
+      end
+      if want < 1
+        want = 1
+      end
+      var chunk = os.readStdin(want)
+      if chunk == ""
+        if lspShutdown
+          ret 0
+        end
+        ret 1
+      end
+      buffer = buffer + chunk
+      continue
+    end
+    var body = str.slice(buffer, bodyStart, bodyStart + contentLength)
+    buffer = str.slice(buffer, bodyStart + contentLength, len(buffer))
+    lspBadHeaders = 0
+    var code = lspDispatch(body)
+    if code >= 0
+      ret code
+    end
+  end
+  ret 1
+end

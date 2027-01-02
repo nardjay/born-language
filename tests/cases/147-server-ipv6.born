@@ -1,0 +1,69 @@
+import net
+import server
+import thread
+
+var srv int = 0
+
+fun handle(client int) int
+  while server.next(client)
+    if server.path(client) == "/echo"
+      server.respond(client, 200, "text/plain", server.body(client))
+    else
+      server.respond(client, 200, "text/plain", "hello {server.method(client)}")
+    end
+  end
+  server.closeClient(client)
+  ret 0
+end
+
+fun acceptor(n int) int
+  var ids list int = []
+  var i = 0
+  while i < n
+    var c = server.accept(srv)
+    push(ids, thread.spawn(handle, c))
+    i += 1
+  end
+  i = 0
+  while i < n
+    thread.join(ids[i])
+    i += 1
+  end
+  ret n
+end
+
+start
+  var port = 0
+  var p = 18231
+  while p < 18241 and srv == 0
+    try
+      srv = server.listen6(p)
+      port = p
+    else err
+      srv = 0
+      p += 1
+    end
+  end
+  var acc = thread.spawn(acceptor, 2)
+  out net.get("http://[::1]:{port}/")
+  out net.post("http://[::1]:{port}/echo", "ping6")
+  out thread.join(acc)
+  server.close(srv)
+  srv = 0
+  p = 18251
+  while p < 18261 and srv == 0
+    try
+      srv = server.listen(p)
+      port = p
+    else err
+      srv = 0
+      p += 1
+    end
+  end
+  var acc2 = thread.spawn(acceptor, 3)
+  out net.get("http://127.0.0.1:{port}/")
+  out net.get("http://[::1]:{port}/")
+  out net.get("http://localhost:{port}/")
+  out thread.join(acc2)
+  server.close(srv)
+end

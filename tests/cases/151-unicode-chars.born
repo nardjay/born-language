@@ -1,0 +1,66 @@
+// Unicode code-point tools (2.11.0). Strings stay byte strings:
+// len/s[i]/str.byte/str.slice count bytes; str.char* count code
+// points. A combining mark is its own character, and a flag made
+// of two regional indicators is two characters: no grapheme
+// clusters.
+import str
+
+start
+  var s = "héllo 😀 ñ"
+  out len(s)
+  out str.charLen(s)
+  out str.charAt(s, 0)
+  out str.charAt(s, 1)
+  out str.charAt(s, 6)
+  out str.charAt(s, 8)
+  out str.codePointAt(s, 1)
+  out str.codePointAt(s, 6)
+  out str.codePointAt(s, 8)
+  out str.charSlice(s, 1, 3)
+  out str.charSlice(s, 6, 7)
+  out str.charSlice(s, -5, 99) == s
+  out str.charSlice(s, 4, 2) == ""
+  out str.charSlice(s, 99, 100) == ""
+  out str.charLen("")
+  out str.charSlice("", 0, 5) == ""
+  out str.join(str.chars("a😀é"), "|")
+  out len(str.chars(""))
+  out str.reverse("ab😀é")
+  out str.reverse("")
+  out str.indexOfChar(s, "😀")
+  out str.indexOfChar(s, "llo")
+  out str.indexOfChar(s, "")
+  out str.indexOfChar(s, "z")
+  out str.indexOfChar("", "a")
+  out str.fromCodePoint(65)
+  out str.fromCodePoint(233)
+  out str.fromCodePoint(128512)
+  out len(str.fromCodePoint(0))
+  out str.codePointAt(str.fromCodePoint(1114111), 0)
+  // Tagalog and CJK text.
+  var tag = "Kumusta, ñandú!"
+  out len(tag)
+  out str.charLen(tag)
+  out str.charAt(tag, 9)
+  var cjk = "你好世界"
+  out len(cjk)
+  out str.charLen(cjk)
+  out str.reverse(cjk)
+  out str.charSlice(cjk, 1, 3)
+  // Combining mark and flag: code points, not graphemes.
+  var comb = "é"
+  out len(comb)
+  out str.charLen(comb)
+  out str.codePointAt(comb, 1)
+  var flag = "🇵🇭"
+  out len(flag)
+  out str.charLen(flag)
+  // Byte APIs are unchanged.
+  out str.byte(s, 1)
+  out len(s[6])
+  out str.slice(s, 0, 3)
+  out len(str.split("é", ""))
+  out str.indexOf(s, "😀")
+  out s == "héllo 😀 ñ"
+  out "interp {s} end"
+end

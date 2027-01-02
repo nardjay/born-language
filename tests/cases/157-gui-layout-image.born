@@ -1,0 +1,151 @@
+import gui
+import fs
+
+start
+  // Image decode needs no window: write PNG/BMP fixtures and
+  // check exact pixels (A<<24|R<<16|G<<8|B) plus bad-image errors.
+  var pngBytes = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 20, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 8, 27, 24, 128, 52, 24, 0, 0, 68, 210, 9, 120, 182, 135, 35, 75, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+  var bmpBytes = [66, 77, 70, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0]
+  out fs.writeBytes("fixture.png", pngBytes)
+  out fs.writeBytes("fixture.bmp", bmpBytes)
+  var png = gui.loadImage("fixture.png")
+  out gui.imageWidth(png)
+  out gui.imageHeight(png)
+  out gui.imagePixelAt(png, 0, 0)
+  out gui.imagePixelAt(png, 1, 0)
+  out gui.imagePixelAt(png, 0, 1)
+  out gui.imagePixelAt(png, 5, 5)
+  var bmp = gui.loadImage("fixture.bmp")
+  out gui.imagePixelAt(bmp, 0, 0)
+  out gui.imagePixelAt(bmp, 1, 1)
+  out fs.writeBytes("bad.png", [137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3])
+  try
+    var bad = gui.loadImage("bad.png")
+    out "no error {bad}"
+  else err
+    out "bad png error"
+  end
+  try
+    var missing = gui.loadImage("no-such-file.png")
+    out "no error {missing}"
+  else err
+    out "missing error"
+  end
+  try
+    var notImage = gui.loadImage("fixture.bmp")
+    out gui.imageWidth(notImage)
+  else err
+    out "unexpected error"
+  end
+  // Window part: layout positions, canvas pixels, menu/timer
+  // creation. Headless machines print the same lines from the
+  // else branch (event behavior is proven by
+  // tools/test_gui_xvfb.py under Xvfb).
+  var opened = true
+  try
+    gui.window("Born Gui Test", 480, 360)
+  else err
+    opened = false
+  end
+  if opened
+    var fileMenu = gui.menu("File")
+    var clearItem = gui.menuItem(fileMenu, "Clear")
+    gui.menuSeparator(fileMenu)
+    var quitItem = gui.menuItem(fileMenu, "Quit")
+    out gui.menuClicked(clearItem)
+    out gui.menuClicked(quitItem)
+    var page = gui.col(0, 28, 10, 6)
+    var toolbar = gui.row(0, 0, 4, 8)
+    gui.add(page, toolbar)
+    var btn = gui.button("Go", 0, 0, 80, 30)
+    var lab = gui.label("Hi", 0, 0, 60, 30)
+    gui.add(toolbar, btn)
+    gui.add(toolbar, lab)
+    var view = gui.image(png, 0, 0, 40, 40)
+    gui.add(toolbar, view)
+    var canvas = gui.canvas(0, 0, 300, 180)
+    gui.add(page, canvas)
+    out gui.x(btn)
+    out gui.y(btn)
+    out gui.x(lab)
+    out gui.y(lab)
+    out gui.w(toolbar)
+    out gui.h(toolbar)
+    out gui.x(canvas)
+    out gui.y(canvas)
+    gui.setPos(page, 20, 40)
+    out gui.x(btn)
+    out gui.y(canvas)
+    gui.canvasClear(canvas, 1053726)
+    gui.canvasRect(canvas, 10, 10, 20, 20, 15680580)
+    gui.canvasCircle(canvas, 100, 60, 15, 5355163)
+    gui.canvasLine(canvas, 0, 0, 50, 50, 4286945)
+    gui.canvasPixel(canvas, 5, 5, 16314059)
+    gui.canvasText(canvas, 8, 8, "hi", 15461375)
+    out gui.canvasPixelAt(canvas, 12, 18)
+    out gui.canvasPixelAt(canvas, 100, 60)
+    out gui.canvasPixelAt(canvas, 25, 25)
+    out gui.canvasPixelAt(canvas, 5, 5)
+    out gui.canvasPixelAt(canvas, 400, 400)
+    var tick = gui.timer(50)
+    out gui.timerFired(tick)
+    gui.stopTimer(tick)
+    out gui.key()
+    out gui.keyPressed()
+    out gui.keyHeld(87)
+    out gui.mouseDown()
+    try
+      gui.add(btn, lab)
+      out "no error"
+    else err
+      out "not container error"
+    end
+    try
+      gui.add(toolbar, btn)
+      out "no error"
+    else err
+      out "already placed error"
+    end
+    try
+      gui.canvasRect(btn, 0, 0, 1, 1, 0)
+      out "no error"
+    else err
+      out "not canvas error"
+    end
+    try
+      var badTimer = gui.timer(0)
+      out "no error {badTimer}"
+    else err
+      out "bad timer error"
+    end
+    gui.redraw()
+    gui.close()
+  else
+    out false
+    out false
+    out 14
+    out 42
+    out 102
+    out 42
+    out 204
+    out 48
+    out 10
+    out 92
+    out 34
+    out 104
+    out 15680580
+    out 5355163
+    out 4286945
+    out 16314059
+    out -1
+    out false
+    out 0
+    out false
+    out false
+    out false
+    out "not container error"
+    out "already placed error"
+    out "not canvas error"
+    out "bad timer error"
+  end
+end

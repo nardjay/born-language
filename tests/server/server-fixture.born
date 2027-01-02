@@ -1,0 +1,45 @@
+// Test fixture for tests/run_tests.py server integration tests:
+//   server-fixture <http|http6|https|https6> <port> [cert key]
+// Answers every request with "METHOD path body" plus the X-Test
+// header value, one thread per client, until killed.
+import os
+import server
+import thread
+
+fun handle(client int) int
+  try
+    while server.next(client)
+      var reply = "{server.method(client)} {server.path(client)} {server.body(client)} {server.header(client, "x-test")}"
+      server.respond(client, 200, "text/plain", reply)
+    end
+  else err
+    out "client error: {err}"
+  end
+  try
+    server.closeClient(client)
+  else err
+    out "close error: {err}"
+  end
+  ret 0
+end
+
+start
+  var args = os.args()
+  var mode = args[0]
+  var port = int(args[1])
+  var srv = 0
+  if mode == "http"
+    srv = server.listen(port)
+  else if mode == "http6"
+    srv = server.listen6(port)
+  else if mode == "https"
+    srv = server.listenTls(port, args[2], args[3])
+  else
+    srv = server.listenTls6(port, args[2], args[3])
+  end
+  out "listening {mode} {port}"
+  while true
+    var client = server.accept(srv)
+    thread.detach(thread.spawn(handle, client))
+  end
+end

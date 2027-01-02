@@ -1,0 +1,9 @@
+// Invalid UTF-8 outside try (2.11.0): a checked runtime
+// error, printed to stderr with exit code 1.
+import str
+
+start
+  out "before"
+  out str.charLen("ok" + str.char(255))
+  out "after"
+end

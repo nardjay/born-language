@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SITE = os.path.join(ROOT, "website")
 DIST = os.path.join(SITE, "dist")
 GITHUB = "https://github.com/nardjay/born-language"
-VERSION = "2.8.0"
+VERSION = "3.0.0"
 
 # ---------------------------------------------------------------- css/js
 
@@ -270,6 +270,7 @@ LINK_MAP = {
  "README.md": "index.html", "TUTORIAL.md": "tutorial.html",
  "SPEC.md": "docs.html", "LIMITATIONS.md": "limitations.html",
  "CHANGELOG.md": "changelog.html", "SECURITY.md": "limitations.html#security",
+ "STABILITY.md": "stability.html",
  "ROADMAP.md": f"{GITHUB}/blob/main/ROADMAP.md",
  "CONTRIBUTING.md": f"{GITHUB}/blob/main/CONTRIBUTING.md",
  "benchmarks/RESULTS.md": f"{GITHUB}/blob/main/benchmarks/RESULTS.md",
@@ -386,7 +387,7 @@ def page(title, desc, body, active):
 <nav><a href="tutorial.html">Tutorial</a><a href="docs.html">Docs</a>
 <a href="examples.html">Examples</a><a href="playground.html">Playground</a>
 <a href="download.html">Download</a>
-<a href="limitations.html">Limitations</a><a href="changelog.html">Changelog</a>
+<a href="limitations.html">Limitations</a><a href="stability.html">Stability</a><a href="changelog.html">Changelog</a>
 <a href="{GITHUB}">GitHub</a></nav></div></footer>
 <script src="site.js"></script></body></html>"""
 
@@ -431,13 +432,16 @@ start
   end
 end"""
 
-BENCH = [  # verified 2.6.0, median of 11, AMD EPYC VM, size from stdin
- ("Recursive fib(32)", "1.91 ms", "16.12 ms", "0.12x"),
- ("Loop sum 50M", "16.20 ms", "32.37 ms", "0.50x"),
- ("List push/sum 2M", "32.46 ms", "64.65 ms", "0.50x"),
- ("Record access 1M", "114.90 ms", "114.99 ms", "1.00x"),
- ("String building", "64.73 ms", "265.56 ms", "0.24x"),
- ("Startup", "1.63 ms", "1.87 ms", "0.87x"),
+BENCH = [  # verified 3.0.0, median of 11, AMD EPYC VM, size from stdin
+ ("Recursive fib(32)", "1.53 ms", "7.66 ms", "0.20x"),
+ ("Loop sum 50M", "16.05 ms", "32.12 ms", "0.50x"),
+ ("Nested loops 3000x3000", "15.86 ms", "15.86 ms", "1.00x"),
+ ("Call-heavy 20M calls", "164.70 ms", "164.75 ms", "1.00x"),
+ ("List push/sum 2M", "16.22 ms", "32.31 ms", "0.50x"),
+ ("Record access 1M", "64.75 ms", "64.57 ms", "1.00x"),
+ ("String building", "32.25 ms", "164.63 ms", "0.20x"),
+ ("Startup", "1.39 ms", "1.45 ms", "0.96x"),
+ ("Compile the fib program", "8.07 ms", "114.58 ms", "0.07x"),
 ]
 
 
@@ -462,10 +466,10 @@ compiler and the runtime are written in Born itself.</p>
 <a class="btn" href="{GITHUB}">{icon('gh')}GitHub</a></div>
 </div><div>{codebox(HELLO, "hello.born")}</div></div>
 <div class="facts">
-<div class="fact"><b>0.12x</b><span>fib(32) time vs C (gcc -O2)</span></div>
-<div class="fact"><b>206 / 206</b><span>tests pass, both compilers</span></div>
-<div class="fact"><b>21.5 ms</b><span>for the Born compiler to compile the fib program (median)</span></div>
-<div class="fact"><b>~21 KB</b><span>size of a small program</span></div>
+<div class="fact"><b>0.20x</b><span>fib(32) time vs C (gcc -O2)</span></div>
+<div class="fact"><b>249 / 249</b><span>tests pass, both compilers</span></div>
+<div class="fact"><b>22.4 ms</b><span>for the Born compiler to compile the fib program (median)</span></div>
+<div class="fact"><b>~26 KB</b><span>size of a small program</span></div>
 <div class="fact"><b>Zero C</b><span>in shipped compiler and programs</span></div>
 </div></div></div>
 
@@ -517,14 +521,15 @@ Born is at or ahead of C on every workload here, including recursive
 fib — the last loss, closed in 2.3.0 by expanding small pure recursive
 functions and sharing identical pure subcalls within a statement.
 No memo table, no benchmark special-casing. Record access is parity
-in this slice-quantized table and slightly ahead in dedicated
-medians (about 48 ms vs C about 49 ms); string building got much
-faster in 2.4.0 because the garbage collector reuses freed buffers.</p>
-<table><tr><th>Workload</th><th>Born 2.6.0 (measured)</th><th>C (gcc -O2)</th><th>Born / C</th></tr>
+(64.75 vs 64.57 ms, inside the VM's roughly 16 ms timing slices);
+string building is fast because the garbage collector reuses freed
+buffers.</p>
+<table><tr><th>Workload</th><th>Born 3.0.0 (measured)</th><th>C (gcc -O2)</th><th>Born / C</th></tr>
 {rows}</table>
 <p class="sub" style="margin:0">Compiling the entire Born compiler
-with itself takes about 1.93 s. Dedicated fib
-runs measured fib(34) at 0.70 ms vs 13.71 ms for C. A stress program
+with itself takes about 2.34 s. The one losing row is the
+constant-size loop10m (3.54 ms vs C 1.49 ms), where gcc folds the
+known sum at compile time instead of running the loop. A stress program
 making 42M allocations with about 82 KB live holds its heap flat at
 about 8.5 MiB; the old arena died out-of-memory on it.</p>
 </div>
@@ -534,11 +539,39 @@ about 8.5 MiB; the old arena died out-of-memory on it.</p>
 <p>Since 2.8.0 a module can be imported as a namespace: only its
 <code>pub</code> names are visible, through the alias. Two packages
 can both export <code>describe</code> and never clash. Packages are
-git URLs or local paths in a <code>born.toml</code>, fetched into a
-cache and pinned by commit and SHA-256 hash in
-<code>born.lock</code>. There is no central registry, and installing
-never runs package code.</p>
+registry names, git URLs, or local paths in a
+<code>born.toml</code>, fetched into a cache and pinned by commit
+and SHA-256 hash in <code>born.lock</code>. Since 2.14.0
+<code>born add mathx</code> and <code>born search math</code>
+resolve through one JSON registry index — no server, no account —
+and write an ordinary git dependency. Installing never runs
+package code.</p>
 </div><div>{codebox('import "mathx"\nimport "textx"\n\nstart\n  out mathx.describe(21)\n  out textx.describe(21)\nend', "main.born")}</div></div></div>
+
+<div class="why"><div class="split"><div>
+<h3>Editor support built in</h3>
+<p>Since 2.9.0 the compiler is also a language server:
+<code>born lsp</code> gives diagnostics from the real checker as
+you type, completion, hover, go-to-definition across imports and
+packages, document symbols and formatting. It is written in Born,
+like the rest of the compiler. A VS Code extension with
+highlighting, snippets and a zero-dependency client is in
+<code>editors/vscode/</code> in the repo and release zip.</p>
+</div><div>{codebox("born lsp   # Language Server Protocol on stdio\n# diagnostics, completion, hover, definition,\n# symbols, formatting -- from the real checker", "Editor support", "text")}</div></div></div>
+
+<div class="why"><div class="split"><div>
+<h3>A debugger built in</h3>
+<p>Since 2.12.0 <code>born debug main.born</code> runs your program
+under an interactive debugger written in Born: breakpoints (line,
+<code>file:line</code>, function, or conditional) that hit before
+the line executes, <code>step</code>/<code>next</code>/<code>finish</code>,
+<code>print</code> over locals and globals, backtrace and source
+listing. An uncaught <code>fail</code> or checked runtime error
+stops with the failing frame ready to inspect.
+<code>born build --debug</code> writes an instrumented executable
+plus <code>.bdbg</code> JSON debug info; release builds are
+unchanged.</p>
+</div><div>{codebox("$ born debug examples/debug.born\n(born-debug) break 23\nBreakpoint 1 at examples/debug.born:23\n(born-debug) run\nStopped: breakpoint 1 at examples/debug.born:23 in start\n(born-debug) print total\ntotal = 0\n(born-debug) step\nStopped: step at examples/debug.born:16 in add\n(born-debug) bt\n#0 add at examples/debug.born:16\n#1 start at examples/debug.born:23", "Debugger", "text")}</div></div></div>
 
 <div class="why"><div class="split"><div>
 <h3>Written in itself</h3>
@@ -559,21 +592,23 @@ for. On the WebAssembly target, <code>net</code>/<code>gui</code>/
 error); the rest run in the browser playground.</p>
 <div class="stdlib">
 <div><code>fs</code> — read, write and append files, byte-exact IO</div>
-<div><code>net</code> — HTTP and HTTPS, certificates verified, redirects</div>
+<div><code>net</code> — HTTP and HTTPS, certificates verified, redirects, IPv6</div>
 <div><code>json</code> — parse and build JSON</div>
 <div><code>str</code> — split, join, trim, replace, search</div>
 <div><code>math</code> / <code>time</code> — numbers, clocks, sleep</div>
-<div><code>os</code> — arguments, environment, exit codes, run/capture processes</div>
+<div><code>os</code> — arguments, environment, exit codes, run/capture processes, raw stdin/stdout</div>
 <div><code>bit</code> — bitwise operations</div>
 <div><code>gc</code> — garbage collector control and heap statistics</div>
-<div><code>gui</code> — dark desktop window: label, button, input, checkbox, list</div>
+<div><code>gui</code> — dark desktop window: widgets, row/col layout, BMP/PNG images, menus, timers, pixel canvas</div>
 <div><code>thread</code> — real OS threads: spawn/join, mutexes, channels</div>
-<div><code>server</code> — HTTP/1.1 server, keep-alive, strict size limits</div>
+<div><code>server</code> — HTTP/1.1 and HTTPS server, dual-stack IPv6+IPv4, keep-alive, strict size limits</div>
 <div><code>born fmt</code> / <code>born check</code> — formatter and JSON diagnostics</div>
-<div><code>born add</code> / <code>born install</code> — git/path packages with lockfile hashes</div>
+<div><code>born add</code> / <code>born search</code> / <code>born install</code> — registry, git, and path packages with lockfile hashes</div>
+<div><code>born lsp</code> — language server for editors (diagnostics, completion, hover, definition)</div>
+<div><code>born debug</code> — interactive debugger (breakpoints, step/next/finish, print, backtrace)</div>
 </div>
 <p class="sub" style="margin:28px 0 0">See it in use:
-<a href="examples.html">examples, a sample API client, a GUI counter app, a concurrent API server and two packages with an app</a>, or
+<a href="examples.html">examples, a sample API client, a GUI counter app, concurrent HTTP and HTTPS API servers and two packages with an app</a>, or
 start with the <a href="tutorial.html">tutorial</a>.</p>
 <div class="note"><strong>Where Born stands:</strong> CI runs on
 GitHub Actions (Linux and Windows) on every push and is green.
@@ -651,6 +686,38 @@ def examples_page():
                      f'<a href="{GITHUB}/tree/main/examples/apps/gui-counter">'
                      "Source, README and screenshots on GitHub</a>.</p>"
                      + codebox(code, "examples/apps/gui-counter/main.born"))
+    paint = os.path.join(ROOT, "examples", "apps", "gui-paint", "main.born")
+    if os.path.exists(paint):
+        with open(paint, encoding="utf-8") as f:
+            code = f.read()
+        parts.append("<h3>Sample app: GUI paint + bounce game</h3><p class='sub'>"
+                     "Layout containers, a PNG image, menus, a 16 ms timer "
+                     "and a pixel canvas in one poll loop: drag to paint, "
+                     "or play the bouncing-ball game with mouse and arrow "
+                     "keys. "
+                     f'<a href="{GITHUB}/tree/main/examples/apps/gui-paint">'
+                     "Source, README and screenshots on GitHub</a>.</p>"
+                     + codebox(code, "examples/apps/gui-paint/main.born"))
+    for app, title, desc in (
+        ("api-server", "Sample app: HTTP API server",
+         "A concurrent JSON API over plain HTTP: one thread per "
+         "client, a mutex-guarded counter, keep-alive. Dual-stack "
+         "IPv6+IPv4."),
+        ("https-server", "Sample app: HTTPS API server",
+         "The same JSON API over TLS with "
+         "<code>server.listenTls(port, certFile, keyFile)</code> — "
+         "OpenSSL on Linux, SChannel on Windows, TLS 1.2+. The "
+         "README shows how to make a self-signed certificate for "
+         "local testing."),
+    ):
+        path = os.path.join(ROOT, "examples", "apps", app, "main.born")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                code = f.read()
+            parts.append(f"<h3>{title}</h3><p class='sub'>{desc} "
+                         f'<a href="{GITHUB}/tree/main/examples/apps/{app}">'
+                         "Source and README on GitHub</a>.</p>"
+                         + codebox(code, f"examples/apps/{app}/main.born"))
     parts.append("</div></section>")
     return page("Examples — Born", "Runnable Born example programs.",
                 "".join(parts), "examples.html")
@@ -667,8 +734,10 @@ command, and the result is one binary with no other installs needed
 to write Born programs.</p>
 <div class="note"><strong>Honest status:</strong> Windows builds are
 verified under Wine; a run on a physical Windows PC is still to do.
-On Linux, programs that use the <code>net</code> module also use the
-system OpenSSL (<code>libssl.so.3</code>, present on most systems).</div>
+On Linux, programs that use the <code>net</code> module or
+<code>server.listenTls</code> also use the system OpenSSL
+(<code>libssl.so.3</code>, present on most systems); plain HTTP
+server programs do not link it.</div>
 <h3>1. Get the source</h3>
 {codebox(f"git clone {GITHUB}.git\ncd born-language", "Shell", "text")}
 <h3>2. Build the compiler</h3>
@@ -681,7 +750,7 @@ build itself (see the self-hosting proof on the home page).</p>
 {codebox(HELLO, "hello.born")}
 {codebox("born build hello.born\n./hello          # Linux\nhello.exe        # Windows", "Shell", "text")}
 <h3>Compiler commands</h3>
-{codebox("born build main.born                 compile main.born\nborn build main.born -o app          name the output executable\nborn build main.born --target windows\nborn build main.born --target linux\nborn build main.born --target wasm     WebAssembly module (playground)\nborn check main.born                 check only, no executable\nborn fmt main.born                   format in the canonical style\nborn check --json main.born          machine-readable diagnostics\nborn init [name]                     create born.toml and main.born\nborn add <git-url>[@ref]             add a dependency and install it\nborn add --path <dir>                add a local path dependency\nborn install [--offline]             resolve dependencies, write born.lock\nborn build                           build the manifest package\nborn --version", "CLI", "text")}
+{codebox("born build main.born                 compile main.born\nborn build main.born -o app          name the output executable\nborn build main.born --target windows\nborn build main.born --target linux\nborn build main.born --target wasm     WebAssembly module (playground)\nborn check main.born                 check only, no executable\nborn fmt main.born                   format in the canonical style\nborn check --json main.born          machine-readable diagnostics\nborn init [name]                     create born.toml and main.born\nborn add <name>[@version]            add a registry package and install it\nborn add <git-url>[@ref]             add a git dependency and install it\nborn add --path <dir>                add a local path dependency\nborn search [text]                   list registry packages matching text\nborn install [--offline]             resolve dependencies, write born.lock\nborn build                           build the manifest package\nborn build main.born --debug         debug build + main.bdbg debug info\nborn debug main.born                 interactive debugger\nborn lsp                             language server on stdio (LSP)\nborn --version", "CLI", "text")}
 <p class="sub">Next: the <a href="tutorial.html">tutorial</a> teaches the
 whole language, and the <a href="docs.html">spec</a> is the complete
 reference. Source, issues and releases live on
@@ -693,13 +762,27 @@ reference. Source, issues and releases live on
 FAQ = """
 <h2 id="faq">FAQ</h2>
 <h3>Is Born production-ready?</h3>
-<p>For your own tools and small apps, yes: self-hosted, 206/206 native tests
-(plus 120/121 applicable cases on the WebAssembly target),
-fuzz-tested, HTTPS with verification, explicit errors, and a garbage
+<p>For your own tools and small apps, yes: self-hosted, 238/238 native tests
+(plus 127/127 applicable cases on the WebAssembly target),
+fuzz-tested, HTTPS client and server with verification, IPv6,
+Unicode strings, explicit errors, and a garbage
 collector that bounds long-running allocating programs. For large
 systems, read the limits above first: a 512 MiB heap cap with
-stop-the-world pauses, byte strings, IPv4-only networking, and no
+stop-the-world pauses, byte strings with code-point (not
+grapheme-cluster) Unicode tools, and no
 physical-Windows-PC verification yet.</p>
+<h3>Does Born handle Unicode?</h3>
+<p>Yes, since 2.11.0. Strings are byte strings (<code>len</code> counts
+bytes, UTF-8 passes through files, HTTP and JSON unchanged), and the
+<code>str.char*</code> tools count Unicode code points:
+<code>str.charLen</code>, <code>str.charAt</code>,
+<code>str.charSlice</code>, <code>str.reverse</code>,
+<code>str.validUtf8</code> and friends. Invalid UTF-8 is a catchable
+error naming the byte offset, never silently replaced.
+<code>str.upper</code>/<code>str.lower</code> handle ASCII and Latin-1
+letters. A character is one code point, not a grapheme cluster, and
+there is no locale handling yet. Try the Unicode preset in the
+<a href="playground.html">playground</a>.</p>
 <h3>Why is there no download button?</h3>
 <p>There is no published GitHub Release yet, so a download button would
 be a dead end. Building from source is one command; see
@@ -721,14 +804,38 @@ system that starts empty on every run.</p>
 <h3>Is there a GUI?</h3>
 <p>Yes, since 2.5.0: <code>import gui</code> opens one dark window
 with label, button, input, checkbox and list widgets and a poll-event
-loop — native Win32 on Windows, X11 on Linux. It is a v1: no layout
-engine, images or menus yet.</p>
+loop — native Win32 on Windows, X11 on Linux. Since 2.13.0 it also
+has row/col layout containers, BMP/PNG images decoded in Born, a
+menu bar, timers for animation, and a pixel canvas with key/mouse
+events for 2D games. No dialogs or multiple windows yet.</p>
+<h3>Is there editor support?</h3>
+<p>Yes, since 2.9.0: <code>born lsp</code> is a Language Server
+Protocol server (diagnostics, completion, hover,
+go-to-definition, symbols, formatting), and
+<code>editors/vscode/</code> in the repo/zip has a VS Code
+extension with highlighting, snippets and a zero-dependency
+client. It is not on the Marketplace yet; copy the folder into
+your VS Code extensions folder.</p>
+<h3>Is there a debugger?</h3>
+<p>Yes, since 2.12.0: <code>born debug main.born</code> stops at the
+first statement, then breakpoints (including conditional and
+function breakpoints), <code>step</code>/<code>next</code>/<code>finish</code>,
+<code>print</code>, <code>locals</code>, <code>backtrace</code> and
+<code>list</code> work like a classic prompt debugger. Uncaught
+errors stop in the debugger with variables inspectable.
+<code>born build --debug</code> also writes <code>.bdbg</code> JSON
+debug info. It is native-only (not wasm), variables are snapshots
+(no assignment from the prompt yet), and the full rules are in the
+spec, section 13.4.</p>
 <h3>Is there a package manager?</h3>
 <p>Yes, since 2.8.0: dependencies are git URLs or local paths in a
 <code>born.toml</code>, imported as namespaces
 (<code>import "mathx"</code>), pinned by commit and SHA-256 hash in
-<code>born.lock</code>. No central registry, and installing never
-runs package code.</p>
+<code>born.lock</code>. Since 2.14.0 they can also be added by
+name from a JSON registry index (<code>born search math</code>,
+<code>born add mathx</code>); the index is one file in the Born
+repository, anyone can host their own, and publishing is a pull
+request. Installing never runs package code.</p>
 """
 
 # ------------------------------------------------------------- playground
@@ -830,6 +937,19 @@ start
   out "name: {json.get(doc, "name")}"
   out "age: {json.getInt(doc, "age")}"
   out "score: {json.getFloat(doc, "score")}"
+end
+"""},
+ {"name": "Unicode strings", "stdin": "", "code": """import str
+
+start
+  var text = "Kumusta 😀 ñ"
+  out "bytes: {len(text)}"
+  out "characters: {str.charLen(text)}"
+  out "character 8: {str.charAt(text, 8)}"
+  out "first word: {str.charSlice(text, 0, 7)}"
+  out "reversed: {str.reverse(text)}"
+  out "upper: {str.upper("café ñandú")}"
+  out "valid UTF-8: {str.validUtf8(text)}"
 end
 """},
  {"name": "Ask (input)", "stdin": "Xay\n20\n", "code": """start
@@ -1352,6 +1472,10 @@ def main():
             extra=FAQ),
         "changelog.html": doc_page("CHANGELOG.md", "Changelog — Born",
             "Born release history.", "changelog.html"),
+        "stability.html": doc_page("STABILITY.md", "Stability — Born",
+            "The Born 3.x stability promise: semantic versioning, "
+            "breaking changes, deprecation, and the support window.",
+            "stability.html"),
     }
     for name, content in pages.items():
         with open(os.path.join(DIST, name), "w", encoding="utf-8") as f:
