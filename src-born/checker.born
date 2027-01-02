@@ -514,6 +514,7 @@ fun chkInitModuleSigs()
   chkModuleSigs["raw.tid"] = ">int"
   chkModuleSigs["raw.cloneCall"] = "int,int,int>int"
   chkModuleSigs["raw.winThreadEntry"] = ">int"
+  chkModuleSigs["raw.sp"] = ">int"
   // Wasm host imports (platform-wasm.born only): all int args and
   // returns; the wasm backend wraps/extends at the env.* import
   // call. Native codegen leaves these unmapped (internal error).
@@ -1242,7 +1243,7 @@ fun chkCheckExprInner(node Node, expected str) str
       end
       ret "int"
     end
-    if key == "raw.call" or key == "raw.addr" or key == "raw.funcAddr"
+    if key == "raw.call" or key == "raw.callF" or key == "raw.addr" or key == "raw.funcAddr"
       if key == "raw.addr"
         if len(node.kids) != 1
           chkErrorAt(node, "raw.addr takes 1 argument")
@@ -1265,6 +1266,9 @@ fun chkCheckExprInner(node Node, expected str) str
         if got != "int" and got != "bool"
           chkErrorAt(node.kids[i], "raw.call arguments must be int")
         end
+      end
+      if key == "raw.callF"
+        ret "float"
       end
       ret "int"
     end
