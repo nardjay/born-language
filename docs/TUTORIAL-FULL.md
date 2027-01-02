@@ -27,7 +27,7 @@ born --version
 ```
 
 ```text
-Born 3.1.0
+Born 3.3.0
 ```
 
 Create a file `hello.born`:
@@ -408,7 +408,7 @@ unchanged; `trim` handles ASCII whitespace. Since 2.11.0 the
 import str
 
 start
-  var text = "Kumusta 😀 ñ"
+  var text = "Welcome 😀 ñ"
   out len(text)              // 15 bytes
   out str.charLen(text)      // 11 characters
   out str.charAt(text, 8)    // 😀
@@ -419,8 +419,10 @@ start
 end
 ```
 
-A character is one code point, not a grapheme cluster: a
-combining mark counts separately from its base letter. The
+A character in the `char*` tools is one code point: a
+combining mark counts separately from its base letter. Since
+3.3.0 `str.graphemeLen` and friends count user-perceived
+characters (grapheme clusters) instead. The
 `char*` tools require valid UTF-8 — invalid bytes are a
 catchable error naming the byte offset, so test untrusted input
 with `str.validUtf8` first. `upper`/`lower` never fail; invalid
@@ -452,6 +454,112 @@ use `net` link the system `libssl.so.3`; programs that do not use
 `net` have no library dependencies. IPv6 literals use brackets —
 `net.get("https://[::1]:8443/")` — and hostnames resolve IPv6
 (AAAA) first with IPv4 fallback.
+
+### Library pack and FFI (since 3.2.0)
+
+3.2.0 adds `crypto`, `db`, `regex`, `zip`, `csv`, `audio`,
+`notify`, `game`, and `ffi`. The runnable tour is
+`examples/libs.born`; the short version:
+
+```text
+import crypto
+import db
+import regex
+import zip
+import csv
+import game
+import str
+
+start
+  out crypto.sha256("abc")
+  out crypto.base64Encode("hello Born")
+  var d = db.open("demo.db")
+  db.put(d, "users", "xay", "admin")
+  out db.get(d, "users", "xay")
+  db.close(d)
+  out str.join(regex.findAll("[0-9]+", "a1 b22"), ", ")
+  zip.write("demo.zip", ["notes.txt"], ["hello hello hello"])
+  out zip.read("demo.zip", "notes.txt")
+  out csv.writeLine(["a", "b,c"])
+  out game.distance(0, 0, 3, 4)
+end
+```
+
+Honest edges: `crypto` is hashing/encoding, not encryption,
+and `randomBytes` fails clearly on WebAssembly. `db` rewrites
+its file on every `put`, so it suits app data, not huge
+datasets. Regex is byte-based with no captures, and repeat
+braces need escaping in Born strings (`"a\{2,3}"`). `zip`
+rejects path-traversal entry names and has no
+zip64/encryption. `audio.beep`/`playWav` and `notify.show`
+return `false` where the platform has no output (Windows
+notify is unavailable; Linux needs `aplay`/`paplay`/
+`notify-send`; Android APKs queue delivery asynchronously).
+`ffi` calls native `.dll`/`.so` functions and is UNSAFE: a
+wrong C signature can crash your program. Only load libraries
+you trust; see `examples/ffi.born` and SPEC sections
+10.13-10.21.
+
+### Sockets, streams, exact numbers (since 3.3.0)
+
+3.3.0 adds `socket` (raw TCP/UDP), `stream` (buffered file
+streams), `big`/`dec` (exact arithmetic on decimal strings),
+statistics and formatting in `math`, padding and grapheme
+clusters in `str`, and `gc.pin`/`gc.unpin` for FFI pointers.
+Every function is documented with an example in
+[STDLIB.md](STDLIB.md) (276/276, generated from the checker
+signatures). The short tour — `examples/socket.born`,
+`examples/stream.born`, `examples/big-dec.born`, and
+`examples/gc-pin.born` are the runnable versions:
+
+```text
+import socket
+import stream
+import big
+import dec
+import math
+import str
+
+start
+  // TCP loopback: listen on a free port, talk to yourself.
+  var listener = socket.listen(0)
+  var client = socket.connect("127.0.0.1", socket.localPort(listener))
+  var peer = socket.accept(listener)
+  socket.send(client, "ping")
+  out socket.recv(peer, 1024)          // ping
+  socket.close(client)
+  socket.close(peer)
+  socket.close(listener)
+
+  // Buffered stream: write lines, read them back one by one.
+  var w = stream.openWrite("tour.txt")
+  stream.writeLine(w, "first")
+  stream.writeLine(w, "second")
+  stream.close(w)
+  var r = stream.openRead("tour.txt")
+  out stream.readLine(r)               // first
+  out stream.readLine(r)               // second
+  stream.close(r)
+
+  // Exact arithmetic and formatting.
+  out big.mul("123456789", "987654321")
+  out dec.add("0.1", "0.2")            // 0.3
+  out math.median([3.0, 1.0, 2.0])     // 2
+  out math.grouped(1234567)            // 1,234,567
+  out str.center("hi", 6, "-")         // --hi--
+  out str.graphemeLen("🇵🇭🇺🇸")          // 2 (two flags)
+end
+```
+
+Honest edges: `socket` has no TLS (use `net`/`server` for
+HTTPS) and is a compile error on WebAssembly, while `stream`,
+`big`, and `dec` work there. Socket/stream ids are not
+thread-safe. `gc.pin` is UNSAFE like `ffi`: the address is only
+valid while pinned. `big`/`dec` are exact schoolbook arithmetic
+for thousands of digits, not cryptography. Statistics are
+population statistics. Grapheme clusters cover the common
+UAX #29 cases; rare scripts may split. See SPEC sections
+10.22-10.25 and LIMITATIONS.md.
 
 ## 10. Maps, args, bits, and bytes
 
@@ -748,8 +856,8 @@ from the real checker as you type (on the unsaved buffer),
 completion, hover, go-to-definition, document symbols, and
 formatting. For VS Code, `editors/vscode/` in the repo/zip has
 highlighting, snippets, and a zero-dependency client; copy that
-folder to `~/.vscode/extensions/born-3.1.0` (Windows:
-`%USERPROFILE%\.vscode\extensions\born-3.1.0`), reload, and set
+folder to `~/.vscode/extensions/born-3.3.0` (Windows:
+`%USERPROFILE%\.vscode\extensions\born-3.3.0`), reload, and set
 `born.serverPath` if `born` is not on your PATH. The full rules
 are SPEC section 13.3.
 
@@ -821,7 +929,8 @@ Since 2.7.0 Born also compiles to WebAssembly, so a Born program
 can run in a browser. The fastest way to see it is the
 [playground](https://born-language.vercel.app/playground.html):
 the real Born compiler, itself compiled to WebAssembly
-(`born.wasm`, about 4.5 MB, downloaded only when you first press
+(`born.wasm`, about 12.4 MB in 3.3.0, downloaded only when you
+first press
 Run), compiles your code on your device and runs the module it
 produced. Nothing is sent to a server. Pick a preset example or
 write your own, press Run (or Ctrl+Enter), and use Share to copy a
@@ -844,10 +953,13 @@ file system. The Born program itself, garbage collector and
 command line (in a source checkout).
 
 What works in the browser is the console core: the full language
-plus `fs`, `os`, `json`, `math`, `time`, `str`, `bit`, and `gc`.
+plus `fs`, `os`, `json`, `math`, `time`, `str`, `bit`, `gc`, and
+`crypto`/`db`/`regex`/`zip`/`csv`/`game` (`db`/`zip` on the
+virtual file system; `crypto.randomBytes` fails clearly).
 Two things to know:
 
-- `net`, `gui`, `thread`, and `server` are not supported on the
+- `net`, `gui`, `thread`, `server`, `audio`, `notify`, and
+  `ffi` are not supported on the
   wasm target. Importing one is a compile error:
   `module 'net' is not supported on the wasm target`. For those,
   build natively for Windows, Linux, or Android.
@@ -881,7 +993,7 @@ installed app in place. Only the Born-written compiler builds
 this target; the C++ bootstrap says so plainly.
 
 Inside the APK, a minimal Java Activity shell
-(`com.born.BornActivity`, about 8.2 KB of dex) hosts your Born
+(`com.born.BornActivity`, 13,624 bytes of dex) hosts your Born
 program, compiled to ARM64 `libborn.so`, over JNI. The Java is
 host glue only, like the JavaScript in the browser playground:
 your code, the runtime, and the GUI rendering are Born. (The
@@ -900,6 +1012,10 @@ What to expect on Android:
   toggles the soft keyboard, whose characters and backspace
   reach GUI text inputs. Text uses an embedded ASCII bitmap
   font.
+- Since 3.2.0, `notify.show` and `audio` queue through the
+  shell (the APK requests `POST_NOTIFICATIONS`); delivery is
+  asynchronous and not yet device-verified. `ffi` can load
+  system/packaged libraries, subject to Android linker rules.
 - HTTPS does not work on Android yet: `https://` requests and
   `server.listenTls` fail cleanly with a clear error (there is
   no app-accessible `libssl`), instead of silently downgrading
@@ -957,6 +1073,26 @@ born build
 ./myapp
 ```
 
+Since 3.3.0 a git URL can also be imported directly in code —
+no `born.toml` entry needed:
+
+```text
+import "https://github.com/user/mathx@v1.0.0"
+
+start
+  out mathx.describe(21)
+end
+```
+
+The first `born build`/`born check` fetches the repo into the
+cache and pins commit + SHA-256 in `born.lock` (beside the
+source when there is no `born.toml`); later builds verify the
+pin and work `--offline`. The package name is the sanitized
+repo name and must match the fetched package's `born.toml`
+name; `as alias` renames it in your file. Fetching never runs
+package code, and the editor never fetches — it asks you to run
+`born build` or `born check`.
+
 The registry is one JSON index file (the default lives in the
 Born repository; `[registry] url` in `born.toml` or
 `$BORN_REGISTRY` picks another, including a local `file://`
@@ -995,6 +1131,8 @@ SPEC sections 3.2–3.4 for the full rules.
 - `editors/vscode/` — VS Code highlighting, snippets, and the
   `born lsp` client (see section 13).
 - [SPEC.md](../SPEC.md) — the complete language reference.
+- [STDLIB.md](STDLIB.md) — every library function with an example.
+- [FAQ.md](FAQ.md) — common questions.
 - [LIMITATIONS.md](../LIMITATIONS.md) — known limits, stated plainly.
 - [benchmarks/RESULTS.md](benchmarks/RESULTS.md) — measured speed
   against C and C++, wins and losses.

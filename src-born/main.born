@@ -82,7 +82,7 @@ import "package.born"
 import "lsp.born"
 import "debug.born"
 
-fix BORN_VERSION = "3.1.0"
+fix BORN_VERSION = "3.3.0"
 
 type CliDiag
   file str
@@ -923,6 +923,7 @@ fun cliRun(args list str, jsonMode bool) int
   // gives the package map for package imports. No manifest
   // means no packages. emit-runtime never resolves packages.
   var packageName = ""
+  var urlManifestPath = ""
   if cmd == "build" or cmd == "check" or cmd == "debug"
     if sourcePath == ""
       var manifestPath = pkgFindManifestCwd()
@@ -931,6 +932,7 @@ fun cliRun(args list str, jsonMode bool) int
       end
       var project = pkgResolveManifestPath(manifestPath, offline, false)
       loadSetPackageMap(project.packages)
+      urlManifestPath = manifestPath
       packageName = project.name
       if cmd == "build" and packageName == ""
         compileError(manifestPath, 0, 0, "[package] name is required in born.toml to build without a file")
@@ -942,6 +944,7 @@ fun cliRun(args list str, jsonMode bool) int
       if manifestPath != ""
         var project = pkgResolveManifestPath(manifestPath, offline, false)
         loadSetPackageMap(project.packages)
+        urlManifestPath = manifestPath
       else
         var noPackages map str str = map()
         loadSetPackageMap(noPackages)
@@ -986,7 +989,65 @@ fun cliRun(args list str, jsonMode bool) int
   end
 
   gAllowRaw = cmd == "emit-runtime"
-  var prog = loadProgramEx(sourcePath, cmd != "emit-runtime")
+  // Direct URL imports (3.3.0): load in pending mode, turn every
+  // unresolved URL import into a git dependency resolved through
+  // the package system (cache + born.lock pinning, --offline
+  // honored), then reload. Repeat, since a fetched package may
+  // itself URL-import another. Without a born.toml the lock is
+  // kept beside the main source file.
+  loadSetAllowUrlPending(cmd == "build" or cmd == "check" or cmd == "debug")
+  var prog = makeProgram()
+  var urlSpecs list str = []
+  var urlPass = 0
+  while true
+    prog = loadProgramEx(sourcePath, cmd != "emit-runtime")
+    var freshSpecs list str = []
+    for spec in loadUrlPendingSpecs()
+      if not containsStr(urlSpecs, spec)
+        push(freshSpecs, spec)
+      end
+    end
+    if len(freshSpecs) == 0
+      break
+    end
+    urlPass += 1
+    if urlPass > 32
+      compileError(sourcePath, 0, 0, "too many direct URL imports to resolve (limit 32 rounds; use born add and born.toml dependencies instead)")
+      ret 1
+    end
+    for spec in freshSpecs
+      push(urlSpecs, spec)
+    end
+    var urlDeps list PkgDep = []
+    for spec in urlSpecs
+      push(urlDeps, pkgUrlDep(spec, sourcePath, 0))
+    end
+    pkgSetExtraDeps(urlDeps)
+    var urlProject = PkgProject { name: "", manifestPath: "",
+      manifest: PkgManifest { name: "", version: "", main: "",
+        dir: ".", path: "born.toml", registryUrl: "", deps: [] },
+      packages: map(), count: 0 }
+    if urlManifestPath != ""
+      urlProject = pkgResolveManifestPath(urlManifestPath, offline, false)
+    else
+      var srcDir = loadDirname(sourcePath)
+      if srcDir == ""
+        srcDir = "."
+      end
+      var synthManifest = PkgManifest { name: "", version: "",
+        main: "", dir: srcDir, path: pkgJoin(srcDir, "born.toml"),
+        registryUrl: "", deps: [] }
+      urlProject = pkgResolveManifest(synthManifest, offline, false)
+    end
+    var urlPackages = urlProject.packages
+    for i in 0..len(urlSpecs)
+      urlPackages[urlSpecs[i]] = urlProject.packages[urlDeps[i].name]
+    end
+    loadSetPackageMap(urlPackages)
+  end
+  var noExtraDeps list PkgDep = []
+  pkgSetExtraDeps(noExtraDeps)
+  loadSetAllowUrlPending(false)
   if cmd == "build" or cmd == "debug"
     // The output must not overwrite an imported file either.
     var files = keys(gSourceLines)

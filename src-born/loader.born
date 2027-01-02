@@ -323,6 +323,27 @@ fun loadSetPackageMap(packages map str str)
   loadPackageMap = packages
 end
 
+// Direct URL imports (3.3.0): the package map is keyed by the
+// spec exactly as written once the CLI has resolved it. Before
+// that, a build/check/debug load may run in pending mode: each
+// unresolved URL import is recorded here and stubbed as an empty
+// namespace so the load completes, the CLI fetches/pins every
+// pending spec through the package system, then reloads. This
+// discovers URL imports transitively (a fetched package may
+// URL-import another). The editor never enables pending mode,
+// so it never fetches: an unresolved URL import is a clear
+// diagnostic there instead.
+var loadUrlPending list str = []
+var loadAllowUrlPending = false
+
+fun loadSetAllowUrlPending(allow bool)
+  loadAllowUrlPending = allow
+end
+
+fun loadUrlPendingSpecs() list str
+  ret loadUrlPending
+end
+
 // FNV-1a 32 of the canonical path (backslash -> slash), as
 // lowercase zero-padded 8-digit hex.
 fun loadFnv1a32Hex(s str) str
@@ -436,6 +457,11 @@ end
 // are errors at the use site.
 fun loadAliasMember(instIdx int, alias str, member str, node Node, want str) str
   var inst = loadInstances[instIdx]
+  if str.startsWith(inst.entryCanon, "url:")
+    // Stub namespace for a pending direct URL import: the real
+    // declarations arrive on the CLI's reload after fetching.
+    ret inst.prefix + member
+  end
   var hasVal = has(inst.valKind, member)
   var hasType = has(inst.typeMangled, member)
   if want == "record" and hasType
@@ -1129,10 +1155,23 @@ fun loadFileInto(instIdx int, displayPath str, isMain bool, siteFile str, siteLi
           nsInst.done = true
         end
       end
-    else if isPackageImportEntry(entry)
+    else if isPackageImportEntry(entry) or isUrlImportEntry(entry)
       var pkgName = packageImportName(entry)
       var alias = importEntryAlias(entry)
       if not has(loadPackageMap, pkgName)
+        if isUrlImportEntry(entry) and loadAllowUrlPending
+          if not containsStr(loadUrlPending, pkgName)
+            push(loadUrlPending, pkgName)
+          end
+          var stubIdx = loadNamespaceInstance("url:" + pkgName, alias)
+          loadFiles[fileIdx].aliases[alias] = stubIdx
+          var stubInst = loadInstances[stubIdx]
+          stubInst.done = true
+          continue
+        end
+        if isUrlImportEntry(entry)
+          compileError(displayPath, importEntryLine(entry), importEntryCol(entry), "direct URL import '" + pkgName + "' is not resolved here; run born build or born check so it can be fetched into the package cache and pinned in born.lock")
+        end
         compileError(displayPath, importEntryLine(entry), importEntryCol(entry), "unknown package '" + pkgName + "' (add it to born.toml dependencies and run: born install)")
       end
       var entryDisplay = loadPackageMap[pkgName]
@@ -1194,6 +1233,8 @@ fun loadProgram(mainFile str) Program
 end
 
 fun loadProgramEx(mainFile str, requireStart bool) Program
+  var noPending list str = []
+  loadUrlPending = noPending
   loadRequireStart = requireStart
   loadStackCount = 0
   loadScopeDepth = 0

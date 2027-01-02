@@ -10,7 +10,7 @@ to a WebAssembly module that runs in a browser.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable or a real `.wasm` module.
 
-**Status:** Born 3.1.0, fully self-hosted (the compiler and the
+**Status:** Born 3.3.0, fully self-hosted (the compiler and the
 runtime are both written in Born; see [Self-hosting](#self-hosting-born-2130)) · MIT license ·
 Windows, Linux, Android (ARM64), and WebAssembly ·
 [playground](https://born-language.vercel.app/playground.html) ·
@@ -28,6 +28,8 @@ Windows, Linux, Android (ARM64), and WebAssembly ·
 - [Editor support: born lsp (Born 2.9.0)](#editor-support-born-lsp-born-290)
 - [WebAssembly and the playground (Born 2.7.0)](#webassembly-and-the-playground-born-270)
 - [Android (Born 3.1.0)](#android-born-310)
+- [Library pack and FFI (Born 3.2.0)](#library-pack-and-ffi-born-320)
+- [Sockets, streams, exact numbers, URL imports (Born 3.3.0)](#sockets-streams-exact-numbers-url-imports-born-330)
 - [Debugger: born debug (Born 2.12.0)](#debugger-born-debug-born-2120)
 - [Self-hosting (Born 2.13.0)](#self-hosting-born-2130)
 - [Tests and benchmarks](#tests-and-benchmarks)
@@ -172,7 +174,19 @@ Implemented (nothing here is planned-only):
   `server` (HTTP/1.1 and HTTPS server with keep-alive and strict
   size limits; dual-stack IPv6+IPv4 listeners, one thread per
   client — see `examples/apps/api-server/` and
-  `examples/apps/https-server/`). `sort(list)` is built in.
+  `examples/apps/https-server/`), and the 3.2.0 library pack:
+  `crypto` (SHA-256/HMAC, OS random bytes, hex/base64), `db`
+  (embedded persistent store), `regex`, `zip` (deflate write,
+  CRC-verified read), `csv`, `audio`, `notify`, `game` math
+  helpers, and `ffi` (UNSAFE native library calls — see below),
+  and the 3.3.0 additions: `socket` (raw TCP/UDP), `stream`
+  (buffered file streams), `big`/`dec` (exact big integers and
+  decimals as strings), statistics and number formatting in
+  `math`, padding and grapheme clusters in `str`, and
+  `gc.pin`/`gc.unpin` for FFI pointers. Every public function
+  (276) is documented with an example in
+  [docs/STDLIB.md](docs/STDLIB.md), generated from the compiler's
+  own signature table. `sort(list)` is built in.
   Together these are the tools a compiler written in Born needs;
   see `examples/selfhost-ready.born`.
 - One-binary tooling: `born build`, `born check`, `born fmt`
@@ -229,8 +243,8 @@ born --version
 | | |
 |---|---|
 | Targets | Windows x86-64 (`.exe`), Linux x86-64 (ELF), Android ARM64 (signed APK or ELF, since 3.1.0), WebAssembly (`.wasm` + host `.html`) |
-| Not supported | macOS and 32-bit (for now, by decision); on wasm also `net`/`gui`/`thread`/`server` (compile error); on Android, HTTPS (fails cleanly — see below) |
-| Memory | Garbage-collected heap, 512 MiB (128 MiB on Android; conservative mark-sweep, `import gc` for stats) |
+| Not supported | macOS and 32-bit (for now, by decision); on wasm also `net`/`gui`/`thread`/`server`/`audio`/`notify`/`ffi`/`socket` (compile error); on Android, HTTPS (fails cleanly — see below) |
+| Memory | Garbage-collected heap, 1 GiB since 3.3.0 (128 MiB on Android; conservative mark-sweep, `import gc` for stats) |
 | Strings | Byte strings; `len` counts bytes, UTF-8 passes through; `str.char*` counts Unicode code points (2.11.0) |
 | HTTPS client | WinHTTP on Windows; system OpenSSL (`libssl.so.3`) on Linux; TLS 1.2+, verification always on, IPv6 literals + AAAA/A fallback; on Android HTTPS fails cleanly (no app-accessible `libssl`), plain HTTP works |
 | HTTPS server | `server.listenTls(port, certFile, keyFile)`: SChannel on Windows, OpenSSL on Linux; TLS 1.2+, strong ciphers, ALPN `http/1.1` only; not on Android (same reason) |
@@ -369,6 +383,126 @@ is no worker isolation yet, so an infinite loop freezes the
 playground tab until the browser stops it. Native Windows/Linux
 builds keep the full language.
 
+## Library pack and FFI (Born 3.2.0)
+
+3.2.0 adds nine standard-library modules, all written in Born in
+`runtime-born/libs.born` and wired into both compilers, the LSP,
+and every target where they can honestly work:
+
+- `crypto` — `sha256`, `sha256Bytes`, `hmac`, `randomBytes`
+  (OS CSPRNG; fails clearly on WebAssembly, which has no host
+  random source), `hexEncode`/`hexDecode`,
+  `base64Encode`/`base64Decode` and byte variants. Hashing and
+  encoding only; there is no cipher.
+- `db` — an embedded persistent store with no C dependency:
+  `open`/`put`/`get`/`has`/`delete`/`keys`/`count`/`tables`/
+  `close`. Tables of binary-safe keys to binary-safe values in
+  one CRC-checked file; every mutation rewrites through a temp
+  file plus rename. A corrupt file fails clearly at `open`.
+  Right for app data, not huge datasets (`put` is O(file size)).
+- `regex` — `match`/`find`/`findAll`/`replace`/`split` with
+  classes, ranges, anchors, groups, alternation, lazy repeats,
+  and `\d\w\s` escapes. Byte-based, no captures, invalid
+  patterns are catchable errors, and a step budget stops
+  catastrophic patterns instead of hanging. Escape repeat
+  braces in Born strings: `"a\{2,3}"`.
+- `zip` — `write` (deflate), `list`, `read`, `has`. Reads
+  stored and deflated archives from other tools, verifies
+  CRC32, and rejects path-traversal entry names on write and
+  read. No zip64/encryption/multi-disk.
+- `csv` — `parse`/`write`/`parseLine`/`writeLine` with quoted
+  fields, embedded commas/newlines/quotes, and CRLF handling.
+- `audio` — `beep(freq, ms)` and `playWav(path)`. Windows uses
+  `Beep`/`PlaySoundA`; Linux uses `aplay`/`paplay` when
+  installed; an Android APK queues playback to the Java shell
+  asynchronously. No output available means honest `false`,
+  never fake success.
+- `notify` — `show(title, body)`. Linux uses `notify-send`;
+  Android APKs post a real notification through the shell
+  (queued asynchronously). Windows has no honest one-call
+  notification here and returns `false`.
+- `game` — pure helpers: `clamp`, `lerp`, `distance`,
+  `rectHit`, `circleHit`.
+- `ffi` — **UNSAFE** foreign functions: `ffi.load(path)` loads a
+  `.dll`/`.so`, then `callInt`/`callVoid`/`callStr` (integer/
+  pointer arguments) or `callFloat` (`double` arguments) call C
+  functions by name, with `ffi.cstr`/`ffi.freeCstr`/
+  `ffi.readCstr` for C strings and `ffi.has`/`ffi.close` for
+  the handle. Max 8 arguments; no variadic C functions, no
+  struct-by-value, no callbacks, no mixed int+double lists.
+  The library runs with full privileges and a wrong signature
+  can crash the program — only load libraries you trust.
+
+On WebAssembly, `crypto`/`db`/`regex`/`zip`/`csv`/`game` work
+(`db`/`zip` on the virtual file system; `randomBytes` fails
+clearly), while `audio`/`notify`/`ffi` are compile errors like
+`net`/`gui`. Runnable samples: `examples/libs.born` and
+`examples/ffi.born`. Exact rules: SPEC sections 10.13-10.21.
+
+## Sockets, streams, exact numbers, URL imports (Born 3.3.0)
+
+3.3.0 closes the production gaps around IO, exact arithmetic, and
+package fetching. Everything below is written in Born, wired into
+both compilers and the LSP, and documented function-by-function in
+[docs/STDLIB.md](docs/STDLIB.md) (276/276 public functions, each
+with a copy-paste example; the page is generated from the
+checker's signature table and the examples are compile-checked).
+
+- `socket` — raw TCP and UDP: `connect`/`listen`/`accept`/
+  `send`/`recv`/`close`, `udpBind`/`sendTo`/`recvFrom` with
+  `fromHost`/`fromPort`, `localPort` (port 0 picks a free port),
+  and `setTimeout` (default 30 s, 0 waits forever). Data is a
+  binary-safe string, NUL bytes included. A timeout is a
+  catchable error; an empty `recv` means the peer closed. No TLS
+  here — `net`/`server` do HTTPS. Windows, Linux, and Android;
+  a compile error on WebAssembly, like `net`.
+  Sample: `examples/socket.born`.
+- `stream` — buffered file streams (64 KiB buffers):
+  `openRead`/`openWrite`/`openAppend`, `readLine`/`readBytes`,
+  `write`/`writeBytes`/`writeLine`, `flush`, `eof`, `close`.
+  Read a large file a line at a time without loading it whole;
+  CRLF is handled and `eof` separates an empty line from the
+  end of file. Works on every target, including the WebAssembly
+  virtual file system. Sample: `examples/stream.born`.
+- `gc.pin(value)` / `gc.unpin(addr)` — pin a heap value (`str`,
+  `list`, `map`, or record) so it survives `gc.collect()`, and
+  get its data address as an `int` for `ffi` calls. Pinning is
+  reference-counted; `gc.unpin` returns `false` for a bad or
+  double unpin. UNSAFE like `ffi`: the address is only valid
+  while pinned. Sample: `examples/gc-pin.born`.
+- `big` and `dec` — exact arithmetic on decimal strings:
+  `big.add/sub/mul/div/mod/cmp/pow/fromInt` for integers past
+  2^63, and `dec.add/sub/mul/div/round/cmp` for money-safe
+  decimals (`dec.add("0.1", "0.2")` is `"0.3"`, scale is
+  preserved, division rounds half away from zero).
+  Sample: `examples/big-dec.born`.
+- `math` gains `gcd`/`lcm`, statistics (`sum`, `mean`, `median`,
+  `variance`, `stddev`, `minOf`, `maxOf` over `list float`), and
+  formatting (`fixed(x, decimals)`, `grouped(n)` with thousands
+  separators). `str` gains `padLeft`/`padRight`/`center` and
+  grapheme clusters (`graphemes`, `graphemeLen`,
+  `graphemeSlice`) for user-perceived characters: flags, ZWJ
+  emoji, skin tones, and combining marks stay together.
+- Direct URL imports: `import "https://github.com/user/repo"`
+  (optionally `@ref`, optionally `as alias`) in code. It is sugar
+  over the package system, not a second one: the first
+  `born build`/`born check` fetches the repo into the package
+  cache with the system `git`, pins commit + SHA-256 in
+  `born.lock` (beside the source when there is no `born.toml`),
+  and later builds verify the pin and work `--offline` from the
+  cache. Fetching never runs package code. The package name is
+  the sanitized repo name and must match the fetched package's
+  `born.toml` name, exactly like `born add <url>[@ref]`, which
+  also still works. The editor/LSP never fetches: it tells you
+  to run `born build` or `born check`.
+- The GC heap grows from 512 MiB to 1 GiB (Android stays
+  128 MiB). The compiler itself needed the headroom: with the
+  larger runtime, self-hosting no longer fits in 512 MiB.
+  Windows reserves the heap and commits on demand, so small
+  programs do not carry a 1 GiB commit charge.
+
+Exact rules: SPEC sections 3.3, 10.6, 10.9, and 10.22-10.25.
+
 ## Android (Born 3.1.0)
 
 `born build main.born --target android` writes a signed APK
@@ -382,7 +516,7 @@ needed at build time. The signing key is generated once at
 
 The APK host is a minimal Java Activity shell,
 `com.born.BornActivity` (a `SurfaceView`, a hidden `EditText`,
-and a KB toggle button; `classes.dex` is about 8.2 KB, prebuilt
+and a KB toggle button; `classes.dex` is 13,624 bytes, prebuilt
 and embedded in the compiler), hosting the Born ARM64
 `libborn.so` over JNI. The Java is host glue only, like the
 JavaScript in the WebAssembly playground: the app code, runtime,
@@ -405,7 +539,10 @@ inputs). HTTPS still fails cleanly on Android — there is no
 app-accessible `libssl` and Born bundles no TLS stack yet —
 while plain HTTP works, and the GUI bitmap font is ASCII. The
 C++ bootstrap compiler cannot build the Android target; the
-Born-written compiler does.
+Born-written compiler does. Since 3.2.0 the manifest also
+requests `POST_NOTIFICATIONS`, and the shell polls request
+files for `notify.show` and `audio` playback queued by the
+runtime (asynchronous; not yet device-verified).
 
 Verification, honestly: the ARM64 console target passes the
 program test cases under `qemu-aarch64` (129 of 130 applicable;
@@ -470,7 +607,7 @@ exactly — and 2.11.0 adds UTF-8 code-point tools on top:
 import str
 
 start
-  var text = "Kumusta 😀 ñ"
+  var text = "Welcome 😀 ñ"
   out len(text)              // 15 bytes
   out str.charLen(text)      // 11 characters
   out str.charAt(text, 8)    // 😀
@@ -483,9 +620,12 @@ end
 
 `str.charLen`, `str.charAt`, `str.codePointAt`, `str.charSlice`,
 `str.fromCodePoint`, `str.validUtf8`, `str.reverse`, `str.chars`,
-and `str.indexOfChar` decode UTF-8 code points. A character is
-one code point, not a grapheme cluster: combining marks count
-separately, and there is no normalization or locale handling.
+and `str.indexOfChar` decode UTF-8 code points. A character
+there is one code point: combining marks count separately.
+Since 3.3.0 `str.graphemes`/`str.graphemeLen`/
+`str.graphemeSlice` count user-perceived characters instead
+(flags, ZWJ emoji, combining marks stay together). There is no
+normalization or locale handling.
 The `char*` tools require valid UTF-8 — invalid bytes are a
 catchable runtime error naming the function and byte offset
 (`str.charLen: invalid UTF-8 at byte 5`), never silently
@@ -495,7 +635,7 @@ and ÿ unchanged) and never fail: invalid bytes pass through, as
 before. That Latin-1 mapping is the one intentional behavior
 change: `str.upper("café")` was `"CAFé"`, now `"CAFÉ"`. JSON
 `\u` escapes including surrogate pairs, files, HTTP bodies, and
-interpolation round-trip emoji, Tagalog, and CJK text unchanged.
+interpolation round-trip emoji, accented Latin, and CJK text unchanged.
 Exact rules: SPEC section 10.6.
 
 ## Editor support: born lsp (Born 2.9.0)
@@ -516,7 +656,7 @@ shipped `born.exe` runs it directly.
 
 For VS Code, [`editors/vscode/`](editors/vscode/) has syntax
 highlighting, snippets, and a zero-dependency client (no npm, no
-build step): copy the folder to `~/.vscode/extensions/born-3.1.0`
+build step): copy the folder to `~/.vscode/extensions/born-3.2.0`
 and reload. Any other LSP client can run `born lsp` the same
 way. Rules and limits: SPEC section 13.3.
 
@@ -619,7 +759,7 @@ they must run with almost no stack or before any Born frame),
 the operating system's own libraries (OpenSSL on Linux,
 WinHTTP/Winsock/kernel32 on Windows) for TLS and OS services,
 and — in an Android APK only — the minimal Java host shell
-(`com.born.BornActivity`, about 8.2 KB of dex; host glue like
+(`com.born.BornActivity`, 13,624 bytes of dex; host glue like
 the playground's JavaScript, with all app code, runtime, and
 GUI rendering in Born; see [Android](#android-born-310)).
 Python remains build/test tooling only.
@@ -638,11 +778,11 @@ cmp born-born2 born-born3                         # identical
 
 | Stage | Size (bytes) | SHA-256 |
 |---|---:|---|
-| stage 1 `born-born` (built by C++) | 4,811,608 | `fa3e6a2e158cfeba912d9d45dbe1c47cb26217a951bcbc31340aa3c482d86d01` |
-| stage 2 `born-born2` (built by stage 1) | 4,801,256 | `0c551c9b7f35ab00b8f87a669dd6ee1e5db1c6cab177ae65e207833339255459` |
-| stage 3 `born-born3` (built by stage 2) | 4,801,256 | `0c551c9b7f35ab00b8f87a669dd6ee1e5db1c6cab177ae65e207833339255459` |
-| Windows `born.exe` (built by stage 2) | 5,099,008 | `927fa0793ec43aa8f260cb9d33416d1742da008166d9e65fe9fb550a565ac543` |
-| WebAssembly `born.wasm` (compiler, built by stage 2) | 6,615,903 | `ac062203da8953226e328c84c6e8f9881c7d756c6c0543433f13f563d4fc519a` |
+| stage 1 `born-born` (built by C++) | 9,789,256 | `54f3f9bbd559f7d0edeafebc2dfd2b37fcbc6bffdd4bb16c2358e355fe9f1d9d` |
+| stage 2 `born-born2` (built by stage 1) | 9,771,848 | `96f5a9dcadd9cfd3a35eae0f6df6a3e925edef0d4c65d0492502e08bcc3b71c3` |
+| stage 3 `born-born3` (built by stage 2) | 9,771,848 | `96f5a9dcadd9cfd3a35eae0f6df6a3e925edef0d4c65d0492502e08bcc3b71c3` |
+| Windows `born.exe` (built by stage 2) | 10,293,760 | `11ef4b0e35e644850eea3aedc09e1d40c8fce7a980d155fa3ef65e908fb4728e` |
+| WebAssembly `born.wasm` (compiler, built by stage 2) | 12,370,636 | `734db0ea46a50517f927c24d1df4ab62f566a65973503383a1b08ce8ee69cd8c` |
 
 Stage 1 and stage 2 are nearly the same size since 2.6.0: the
 generated runtime data is hex-encoded string chunks decoded by
@@ -658,7 +798,10 @@ above is built the same way by stage 2 and was verified under
 Wine (`--version`, running `examples/main.born`, and the
 `gui-paint` sample driven through its menus into the bounce game
 with synthetic mouse events, screenshot in
-`examples/apps/gui-paint/`). A run on a physical
+`examples/apps/gui-paint/`); the 3.3.0 `born.exe` above was
+verified under Wine the same way, including compiling and
+running the socket/stream/gc-pin/big-dec examples and TCP
+accept/recv timeouts. A run on a physical
 Windows PC is still to do. The wasm compiler above is the
 playground's `born.wasm`: it compiles a hello program in the
 browser/Node in about 272 ms and the output runs.
@@ -678,7 +821,7 @@ in the 3.0.0 benchmark run):
 | whole compiler (`src-born/main.born`) | — | 2.34 s | — |
 
 Both compilers implement the same recursion optimizations and
-pass all 249 tests. For `benchmarks/fib-input.born` they emit a
+pass the same 284 tests (283 passed, 1 environment-skipped UDP case in the build sandbox). For `benchmarks/fib-input.born` they emit a
 byte-identical executable.
 
 ## Tests and benchmarks
@@ -689,35 +832,40 @@ node tools/run_wasm_tests.mjs       # program cases on the wasm target
 python3 benchmarks/run_benchmarks.py
 ```
 
-249 tests pass with both the C++ bootstrap compiler and the
-self-hosted Born compiler (157 program cases with exact expected
-output, including multi-file and namespace cases, 50 compile-error
-cases, 6 server integration tests, 17 package-manager tests, 4
-formatter/JSON tooling tests, 8 scripted debugger sessions,
-and 7 LSP protocol tests; 157 + 50 + 6 + 17 + 4 + 8 + 7 = 249), including
+284 tests run with both the C++ bootstrap compiler and the
+self-hosted Born compiler (173 program cases with exact expected
+output, including multi-file and namespace cases, 61 compile-error
+cases, 6 server integration tests, 22 package-manager tests, 4
+formatter/JSON tooling tests, 3 library interop tests
+(Python `zipfile` <-> Born `zip`, `db` persistence across runs,
+and `ffi` calls into a C shared library built by the runner),
+8 scripted debugger sessions,
+and 7 LSP protocol tests; 173 + 61 + 6 + 22 + 4 + 3 + 8 + 7 = 284; 283 pass and the UDP loopback case is probe-skipped where the sandbox blocks UDP), including
 multi-file, namespace,
 package install/lock/offline and registry search/add, error-handling, string-tool,
 local HTTPS cases (trusted and untrusted certificates), and
 Born HTTPS/HTTP server integration tests (verified TLS over
 IPv4/IPv6, keep-alive/chunked parity, hostile inputs, dual-stack
 and IPv6-only listeners, concurrent load). On the
-WebAssembly target, 126 of the 127 applicable program cases pass
-under Node with the default host stack and all 127 pass with
-`node --stack-size=4096`; 30 cases importing
-`net`/`gui`/`thread`/`server` or using `os.run` are skipped
+WebAssembly target, all 139 applicable program cases pass
+under Node with `node --stack-size=4096` (one deep-recursion
+case needs the larger host stack); 34 cases importing
+`net`/`gui`/`thread`/`server`/`audio`/`notify`/`ffi`/`socket` or using
+`os.run`/`os.capture` are skipped
 (unsupported on wasm), and the one default-stack failure is a
 deep-recursion case that exceeds Node's default host stack (see
 LIMITATIONS.md). The compiler is also
-fuzz-tested with `python3 tools/fuzz.py` (1,200 cases clean, seed
-20270101, for 3.0.0, under both compilers), plus an 800-case
+fuzz-tested with `python3 tools/fuzz.py` (600 cases clean per
+compiler in 3.3.0, seed 20270101, under both compilers), plus an 800-case
 UTF-8 fuzz against Python's strict decoder as oracle (validity,
 character counts, code points, and error offsets all matched). CI runs on GitHub Actions
 (`.github/workflows/ci.yml`) on Linux and Windows on every push
 to the GitHub repository; the first green run was 2027-01-02.
 
 Native benchmarks measured for 3.0.0 (the latest published
-native benchmark run; 3.1.0 adds the Android target and does not
-republish x86-64 numbers) on an AMD EPYC Linux VM,
+native benchmark run; 3.1.0 added the Android target and 3.2.0
+adds the library pack and FFI; neither republishes
+x86-64 numbers) on an AMD EPYC Linux VM,
 median of 11 interleaved whole-process runs, fair workloads (size
 from stdin so nothing is pre-computed, outputs verified); method
 and full tables (including C++ and the constant-size rows) in
@@ -776,6 +924,8 @@ runtime code: the split runtime only links what a program uses.
 |---|---|
 | [born-language.vercel.app](https://born-language.vercel.app) | Website: tutorial, spec, examples, download, and the WebAssembly [playground](https://born-language.vercel.app/playground.html) (source in [website/](website/)) |
 | [TUTORIAL.md](TUTORIAL.md) | Learn Born end to end (humans and AI) |
+| [docs/STDLIB.md](docs/STDLIB.md) | Every standard library function (276), generated from the checker signatures, each with an example |
+| [docs/FAQ.md](docs/FAQ.md) | Common questions: install, targets, packages, errors, limits |
 | [SPEC.md](SPEC.md) | Complete language reference (authoritative) |
 | [LIMITATIONS.md](LIMITATIONS.md) | Known limits and boundaries |
 | [STABILITY.md](STABILITY.md) | The 3.x stability promise: semver, breaking changes, deprecation, support window |

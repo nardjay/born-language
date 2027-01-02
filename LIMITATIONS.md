@@ -45,12 +45,14 @@ exactly what Born does and does not do.
   compiled the whole Born compiler to a byte-identical binary.
 - **Linux execution testing:** the full test suite runs on Linux
   under both compilers (C++ bootstrap and self-hosted Born):
-  249 tests passed, 0 failed with each, 2027-01-02, including
+  283 tests passed, 0 failed, 1 skipped with each in 3.3.0
+  (the UDP loopback case, probe-skipped because this sandbox
+  blocks UDP; 284 tests total), 2027-01-02, including
   LSP protocol sessions under both compilers,
 a GUI case run both headless and against an Xvfb display, thread
 mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
-  compiler is also fuzz-tested (`tools/fuzz.py`, 1,200 cases
-  clean): malformed source must produce a clean error, never a
+  compiler is also fuzz-tested (`tools/fuzz.py`, 600 cases
+  clean per compiler in 3.2.0): malformed source must produce a clean error, never a
   crash or hang.
 - **Fixed load address for Windows programs.** Born's PE output has no
   relocation section, so Windows loads it at its preferred image base
@@ -72,7 +74,7 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   Born: it contains a minimal Java Activity shell,
   `com.born.BornActivity` (a `SurfaceView`, a hidden
   `EditText`, and a KB toggle button; `classes.dex` is about
-  8.2 KB, prebuilt and embedded in the compiler's APK
+  13,624 bytes, prebuilt and embedded in the compiler's APK
   builder), which hosts the Born ARM64 `libborn.so` over JNI
   (`nativeStart`/`nativeSurface`/`nativeTouch`/`nativeKey`/
   `nativeClose`). The Java is host glue only, like the
@@ -104,7 +106,7 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   `ANativeWindow` surface (dark theme, embedded bitmap font,
   touch as mouse press/move/release, hardware keys, and the
   soft keyboard through the Java shell — see GUI limits
-  below). The Android heap is 128 MiB (512 MiB elsewhere).
+  below). The Android heap is 128 MiB (1 GiB elsewhere since 3.3.0).
   Console
   output inside an APK is mirrored to logcat (tag `Born`);
   `ask` reads EOF there. `os.name()` returns `"android"`.
@@ -113,16 +115,17 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   its own TLS stack, so `https://` client requests and
   `server.listenTls` fail cleanly with a clear error on this
   target instead of silently downgrading to plaintext. Plain
-  HTTP and raw sockets work. The APK requests the `INTERNET`
-  permission.
+  HTTP and raw sockets work. The APK requests the `INTERNET` and `POST_NOTIFICATIONS`
+  permissions.
 - **GUI limits.** The soft keyboard is implemented through
   the Java shell: the KB button toggles the IME, and
   characters and backspace are forwarded to GUI text inputs;
-  touch and hardware keys are forwarded too. It is not yet
-  verified on a physical device (see Verification below).
+  touch and hardware keys are forwarded too. The keyboard is
+  device-tested on an OPPO A18 (see Verification below); the
+  3.2.0 notify/audio queue is not yet device-verified.
   Text renders with an embedded 8x16 bitmap font
   (ASCII; other code points draw as `?`). One window, no
-  Android views, no notifications, no background service: a
+  Android views, no background service: a
   `server` in an APK is subject to normal Android background
   freezing/Doze. `os.run`/`os.capture` are degraded by Android's
   W^X policy and generally cannot exec helper programs.
@@ -148,8 +151,9 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
 
 - **Console core only.** `--target wasm` supports the full core
   language plus `fs`, `os`, `json`, `math`, `time`, `str`, `bit`,
-  and `gc`, with the same garbage collector and `try`/`fail`
-  semantics as native. `net`, `gui`, `thread`, and `server` are
+  `gc`, and `crypto`/`db`/`regex`/`zip`/`csv`/`game`, with the
+  same garbage collector and `try`/`fail`
+  semantics as native. `net`, `gui`, `thread`, `server`, `audio`, `notify`, and `ffi` are
   compile errors with the exact message
   `module 'net' is not supported on the wasm target` (name
   substituted), in both compilers. There is no browser DOM, canvas,
@@ -167,21 +171,21 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
 - **Sizes.** A hello-world module is 55,885 bytes (the split
   runtime still links only what a program uses, but a wasm module
   carries more runtime than a 25-34 KB native program). The
-  compiler itself as `born.wasm` is 4,513,128 bytes; the
+  compiler itself as `born.wasm` is 12,370,636 bytes in 3.3.0; the
   playground downloads it lazily on first Run and compiles a hello
   program in about 272 ms (browser/Node measurement).
-- **Memory.** Linear memory starts at 64 MiB and grows to at most
-  576 MiB: runtime/user data, a 16 MiB shadow stack, an arena, and
-  the same 512 MiB GC heap cap as native. Live data beyond the
+- **Memory.** Linear memory starts at 128 MiB and grows to at
+  most 1104 MiB: runtime/user data, a 16 MiB shadow stack, an
+  arena, and the same 1 GiB GC heap cap as native (3.3.0). Live data beyond the
   heap is the same catchable `out of memory` error.
 - **Recursion depth is host-limited.** Each Born call is also a
   host call, so very deep recursion can exhaust the browser/Node
   stack before Born's own checks; the glue maps that to the clean
-  `runtime error: stack overflow`, exit code 1. Measured: 118 of
-  119 applicable program cases pass on wasm under Node, 23
-  `net`/`gui`/`thread`/`server` cases are skipped, and the one
-  failure is a deep-recursion case under Node's default stack
-  (129-deep recursion passes with `--stack-size=8192`).
+  `runtime error: stack overflow`, exit code 1. Measured in
+  3.3.0: 139 of 139 applicable program cases pass on wasm under
+  Node with `--stack-size=4096`, and 34 cases importing
+  `net`/`gui`/`thread`/`server`/`audio`/`notify`/`ffi`/`socket`
+  or using `os.run`/`os.capture` are skipped.
 - **Sleep and looping.** `time.sleep` is a host busy-wait; the
   playground caps one sleep at 5 seconds. There is no Web Worker
   isolation yet, so an infinite loop freezes the playground tab
@@ -236,7 +240,8 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
 ## Memory
 
 - **Garbage-collected heap (since 2.4.0).** Strings, lists, maps,
-  and records live on a 512 MiB heap (128 MiB on Android)
+  and records live on a 1 GiB heap since 3.3.0 (512 MiB before;
+  128 MiB on Android)
   managed by a conservative,
   non-moving mark-sweep collector in the Born runtime. Unreachable
   objects, including cycles, are reclaimed automatically; there is
@@ -252,7 +257,7 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   pointers, and stale words past a list's length can do the same.
   The collector never moves objects, so fragmentation is real: a
   large allocation can fail while enough total free bytes remain
-  split across blocks. The heap cap (512 MiB, 128 MiB on
+  split across blocks. The heap cap (1 GiB, 128 MiB on
   Android) is hard — live data
   beyond it is an out-of-memory error, and there is no option to
   raise it. Allocation carries a 16-byte header per block, so a
@@ -518,7 +523,7 @@ verified before timing:
 
 - The Born compiler (`src-born/`), the Born runtime
   (`runtime-born/`, since 2.2.0), and the C++ bootstrap compiler
-  accept the same language and pass the same 249 tests, and the
+  accept the same language and pass the same 284 tests, and the
   Born compiler compiles itself to a byte-identical fixed point
   (stage 2 == stage 3). Their generated code matches within
   measurement noise on the benchmarks, and for
@@ -600,7 +605,7 @@ verified before timing:
   `--debug` is native-only, not wasm. The `.bdbg` debug info
   is Born's own JSON format, not DWARF/PDB; `gdb`/`lldb` do
   not read it, and there is no DAP server for editors yet.
-- Very large programs can exceed the compiler's 512 MiB heap
+- Very large programs can exceed the compiler's 1 GiB heap
   in a debug build: the Born compiler itself (about 35,000
   lines including generated data tables) does not debug-build
   today, while a generated 2,000-function program does in
@@ -612,13 +617,94 @@ verified before timing:
   instructions. Through either entry point the debug
   executable and `.bdbg` are byte-identical.
 
-## Production readiness (3.1.0), stated plainly
+## Library pack and FFI (since 3.2.0), stated plainly
+
+- **`crypto` is hashing/encoding, not encryption.** No cipher,
+  no password hashing. `randomBytes` needs an OS CSPRNG and
+  fails clearly on WebAssembly.
+- **`db` is for app data, not huge datasets.** Whole database in
+  memory, `put` rewrites the file (O(file size)), handles are
+  not thread-safe, opening the same file twice is last-writer
+  wins, and the WebAssembly rename is copy+remove, not atomic.
+- **`regex` is byte-based with no captures.** UTF-8 matches
+  byte-wise; replacement is literal (no `$1`); a step budget
+  makes catastrophic patterns fail instead of hanging.
+- **`zip` has no zip64, encryption, or multi-disk support.**
+  Unknown methods are rejected; unsafe entry names are rejected
+  on write and read.
+- **`audio`/`notify` are honest partials.** Linux needs
+  `aplay`/`paplay`/`notify-send` installed; Windows notify is
+  unavailable (`false`); Android APK delivery is queued
+  asynchronously through the Java shell and is not yet
+  device-verified; android-console returns `false`; both are
+  compile errors on WebAssembly.
+- **`ffi` is unsafe.** Native code runs with full privileges;
+  wrong signatures/pointers or use after close can crash or
+  corrupt the process. Max 8 arguments, no variadic C
+  functions, no struct-by-value, no callbacks, no mixed
+  int+double argument lists. Android APK loading is limited by
+  the linker namespace and W^X rules. Compile error on
+  WebAssembly.
+
+## Sockets, streams, exact numbers, URL imports (since 3.3.0), stated plainly
+
+- **`socket` is raw TCP/UDP, no TLS.** Use `net`/`server` for
+  HTTPS. One socket id is not thread-safe (accept in one thread,
+  handle accepted sockets in others). Timeouts default to 30 s;
+  `setTimeout(id, 0)` waits forever, including in `accept`.
+  UDP `sendTo` resolves the host on every call. Compile error
+  on WebAssembly. In this project's own test sandbox UDP
+  loopback is blocked by the environment (the suite probe-skips
+  the UDP case there); TCP loopback is fully tested.
+- **`stream` is buffered, not memory-mapped.** 64 KiB buffers;
+  a writer's data reaches the file on flush/close/buffer-full,
+  so a crash loses buffered output. One stream id is not
+  thread-safe. `readLine` on a file with no newline loads that
+  one line whole, however long it is.
+- **`gc.pin` is unsafe like `ffi`.** The address is valid only
+  while pinned; C writing out of bounds or after the last
+  `gc.unpin` can corrupt the heap. Growing a pinned list may
+  move its element array. Pinning keeps memory alive; it does
+  not make raw access safe.
+- **Direct URL imports pin through the package system.** The
+  package name is the sanitized repo name and must match the
+  fetched package's `born.toml` name. `born install` does not
+  discover URL imports; build/check maintain their pins (and
+  create `born.lock` beside the source when there is no
+  `born.toml`). The LSP never fetches, so a not-yet-fetched URL
+  import shows a diagnostic until `born build`/`born check`
+  runs. Fetching needs the system `git` and network (or cache
+  with `--offline`).
+- **`big`/`dec` are exact, not fast.** Schoolbook digit
+  arithmetic: fine for thousands of digits, not tuned for
+  cryptography or millions of digits. `big.pow` refuses results
+  over 1000000 digits. Values are strings; there is no big/dec
+  literal syntax and no operator overloading.
+- **Statistics are population statistics.** `math.variance` and
+  `math.stddev` divide by n; there are no sample variants
+  (multiply by `n / (n - 1)`). Inputs are expected finite; NaN
+  propagates per normal float rules.
+- **Grapheme clusters are a UAX #29 subset.** Combining marks,
+  variation selectors, emoji modifiers/ZWJ sequences, flag
+  pairs, Hangul jamo, main Indic spacing marks, keycaps, tags,
+  and CR LF join correctly; rare scripts may split where full
+  Unicode segmentation would join. No normalization or locale
+  collation.
+- **Heap is 1 GiB (128 MiB Android).** Grown in 3.3.0 because
+  the compiler's own self-build outgrew 512 MiB with the larger
+  runtime. Windows reserves the region and commits on demand,
+  so small programs do not carry a 1 GiB commit charge; the
+  cap is still hard and there is no option to raise it.
+
+## Production readiness (3.3.0), stated plainly
 
 Born is ready for its author's own tools and small production
 programs: self-hosted compiler and runtime (zero C in the shipped
-build path), 249 native tests under both compilers (including 8 scripted debugger sessions and synthetic GUI event checks under Xvfb) plus 127/127
+build path), 283 native tests passing under both compilers
+(284 total; the UDP loopback case is probe-skipped in the
+build sandbox, including 8 scripted debugger sessions, synthetic GUI event checks under Xvfb, and library interop tests) plus 139/139
 applicable program cases on the WebAssembly target (with
-`node --stack-size=4096`; 126/127 on the default host stack),
+`node --stack-size=4096`),
 fuzz-clean, explicit error handling, HTTPS client and server
 with verification, IPv6,
 custom headers and bounded redirects, a garbage collector that
@@ -628,14 +714,19 @@ including recursive fib. It is not yet a full production ecosystem:
 no physical Windows PC verification yet (releases are published
 on GitHub Releases; CI runs on GitHub
 Actions, Linux and Windows on every push, first green
-2027-01-02), a 512 MiB heap cap with
+2027-01-02), a 1 GiB heap cap with
 stop-the-world pauses proportional to live data, byte strings
-with code-point (not grapheme-cluster) Unicode tools,
+with code-point and grapheme-cluster Unicode tools,
 networking with no proxy or cookie jar, a small GUI
 (one window, no dialogs or multiple windows), a young package
 registry (one JSON index, seed entries only, no ecosystem yet),
 one maintainer (support window in STABILITY.md),
-and no independent security audit. The Android target (3.1.0)
+and no independent security audit. 3.3.0 adds raw sockets,
+buffered streams, `gc.pin`, direct URL imports, exact
+big/dec arithmetic, statistics, formatting, and grapheme
+clusters, plus a generated standard-library reference
+(docs/STDLIB.md, 276/276 functions with compile-checked
+examples). The Android target (3.1.0)
 is new: structurally verified and qemu-tested, with a minimal
 Java host shell, device-tested on an OPPO A18 (UI and
 keyboard working, no crash; see the Android section above). The wasm target (2.7.0) is the
