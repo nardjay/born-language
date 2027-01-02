@@ -42,6 +42,16 @@
 // local index, http:// only for loopback development). The
 // registry URL comes from $BORN_REGISTRY, else [registry] url
 // in born.toml, else the default index in the Born repository.
+//
+// Since 3.3.0 a program may also import a git URL directly:
+// import "https://github.com/user/repo@v1.0.0". That is sugar
+// over exactly this machinery: the CLI turns each URL import
+// into an extra git dependency (pkgUrlDep + pkgExtraDeps below),
+// fetched into the same cache and pinned in the same born.lock
+// (commit + sha256), so --offline builds reuse the cache and a
+// changed checkout fails the lock check. Without a born.toml,
+// born.lock is kept beside the main source file. Installing
+// still never executes package code.
 
 import bit
 import fs
@@ -106,6 +116,14 @@ var pkgByName map str int = map()
 var pkgChain list str = []
 var pkgLock map str PkgLockEntry = map()
 var pkgLockExists = false
+// Extra git dependencies from direct URL imports in the source
+// (3.3.0), set by the CLI before resolving. They resolve, cache,
+// and pin in born.lock exactly like born.toml dependencies.
+var pkgExtraDeps list PkgDep = []
+
+fun pkgSetExtraDeps(deps list PkgDep)
+  pkgExtraDeps = deps
+end
 var pkgCaptureErr = ""
 
 fun pkgFail(msg str)
@@ -1521,21 +1539,44 @@ fun pkgResolveManifest(manifest PkgManifest, offline bool, installMode bool) Pkg
   if pkgLockExists and not installMode
     pkgLock = pkgParseLock(lockPath)
   end
+  var extraNames list str = []
+  for extra in pkgExtraDeps
+    if manifest.name != "" and extra.name == manifest.name
+      compileError(manifest.path, 0, 0, "direct URL import '" + extra.url + "' resolves to package '" + extra.name + "', which collides with this package's own name in born.toml; rename one of them")
+    end
+    if not containsStr(extraNames, extra.name)
+      push(extraNames, extra.name)
+    end
+  end
   for dep in manifest.deps
+    pkgResolveDep(dep, manifest.dir)
+  end
+  for dep in pkgExtraDeps
     pkgResolveDep(dep, manifest.dir)
   end
   if installMode
     pkgWriteLock(manifest.dir)
   else if pkgLockExists
+    // Verify every pin that exists. A direct URL import with no
+    // pin yet (first build, or a new import) is pinned now and
+    // the lock rewritten, the same install-on-first-use the
+    // no-lock case below has always done; a stale pin left by a
+    // removed URL import is dropped the same way. Manifest
+    // dependencies keep the strict behavior: a missing or stale
+    // pin for them is an error telling the user to install.
+    var lockDirty = false
     for resolved in pkgResolved
-      var matches = false
       if has(pkgLock, resolved.name)
         var lockEntry = pkgLock[resolved.name]
-        matches = lockEntry.source == resolved.source and lockEntry.ref == resolved.ref
+        var matches = lockEntry.source == resolved.source and lockEntry.ref == resolved.ref
         matches = matches and lockEntry.commit == resolved.commit
         matches = matches and lockEntry.sha256 == resolved.sha256
-      end
-      if not matches
+        if not matches
+          compileError(manifest.path, 0, 0, "package '" + resolved.name + "' does not match born.lock (run: born install)")
+        end
+      else if containsStr(extraNames, resolved.name)
+        lockDirty = true
+      else
         compileError(manifest.path, 0, 0, "package '" + resolved.name + "' does not match born.lock (run: born install)")
       end
     end
@@ -1543,8 +1584,15 @@ fun pkgResolveManifest(manifest PkgManifest, offline bool, installMode bool) Pkg
     sort(lockNames)
     for name in lockNames
       if not has(pkgByName, name)
-        compileError(manifest.path, 0, 0, "package '" + name + "' does not match born.lock (run: born install)")
+        if len(pkgExtraDeps) > 0
+          lockDirty = true
+        else
+          compileError(manifest.path, 0, 0, "package '" + name + "' does not match born.lock (run: born install)")
+        end
       end
+    end
+    if lockDirty
+      pkgWriteLock(manifest.dir)
     end
   else if len(pkgResolved) > 0
     pkgWriteLock(manifest.dir)
@@ -2627,11 +2675,32 @@ fun pkgNameFromUrl(url str) str
   if str.endsWith(base, ".git")
     base = str.slice(base, 0, len(base) - 4)
   end
-  var name = str.replace(base, "-", "_")
-  if not isPackageName(name)
-    pkgFail("cannot derive a package name from '" + url + "' (the repository name '" + base + "' is not a valid package name; package names are [a-z][a-z0-9_]*)")
+  var name = urlImportAlias(url)
+  if name == ""
+    pkgFail("cannot derive a package name from '" + url + "' (the repository name '" + base + "' does not sanitize to a valid package name; package names are [a-z][a-z0-9_]*)")
   end
   ret name
+end
+
+// One direct URL import spec ("https://github.com/user/repo"
+// or "...@ref") as a git dependency. The package name is the
+// sanitized repo name (the same derivation as the import's
+// default alias) and must match the name in the package's own
+// born.toml, exactly like a born add git dependency.
+fun pkgUrlDep(spec str, file str, line int) PkgDep
+  pkgSplitAddSpec(spec)
+  pkgCheckUrl(pkgAddUrl, file, line)
+  pkgCheckRef(pkgAddRef, file, line)
+  if not pkgUrlHasPath(pkgAddUrl)
+    pkgFailAt(file, line, "direct URL import '" + spec + "' has no repository path (write the full URL, like: import \"https://github.com/user/repo\")")
+  end
+  var dep = PkgDep { name: pkgNameFromUrl(pkgAddUrl), kind: "git",
+    url: pkgAddUrl, ref: pkgAddRef, refKind: "", path: "",
+    subdir: "", line: line }
+  if dep.ref != ""
+    dep.refKind = "rev"
+  end
+  ret dep
 end
 
 // Snapshot/restore for registry adds: a failed registry add

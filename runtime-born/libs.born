@@ -1,0 +1,5221 @@
+// Born runtime library pack (3.2.0), written in Born: crypto, db,
+// regex, zip, csv, audio, notify, game, and ffi. Included in every
+// target's runtime (main-linux/windows/android/wasm); the few
+// platform hooks (platRandomBytes, platRename, platBeep,
+// platPlayWav, platNotify, platFfi*) live in the platform-*.born
+// files and
+// return false where the platform cannot do the job, so a false
+// result here is always honest, never faked success.
+//
+// Error convention matches the rest of the library: a failure
+// records lastError() and unwinds inside try; outside try the
+// call returns its sentinel (false / "" / empty list / -1).
+// A plain "no" answer (db.has of a missing key, regex.match with
+// no match, zip.has of a missing entry) is not a failure: it
+// returns false and clears lastError().
+//
+// Strings are byte strings throughout, so binary data (db values,
+// zip contents, csv fields, crypto input) round-trips exactly,
+// NUL bytes included. Paths and zip entry names are the exception:
+// a path with an embedded NUL is rejected like fs paths are.
+//
+// Threading: crypto/csv/regex/zip/game calls keep no shared state
+// between calls and may run on worker threads. A db handle is not
+// thread-safe; use one handle from one thread at a time (opening
+// the same file twice gives two independent in-memory copies and
+// the last writer wins, so do not do that either).
+
+import raw
+
+// ---------------------------------------------------------------- helpers
+
+fun libFail(msg str)
+  signalError(strFromCstr(litBytes(msg)))
+end
+
+fun libFailDetail(prefix str, detail int)
+  signalError(errDetail(prefix, detail))
+end
+
+// Growable byte buffer: block { buf, len, cap }; buf is a GC
+// allocation, the block is scanned so buf stays rooted.
+fun libBufNew(cap int) int
+  if cap < 64
+    cap = 64
+  end
+  var b int = gcAllocCommon(24, 0, 1)
+  raw.store64(b, gcAllocCommon(cap, 8, 1))
+  raw.store64(b + 8, 0)
+  raw.store64(b + 16, cap)
+  ret b
+end
+
+fun libBufReserve(b int, extra int)
+  var len int = raw.load64(b + 8)
+  var cap int = raw.load64(b + 16)
+  if len + extra <= cap
+    ret
+  end
+  var ncap int = cap * 2
+  if ncap < len + extra
+    ncap = len + extra
+  end
+  var nb int = gcAllocCommon(ncap, 8, 1)
+  memCopy(nb, raw.load64(b), len)
+  raw.store64(b, nb)
+  raw.store64(b + 16, ncap)
+end
+
+fun libBufByte(b int, v int)
+  libBufReserve(b, 1)
+  raw.store8(raw.load64(b) + raw.load64(b + 8), raw.band(v, 255))
+  raw.store64(b + 8, raw.load64(b + 8) + 1)
+end
+
+fun libBufBytes(b int, ptr int, n int)
+  if n <= 0
+    ret
+  end
+  libBufReserve(b, n)
+  memCopy(raw.load64(b) + raw.load64(b + 8), ptr, n)
+  raw.store64(b + 8, raw.load64(b + 8) + n)
+end
+
+fun libBufStr(b int, s int)
+  libBufBytes(b, strBytes(s), strLen(s))
+end
+
+fun libBufLit(b int, s str)
+  libBufBytes(b, litBytes(s), strLen(litStr(s)))
+end
+
+fun libBufU16le(b int, v int)
+  libBufByte(b, v)
+  libBufByte(b, raw.ushr(v, 8))
+end
+
+fun libBufU32le(b int, v int)
+  libBufByte(b, v)
+  libBufByte(b, raw.ushr(v, 8))
+  libBufByte(b, raw.ushr(v, 16))
+  libBufByte(b, raw.ushr(v, 24))
+end
+
+fun libBufLen(b int) int
+  ret raw.load64(b + 8)
+end
+
+fun libBufPtr(b int) int
+  ret raw.load64(b)
+end
+
+fun libBufToStr(b int) int
+  ret rt_str_new(raw.load64(b), raw.load64(b + 8))
+end
+
+fun libU16le(ptr int, off int) int
+  ret raw.load8(ptr + off) + raw.shl(raw.load8(ptr + off + 1), 8)
+end
+
+fun libU32le(ptr int, off int) int
+  ret raw.load8(ptr + off) + raw.shl(raw.load8(ptr + off + 1), 8) + raw.shl(raw.load8(ptr + off + 2), 16) + raw.shl(raw.load8(ptr + off + 3), 24)
+end
+
+fun libStoreU32le(ptr int, off int, v int)
+  raw.store8(ptr + off, raw.band(v, 255))
+  raw.store8(ptr + off + 1, raw.band(raw.ushr(v, 8), 255))
+  raw.store8(ptr + off + 2, raw.band(raw.ushr(v, 16), 255))
+  raw.store8(ptr + off + 3, raw.band(raw.ushr(v, 24), 255))
+end
+
+// Validate a list int of bytes into a fresh buffer. Returns the
+// buffer block, or 0 after signalling who + ": byte value ...".
+fun libBytesListToBuf(bytes int, who str) int
+  var n int = listLen(bytes)
+  var b int = libBufNew(n + 1)
+  var i int = 0
+  while i < n
+    var v int = listElem(bytes, i)
+    if v < 0 or v > 255
+      libFailDetail(who, litStr(": byte value out of range (must be 0 to 255)"))
+      ret 0
+    end
+    libBufByte(b, v)
+    i += 1
+  end
+  ret b
+end
+
+fun libListFromBytes(ptr int, n int) int
+  var cap int = n
+  if cap < 4
+    cap = 4
+  end
+  var res int = listNew(cap, true)
+  var i int = 0
+  while i < n
+    rt_list_push(res, raw.load8(ptr + i))
+    i += 1
+  end
+  ret res
+end
+
+// Insertion sort of a list str (db keys/tables, zip names are
+// already in archive order and are not sorted).
+fun libSortStrList(l int)
+  var n int = listLen(l)
+  var elems int = raw.load64(l + 16)
+  var i int = 1
+  while i < n
+    var v int = raw.load64(elems + i * 8)
+    var j int = i - 1
+    while j >= 0 and rt_str_cmp(raw.load64(elems + j * 8), v) > 0
+      raw.store64(elems + (j + 1) * 8, raw.load64(elems + j * 8))
+      j -= 1
+    end
+    raw.store64(elems + (j + 1) * 8, v)
+    i += 1
+  end
+end
+
+var gLibCrcTable int = 0
+
+fun libCrc32(ptr int, n int) int
+  if gLibCrcTable == 0
+    gLibCrcTable = gcAllocCommon(256 * 8, 8, 1)
+    var i int = 0
+    while i < 256
+      var c int = i
+      var k int = 0
+      while k < 8
+        if raw.band(c, 1) != 0
+          c = raw.bxor(3988292384, raw.ushr(c, 1))
+        else
+          c = raw.ushr(c, 1)
+        end
+        k += 1
+      end
+      raw.store64(gLibCrcTable + i * 8, c)
+      i += 1
+    end
+  end
+  var crc int = 4294967295
+  var j int = 0
+  while j < n
+    var idx int = raw.band(raw.bxor(crc, raw.load8(ptr + j)), 255)
+    crc = raw.bxor(raw.load64(gLibCrcTable + idx * 8), raw.ushr(crc, 8))
+    j += 1
+  end
+  ret raw.bxor(crc, 4294967295)
+end
+
+// Read a whole file without signalling: returns the str, or 0.
+// Used where the caller wants its own error message (db/zip).
+fun libReadFileQuiet(path int) int
+  slotSuppressAdd(1)
+  var s int = rt_fs_read(path)
+  slotSuppressAdd(0 - 1)
+  if slotLastError() != 0
+    ret 0
+  end
+  ret s
+end
+
+// Write path atomically-ish: write path + ".born-tmp", then rename
+// over path. A crash mid-write leaves the old file intact (and a
+// stray .born-tmp). On wasm platRename is copy+remove, so the
+// rename step there is not atomic; the tmp write still keeps a
+// failed write from truncating the old file. Returns false after
+// signalling who + detail on failure.
+fun libWriteFileAtomic(path int, data int, who str) bool
+  var tmp int = rt_str_concat(path, litStr(".born-tmp"))
+  slotSuppressAdd(1)
+  var ok int = rt_fs_write(tmp, data)
+  slotSuppressAdd(0 - 1)
+  if ok == 0
+    libFailDetail(who, errQuoted(": cannot write '", path))
+    ret false
+  end
+  if not platRename(strBytes(tmp), strBytes(path))
+    slotSuppressAdd(1)
+    rt_fs_remove(tmp)
+    slotSuppressAdd(0 - 1)
+    libFailDetail(who, errQuoted(": cannot replace '", path))
+    ret false
+  end
+  ret true
+end
+
+// ---------------------------------------------------------------- crypto
+// SHA-256 (FIPS 180-4) and HMAC-SHA256 (RFC 2104) in pure Born.
+// This is a hash, not encryption; there is no cipher in 3.2.0.
+
+fun libSha256K(i int) int
+  // Round constants, first 32 bits of the cube roots of the
+  // first 64 primes.
+  if i == 0
+    ret 1116352408
+  else if i == 1
+    ret 1899447441
+  else if i == 2
+    ret 3049323471
+  else if i == 3
+    ret 3921009573
+  else if i == 4
+    ret 961987163
+  else if i == 5
+    ret 1508970993
+  else if i == 6
+    ret 2453635748
+  else if i == 7
+    ret 2870763221
+  else if i == 8
+    ret 3624381080
+  else if i == 9
+    ret 310598401
+  else if i == 10
+    ret 607225278
+  else if i == 11
+    ret 1426881987
+  else if i == 12
+    ret 1925078388
+  else if i == 13
+    ret 2162078206
+  else if i == 14
+    ret 2614888103
+  else if i == 15
+    ret 3248222580
+  else if i == 16
+    ret 3835390401
+  else if i == 17
+    ret 4022224774
+  else if i == 18
+    ret 264347078
+  else if i == 19
+    ret 604807628
+  else if i == 20
+    ret 770255983
+  else if i == 21
+    ret 1249150122
+  else if i == 22
+    ret 1555081692
+  else if i == 23
+    ret 1996064986
+  else if i == 24
+    ret 2554220882
+  else if i == 25
+    ret 2821834349
+  else if i == 26
+    ret 2952996808
+  else if i == 27
+    ret 3210313671
+  else if i == 28
+    ret 3336571891
+  else if i == 29
+    ret 3584528711
+  else if i == 30
+    ret 113926993
+  else if i == 31
+    ret 338241895
+  else if i == 32
+    ret 666307205
+  else if i == 33
+    ret 773529912
+  else if i == 34
+    ret 1294757372
+  else if i == 35
+    ret 1396182291
+  else if i == 36
+    ret 1695183700
+  else if i == 37
+    ret 1986661051
+  else if i == 38
+    ret 2177026350
+  else if i == 39
+    ret 2456956037
+  else if i == 40
+    ret 2730485921
+  else if i == 41
+    ret 2820302411
+  else if i == 42
+    ret 3259730800
+  else if i == 43
+    ret 3345764771
+  else if i == 44
+    ret 3516065817
+  else if i == 45
+    ret 3600352804
+  else if i == 46
+    ret 4094571909
+  else if i == 47
+    ret 275423344
+  else if i == 48
+    ret 430227734
+  else if i == 49
+    ret 506948616
+  else if i == 50
+    ret 659060556
+  else if i == 51
+    ret 883997877
+  else if i == 52
+    ret 958139571
+  else if i == 53
+    ret 1322822218
+  else if i == 54
+    ret 1537002063
+  else if i == 55
+    ret 1747873779
+  else if i == 56
+    ret 1955562222
+  else if i == 57
+    ret 2024104815
+  else if i == 58
+    ret 2227730452
+  else if i == 59
+    ret 2361852424
+  else if i == 60
+    ret 2428436474
+  else if i == 61
+    ret 2756734187
+  else if i == 62
+    ret 3204031479
+  end
+  ret 3329325298
+end
+
+fun libRotr(x int, n int) int
+  ret raw.band(raw.bor(raw.ushr(x, n), raw.shl(x, 32 - n)), 4294967295)
+end
+
+// SHA-256 of ptr[0..n) into outBuf[0..32).
+fun libSha256(ptr int, n int, outBuf int)
+  var h int = gcAllocCommon(64, 8, 1)
+  raw.store64(h, 1779033703)
+  raw.store64(h + 8, 3144134277)
+  raw.store64(h + 16, 1013904242)
+  raw.store64(h + 24, 2773480762)
+  raw.store64(h + 32, 1359893119)
+  raw.store64(h + 40, 2600822924)
+  raw.store64(h + 48, 528734635)
+  raw.store64(h + 56, 1541459225)
+  var w int = gcAllocCommon(64 * 8, 8, 1)
+  var total int = n + 9
+  var rem int = total % 64
+  if rem != 0
+    total = total + 64 - rem
+  end
+  var block int = gcAllocCommon(64, 8, 1)
+  var off int = 0
+  while off < total
+    var i int = 0
+    while i < 64
+      var pos int = off + i
+      var v int = 0
+      if pos < n
+        v = raw.load8(ptr + pos)
+      else if pos == n
+        v = 128
+      else if pos >= total - 8
+        // 64-bit big-endian bit length (messages over 2^61 bytes
+        // do not exist in a 1 GiB heap, so the top bytes of
+        // the length are the high word of n * 8 as computed).
+        var bitLen int = n * 8
+        var shift int = (total - 1 - pos) * 8
+        v = raw.band(raw.ushr(bitLen, shift), 255)
+      end
+      raw.store8(block + i, v)
+      i += 1
+    end
+    i = 0
+    while i < 16
+      var word int = raw.shl(raw.load8(block + i * 4), 24) + raw.shl(raw.load8(block + i * 4 + 1), 16) + raw.shl(raw.load8(block + i * 4 + 2), 8) + raw.load8(block + i * 4 + 3)
+      raw.store64(w + i * 8, word)
+      i += 1
+    end
+    i = 16
+    while i < 64
+      var x int = raw.load64(w + (i - 15) * 8)
+      var s0 int = raw.bxor(raw.bxor(libRotr(x, 7), libRotr(x, 18)), raw.ushr(x, 3))
+      var y int = raw.load64(w + (i - 2) * 8)
+      var s1 int = raw.bxor(raw.bxor(libRotr(y, 17), libRotr(y, 19)), raw.ushr(y, 10))
+      var sum int = raw.load64(w + (i - 16) * 8) + s0 + raw.load64(w + (i - 7) * 8) + s1
+      raw.store64(w + i * 8, raw.band(sum, 4294967295))
+      i += 1
+    end
+    var a int = raw.load64(h)
+    var b int = raw.load64(h + 8)
+    var c int = raw.load64(h + 16)
+    var d int = raw.load64(h + 24)
+    var e int = raw.load64(h + 32)
+    var f int = raw.load64(h + 40)
+    var g int = raw.load64(h + 48)
+    var hh int = raw.load64(h + 56)
+    i = 0
+    while i < 64
+      var bigS1 int = raw.bxor(raw.bxor(libRotr(e, 6), libRotr(e, 11)), libRotr(e, 25))
+      var ch int = raw.bxor(raw.band(e, f), raw.band(raw.bnot(e), g))
+      ch = raw.band(ch, 4294967295)
+      var t1 int = raw.band(hh + bigS1 + ch + libSha256K(i) + raw.load64(w + i * 8), 4294967295)
+      var bigS0 int = raw.bxor(raw.bxor(libRotr(a, 2), libRotr(a, 13)), libRotr(a, 22))
+      var maj int = raw.bxor(raw.bxor(raw.band(a, b), raw.band(a, c)), raw.band(b, c))
+      var t2 int = raw.band(bigS0 + maj, 4294967295)
+      hh = g
+      g = f
+      f = e
+      e = raw.band(d + t1, 4294967295)
+      d = c
+      c = b
+      b = a
+      a = raw.band(t1 + t2, 4294967295)
+      i += 1
+    end
+    raw.store64(h, raw.band(raw.load64(h) + a, 4294967295))
+    raw.store64(h + 8, raw.band(raw.load64(h + 8) + b, 4294967295))
+    raw.store64(h + 16, raw.band(raw.load64(h + 16) + c, 4294967295))
+    raw.store64(h + 24, raw.band(raw.load64(h + 24) + d, 4294967295))
+    raw.store64(h + 32, raw.band(raw.load64(h + 32) + e, 4294967295))
+    raw.store64(h + 40, raw.band(raw.load64(h + 40) + f, 4294967295))
+    raw.store64(h + 48, raw.band(raw.load64(h + 48) + g, 4294967295))
+    raw.store64(h + 56, raw.band(raw.load64(h + 56) + hh, 4294967295))
+    off += 64
+  end
+  var j int = 0
+  while j < 8
+    var word2 int = raw.load64(h + j * 8)
+    raw.store8(outBuf + j * 4, raw.band(raw.ushr(word2, 24), 255))
+    raw.store8(outBuf + j * 4 + 1, raw.band(raw.ushr(word2, 16), 255))
+    raw.store8(outBuf + j * 4 + 2, raw.band(raw.ushr(word2, 8), 255))
+    raw.store8(outBuf + j * 4 + 3, raw.band(word2, 255))
+    j += 1
+  end
+end
+
+fun libHexDigit(v int) int
+  if v < 10
+    ret 48 + v
+  end
+  ret 87 + v
+end
+
+fun libHexOf(ptr int, n int) int
+  var b int = libBufNew(n * 2 + 1)
+  var i int = 0
+  while i < n
+    var v int = raw.load8(ptr + i)
+    libBufByte(b, libHexDigit(raw.ushr(v, 4)))
+    libBufByte(b, libHexDigit(raw.band(v, 15)))
+    i += 1
+  end
+  ret libBufToStr(b)
+end
+
+fun rt_crypto_sha256(text int) int
+  var outBuf int = gcAllocCommon(32, 8, 1)
+  libSha256(strBytes(text), strLen(text), outBuf)
+  var res int = libHexOf(outBuf, 32)
+  clearError()
+  ret res
+end
+
+fun rt_crypto_sha256_bytes(bytes int) int
+  var b int = libBytesListToBuf(bytes, "crypto.sha256Bytes")
+  if b == 0
+    ret listNew(4, true)
+  end
+  var outBuf int = gcAllocCommon(32, 8, 1)
+  libSha256(libBufPtr(b), libBufLen(b), outBuf)
+  var res int = libListFromBytes(outBuf, 32)
+  clearError()
+  ret res
+end
+
+fun rt_crypto_hmac(key int, msg int) int
+  var keyBlock int = gcAllocCommon(64, 8, 1)
+  memSet(keyBlock, 0, 64)
+  if strLen(key) > 64
+    libSha256(strBytes(key), strLen(key), keyBlock)
+  else
+    memCopy(keyBlock, strBytes(key), strLen(key))
+  end
+  var inner int = libBufNew(64 + strLen(msg) + 1)
+  var i int = 0
+  while i < 64
+    libBufByte(inner, raw.bxor(raw.load8(keyBlock + i), 54))
+    i += 1
+  end
+  libBufStr(inner, msg)
+  var innerHash int = gcAllocCommon(32, 8, 1)
+  libSha256(libBufPtr(inner), libBufLen(inner), innerHash)
+  var outer int = libBufNew(64 + 32 + 1)
+  i = 0
+  while i < 64
+    libBufByte(outer, raw.bxor(raw.load8(keyBlock + i), 92))
+    i += 1
+  end
+  libBufBytes(outer, innerHash, 32)
+  var outBuf int = gcAllocCommon(32, 8, 1)
+  libSha256(libBufPtr(outer), libBufLen(outer), outBuf)
+  var res int = libHexOf(outBuf, 32)
+  clearError()
+  ret res
+end
+
+fun rt_crypto_random_bytes(n int) int
+  if n < 0 or n > 16777216
+    libFail("crypto.randomBytes: count must be 0 to 16777216")
+    ret listNew(4, true)
+  end
+  var buf int = gcAllocCommon(n + 1, 8, 1)
+  if n > 0 and not platRandomBytes(buf, n)
+    libFail("crypto.randomBytes: no OS random source on this target")
+    ret listNew(4, true)
+  end
+  var res int = libListFromBytes(buf, n)
+  clearError()
+  ret res
+end
+
+fun rt_crypto_hex_encode(bytes int) int
+  var b int = libBytesListToBuf(bytes, "crypto.hexEncode")
+  if b == 0
+    ret emptyStr()
+  end
+  var res int = libHexOf(libBufPtr(b), libBufLen(b))
+  clearError()
+  ret res
+end
+
+fun libHexValue(c int) int
+  if c >= 48 and c <= 57
+    ret c - 48
+  end
+  if c >= 97 and c <= 102
+    ret c - 97 + 10
+  end
+  if c >= 65 and c <= 70
+    ret c - 65 + 10
+  end
+  ret -1
+end
+
+fun rt_crypto_hex_decode(text int) int
+  var n int = strLen(text)
+  if n % 2 != 0
+    libFail("crypto.hexDecode: odd number of hex digits")
+    ret listNew(4, true)
+  end
+  var b int = libBufNew(n / 2 + 1)
+  var i int = 0
+  while i < n
+    var hi int = libHexValue(raw.load8(strBytes(text) + i))
+    var lo int = libHexValue(raw.load8(strBytes(text) + i + 1))
+    if hi < 0 or lo < 0
+      libFail("crypto.hexDecode: invalid hex digit")
+      ret listNew(4, true)
+    end
+    libBufByte(b, hi * 16 + lo)
+    i += 2
+  end
+  var res int = libListFromBytes(libBufPtr(b), libBufLen(b))
+  clearError()
+  ret res
+end
+
+fun libB64Char(v int) int
+  if v < 26
+    ret 65 + v
+  end
+  if v < 52
+    ret 97 + v - 26
+  end
+  if v < 62
+    ret 48 + v - 52
+  end
+  if v == 62
+    ret 43
+  end
+  ret 47
+end
+
+fun libB64EncodeBuf(ptr int, n int) int
+  var b int = libBufNew((n + 2) / 3 * 4 + 1)
+  var i int = 0
+  while i < n
+    var left int = n - i
+    var v0 int = raw.load8(ptr + i)
+    var v1 int = 0
+    var v2 int = 0
+    if left > 1
+      v1 = raw.load8(ptr + i + 1)
+    end
+    if left > 2
+      v2 = raw.load8(ptr + i + 2)
+    end
+    libBufByte(b, libB64Char(raw.ushr(v0, 2)))
+    libBufByte(b, libB64Char(raw.band(raw.bor(raw.shl(v0, 4), raw.ushr(v1, 4)), 63)))
+    if left > 1
+      libBufByte(b, libB64Char(raw.band(raw.bor(raw.shl(v1, 2), raw.ushr(v2, 6)), 63)))
+    else
+      libBufByte(b, 61)
+    end
+    if left > 2
+      libBufByte(b, libB64Char(raw.band(v2, 63)))
+    else
+      libBufByte(b, 61)
+    end
+    i += 3
+  end
+  ret libBufToStr(b)
+end
+
+fun rt_crypto_base64_encode(text int) int
+  var res int = libB64EncodeBuf(strBytes(text), strLen(text))
+  clearError()
+  ret res
+end
+
+fun rt_crypto_base64_encode_bytes(bytes int) int
+  var b int = libBytesListToBuf(bytes, "crypto.base64EncodeBytes")
+  if b == 0
+    ret emptyStr()
+  end
+  var res int = libB64EncodeBuf(libBufPtr(b), libBufLen(b))
+  clearError()
+  ret res
+end
+
+fun libB64Value(c int) int
+  if c >= 65 and c <= 90
+    ret c - 65
+  end
+  if c >= 97 and c <= 122
+    ret c - 97 + 26
+  end
+  if c >= 48 and c <= 57
+    ret c - 48 + 52
+  end
+  if c == 43
+    ret 62
+  end
+  if c == 47
+    ret 63
+  end
+  ret -1
+end
+
+// Decode base64 into a buffer block, or 0 after signalling.
+// ASCII whitespace is ignored; padding may be omitted, but when
+// present it must be correct and final.
+fun libB64Decode(text int, who str) int
+  var clean int = libBufNew(strLen(text) + 1)
+  var i int = 0
+  while i < strLen(text)
+    var c int = raw.load8(strBytes(text) + i)
+    if c != 32 and c != 9 and c != 10 and c != 13
+      libBufByte(clean, c)
+    end
+    i += 1
+  end
+  var n int = libBufLen(clean)
+  var ptr int = libBufPtr(clean)
+  var pad int = 0
+  if n > 0 and raw.load8(ptr + n - 1) == 61
+    pad += 1
+    if n > 1 and raw.load8(ptr + n - 2) == 61
+      pad += 1
+    end
+  end
+  if pad > 0 and n % 4 != 0
+    libFailDetail(who, litStr(": invalid base64 padding"))
+    ret 0
+  end
+  var body int = n - pad
+  if body % 4 == 1
+    libFailDetail(who, litStr(": invalid base64 length"))
+    ret 0
+  end
+  var outBuf int = libBufNew(body * 3 / 4 + 4)
+  var acc int = 0
+  var accBits int = 0
+  i = 0
+  while i < body
+    var v int = libB64Value(raw.load8(ptr + i))
+    if v < 0
+      libFailDetail(who, litStr(": invalid base64 character"))
+      ret 0
+    end
+    acc = raw.bor(raw.shl(acc, 6), v)
+    accBits += 6
+    if accBits >= 8
+      accBits -= 8
+      libBufByte(outBuf, raw.band(raw.ushr(acc, accBits), 255))
+      acc = raw.band(acc, raw.shl(1, accBits) - 1)
+    end
+    i += 1
+  end
+  // Leftover bits must be zero in a canonical encoding; a nonzero
+  // remainder means the last character carried bits that no byte
+  // holds, which strict decoders reject.
+  if acc != 0
+    libFailDetail(who, litStr(": invalid base64 trailing bits"))
+    ret 0
+  end
+  ret outBuf
+end
+
+fun rt_crypto_base64_decode(text int) int
+  var b int = libB64Decode(text, "crypto.base64Decode")
+  if b == 0
+    ret emptyStr()
+  end
+  var res int = libBufToStr(b)
+  clearError()
+  ret res
+end
+
+fun rt_crypto_base64_decode_bytes(text int) int
+  var b int = libB64Decode(text, "crypto.base64DecodeBytes")
+  if b == 0
+    ret listNew(4, true)
+  end
+  var res int = libListFromBytes(libBufPtr(b), libBufLen(b))
+  clearError()
+  ret res
+end
+
+// ---------------------------------------------------------------- csv
+// RFC 4180 style: fields may be double-quoted; inside quotes a
+// doubled quote is a literal quote and commas/newlines are data.
+// Rows end with CRLF or LF (a lone CR also ends a row). Writing
+// quotes a field only when it holds a comma, quote, CR, or LF,
+// and ends rows with CRLF. An empty input parses to zero rows;
+// a trailing row terminator does not add an empty row. A blank
+// line in the middle is a row with one empty field.
+
+fun libCsvParse(text int, who str) int
+  var rows int = listNew(8, false)
+  var n int = strLen(text)
+  var ptr int = strBytes(text)
+  var i int = 0
+  while i < n
+    var row int = listNew(4, false)
+    var rowDone bool = false
+    while not rowDone
+      var field int = libBufNew(32)
+      if i < n and raw.load8(ptr + i) == 34
+        i += 1
+        var closed bool = false
+        while i < n
+          var c int = raw.load8(ptr + i)
+          if c == 34
+            if i + 1 < n and raw.load8(ptr + i + 1) == 34
+              libBufByte(field, 34)
+              i += 2
+            else
+              i += 1
+              closed = true
+              break
+            end
+          else
+            libBufByte(field, c)
+            i += 1
+          end
+        end
+        if not closed
+          libFailDetail(who, litStr(": unterminated quoted field"))
+          ret 0
+        end
+        // After a closing quote only a comma, a row end, or the
+        // end of input may follow.
+        if i < n
+          var after int = raw.load8(ptr + i)
+          if after != 44 and after != 10 and after != 13
+            libFailDetail(who, litStr(": unexpected character after closing quote"))
+            ret 0
+          end
+        end
+      else
+        while i < n
+          var c2 int = raw.load8(ptr + i)
+          if c2 == 44 or c2 == 10 or c2 == 13
+            break
+          end
+          libBufByte(field, c2)
+          i += 1
+        end
+      end
+      rt_list_push(row, libBufToStr(field))
+      if i < n and raw.load8(ptr + i) == 44
+        i += 1
+        // A trailing comma at end of input still owes one last
+        // empty field; the loop reads it as an empty unquoted
+        // field because i == n falls into the else branch.
+        continue
+      end
+      if i < n and raw.load8(ptr + i) == 13
+        i += 1
+        if i < n and raw.load8(ptr + i) == 10
+          i += 1
+        end
+      else if i < n and raw.load8(ptr + i) == 10
+        i += 1
+      end
+      rowDone = true
+    end
+    rt_list_push(rows, row)
+  end
+  ret rows
+end
+
+fun rt_csv_parse(text int) int
+  var rows int = libCsvParse(text, "csv.parse")
+  if rows == 0
+    ret listNew(4, false)
+  end
+  clearError()
+  ret rows
+end
+
+fun rt_csv_parse_line(line int) int
+  var rows int = libCsvParse(line, "csv.parseLine")
+  if rows == 0
+    ret listNew(4, false)
+  end
+  clearError()
+  if listLen(rows) == 0
+    var empty int = listNew(4, false)
+    rt_list_push(empty, emptyStr())
+    ret empty
+  end
+  // parseLine is one row: extra rows in the input are an error
+  // the caller should hear about, not silently dropped data.
+  if listLen(rows) > 1
+    libFail("csv.parseLine: input holds more than one row; use csv.parse")
+    ret listNew(4, false)
+  end
+  ret listElem(rows, 0)
+end
+
+fun libCsvWriteField(b int, field int)
+  var n int = strLen(field)
+  var ptr int = strBytes(field)
+  var needQuote bool = false
+  var i int = 0
+  while i < n
+    var c int = raw.load8(ptr + i)
+    if c == 44 or c == 34 or c == 10 or c == 13
+      needQuote = true
+    end
+    i += 1
+  end
+  if not needQuote
+    libBufStr(b, field)
+    ret
+  end
+  libBufByte(b, 34)
+  i = 0
+  while i < n
+    var c2 int = raw.load8(ptr + i)
+    if c2 == 34
+      libBufByte(b, 34)
+    end
+    libBufByte(b, c2)
+    i += 1
+  end
+  libBufByte(b, 34)
+end
+
+fun libCsvWriteRow(b int, row int)
+  var i int = 0
+  while i < listLen(row)
+    if i > 0
+      libBufByte(b, 44)
+    end
+    libCsvWriteField(b, listElem(row, i))
+    i += 1
+  end
+end
+
+fun rt_csv_write(rows int) int
+  var b int = libBufNew(256)
+  var i int = 0
+  while i < listLen(rows)
+    libCsvWriteRow(b, listElem(rows, i))
+    libBufLit(b, "\r\n")
+    i += 1
+  end
+  var res int = libBufToStr(b)
+  clearError()
+  ret res
+end
+
+fun rt_csv_write_line(row int) int
+  var b int = libBufNew(128)
+  libCsvWriteRow(b, row)
+  var res int = libBufToStr(b)
+  clearError()
+  ret res
+end
+
+// ---------------------------------------------------------------- game
+// Pure float helpers. Int arguments promote to float at the call
+// site, like math.sqrt(9).
+
+fun rt_game_clamp(x float, lo float, hi float) float
+  clearError()
+  var a float = lo
+  var b float = hi
+  if a > b
+    a = hi
+    b = lo
+  end
+  if x < a
+    ret a
+  end
+  if x > b
+    ret b
+  end
+  ret x
+end
+
+fun rt_game_lerp(a float, b float, t float) float
+  clearError()
+  ret a + (b - a) * t
+end
+
+fun rt_game_distance(x1 float, y1 float, x2 float, y2 float) float
+  clearError()
+  var dx float = x2 - x1
+  var dy float = y2 - y1
+  var v float = dx * dx + dy * dy
+  if v <= 0.0
+    ret 0.0
+  end
+  ret rt_pow(v, 0.5)
+end
+
+// Axis-aligned rectangles by corner + size. Negative sizes are
+// normalized (the corner moves). Touching edges do not count:
+// the overlap must have positive area.
+fun rt_game_rect_hit(x1 float, y1 float, w1 float, h1 float, x2 float, y2 float, w2 float, h2 float) int
+  clearError()
+  var ax1 float = x1
+  var ax2 float = x1 + w1
+  if ax2 < ax1
+    ax1 = x1 + w1
+    ax2 = x1
+  end
+  var ay1 float = y1
+  var ay2 float = y1 + h1
+  if ay2 < ay1
+    ay1 = y1 + h1
+    ay2 = y1
+  end
+  var bx1 float = x2
+  var bx2 float = x2 + w2
+  if bx2 < bx1
+    bx1 = x2 + w2
+    bx2 = x2
+  end
+  var by1 float = y2
+  var by2 float = y2 + h2
+  if by2 < by1
+    by1 = y2 + h2
+    by2 = y2
+  end
+  if ax1 < bx2 and bx1 < ax2 and ay1 < by2 and by1 < ay2
+    ret 1
+  end
+  ret 0
+end
+
+// Circles by center + radius. Touching counts as a hit.
+// Negative radii are treated as 0.
+fun rt_game_circle_hit(x1 float, y1 float, r1 float, x2 float, y2 float, r2 float) int
+  clearError()
+  var ra float = r1
+  var rb float = r2
+  if ra < 0.0
+    ra = 0.0
+  end
+  if rb < 0.0
+    rb = 0.0
+  end
+  var dx float = x2 - x1
+  var dy float = y2 - y1
+  var rr float = ra + rb
+  if dx * dx + dy * dy <= rr * rr
+    ret 1
+  end
+  ret 0
+end
+
+// ---------------------------------------------------------------- audio / notify
+// Platform hooks do the work or return false; see the platform
+// files for what each target can really do. Ranges are checked
+// here so every platform rejects the same nonsense.
+
+fun rt_audio_beep(freq int, ms int) int
+  if freq < 20 or freq > 20000
+    libFail("audio.beep: frequency must be 20 to 20000 Hz")
+    ret 0
+  end
+  if ms < 1 or ms > 60000
+    libFail("audio.beep: duration must be 1 to 60000 ms")
+    ret 0
+  end
+  if platBeep(freq, ms)
+    clearError()
+    ret 1
+  end
+  libFail("audio.beep: no audio output available on this platform")
+  ret 0
+end
+
+fun rt_audio_play_wav(path int) int
+  if strHasNul(path)
+    libFail("audio.playWav: invalid path (embedded NUL)")
+    ret 0
+  end
+  slotSuppressAdd(1)
+  var exists int = rt_fs_exists(path)
+  slotSuppressAdd(0 - 1)
+  if exists == 0
+    libFailDetail("audio.playWav", errQuoted(": cannot open '", path))
+    ret 0
+  end
+  if platPlayWav(strBytes(path))
+    clearError()
+    ret 1
+  end
+  libFail("audio.playWav: no audio output available on this platform")
+  ret 0
+end
+
+fun rt_notify_show(title int, body int) int
+  if strHasNul(title) or strHasNul(body)
+    libFail("notify.show: title and body must not contain NUL bytes")
+    ret 0
+  end
+  if strLen(title) == 0 and strLen(body) == 0
+    libFail("notify.show: title and body must not both be empty")
+    ret 0
+  end
+  if platNotify(title, body)
+    clearError()
+    ret 1
+  end
+  libFail("notify.show: notifications are not available on this platform")
+  ret 0
+end
+
+// ---------------------------------------------------------------- db
+// Embedded persistent key-value store, no external dependency.
+// One file holds named tables of string keys to string values;
+// keys and values are binary-safe (any bytes, NUL included).
+//
+// File format ("BORNDB1"): the 8-byte magic, then records of
+//   u32le tableLen, u32le keyLen, u32le valueLen, u32le crc32,
+//   table bytes, key bytes, value bytes
+// where crc32 covers the three length words plus the payload.
+// A truncated record, a bad CRC, or trailing garbage makes
+// db.open fail with "corrupt database file" instead of guessing.
+//
+// The whole database lives in memory while open; every mutation
+// rewrites the file through a temp file + rename, so a crash
+// leaves either the old or the new complete file. That makes db
+// right for app data and settings, not for huge datasets: put is
+// O(file size). Handles are small ints; close releases the
+// handle and later use of it is an error, never a crash.
+
+var gLibDbs int = 0
+var gLibDbCount int = 0
+
+// Db block: { path, entries, entryCount, entryCap, open }
+// Entry block: { table, key, value } (str pointers).
+fun libDbAlloc(path int) int
+  if gLibDbs == 0
+    gLibDbs = gcAllocCommon(64 * 8, 0, 1)
+    gLibDbCount = 0
+  end
+  var slot int = -1
+  var i int = 0
+  while i < gLibDbCount
+    var existing int = raw.load64(gLibDbs + i * 8)
+    if existing == 0 or raw.load64(existing + 32) == 0
+      slot = i
+      break
+    end
+    i += 1
+  end
+  if slot < 0
+    if gLibDbCount >= 64
+      ret 0
+    end
+    slot = gLibDbCount
+    gLibDbCount += 1
+  end
+  var db int = gcAllocCommon(40, 0, 1)
+  raw.store64(db, path)
+  raw.store64(db + 8, gcAllocCommon(16 * 8, 0, 1))
+  raw.store64(db + 16, 0)
+  raw.store64(db + 24, 16)
+  raw.store64(db + 32, 1)
+  raw.store64(gLibDbs + slot * 8, db)
+  ret slot + 1
+end
+
+fun libDbBlock(id int) int
+  if id < 1 or id > gLibDbCount or gLibDbs == 0
+    ret 0
+  end
+  var db int = raw.load64(gLibDbs + (id - 1) * 8)
+  if db == 0 or raw.load64(db + 32) == 0
+    ret 0
+  end
+  ret db
+end
+
+fun libDbEntry(db int, i int) int
+  ret raw.load64(raw.load64(db + 8) + i * 8)
+end
+
+fun libDbFind(db int, table int, key int) int
+  var i int = 0
+  while i < raw.load64(db + 16)
+    var e int = libDbEntry(db, i)
+    if rt_str_cmp(raw.load64(e), table) == 0 and rt_str_cmp(raw.load64(e + 8), key) == 0
+      ret i
+    end
+    i += 1
+  end
+  ret -1
+end
+
+fun libDbSetLocal(db int, table int, key int, value int)
+  var idx int = libDbFind(db, table, key)
+  if idx >= 0
+    raw.store64(libDbEntry(db, idx) + 16, value)
+    ret
+  end
+  var count int = raw.load64(db + 16)
+  var cap int = raw.load64(db + 24)
+  if count >= cap
+    var ncap int = cap * 2
+    var ne int = gcAllocCommon(ncap * 8, 0, 1)
+    memCopy(ne, raw.load64(db + 8), count * 8)
+    raw.store64(db + 8, ne)
+    raw.store64(db + 24, ncap)
+  end
+  var e int = gcAllocCommon(24, 0, 1)
+  raw.store64(e, table)
+  raw.store64(e + 8, key)
+  raw.store64(e + 16, value)
+  raw.store64(raw.load64(db + 8) + count * 8, e)
+  raw.store64(db + 16, count + 1)
+end
+
+fun libDbRemoveLocal(db int, idx int)
+  var count int = raw.load64(db + 16)
+  var entries int = raw.load64(db + 8)
+  var i int = idx
+  while i + 1 < count
+    raw.store64(entries + i * 8, raw.load64(entries + (i + 1) * 8))
+    i += 1
+  end
+  raw.store64(entries + (count - 1) * 8, 0)
+  raw.store64(db + 16, count - 1)
+end
+
+fun libDbSerialize(db int) int
+  var b int = libBufNew(4096)
+  libBufLit(b, "BORNDB1\n")
+  var i int = 0
+  while i < raw.load64(db + 16)
+    var e int = libDbEntry(db, i)
+    var t int = raw.load64(e)
+    var k int = raw.load64(e + 8)
+    var v int = raw.load64(e + 16)
+    var rec int = libBufNew(16 + strLen(t) + strLen(k) + strLen(v))
+    libBufU32le(rec, strLen(t))
+    libBufU32le(rec, strLen(k))
+    libBufU32le(rec, strLen(v))
+    libBufU32le(rec, 0)
+    libBufStr(rec, t)
+    libBufStr(rec, k)
+    libBufStr(rec, v)
+    var crc int = libCrc32(libBufPtr(rec), libBufLen(rec))
+    libStoreU32le(libBufPtr(rec), 12, crc)
+    libBufBytes(b, libBufPtr(rec), libBufLen(rec))
+    i += 1
+  end
+  ret libBufToStr(b)
+end
+
+fun libDbFlush(db int, who str) bool
+  ret libWriteFileAtomic(raw.load64(db), libDbSerialize(db), who)
+end
+
+fun rt_db_open(path int) int
+  if strHasNul(path) or strLen(path) == 0
+    libFail("db.open: invalid path (empty or embedded NUL)")
+    ret -1
+  end
+  var id int = libDbAlloc(path)
+  if id == 0
+    libFail("db.open: too many open databases (max 64)")
+    ret -1
+  end
+  var db int = libDbBlock(id)
+  slotSuppressAdd(1)
+  var exists int = rt_fs_exists(path)
+  slotSuppressAdd(0 - 1)
+  if exists == 0
+    // New database: create the file now so a bad path fails at
+    // open, not at the first put.
+    if not libDbFlush(db, "db.open")
+      raw.store64(db + 32, 0)
+      ret -1
+    end
+    clearError()
+    ret id
+  end
+  var data int = libReadFileQuiet(path)
+  if data == 0
+    raw.store64(db + 32, 0)
+    libFailDetail("db.open", errQuoted(": cannot read '", path))
+    ret -1
+  end
+  var n int = strLen(data)
+  var ptr int = strBytes(data)
+  var corrupt bool = false
+  if n < 8 or not bytesEq(ptr, litBytes("BORNDB1\n"), 8)
+    corrupt = true
+  end
+  var off int = 8
+  while not corrupt and off < n
+    if off + 16 > n
+      corrupt = true
+      break
+    end
+    var tlen int = libU32le(ptr, off)
+    var klen int = libU32le(ptr, off + 4)
+    var vlen int = libU32le(ptr, off + 8)
+    var crc int = libU32le(ptr, off + 12)
+    var recLen int = 16 + tlen + klen + vlen
+    if tlen < 0 or klen < 0 or vlen < 0 or recLen < 16 or off + recLen > n
+      corrupt = true
+      break
+    end
+    // Verify with the CRC field zeroed, as written.
+    var saved int = libU32le(ptr, off + 12)
+    libStoreU32le(ptr, off + 12, 0)
+    var actual int = libCrc32(ptr + off, recLen)
+    libStoreU32le(ptr, off + 12, saved)
+    if actual != crc
+      corrupt = true
+      break
+    end
+    var t int = rt_str_new(ptr + off + 16, tlen)
+    var k int = rt_str_new(ptr + off + 16 + tlen, klen)
+    var v int = rt_str_new(ptr + off + 16 + tlen + klen, vlen)
+    libDbSetLocal(db, t, k, v)
+    off += recLen
+  end
+  if corrupt or off != n
+    raw.store64(db + 32, 0)
+    libFailDetail("db.open", errQuoted(": corrupt database file '", path))
+    ret -1
+  end
+  clearError()
+  ret id
+end
+
+fun libDbCheck(id int, who str) int
+  var db int = libDbBlock(id)
+  if db == 0
+    libFailDetail(who, litStr(": invalid or closed database handle"))
+  end
+  ret db
+end
+
+fun rt_db_put(id int, table int, key int, value int) int
+  var db int = libDbCheck(id, "db.put")
+  if db == 0
+    ret 0
+  end
+  var idx int = libDbFind(db, table, key)
+  var oldValue int = 0
+  if idx >= 0
+    oldValue = raw.load64(libDbEntry(db, idx) + 16)
+  end
+  libDbSetLocal(db, table, key, value)
+  if not libDbFlush(db, "db.put")
+    // Roll memory back so it still matches the file.
+    if idx >= 0
+      raw.store64(libDbEntry(db, idx) + 16, oldValue)
+    else
+      libDbRemoveLocal(db, libDbFind(db, table, key))
+    end
+    ret 0
+  end
+  clearError()
+  ret 1
+end
+
+fun rt_db_get(id int, table int, key int) int
+  var db int = libDbCheck(id, "db.get")
+  if db == 0
+    ret emptyStr()
+  end
+  var idx int = libDbFind(db, table, key)
+  if idx < 0
+    libFailDetail("db.get", errQuoted(": no such key '", key))
+    ret emptyStr()
+  end
+  var res int = raw.load64(libDbEntry(db, idx) + 16)
+  clearError()
+  ret res
+end
+
+fun rt_db_has(id int, table int, key int) int
+  var db int = libDbCheck(id, "db.has")
+  if db == 0
+    ret 0
+  end
+  clearError()
+  if libDbFind(db, table, key) >= 0
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_db_delete(id int, table int, key int) int
+  var db int = libDbCheck(id, "db.delete")
+  if db == 0
+    ret 0
+  end
+  var idx int = libDbFind(db, table, key)
+  if idx < 0
+    clearError()
+    ret 0
+  end
+  var removed int = libDbEntry(db, idx)
+  libDbRemoveLocal(db, idx)
+  if not libDbFlush(db, "db.delete")
+    libDbSetLocal(db, raw.load64(removed), raw.load64(removed + 8), raw.load64(removed + 16))
+    ret 0
+  end
+  clearError()
+  ret 1
+end
+
+fun rt_db_keys(id int, table int) int
+  var db int = libDbCheck(id, "db.keys")
+  if db == 0
+    ret listNew(4, false)
+  end
+  var res int = listNew(16, false)
+  var i int = 0
+  while i < raw.load64(db + 16)
+    var e int = libDbEntry(db, i)
+    if rt_str_cmp(raw.load64(e), table) == 0
+      rt_list_push(res, raw.load64(e + 8))
+    end
+    i += 1
+  end
+  libSortStrList(res)
+  clearError()
+  ret res
+end
+
+fun rt_db_count(id int, table int) int
+  var db int = libDbCheck(id, "db.count")
+  if db == 0
+    ret -1
+  end
+  var count int = 0
+  var i int = 0
+  while i < raw.load64(db + 16)
+    if rt_str_cmp(raw.load64(libDbEntry(db, i)), table) == 0
+      count += 1
+    end
+    i += 1
+  end
+  clearError()
+  ret count
+end
+
+fun rt_db_tables(id int) int
+  var db int = libDbCheck(id, "db.tables")
+  if db == 0
+    ret listNew(4, false)
+  end
+  var res int = listNew(8, false)
+  var i int = 0
+  while i < raw.load64(db + 16)
+    var t int = raw.load64(libDbEntry(db, i))
+    var seen bool = false
+    var j int = 0
+    while j < listLen(res)
+      if rt_str_cmp(listElem(res, j), t) == 0
+        seen = true
+      end
+      j += 1
+    end
+    if not seen
+      rt_list_push(res, t)
+    end
+    i += 1
+  end
+  libSortStrList(res)
+  clearError()
+  ret res
+end
+
+fun rt_db_close(id int)
+  var db int = libDbBlock(id)
+  if db == 0
+    libFail("db.close: invalid or closed database handle")
+    ret
+  end
+  raw.store64(db + 32, 0)
+  clearError()
+end
+
+// ---------------------------------------------------------------- regex
+// Backtracking regular expressions over bytes (UTF-8 text matches
+// byte-wise; . and classes work on bytes, so a multibyte character
+// is several bytes to a pattern). Supported: literals, . (any byte
+// except newline), * + ? {m} {m,} {m,n} with lazy forms (*? +? ??
+// {m,n}?), [abc] [a-z] [^abc] classes, ^ and $ anchors, groups
+// (...) and (?:...), alternation |, and escapes \d \w \s \D \W \S
+// \n \r \t plus escaped punctuation. Groups do not capture:
+// find/findAll/replace work on whole matches and the replacement
+// text is literal. Matching is a search, not a full match; anchor
+// with ^...$ for a full match. Invalid patterns are catchable
+// errors. A step budget bounds backtracking: a catastrophic
+// pattern fails with a clear error instead of hanging.
+
+fun libReState(pat int, text int) int
+  var st int = gcAllocCommon(64, 0, 1)
+  raw.store64(st, strBytes(pat))
+  raw.store64(st + 8, strLen(pat))
+  raw.store64(st + 16, 0)
+  raw.store64(st + 24, 0)
+  raw.store64(st + 32, 0)
+  raw.store64(st + 40, strBytes(text))
+  raw.store64(st + 48, strLen(text))
+  raw.store64(st + 56, -1)
+  ret st
+end
+
+fun libReNode(kind int, a int, b int, c int) int
+  var node int = gcAllocCommon(32, 0, 1)
+  raw.store64(node, kind)
+  raw.store64(node + 8, a)
+  raw.store64(node + 16, b)
+  raw.store64(node + 24, c)
+  ret node
+end
+
+fun libReErr(st int, msg str)
+  if raw.load64(st + 24) == 0
+    raw.store64(st + 24, strFromCstr(litBytes(msg)))
+  end
+end
+
+fun libRePeek(st int) int
+  var pos int = raw.load64(st + 16)
+  if pos >= raw.load64(st + 8)
+    ret -1
+  end
+  ret raw.load8(raw.load64(st) + pos)
+end
+
+fun libReNext(st int) int
+  var c int = libRePeek(st)
+  if c >= 0
+    raw.store64(st + 16, raw.load64(st + 16) + 1)
+  end
+  ret c
+end
+
+fun libClassSet(bitmap int, c int)
+  if c >= 0 and c < 256
+    raw.store8(bitmap + c / 8, raw.bor(raw.load8(bitmap + c / 8), raw.shl(1, c % 8)))
+  end
+end
+
+fun libClassHas(bitmap int, c int) bool
+  if c < 0 or c > 255
+    ret false
+  end
+  ret raw.band(raw.load8(bitmap + c / 8), raw.shl(1, c % 8)) != 0
+end
+
+fun libClassEscape(bitmap int, e int) bool
+  // \d \w \s and negations; false when e is not one of those.
+  var i int = 0
+  if e == 100 or e == 68
+    i = 48
+    while i <= 57
+      libClassSet(bitmap, i)
+      i += 1
+    end
+  else if e == 119 or e == 87
+    i = 48
+    while i <= 57
+      libClassSet(bitmap, i)
+      i += 1
+    end
+    i = 65
+    while i <= 90
+      libClassSet(bitmap, i)
+      i += 1
+    end
+    i = 97
+    while i <= 122
+      libClassSet(bitmap, i)
+      i += 1
+    end
+    libClassSet(bitmap, 95)
+  else if e == 115 or e == 83
+    libClassSet(bitmap, 32)
+    libClassSet(bitmap, 9)
+    libClassSet(bitmap, 10)
+    libClassSet(bitmap, 13)
+    libClassSet(bitmap, 12)
+    libClassSet(bitmap, 11)
+  else
+    ret false
+  end
+  if e == 68 or e == 87 or e == 83
+    i = 0
+    while i < 32
+      raw.store8(bitmap + i, raw.band(raw.bnot(raw.load8(bitmap + i)), 255))
+      i += 1
+    end
+  end
+  ret true
+end
+
+fun libReParseClass(st int) int
+  // '[' already consumed.
+  var bitmap int = gcAllocCommon(32, 8, 1)
+  memSet(bitmap, 0, 32)
+  var negate bool = false
+  if libRePeek(st) == 94
+    negate = true
+    libReNext(st)
+  end
+  var first bool = true
+  while true
+    var c int = libRePeek(st)
+    if c < 0
+      libReErr(st, "regex: unterminated character class")
+      ret libReNode(1, 0, 0, 0)
+    end
+    if c == 93 and not first
+      libReNext(st)
+      break
+    end
+    first = false
+    var lo int = -1
+    if c == 92
+      libReNext(st)
+      var e int = libReNext(st)
+      if e < 0
+        libReErr(st, "regex: trailing backslash in character class")
+        ret libReNode(1, 0, 0, 0)
+      end
+      var sub int = gcAllocCommon(32, 8, 1)
+      memSet(sub, 0, 32)
+      if libClassEscape(sub, e)
+        var i int = 0
+        while i < 32
+          raw.store8(bitmap + i, raw.bor(raw.load8(bitmap + i), raw.load8(sub + i)))
+          i += 1
+        end
+        continue
+      end
+      if e == 110
+        lo = 10
+      else if e == 114
+        lo = 13
+      else if e == 116
+        lo = 9
+      else if (e >= 65 and e <= 90) or (e >= 97 and e <= 122) or (e >= 48 and e <= 57)
+        libReErr(st, "regex: unknown escape in character class")
+        ret libReNode(1, 0, 0, 0)
+      else
+        lo = e
+      end
+    else
+      lo = libReNext(st)
+    end
+    // Range? '-' with a real end character after it.
+    if libRePeek(st) == 45
+      var save int = raw.load64(st + 16)
+      libReNext(st)
+      var hiPeek int = libRePeek(st)
+      if hiPeek >= 0 and hiPeek != 93
+        var hi int = libReNext(st)
+        if hi == 92
+          var e2 int = libReNext(st)
+          if e2 == 110
+            hi = 10
+          else if e2 == 114
+            hi = 13
+          else if e2 == 116
+            hi = 9
+          else if e2 < 0 or (e2 >= 65 and e2 <= 90) or (e2 >= 97 and e2 <= 122) or (e2 >= 48 and e2 <= 57)
+            libReErr(st, "regex: bad range end in character class")
+            ret libReNode(1, 0, 0, 0)
+          else
+            hi = e2
+          end
+        end
+        if hi < lo
+          libReErr(st, "regex: character class range is backwards")
+          ret libReNode(1, 0, 0, 0)
+        end
+        var v int = lo
+        while v <= hi
+          libClassSet(bitmap, v)
+          v += 1
+        end
+        continue
+      end
+      raw.store64(st + 16, save)
+    end
+    libClassSet(bitmap, lo)
+  end
+  if negate
+    var j int = 0
+    while j < 32
+      raw.store8(bitmap + j, raw.band(raw.bnot(raw.load8(bitmap + j)), 255))
+      j += 1
+    end
+  end
+  ret libReNode(4, bitmap, 0, 0)
+end
+
+fun libReParseAtom(st int) int
+  var c int = libReNext(st)
+  if c < 0
+    libReErr(st, "regex: unexpected end of pattern")
+    ret libReNode(1, 0, 0, 0)
+  end
+  if c == 40
+    if libRePeek(st) == 63
+      libReNext(st)
+      if libReNext(st) != 58
+        libReErr(st, "regex: only (?:...) groups are supported")
+        ret libReNode(1, 0, 0, 0)
+      end
+    end
+    var inner int = libReParseAlt(st)
+    if libReNext(st) != 41
+      libReErr(st, "regex: missing closing )")
+      ret libReNode(1, 0, 0, 0)
+    end
+    ret inner
+  end
+  if c == 91
+    ret libReParseClass(st)
+  end
+  if c == 46
+    ret libReNode(3, 0, 0, 0)
+  end
+  if c == 94
+    ret libReNode(5, 0, 0, 0)
+  end
+  if c == 36
+    ret libReNode(6, 0, 0, 0)
+  end
+  if c == 92
+    var e int = libReNext(st)
+    if e < 0
+      libReErr(st, "regex: trailing backslash")
+      ret libReNode(1, 0, 0, 0)
+    end
+    var bitmap int = gcAllocCommon(32, 8, 1)
+    memSet(bitmap, 0, 32)
+    if libClassEscape(bitmap, e)
+      ret libReNode(4, bitmap, 0, 0)
+    end
+    if e == 110
+      ret libReNode(2, 10, 0, 0)
+    end
+    if e == 114
+      ret libReNode(2, 13, 0, 0)
+    end
+    if e == 116
+      ret libReNode(2, 9, 0, 0)
+    end
+    if (e >= 65 and e <= 90) or (e >= 97 and e <= 122) or (e >= 48 and e <= 57)
+      libReErr(st, "regex: unknown escape (supported: d w s D W S n r t and punctuation)")
+      ret libReNode(1, 0, 0, 0)
+    end
+    ret libReNode(2, e, 0, 0)
+  end
+  if c == 42 or c == 43 or c == 63
+    libReErr(st, "regex: quantifier has nothing to repeat")
+    ret libReNode(1, 0, 0, 0)
+  end
+  ret libReNode(2, c, 0, 0)
+end
+
+// Try to read {m}, {m,}, {m,n} at the current position (which is
+// just past '{'). On success returns 1 and stores min/max in the
+// state scratch via the node fields of a temp node; on failure
+// the caller treats '{' as a literal and rewinds.
+fun libReParseBraces(st int, outBuf int) bool
+  var pos int = raw.load64(st + 16)
+  var pat int = raw.load64(st)
+  var n int = raw.load64(st + 8)
+  var minV int = 0
+  var digits int = 0
+  while pos < n and raw.load8(pat + pos) >= 48 and raw.load8(pat + pos) <= 57
+    minV = minV * 10 + raw.load8(pat + pos) - 48
+    if minV > 10000
+      ret false
+    end
+    digits += 1
+    pos += 1
+  end
+  if digits == 0
+    ret false
+  end
+  var maxV int = minV
+  if pos < n and raw.load8(pat + pos) == 44
+    pos += 1
+    maxV = -1
+    var d2 int = 0
+    var v int = 0
+    while pos < n and raw.load8(pat + pos) >= 48 and raw.load8(pat + pos) <= 57
+      v = v * 10 + raw.load8(pat + pos) - 48
+      if v > 10000
+        ret false
+      end
+      d2 += 1
+      pos += 1
+    end
+    if d2 > 0
+      maxV = v
+    end
+  end
+  if pos >= n or raw.load8(pat + pos) != 125
+    ret false
+  end
+  pos += 1
+  raw.store64(st + 16, pos)
+  raw.store64(outBuf + 16, minV)
+  raw.store64(outBuf + 24, maxV)
+  ret true
+end
+
+fun libReParseRepeat(st int) int
+  var atom int = libReParseAtom(st)
+  if raw.load64(st + 24) != 0
+    ret atom
+  end
+  var c int = libRePeek(st)
+  var minV int = -1
+  var maxV int = -1
+  if c == 42
+    libReNext(st)
+    minV = 0
+    maxV = -1
+  else if c == 43
+    libReNext(st)
+    minV = 1
+    maxV = -1
+  else if c == 63
+    libReNext(st)
+    minV = 0
+    maxV = 1
+  else if c == 123
+    var save int = raw.load64(st + 16)
+    libReNext(st)
+    var tmp int = libReNode(9, atom, 0, 0)
+    if libReParseBraces(st, tmp)
+      minV = raw.load64(tmp + 16)
+      maxV = raw.load64(tmp + 24)
+      if maxV >= 0 and maxV < minV
+        libReErr(st, "regex: repeat range is backwards")
+        ret atom
+      end
+    else
+      raw.store64(st + 16, save)
+      ret atom
+    end
+  else
+    ret atom
+  end
+  if raw.load64(atom) == 5 or raw.load64(atom) == 6
+    libReErr(st, "regex: anchors cannot be repeated")
+    ret atom
+  end
+  var greedy int = 1
+  if libRePeek(st) == 63
+    libReNext(st)
+    greedy = 0
+  end
+  var node int = libReNode(9, atom, minV, maxV)
+  // Greedy flag rides in a wrapper kind: 9 greedy, 10 lazy.
+  if greedy == 0
+    raw.store64(node, 10)
+  end
+  ret node
+end
+
+fun libReParseConcat(st int) int
+  var result int = libReNode(1, 0, 0, 0)
+  var have bool = false
+  while true
+    var c int = libRePeek(st)
+    if c < 0 or c == 124 or c == 41
+      break
+    end
+    var piece int = libReParseRepeat(st)
+    if raw.load64(st + 24) != 0
+      ret result
+    end
+    if not have
+      result = piece
+      have = true
+    else
+      result = libReNode(7, result, piece, 0)
+    end
+  end
+  ret result
+end
+
+fun libReParseAlt(st int) int
+  var left int = libReParseConcat(st)
+  while libRePeek(st) == 124
+    libReNext(st)
+    var right int = libReParseConcat(st)
+    left = libReNode(8, left, right, 0)
+    if raw.load64(st + 24) != 0
+      ret left
+    end
+  end
+  ret left
+end
+
+fun libReCompile(st int) int
+  if raw.load64(st + 8) > 10000
+    libReErr(st, "regex: pattern too long (max 10000 bytes)")
+    ret libReNode(1, 0, 0, 0)
+  end
+  var root int = libReParseAlt(st)
+  if raw.load64(st + 24) == 0 and raw.load64(st + 16) < raw.load64(st + 8)
+    libReErr(st, "regex: unexpected ) in pattern")
+  end
+  ret root
+end
+
+// Continuation frames: { kind, node, next, count, startPos }
+// kind 0: match node, then next. kind 1: one repeat iteration
+// finished; node is the repeat node, count is iterations before
+// this one, startPos is where this iteration began.
+fun libReFrame(kind int, node int, next int, count int, startPos int) int
+  var f int = gcAllocCommon(40, 0, 1)
+  raw.store64(f, kind)
+  raw.store64(f + 8, node)
+  raw.store64(f + 16, next)
+  raw.store64(f + 24, count)
+  raw.store64(f + 32, startPos)
+  ret f
+end
+
+fun libReStep(st int) bool
+  var steps int = raw.load64(st + 32) + 1
+  raw.store64(st + 32, steps)
+  if steps > 1000000
+    libReErr(st, "regex: match step limit exceeded (pattern too expensive for this text)")
+    ret false
+  end
+  ret true
+end
+
+fun libReMatchCont(st int, cont int, pos int) bool
+  if not libReStep(st)
+    ret false
+  end
+  if cont == 0
+    raw.store64(st + 56, pos)
+    ret true
+  end
+  if raw.load64(cont) == 0
+    ret libReMatchNode(st, raw.load64(cont + 8), pos, raw.load64(cont + 16))
+  end
+  // Repeat iteration finished.
+  var rep int = raw.load64(cont + 8)
+  var count int = raw.load64(cont + 24) + 1
+  if pos == raw.load64(cont + 32)
+    // Empty iteration: repeating more cannot progress. Accept
+    // only if the minimum is already met by this iteration.
+    if count >= raw.load64(rep + 16)
+      ret libReMatchCont(st, raw.load64(cont + 16), pos)
+    end
+    ret false
+  end
+  ret libReMatchRepeat(st, rep, pos, count, raw.load64(cont + 16))
+end
+
+fun libReMatchRepeat(st int, node int, pos int, count int, cont int) bool
+  if not libReStep(st)
+    ret false
+  end
+  var minV int = raw.load64(node + 16)
+  var maxV int = raw.load64(node + 24)
+  var canMore bool = maxV < 0 or count < maxV
+  var greedy bool = raw.load64(node) == 9
+  if greedy
+    if canMore
+      var frame int = libReFrame(1, node, cont, count, pos)
+      if libReMatchNode(st, raw.load64(node + 8), pos, frame)
+        ret true
+      end
+      if raw.load64(st + 24) != 0
+        ret false
+      end
+    end
+    if count >= minV
+      ret libReMatchCont(st, cont, pos)
+    end
+    ret false
+  end
+  if count >= minV
+    if libReMatchCont(st, cont, pos)
+      ret true
+    end
+    if raw.load64(st + 24) != 0
+      ret false
+    end
+  end
+  if canMore
+    var frame2 int = libReFrame(1, node, cont, count, pos)
+    ret libReMatchNode(st, raw.load64(node + 8), pos, frame2)
+  end
+  ret false
+end
+
+fun libReMatchNode(st int, node int, pos int, cont int) bool
+  if not libReStep(st)
+    ret false
+  end
+  var kind int = raw.load64(node)
+  var text int = raw.load64(st + 40)
+  var textLen int = raw.load64(st + 48)
+  if kind == 1
+    ret libReMatchCont(st, cont, pos)
+  end
+  if kind == 2
+    if pos < textLen and raw.load8(text + pos) == raw.load64(node + 8)
+      ret libReMatchCont(st, cont, pos + 1)
+    end
+    ret false
+  end
+  if kind == 3
+    if pos < textLen and raw.load8(text + pos) != 10
+      ret libReMatchCont(st, cont, pos + 1)
+    end
+    ret false
+  end
+  if kind == 4
+    if pos < textLen and libClassHas(raw.load64(node + 8), raw.load8(text + pos))
+      ret libReMatchCont(st, cont, pos + 1)
+    end
+    ret false
+  end
+  if kind == 5
+    if pos == 0
+      ret libReMatchCont(st, cont, pos)
+    end
+    ret false
+  end
+  if kind == 6
+    if pos == textLen or (pos == textLen - 1 and raw.load8(text + pos) == 10)
+      ret libReMatchCont(st, cont, pos)
+    end
+    ret false
+  end
+  if kind == 7
+    var frame int = libReFrame(0, raw.load64(node + 16), cont, 0, 0)
+    ret libReMatchNode(st, raw.load64(node + 8), pos, frame)
+  end
+  if kind == 8
+    if libReMatchNode(st, raw.load64(node + 8), pos, cont)
+      ret true
+    end
+    if raw.load64(st + 24) != 0
+      ret false
+    end
+    ret libReMatchNode(st, raw.load64(node + 16), pos, cont)
+  end
+  ret libReMatchRepeat(st, node, pos, 0, cont)
+end
+
+// Search from startAt. Returns match start or -1; end is in
+// st+56. On error returns -2 with st+24 set.
+fun libReSearch(st int, root int, startAt int) int
+  var textLen int = raw.load64(st + 48)
+  var pos int = startAt
+  while pos <= textLen
+    raw.store64(st + 56, -1)
+    if libReMatchNode(st, root, pos, 0)
+      ret pos
+    end
+    if raw.load64(st + 24) != 0
+      ret -2
+    end
+    pos += 1
+  end
+  ret -1
+end
+
+fun libRePrepare(pattern int, text int, who str) int
+  var st int = libReState(pattern, text)
+  var root int = libReCompile(st)
+  if raw.load64(st + 24) != 0
+    signalError(raw.load64(st + 24))
+    ret 0
+  end
+  // Stash root in the steps-adjacent slot by returning a pair
+  // block { st, root }.
+  var pair int = gcAllocCommon(16, 0, 1)
+  raw.store64(pair, st)
+  raw.store64(pair + 8, root)
+  ret pair
+end
+
+fun rt_regex_match(pattern int, text int) int
+  var pair int = libRePrepare(pattern, text, "regex.match")
+  if pair == 0
+    ret 0
+  end
+  var st int = raw.load64(pair)
+  var found int = libReSearch(st, raw.load64(pair + 8), 0)
+  if found == -2
+    signalError(raw.load64(st + 24))
+    ret 0
+  end
+  clearError()
+  if found >= 0
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_regex_find(pattern int, text int) int
+  var pair int = libRePrepare(pattern, text, "regex.find")
+  if pair == 0
+    ret emptyStr()
+  end
+  var st int = raw.load64(pair)
+  var found int = libReSearch(st, raw.load64(pair + 8), 0)
+  if found == -2
+    signalError(raw.load64(st + 24))
+    ret emptyStr()
+  end
+  clearError()
+  if found < 0
+    ret emptyStr()
+  end
+  ret rt_str_new(strBytes(text) + found, raw.load64(st + 56) - found)
+end
+
+fun rt_regex_find_all(pattern int, text int) int
+  var pair int = libRePrepare(pattern, text, "regex.findAll")
+  if pair == 0
+    ret listNew(4, false)
+  end
+  var st int = raw.load64(pair)
+  var root int = raw.load64(pair + 8)
+  var res int = listNew(8, false)
+  var pos int = 0
+  var textLen int = strLen(text)
+  while pos <= textLen
+    var found int = libReSearch(st, root, pos)
+    if found == -2
+      signalError(raw.load64(st + 24))
+      ret listNew(4, false)
+    end
+    if found < 0
+      break
+    end
+    var endPos int = raw.load64(st + 56)
+    rt_list_push(res, rt_str_new(strBytes(text) + found, endPos - found))
+    if endPos > found
+      pos = endPos
+    else
+      pos = found + 1
+    end
+  end
+  clearError()
+  ret res
+end
+
+fun rt_regex_replace(pattern int, text int, repl int) int
+  var pair int = libRePrepare(pattern, text, "regex.replace")
+  if pair == 0
+    ret emptyStr()
+  end
+  var st int = raw.load64(pair)
+  var root int = raw.load64(pair + 8)
+  var b int = libBufNew(strLen(text) + 64)
+  var pos int = 0
+  var textLen int = strLen(text)
+  while pos <= textLen
+    var found int = libReSearch(st, root, pos)
+    if found == -2
+      signalError(raw.load64(st + 24))
+      ret emptyStr()
+    end
+    if found < 0
+      libBufBytes(b, strBytes(text) + pos, textLen - pos)
+      break
+    end
+    var endPos int = raw.load64(st + 56)
+    libBufBytes(b, strBytes(text) + pos, found - pos)
+    libBufStr(b, repl)
+    if endPos > found
+      pos = endPos
+    else
+      // Empty match: copy one byte verbatim and move past it,
+      // so replacement terminates and mirrors findAll.
+      if found < textLen
+        libBufByte(b, raw.load8(strBytes(text) + found))
+      end
+      pos = found + 1
+    end
+  end
+  var res int = libBufToStr(b)
+  clearError()
+  ret res
+end
+
+fun rt_regex_split(pattern int, text int) int
+  var pair int = libRePrepare(pattern, text, "regex.split")
+  if pair == 0
+    ret listNew(4, false)
+  end
+  var st int = raw.load64(pair)
+  var root int = raw.load64(pair + 8)
+  var res int = listNew(8, false)
+  var pos int = 0
+  var fieldStart int = 0
+  var textLen int = strLen(text)
+  while pos <= textLen
+    var found int = libReSearch(st, root, pos)
+    if found == -2
+      signalError(raw.load64(st + 24))
+      ret listNew(4, false)
+    end
+    if found < 0
+      break
+    end
+    var endPos int = raw.load64(st + 56)
+    rt_list_push(res, rt_str_new(strBytes(text) + fieldStart, found - fieldStart))
+    if endPos > found
+      pos = endPos
+      fieldStart = endPos
+    else
+      // Empty separator: the next byte starts the next field.
+      pos = found + 1
+      fieldStart = found + 1
+      if fieldStart > textLen
+        fieldStart = textLen
+      end
+    end
+  end
+  rt_list_push(res, rt_str_new(strBytes(text) + fieldStart, textLen - fieldStart))
+  clearError()
+  ret res
+end
+
+// ---------------------------------------------------------------- zip
+// ZIP archives (store + deflate) in pure Born. Writing always
+// uses deflate (fixed-Huffman LZ77) with a fixed 1980-01-01
+// timestamp, so the same input gives the same archive bytes.
+// Reading accepts store and deflate entries (including archives
+// written by other tools), verifies CRC-32, and rejects zip64,
+// multi-disk, encrypted, and unknown-method archives with a
+// clear error. Entry names that could escape a folder (absolute
+// paths, drive letters, backslashes, ".." components) are
+// rejected on both write and read. Contents are binary-safe.
+
+fun libInfState(data int, len int, outBuf int, cap int) int
+  var st int = gcAllocCommon(64, 0, 1)
+  raw.store64(st, data)
+  raw.store64(st + 8, len)
+  raw.store64(st + 16, 0)
+  raw.store64(st + 24, 0)
+  raw.store64(st + 32, 0)
+  raw.store64(st + 40, outBuf)
+  raw.store64(st + 48, 0)
+  raw.store64(st + 56, cap)
+  ret st
+end
+
+fun libInfBits(st int, need int) int
+  while raw.load64(st + 32) < need
+    if raw.load64(st + 16) >= raw.load64(st + 8)
+      ret -1
+    end
+    var buf int = raw.bor(raw.load64(st + 24), raw.shl(raw.load8(raw.load64(st) + raw.load64(st + 16)), raw.load64(st + 32)))
+    raw.store64(st + 24, buf)
+    raw.store64(st + 16, raw.load64(st + 16) + 1)
+    raw.store64(st + 32, raw.load64(st + 32) + 8)
+  end
+  var v int = raw.band(raw.load64(st + 24), raw.shl(1, need) - 1)
+  raw.store64(st + 24, raw.ushr(raw.load64(st + 24), need))
+  raw.store64(st + 32, raw.load64(st + 32) - need)
+  ret v
+end
+
+fun libInfBuild(lengths int, n int, counts int, symbols int, allowEmpty int) int
+  var i int = 0
+  while i < 16
+    raw.store64(counts + i * 8, 0)
+    i += 1
+  end
+  i = 0
+  while i < n
+    var l int = raw.load8(lengths + i)
+    if l > 15
+      ret -1
+    end
+    raw.store64(counts + l * 8, raw.load64(counts + l * 8) + 1)
+    i += 1
+  end
+  if raw.load64(counts) == n
+    if allowEmpty != 0
+      ret 0
+    end
+    ret -1
+  end
+  var left int = 1
+  i = 1
+  while i < 16
+    left = left * 2 - raw.load64(counts + i * 8)
+    if left < 0
+      ret -1
+    end
+    i += 1
+  end
+  var offs int = gcAllocCommon(16 * 8, 8, 1)
+  raw.store64(offs, 0)
+  i = 1
+  while i < 15
+    raw.store64(offs + (i + 1) * 8, raw.load64(offs + i * 8) + raw.load64(counts + i * 8))
+    i += 1
+  end
+  i = 0
+  while i < n
+    var l2 int = raw.load8(lengths + i)
+    if l2 != 0
+      raw.store64(symbols + raw.load64(offs + l2 * 8) * 8, i)
+      raw.store64(offs + l2 * 8, raw.load64(offs + l2 * 8) + 1)
+    end
+    i += 1
+  end
+  ret 0
+end
+
+fun libInfDecode(st int, counts int, symbols int) int
+  var code int = 0
+  var first int = 0
+  var index int = 0
+  var len int = 1
+  while len < 16
+    var bit int = libInfBits(st, 1)
+    if bit < 0
+      ret -1
+    end
+    code = raw.bor(code, bit)
+    var count int = raw.load64(counts + len * 8)
+    if code - first < count
+      ret raw.load64(symbols + (index + code - first) * 8)
+    end
+    index += count
+    first = (first + count) * 2
+    code = code * 2
+    len += 1
+  end
+  ret -1
+end
+
+fun libInfLengthBase(sym int) int
+  if sym < 265
+    ret 3 + (sym - 257)
+  end
+  if sym < 269
+    ret 11 + (sym - 265) * 2
+  end
+  if sym < 273
+    ret 19 + (sym - 269) * 4
+  end
+  if sym < 277
+    ret 35 + (sym - 273) * 8
+  end
+  if sym < 281
+    ret 67 + (sym - 277) * 16
+  end
+  if sym < 285
+    ret 131 + (sym - 281) * 32
+  end
+  ret 258
+end
+
+fun libInfLengthExtra(sym int) int
+  if sym < 265 or sym == 285
+    ret 0
+  end
+  ret (sym - 261) / 4
+end
+
+fun libInfDistBase(sym int) int
+  if sym < 4
+    ret 1 + sym
+  end
+  if sym < 6
+    ret 5 + (sym - 4) * 2
+  end
+  if sym < 8
+    ret 9 + (sym - 6) * 4
+  end
+  if sym < 10
+    ret 17 + (sym - 8) * 8
+  end
+  if sym < 12
+    ret 33 + (sym - 10) * 16
+  end
+  if sym < 14
+    ret 65 + (sym - 12) * 32
+  end
+  if sym < 16
+    ret 129 + (sym - 14) * 64
+  end
+  if sym < 18
+    ret 257 + (sym - 16) * 128
+  end
+  if sym < 20
+    ret 513 + (sym - 18) * 256
+  end
+  if sym < 22
+    ret 1025 + (sym - 20) * 512
+  end
+  if sym < 24
+    ret 2049 + (sym - 22) * 1024
+  end
+  if sym < 26
+    ret 4097 + (sym - 24) * 2048
+  end
+  if sym < 28
+    ret 8193 + (sym - 26) * 4096
+  end
+  ret 16385 + (sym - 28) * 8192
+end
+
+fun libInfDistExtra(sym int) int
+  if sym < 2
+    ret 0
+  end
+  ret sym / 2 - 1
+end
+
+fun libInfBlock(st int, litCounts int, litSyms int, distCounts int, distSyms int) int
+  while true
+    var sym int = libInfDecode(st, litCounts, litSyms)
+    if sym < 0
+      ret -1
+    end
+    if sym == 256
+      ret 0
+    end
+    if sym < 256
+      if raw.load64(st + 48) >= raw.load64(st + 56)
+        ret -1
+      end
+      raw.store8(raw.load64(st + 40) + raw.load64(st + 48), sym)
+      raw.store64(st + 48, raw.load64(st + 48) + 1)
+    else
+      if sym > 285
+        ret -1
+      end
+      var length int = libInfLengthBase(sym)
+      var extra int = libInfLengthExtra(sym)
+      if extra > 0
+        var ev int = libInfBits(st, extra)
+        if ev < 0
+          ret -1
+        end
+        length += ev
+      end
+      var dsym int = libInfDecode(st, distCounts, distSyms)
+      if dsym < 0 or dsym > 29
+        ret -1
+      end
+      var dist int = libInfDistBase(dsym)
+      var dextra int = libInfDistExtra(dsym)
+      if dextra > 0
+        var dev int = libInfBits(st, dextra)
+        if dev < 0
+          ret -1
+        end
+        dist += dev
+      end
+      if dist > raw.load64(st + 48)
+        ret -1
+      end
+      if raw.load64(st + 48) + length > raw.load64(st + 56)
+        ret -1
+      end
+      var i int = 0
+      while i < length
+        raw.store8(raw.load64(st + 40) + raw.load64(st + 48), raw.load8(raw.load64(st + 40) + raw.load64(st + 48) - dist))
+        raw.store64(st + 48, raw.load64(st + 48) + 1)
+        i += 1
+      end
+    end
+  end
+  ret -1
+end
+
+// Inflate data[0..len) into outBuf[0..cap). Returns bytes written
+// or -1. Generalized from the PNG inflate in gui.born so zip
+// also works on wasm, where gui.born is not linked.
+fun libInflate(data int, len int, outBuf int, cap int) int
+  var st int = libInfState(data, len, outBuf, cap)
+  var litCounts int = gcAllocCommon(16 * 8, 8, 1)
+  var litSyms int = gcAllocCommon(288 * 8, 8, 1)
+  var distCounts int = gcAllocCommon(16 * 8, 8, 1)
+  var distSyms int = gcAllocCommon(32 * 8, 8, 1)
+  var lengths int = gcAllocCommon(320, 8, 1)
+  while true
+    var bfinal int = libInfBits(st, 1)
+    var btype int = libInfBits(st, 2)
+    if bfinal < 0 or btype < 0
+      ret -1
+    end
+    if btype == 0
+      var drop int = raw.load64(st + 32) % 8
+      if drop > 0 and libInfBits(st, drop) < 0
+        ret -1
+      end
+      while raw.load64(st + 32) >= 8
+        raw.store64(st + 16, raw.load64(st + 16) - 1)
+        raw.store64(st + 32, raw.load64(st + 32) - 8)
+      end
+      raw.store64(st + 24, 0)
+      raw.store64(st + 32, 0)
+      if raw.load64(st + 16) + 4 > len
+        ret -1
+      end
+      var slen int = libU16le(data, raw.load64(st + 16))
+      var nlen int = libU16le(data, raw.load64(st + 16) + 2)
+      raw.store64(st + 16, raw.load64(st + 16) + 4)
+      if raw.bxor(slen, nlen) != 65535
+        ret -1
+      end
+      if raw.load64(st + 16) + slen > len or raw.load64(st + 48) + slen > cap
+        ret -1
+      end
+      memCopy(outBuf + raw.load64(st + 48), data + raw.load64(st + 16), slen)
+      raw.store64(st + 48, raw.load64(st + 48) + slen)
+      raw.store64(st + 16, raw.load64(st + 16) + slen)
+    else if btype == 1 or btype == 2
+      if btype == 1
+        var i int = 0
+        while i < 288
+          var l int = 8
+          if i >= 144 and i < 256
+            l = 9
+          else if i >= 256 and i < 280
+            l = 7
+          end
+          raw.store8(lengths + i, l)
+          i += 1
+        end
+        if libInfBuild(lengths, 288, litCounts, litSyms, 0) != 0
+          ret -1
+        end
+        i = 0
+        while i < 32
+          raw.store8(lengths + i, 5)
+          i += 1
+        end
+        if libInfBuild(lengths, 32, distCounts, distSyms, 0) != 0
+          ret -1
+        end
+      else
+        var hlit int = libInfBits(st, 5)
+        var hdist int = libInfBits(st, 5)
+        var hclen int = libInfBits(st, 4)
+        if hlit < 0 or hdist < 0 or hclen < 0
+          ret -1
+        end
+        hlit += 257
+        hdist += 1
+        hclen += 4
+        if hlit > 288 or hdist > 32
+          ret -1
+        end
+        var order int = gcAllocCommon(19, 8, 1)
+        raw.store8(order, 16)
+        raw.store8(order + 1, 17)
+        raw.store8(order + 2, 18)
+        raw.store8(order + 3, 0)
+        raw.store8(order + 4, 8)
+        raw.store8(order + 5, 7)
+        raw.store8(order + 6, 9)
+        raw.store8(order + 7, 6)
+        raw.store8(order + 8, 10)
+        raw.store8(order + 9, 5)
+        raw.store8(order + 10, 11)
+        raw.store8(order + 11, 4)
+        raw.store8(order + 12, 12)
+        raw.store8(order + 13, 3)
+        raw.store8(order + 14, 13)
+        raw.store8(order + 15, 2)
+        raw.store8(order + 16, 14)
+        raw.store8(order + 17, 1)
+        raw.store8(order + 18, 15)
+        memSet(lengths, 0, 320)
+        var ci int = 0
+        while ci < hclen
+          var cv int = libInfBits(st, 3)
+          if cv < 0
+            ret -1
+          end
+          raw.store8(lengths + raw.load8(order + ci), cv)
+          ci += 1
+        end
+        var clCounts int = gcAllocCommon(16 * 8, 8, 1)
+        var clSyms int = gcAllocCommon(19 * 8, 8, 1)
+        if libInfBuild(lengths, 19, clCounts, clSyms, 0) != 0
+          ret -1
+        end
+        memSet(lengths, 0, 320)
+        var total int = hlit + hdist
+        var idx int = 0
+        while idx < total
+          var sym int = libInfDecode(st, clCounts, clSyms)
+          if sym < 0
+            ret -1
+          end
+          if sym < 16
+            raw.store8(lengths + idx, sym)
+            idx += 1
+          else if sym == 16
+            if idx == 0
+              ret -1
+            end
+            var rep int = libInfBits(st, 2)
+            if rep < 0
+              ret -1
+            end
+            rep += 3
+            if idx + rep > total
+              ret -1
+            end
+            var prev int = raw.load8(lengths + idx - 1)
+            var r int = 0
+            while r < rep
+              raw.store8(lengths + idx, prev)
+              idx += 1
+              r += 1
+            end
+          else
+            var rep2 int = 0
+            if sym == 17
+              rep2 = libInfBits(st, 3)
+              if rep2 < 0
+                ret -1
+              end
+              rep2 += 3
+            else if sym == 18
+              rep2 = libInfBits(st, 7)
+              if rep2 < 0
+                ret -1
+              end
+              rep2 += 11
+            else
+              ret -1
+            end
+            if idx + rep2 > total
+              ret -1
+            end
+            idx += rep2
+          end
+        end
+        if raw.load8(lengths + 256) == 0
+          ret -1
+        end
+        if libInfBuild(lengths, hlit, litCounts, litSyms, 0) != 0
+          ret -1
+        end
+        var distLengths int = gcAllocCommon(32, 8, 1)
+        var di int = 0
+        while di < hdist
+          raw.store8(distLengths + di, raw.load8(lengths + hlit + di))
+          di += 1
+        end
+        if libInfBuild(distLengths, hdist, distCounts, distSyms, 1) != 0
+          ret -1
+        end
+      end
+      if libInfBlock(st, litCounts, litSyms, distCounts, distSyms) != 0
+        ret -1
+      end
+    else
+      ret -1
+    end
+    if bfinal != 0
+      break
+    end
+  end
+  ret raw.load64(st + 48)
+end
+
+// Deflate bit writer state: { bufBlock, bitBuf, bitCnt }
+fun libDefBits(st int, value int, count int)
+  var buf int = raw.bor(raw.load64(st + 8), raw.shl(value, raw.load64(st + 16)))
+  var cnt int = raw.load64(st + 16) + count
+  while cnt >= 8
+    libBufByte(raw.load64(st), raw.band(buf, 255))
+    buf = raw.ushr(buf, 8)
+    cnt -= 8
+  end
+  raw.store64(st + 8, buf)
+  raw.store64(st + 16, cnt)
+end
+
+fun libDefCode(st int, code int, count int)
+  // Huffman codes are packed most-significant bit first.
+  var rev int = 0
+  var i int = 0
+  while i < count
+    rev = raw.bor(raw.shl(rev, 1), raw.band(raw.ushr(code, i), 1))
+    i += 1
+  end
+  libDefBits(st, rev, count)
+end
+
+fun libDefLiteral(st int, sym int)
+  if sym < 144
+    libDefCode(st, 48 + sym, 8)
+  else if sym < 256
+    libDefCode(st, 400 + sym - 144, 9)
+  else if sym < 280
+    libDefCode(st, sym - 256, 7)
+  else
+    libDefCode(st, 192 + sym - 280, 8)
+  end
+end
+
+fun libDefMatch(st int, length int, dist int)
+  var sym int = 285
+  if length < 258
+    sym = 257
+    while sym < 285
+      var nextBase int = libInfLengthBase(sym + 1)
+      if length < nextBase
+        break
+      end
+      sym += 1
+    end
+  end
+  libDefLiteral(st, sym)
+  var extra int = libInfLengthExtra(sym)
+  if extra > 0
+    libDefBits(st, length - libInfLengthBase(sym), extra)
+  end
+  var dsym int = 0
+  while dsym < 29
+    if dist < libInfDistBase(dsym + 1)
+      break
+    end
+    dsym += 1
+  end
+  libDefCode(st, dsym, 5)
+  var dextra int = libInfDistExtra(dsym)
+  if dextra > 0
+    libDefBits(st, dist - libInfDistBase(dsym), dextra)
+  end
+end
+
+fun libDeflateHash(ptr int, pos int) int
+  var v int = raw.load8(ptr + pos) * 65536 + raw.load8(ptr + pos + 1) * 256 + raw.load8(ptr + pos + 2)
+  ret raw.band(raw.bxor(v, raw.ushr(v, 8)), 65535)
+end
+
+// Deflate ptr[0..n) into a buffer block (fixed Huffman, greedy
+// hash-chain LZ77, chain limit 32).
+fun libDeflate(ptr int, n int) int
+  var outBuf int = libBufNew(n / 2 + 64)
+  var st int = gcAllocCommon(24, 0, 1)
+  raw.store64(st, outBuf)
+  raw.store64(st + 8, 0)
+  raw.store64(st + 16, 0)
+  libDefBits(st, 1, 1)
+  libDefBits(st, 1, 2)
+  var head int = gcAllocCommon(65536 * 8, 8, 1)
+  var i int = 0
+  while i < 65536
+    raw.store64(head + i * 8, -1)
+    i += 1
+  end
+  var prev int = gcAllocCommon((n + 1) * 8, 8, 1)
+  var pos int = 0
+  while pos < n
+    var bestLen int = 0
+    var bestDist int = 0
+    if pos + 2 < n
+      var cand int = raw.load64(head + libDeflateHash(ptr, pos) * 8)
+      var chain int = 0
+      while cand >= 0 and chain < 32 and pos - cand <= 32768
+        var maxLen int = n - pos
+        if maxLen > 258
+          maxLen = 258
+        end
+        var l int = 0
+        while l < maxLen and raw.load8(ptr + cand + l) == raw.load8(ptr + pos + l)
+          l += 1
+        end
+        if l >= 3 and l > bestLen
+          bestLen = l
+          bestDist = pos - cand
+          if l >= 258
+            break
+          end
+        end
+        cand = raw.load64(prev + cand * 8)
+        chain += 1
+      end
+    end
+    if bestLen >= 3
+      libDefMatch(st, bestLen, bestDist)
+      var endPos int = pos + bestLen
+      while pos < endPos
+        if pos + 2 < n
+          var h int = libDeflateHash(ptr, pos)
+          raw.store64(prev + pos * 8, raw.load64(head + h * 8))
+          raw.store64(head + h * 8, pos)
+        end
+        pos += 1
+      end
+    else
+      libDefLiteral(st, raw.load8(ptr + pos))
+      if pos + 2 < n
+        var h2 int = libDeflateHash(ptr, pos)
+        raw.store64(prev + pos * 8, raw.load64(head + h2 * 8))
+        raw.store64(head + h2 * 8, pos)
+      end
+      pos += 1
+    end
+  end
+  libDefLiteral(st, 256)
+  if raw.load64(st + 16) > 0
+    libBufByte(outBuf, raw.band(raw.load64(st + 8), 255))
+  end
+  ret outBuf
+end
+
+fun libZipNameOk(name int) bool
+  var n int = strLen(name)
+  var ptr int = strBytes(name)
+  if n == 0 or n > 65535 or strHasNul(name)
+    ret false
+  end
+  if raw.load8(ptr) == 47
+    ret false
+  end
+  if n >= 2 and raw.load8(ptr + 1) == 58
+    var c int = raw.load8(ptr)
+    if (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+      ret false
+    end
+  end
+  var compStart int = 0
+  var i int = 0
+  while i <= n
+    if i == n or raw.load8(ptr + i) == 47
+      var compLen int = i - compStart
+      if compLen == 0 and i != n
+        ret false
+      end
+      if compLen == 2 and raw.load8(ptr + compStart) == 46 and raw.load8(ptr + compStart + 1) == 46
+        ret false
+      end
+      if compLen == 1 and raw.load8(ptr + compStart) == 46
+        ret false
+      end
+      compStart = i + 1
+    else if raw.load8(ptr + i) == 92
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+fun rt_zip_write(path int, names int, contents int) int
+  if strHasNul(path) or strLen(path) == 0
+    libFail("zip.write: invalid path (empty or embedded NUL)")
+    ret 0
+  end
+  if listLen(names) != listLen(contents)
+    libFail("zip.write: names and contents must have the same length")
+    ret 0
+  end
+  if listLen(names) > 65535
+    libFail("zip.write: too many entries (max 65535)")
+    ret 0
+  end
+  var i int = 0
+  while i < listLen(names)
+    if not libZipNameOk(listElem(names, i))
+      libFailDetail("zip.write", errQuoted(": unsafe entry name '", listElem(names, i)))
+      ret 0
+    end
+    var j int = 0
+    while j < i
+      if rt_str_cmp(listElem(names, j), listElem(names, i)) == 0
+        libFailDetail("zip.write", errQuoted(": duplicate entry name '", listElem(names, i)))
+        ret 0
+      end
+      j += 1
+    end
+    i += 1
+  end
+  var outBuf int = libBufNew(4096)
+  var central int = libBufNew(4096)
+  i = 0
+  while i < listLen(names)
+    var name int = listElem(names, i)
+    var data int = listElem(contents, i)
+    var crc int = libCrc32(strBytes(data), strLen(data))
+    var comp int = libDeflate(strBytes(data), strLen(data))
+    var localOff int = libBufLen(outBuf)
+    libBufU32le(outBuf, 67324752)
+    libBufU16le(outBuf, 20)
+    libBufU16le(outBuf, 2048)
+    libBufU16le(outBuf, 8)
+    libBufU16le(outBuf, 0)
+    libBufU16le(outBuf, 33)
+    libBufU32le(outBuf, crc)
+    libBufU32le(outBuf, libBufLen(comp))
+    libBufU32le(outBuf, strLen(data))
+    libBufU16le(outBuf, strLen(name))
+    libBufU16le(outBuf, 0)
+    libBufStr(outBuf, name)
+    libBufBytes(outBuf, libBufPtr(comp), libBufLen(comp))
+    libBufU32le(central, 33639248)
+    libBufU16le(central, 20)
+    libBufU16le(central, 20)
+    libBufU16le(central, 2048)
+    libBufU16le(central, 8)
+    libBufU16le(central, 0)
+    libBufU16le(central, 33)
+    libBufU32le(central, crc)
+    libBufU32le(central, libBufLen(comp))
+    libBufU32le(central, strLen(data))
+    libBufU16le(central, strLen(name))
+    libBufU16le(central, 0)
+    libBufU16le(central, 0)
+    libBufU16le(central, 0)
+    libBufU16le(central, 0)
+    libBufU32le(central, 0)
+    libBufU32le(central, localOff)
+    libBufStr(central, name)
+    i += 1
+  end
+  var centralOff int = libBufLen(outBuf)
+  libBufBytes(outBuf, libBufPtr(central), libBufLen(central))
+  libBufU32le(outBuf, 101010256)
+  libBufU16le(outBuf, 0)
+  libBufU16le(outBuf, 0)
+  libBufU16le(outBuf, listLen(names))
+  libBufU16le(outBuf, listLen(names))
+  libBufU32le(outBuf, libBufLen(central))
+  libBufU32le(outBuf, centralOff)
+  libBufU16le(outBuf, 0)
+  if not libWriteFileAtomic(path, libBufToStr(outBuf), "zip.write")
+    ret 0
+  end
+  clearError()
+  ret 1
+end
+
+// Parse the central directory. Returns a block
+// { data, entries, count } where each entry block is
+// { name, method, crc, compSize, size, localOff }, or 0 after
+// signalling who + ": ...".
+fun libZipParse(path int, who str) int
+  if strHasNul(path) or strLen(path) == 0
+    libFailDetail(who, litStr(": invalid path (empty or embedded NUL)"))
+    ret 0
+  end
+  var data int = libReadFileQuiet(path)
+  if data == 0
+    libFailDetail(who, errQuoted(": cannot open '", path))
+    ret 0
+  end
+  var n int = strLen(data)
+  var ptr int = strBytes(data)
+  var eocd int = -1
+  var scan int = n - 22
+  var scanMin int = n - 22 - 65535
+  if scanMin < 0
+    scanMin = 0
+  end
+  while scan >= scanMin
+    if libU32le(ptr, scan) == 101010256 and scan + 22 + libU16le(ptr, scan + 20) == n
+      eocd = scan
+      break
+    end
+    scan -= 1
+  end
+  if eocd < 0
+    libFailDetail(who, errQuoted(": not a zip archive '", path))
+    ret 0
+  end
+  if libU16le(ptr, eocd + 4) != 0 or libU16le(ptr, eocd + 6) != 0
+    libFailDetail(who, litStr(": multi-disk zip archives are not supported"))
+    ret 0
+  end
+  var count int = libU16le(ptr, eocd + 10)
+  var centralSize int = libU32le(ptr, eocd + 12)
+  var centralOff int = libU32le(ptr, eocd + 16)
+  if count == 65535 or centralSize == 4294967295 or centralOff == 4294967295
+    libFailDetail(who, litStr(": zip64 archives are not supported"))
+    ret 0
+  end
+  if centralOff + centralSize > eocd
+    libFailDetail(who, errQuoted(": corrupt zip archive '", path))
+    ret 0
+  end
+  var entries int = gcAllocCommon((count + 1) * 8, 0, 1)
+  var off int = centralOff
+  var i int = 0
+  while i < count
+    if off + 46 > centralOff + centralSize or libU32le(ptr, off) != 33639248
+      libFailDetail(who, errQuoted(": corrupt zip archive '", path))
+      ret 0
+    end
+    var flags int = libU16le(ptr, off + 8)
+    var method int = libU16le(ptr, off + 10)
+    var crc int = libU32le(ptr, off + 16)
+    var compSize int = libU32le(ptr, off + 20)
+    var size int = libU32le(ptr, off + 24)
+    var nameLen int = libU16le(ptr, off + 28)
+    var extraLen int = libU16le(ptr, off + 30)
+    var commentLen int = libU16le(ptr, off + 32)
+    var localOff int = libU32le(ptr, off + 42)
+    if compSize == 4294967295 or size == 4294967295 or localOff == 4294967295
+      libFailDetail(who, litStr(": zip64 archives are not supported"))
+      ret 0
+    end
+    if raw.band(flags, 1) != 0
+      libFailDetail(who, litStr(": encrypted zip entries are not supported"))
+      ret 0
+    end
+    if method != 0 and method != 8
+      libFailDetail(who, litStr(": unsupported zip compression method"))
+      ret 0
+    end
+    if off + 46 + nameLen + extraLen + commentLen > centralOff + centralSize
+      libFailDetail(who, errQuoted(": corrupt zip archive '", path))
+      ret 0
+    end
+    var name int = rt_str_new(ptr + off + 46, nameLen)
+    if not libZipNameOk(name)
+      libFailDetail(who, errQuoted(": unsafe entry name in archive '", name))
+      ret 0
+    end
+    var e int = gcAllocCommon(48, 0, 1)
+    raw.store64(e, name)
+    raw.store64(e + 8, method)
+    raw.store64(e + 16, crc)
+    raw.store64(e + 24, compSize)
+    raw.store64(e + 32, size)
+    raw.store64(e + 40, localOff)
+    raw.store64(entries + i * 8, e)
+    off += 46 + nameLen + extraLen + commentLen
+    i += 1
+  end
+  var result int = gcAllocCommon(24, 0, 1)
+  raw.store64(result, data)
+  raw.store64(result + 8, entries)
+  raw.store64(result + 16, count)
+  ret result
+end
+
+fun rt_zip_list(path int) int
+  var parsed int = libZipParse(path, "zip.list")
+  if parsed == 0
+    ret listNew(4, false)
+  end
+  var res int = listNew(8, false)
+  var i int = 0
+  while i < raw.load64(parsed + 16)
+    rt_list_push(res, raw.load64(raw.load64(raw.load64(parsed + 8) + i * 8)))
+    i += 1
+  end
+  clearError()
+  ret res
+end
+
+fun libZipFind(parsed int, name int) int
+  var i int = 0
+  while i < raw.load64(parsed + 16)
+    var e int = raw.load64(raw.load64(parsed + 8) + i * 8)
+    if rt_str_cmp(raw.load64(e), name) == 0
+      ret e
+    end
+    i += 1
+  end
+  ret 0
+end
+
+fun rt_zip_has(path int, name int) int
+  if not libZipNameOk(name)
+    libFailDetail("zip.has", errQuoted(": unsafe entry name '", name))
+    ret 0
+  end
+  var parsed int = libZipParse(path, "zip.has")
+  if parsed == 0
+    ret 0
+  end
+  clearError()
+  if libZipFind(parsed, name) != 0
+    ret 1
+  end
+  ret 0
+end
+
+fun rt_zip_read(path int, name int) int
+  if not libZipNameOk(name)
+    libFailDetail("zip.read", errQuoted(": unsafe entry name '", name))
+    ret emptyStr()
+  end
+  var parsed int = libZipParse(path, "zip.read")
+  if parsed == 0
+    ret emptyStr()
+  end
+  var e int = libZipFind(parsed, name)
+  if e == 0
+    libFailDetail("zip.read", errQuoted(": no such entry '", name))
+    ret emptyStr()
+  end
+  var data int = raw.load64(parsed)
+  var ptr int = strBytes(data)
+  var n int = strLen(data)
+  var localOff int = raw.load64(e + 40)
+  if localOff + 30 > n or libU32le(ptr, localOff) != 67324752
+    libFailDetail("zip.read", errQuoted(": corrupt zip archive '", path))
+    ret emptyStr()
+  end
+  var localNameLen int = libU16le(ptr, localOff + 26)
+  var localExtraLen int = libU16le(ptr, localOff + 28)
+  var dataOff int = localOff + 30 + localNameLen + localExtraLen
+  var compSize int = raw.load64(e + 24)
+  var size int = raw.load64(e + 32)
+  if dataOff + compSize > n
+    libFailDetail("zip.read", errQuoted(": corrupt zip archive '", path))
+    ret emptyStr()
+  end
+  var outBuf int = gcAllocCommon(size + 1, 8, 1)
+  var got int = -1
+  if raw.load64(e + 8) == 0
+    if compSize == size
+      memCopy(outBuf, ptr + dataOff, size)
+      got = size
+    end
+  else
+    got = libInflate(ptr + dataOff, compSize, outBuf, size)
+  end
+  if got != size
+    libFailDetail("zip.read", errQuoted(": corrupt entry data '", name))
+    ret emptyStr()
+  end
+  if libCrc32(outBuf, size) != raw.load64(e + 16)
+    libFailDetail("zip.read", errQuoted(": CRC mismatch for entry '", name))
+    ret emptyStr()
+  end
+  var res int = rt_str_new(outBuf, size)
+  clearError()
+  ret res
+end
+
+
+// ---------------------------------------------------------------- ffi
+// User-facing foreign function interface: load a native shared
+// library (.dll/.so) and call C functions in it. This is UNSAFE
+// by design: the library runs with the program's full privileges,
+// and a wrong signature, a bad pointer, or use after close can
+// crash the process or corrupt memory. Born cannot check any of
+// that. Only load libraries you trust, with signatures you know.
+//
+// Supported call shapes (max 8 arguments, no variadic C functions,
+// no struct-by-value arguments or returns, no callbacks):
+//   callInt/callVoid/callStr: integer/pointer arguments; the
+//     return is an integer/pointer, void, or a char* copied into
+//     a Born string (NULL is an error).
+//   callFloat: double arguments and a double return.
+// Mixed integer+double argument lists are not supported in 3.2.0.
+// Pass Born strings with ffi.cstr (a NUL-terminated copy whose
+// pointer stays valid until ffi.freeCstr); copy C strings back
+// with ffi.readCstr. Handles are small ints like db handles;
+// using a closed/invalid handle is an error, never a crash --
+// but pointers obtained from C are only as safe as the C code.
+
+var gLibFfiLibs int = 0
+var gLibFfiCount int = 0
+var gLibFfiCstrs int = 0
+
+// Lib block: { nativeHandle, open }
+fun libFfiAlloc(handle int) int
+  if gLibFfiLibs == 0
+    gLibFfiLibs = gcAllocCommon(64 * 8, 0, 1)
+    var i int = 0
+    while i < 64
+      raw.store64(gLibFfiLibs + i * 8, 0)
+      i += 1
+    end
+  end
+  var slot int = -1
+  var j int = 0
+  while j < 64
+    if raw.load64(gLibFfiLibs + j * 8) == 0
+      slot = j
+      j = 64
+    else
+      j += 1
+    end
+  end
+  if slot < 0
+    ret -1
+  end
+  var b int = gcAllocCommon(16, 0, 1)
+  raw.store64(b, handle)
+  raw.store64(b + 8, 1)
+  raw.store64(gLibFfiLibs + slot * 8, b)
+  gLibFfiCount += 1
+  ret slot + 1
+end
+
+fun libFfiGet(lib int, who str) int
+  if lib < 1 or lib > 64 or gLibFfiLibs == 0
+    libFailDetail(who, litStr(": invalid or closed library handle"))
+    ret 0
+  end
+  var b int = raw.load64(gLibFfiLibs + (lib - 1) * 8)
+  if b == 0 or raw.load64(b + 8) == 0
+    libFailDetail(who, litStr(": invalid or closed library handle"))
+    ret 0
+  end
+  ret b
+end
+
+fun libFfiFailLoad(path int)
+  var msg int = errQuoted("ffi.load: cannot load '", path)
+  var detail int = platFfiError()
+  if detail != 0 and strLen(detail) > 0
+    msg = rt_str_concat(msg, litStr(": "))
+    msg = rt_str_concat(msg, detail)
+  end
+  signalError(msg)
+end
+
+fun rt_ffi_load(path int) int
+  if strLen(path) == 0 or strHasNul(path)
+    libFail("ffi.load: invalid path (empty or embedded NUL)")
+    ret -1
+  end
+  var handle int = platFfiLoad(strBytes(path))
+  if handle == 0
+    libFfiFailLoad(path)
+    ret -1
+  end
+  var lib int = libFfiAlloc(handle)
+  if lib < 0
+    platFfiClose(handle)
+    libFail("ffi.load: too many open libraries (max 64)")
+    ret -1
+  end
+  clearError()
+  ret lib
+end
+
+fun rt_ffi_close(lib int) int
+  var b int = libFfiGet(lib, "ffi.close")
+  if b == 0
+    ret 0
+  end
+  raw.store64(b + 8, 0)
+  raw.store64(gLibFfiLibs + (lib - 1) * 8, 0)
+  gLibFfiCount -= 1
+  if platFfiClose(raw.load64(b))
+    clearError()
+    ret 1
+  end
+  libFail("ffi.close: the platform could not unload the library")
+  ret 0
+end
+
+// Resolve a symbol, signalling who-specific errors. Returns the
+// function address, or 0 after signalling.
+fun libFfiSymbol(lib int, name int, who str) int
+  var b int = libFfiGet(lib, who)
+  if b == 0
+    ret 0
+  end
+  if strLen(name) == 0 or strHasNul(name)
+    libFailDetail(who, litStr(": invalid function name (empty or embedded NUL)"))
+    ret 0
+  end
+  var addr int = platFfiSymbol(raw.load64(b), strBytes(name))
+  if addr == 0
+    var msg int = errQuoted(who + ": no such function '", name)
+    var detail int = platFfiError()
+    if detail != 0 and strLen(detail) > 0
+      msg = rt_str_concat(msg, litStr(": "))
+      msg = rt_str_concat(msg, detail)
+    end
+    signalError(msg)
+    ret 0
+  end
+  ret addr
+end
+
+fun rt_ffi_has(lib int, name int) int
+  var b int = libFfiGet(lib, "ffi.has")
+  if b == 0
+    ret 0
+  end
+  if strLen(name) == 0 or strHasNul(name)
+    libFail("ffi.has: invalid function name (empty or embedded NUL)")
+    ret 0
+  end
+  clearError()
+  if platFfiSymbol(raw.load64(b), strBytes(name)) != 0
+    ret 1
+  end
+  ret 0
+end
+
+fun libFfiArg(args int, i int) int
+  if i < listLen(args)
+    ret listElem(args, i)
+  end
+  ret 0
+end
+
+fun libFfiCheckArgs(args int, who str) bool
+  if listLen(args) > 8
+    libFailDetail(who, litStr(": at most 8 arguments are supported"))
+    ret false
+  end
+  ret true
+end
+
+fun rt_ffi_call_int(lib int, name int, args int) int
+  if not libFfiCheckArgs(args, "ffi.callInt")
+    ret 0
+  end
+  var addr int = libFfiSymbol(lib, name, "ffi.callInt")
+  if addr == 0
+    ret 0
+  end
+  clearError()
+  ret raw.callAddr(addr, libFfiArg(args, 0), libFfiArg(args, 1), libFfiArg(args, 2), libFfiArg(args, 3), libFfiArg(args, 4), libFfiArg(args, 5), libFfiArg(args, 6), libFfiArg(args, 7))
+end
+
+fun rt_ffi_call_void(lib int, name int, args int) int
+  if not libFfiCheckArgs(args, "ffi.callVoid")
+    ret 0
+  end
+  var addr int = libFfiSymbol(lib, name, "ffi.callVoid")
+  if addr == 0
+    ret 0
+  end
+  clearError()
+  raw.callAddr(addr, libFfiArg(args, 0), libFfiArg(args, 1), libFfiArg(args, 2), libFfiArg(args, 3), libFfiArg(args, 4), libFfiArg(args, 5), libFfiArg(args, 6), libFfiArg(args, 7))
+  ret 1
+end
+
+fun rt_ffi_call_str(lib int, name int, args int) int
+  if not libFfiCheckArgs(args, "ffi.callStr")
+    ret emptyStr()
+  end
+  var addr int = libFfiSymbol(lib, name, "ffi.callStr")
+  if addr == 0
+    ret emptyStr()
+  end
+  clearError()
+  var ptr int = raw.callAddr(addr, libFfiArg(args, 0), libFfiArg(args, 1), libFfiArg(args, 2), libFfiArg(args, 3), libFfiArg(args, 4), libFfiArg(args, 5), libFfiArg(args, 6), libFfiArg(args, 7))
+  if ptr == 0
+    libFail("ffi.callStr: function returned a null pointer")
+    ret emptyStr()
+  end
+  ret rt_ffi_read_cstr(ptr)
+end
+
+fun libFfiFloatArg(args int, i int) float
+  if i < listLen(args)
+    ret raw.bitsFloat(listElem(args, i))
+  end
+  ret 0.0
+end
+
+fun rt_ffi_call_float(lib int, name int, args int) float
+  if not libFfiCheckArgs(args, "ffi.callFloat")
+    ret 0.0
+  end
+  var addr int = libFfiSymbol(lib, name, "ffi.callFloat")
+  if addr == 0
+    ret 0.0
+  end
+  clearError()
+  ret raw.callAddrF(addr, libFfiFloatArg(args, 0), libFfiFloatArg(args, 1), libFfiFloatArg(args, 2), libFfiFloatArg(args, 3), libFfiFloatArg(args, 4), libFfiFloatArg(args, 5), libFfiFloatArg(args, 6), libFfiFloatArg(args, 7))
+end
+
+fun rt_ffi_cstr(text int) int
+  if strHasNul(text)
+    libFail("ffi.cstr: text must not contain NUL bytes")
+    ret 0
+  end
+  if gLibFfiCstrs == 0
+    gLibFfiCstrs = gcAllocCommon(1024 * 8, 0, 1)
+    var i int = 0
+    while i < 1024
+      raw.store64(gLibFfiCstrs + i * 8, 0)
+      i += 1
+    end
+  end
+  var slot int = -1
+  var j int = 0
+  while j < 1024
+    if raw.load64(gLibFfiCstrs + j * 8) == 0
+      slot = j
+      j = 1024
+    else
+      j += 1
+    end
+  end
+  if slot < 0
+    libFail("ffi.cstr: too many live C strings (max 1024); free some with ffi.freeCstr")
+    ret 0
+  end
+  var n int = strLen(text)
+  var buf int = gcAllocCommon(n + 1, 8, 1)
+  memCopy(buf, strBytes(text), n)
+  raw.store8(buf + n, 0)
+  raw.store64(gLibFfiCstrs + slot * 8, buf)
+  clearError()
+  ret buf
+end
+
+fun rt_ffi_free_cstr(ptr int) int
+  if ptr != 0 and gLibFfiCstrs != 0
+    var i int = 0
+    while i < 1024
+      if raw.load64(gLibFfiCstrs + i * 8) == ptr
+        raw.store64(gLibFfiCstrs + i * 8, 0)
+        clearError()
+        ret 1
+      end
+      i += 1
+    end
+  end
+  libFail("ffi.freeCstr: pointer was not allocated by ffi.cstr (or was already freed)")
+  ret 0
+end
+
+fun rt_ffi_read_cstr(ptr int) int
+  if ptr == 0
+    libFail("ffi.readCstr: null pointer")
+    ret emptyStr()
+  end
+  var n int = 0
+  while n <= 16777216
+    if raw.load8(ptr + n) == 0
+      clearError()
+      ret rt_str_new(ptr, n)
+    end
+    n += 1
+  end
+  libFail("ffi.readCstr: no NUL terminator within 16 MiB")
+  ret emptyStr()
+end
+
+// ---------------------------------------------------------------- big / dec
+// Exact arbitrary-precision integers (big) and fixed-point
+// decimals (dec), added in 3.3.0. Values are decimal strings:
+// big is an optional "-" plus digits ("-12345678901234567890"),
+// dec adds an optional fractional part ("12.340"). Strings keep
+// the API small (no new value type), print exactly, and round-trip
+// through files and JSON. Arithmetic is schoolbook digit work:
+// exact for thousands of digits, not tuned for cryptography.
+// Errors follow the library convention (catchable in try,
+// sentinel "" / 0 outside, lastError() set).
+
+// Validate and normalize a big integer string. Returns the
+// normalized Born string, or 0 after recording the error.
+fun bigNorm(s int, who str) int
+  var b int = strBytes(s)
+  var n int = strLen(s)
+  var i int = 0
+  var neg bool = false
+  if i < n and raw.load8(b + i) == 45
+    neg = true
+    i += 1
+  else if i < n and raw.load8(b + i) == 43
+    i += 1
+  end
+  var digitsStart int = i
+  while i < n
+    var c int = raw.load8(b + i)
+    if c < 48 or c > 57
+      libFailDetail(who, s)
+      ret 0
+    end
+    i += 1
+  end
+  if i == digitsStart
+    libFailDetail(who, s)
+    ret 0
+  end
+  while digitsStart < n - 1 and raw.load8(b + digitsStart) == 48
+    digitsStart += 1
+  end
+  var buf int = libBufNew(n + 2)
+  if neg and not (n - digitsStart == 1 and raw.load8(b + digitsStart) == 48)
+    libBufByte(buf, 45)
+  end
+  libBufBytes(buf, b + digitsStart, n - digitsStart)
+  ret libBufToStr(buf)
+end
+
+fun bigSign(s int) int
+  if strLen(s) > 0 and raw.load8(strBytes(s)) == 45
+    ret -1
+  end
+  if strLen(s) == 1 and raw.load8(strBytes(s)) == 48
+    ret 0
+  end
+  ret 1
+end
+
+// Magnitude digits of a normalized big string (no sign).
+fun bigMag(s int) int
+  if bigSign(s) < 0
+    ret rt_str_new(strBytes(s) + 1, strLen(s) - 1)
+  end
+  ret s
+end
+
+fun bigWithSign(mag int, sign int) int
+  if sign == 0 or (strLen(mag) == 1 and raw.load8(strBytes(mag)) == 48)
+    ret strFromCstr(litBytes("0"))
+  end
+  if sign < 0
+    var buf int = libBufNew(strLen(mag) + 2)
+    libBufByte(buf, 45)
+    libBufStr(buf, mag)
+    ret libBufToStr(buf)
+  end
+  ret mag
+end
+
+// Compare magnitudes (digit strings, no sign, normalized).
+fun magCmp(a int, b int) int
+  if strLen(a) != strLen(b)
+    if strLen(a) > strLen(b)
+      ret 1
+    end
+    ret -1
+  end
+  var i int = 0
+  while i < strLen(a)
+    var ca int = raw.load8(strBytes(a) + i)
+    var cb int = raw.load8(strBytes(b) + i)
+    if ca != cb
+      if ca > cb
+        ret 1
+      end
+      ret -1
+    end
+    i += 1
+  end
+  ret 0
+end
+
+fun magStripZeros(s int) int
+  var b int = strBytes(s)
+  var n int = strLen(s)
+  var i int = 0
+  while i < n - 1 and raw.load8(b + i) == 48
+    i += 1
+  end
+  if i == 0
+    ret s
+  end
+  ret rt_str_new(b + i, n - i)
+end
+
+fun magAdd(a int, b int) int
+  var la int = strLen(a)
+  var lb int = strLen(b)
+  var cap int = la
+  if lb > cap
+    cap = lb
+  end
+  cap += 2
+  var outBuf int = gcAllocCommon(cap, 8, 1)
+  var i int = la - 1
+  var j int = lb - 1
+  var k int = cap - 1
+  var carry int = 0
+  while i >= 0 or j >= 0 or carry > 0
+    var sum int = carry
+    if i >= 0
+      sum += raw.load8(strBytes(a) + i) - 48
+      i -= 1
+    end
+    if j >= 0
+      sum += raw.load8(strBytes(b) + j) - 48
+      j -= 1
+    end
+    raw.store8(outBuf + k, 48 + sum % 10)
+    carry = sum / 10
+    k -= 1
+  end
+  ret rt_str_new(outBuf + k + 1, cap - k - 1)
+end
+
+// a - b for magnitudes with a >= b.
+fun magSub(a int, b int) int
+  var la int = strLen(a)
+  var lb int = strLen(b)
+  var outBuf int = gcAllocCommon(la + 1, 8, 1)
+  var i int = la - 1
+  var j int = lb - 1
+  var k int = la - 1
+  var borrow int = 0
+  while i >= 0
+    var d int = raw.load8(strBytes(a) + i) - 48 - borrow
+    if j >= 0
+      d -= raw.load8(strBytes(b) + j) - 48
+      j -= 1
+    end
+    if d < 0
+      d += 10
+      borrow = 1
+    else
+      borrow = 0
+    end
+    raw.store8(outBuf + k, 48 + d)
+    i -= 1
+    k -= 1
+  end
+  ret magStripZeros(rt_str_new(outBuf, la))
+end
+
+fun magMulSmall(a int, m int) int
+  if m == 0
+    ret strFromCstr(litBytes("0"))
+  end
+  var la int = strLen(a)
+  var outBuf int = gcAllocCommon(la + 2, 8, 1)
+  var i int = la - 1
+  var k int = la
+  var carry int = 0
+  while i >= 0
+    var v int = (raw.load8(strBytes(a) + i) - 48) * m + carry
+    raw.store8(outBuf + k, 48 + v % 10)
+    carry = v / 10
+    i -= 1
+    k -= 1
+  end
+  while carry > 0
+    raw.store8(outBuf + k, 48 + carry % 10)
+    carry = carry / 10
+    k -= 1
+  end
+  ret rt_str_new(outBuf + k + 1, la - k)
+end
+
+fun magMul(a int, b int) int
+  if bigSign(a) == 0 or bigSign(b) == 0
+    ret strFromCstr(litBytes("0"))
+  end
+  var la int = strLen(a)
+  var lb int = strLen(b)
+  var acc int = gcAllocCommon((la + lb) * 8, 8, 1)
+  var i int = 0
+  while i < la + lb
+    raw.store64(acc + i * 8, 0)
+    i += 1
+  end
+  i = la - 1
+  while i >= 0
+    var da int = raw.load8(strBytes(a) + i) - 48
+    var j int = lb - 1
+    while j >= 0
+      var db int = raw.load8(strBytes(b) + j) - 48
+      var pos int = i + j + 1
+      raw.store64(acc + pos * 8, raw.load64(acc + pos * 8) + da * db)
+      j -= 1
+    end
+    i -= 1
+  end
+  var k int = la + lb - 1
+  var carry int = 0
+  while k >= 0
+    var v int = raw.load64(acc + k * 8) + carry
+    raw.store64(acc + k * 8, v % 10)
+    carry = v / 10
+    k -= 1
+  end
+  var buf int = libBufNew(la + lb + 2)
+  i = 0
+  while i < la + lb
+    libBufByte(buf, 48 + raw.load64(acc + i * 8))
+    i += 1
+  end
+  ret magStripZeros(libBufToStr(buf))
+end
+
+// Long division of magnitudes. Returns a block {quotient,
+// remainder} of Born strings (scanned, so both stay rooted).
+fun magDivMod(a int, b int) int
+  var outBlock int = gcAllocCommon(16, 0, 1)
+  if magCmp(a, b) < 0
+    raw.store64(outBlock, strFromCstr(litBytes("0")))
+    raw.store64(outBlock + 8, a)
+    ret outBlock
+  end
+  var q int = libBufNew(strLen(a) + 2)
+  var rem int = strFromCstr(litBytes("0"))
+  var i int = 0
+  while i < strLen(a)
+    // rem = rem * 10 + next digit
+    var rbuf int = libBufNew(strLen(rem) + 2)
+    if not (strLen(rem) == 1 and raw.load8(strBytes(rem)) == 48)
+      libBufStr(rbuf, rem)
+    end
+    libBufByte(rbuf, raw.load8(strBytes(a) + i))
+    rem = magStripZeros(libBufToStr(rbuf))
+    var digit int = 0
+    var trial int = 9
+    while trial >= 1
+      if magCmp(magMulSmall(b, trial), rem) <= 0
+        digit = trial
+        break
+      end
+      trial -= 1
+    end
+    if digit > 0
+      rem = magSub(rem, magMulSmall(b, digit))
+    end
+    libBufByte(q, 48 + digit)
+    i += 1
+  end
+  raw.store64(outBlock, magStripZeros(libBufToStr(q)))
+  raw.store64(outBlock + 8, rem)
+  ret outBlock
+end
+
+fun bigAddSigned(a int, b int) int
+  var sa int = bigSign(a)
+  var sb int = bigSign(b)
+  if sa == 0
+    ret b
+  end
+  if sb == 0
+    ret a
+  end
+  var ma int = bigMag(a)
+  var mb int = bigMag(b)
+  if sa == sb
+    ret bigWithSign(magAdd(ma, mb), sa)
+  end
+  var cmp int = magCmp(ma, mb)
+  if cmp == 0
+    ret strFromCstr(litBytes("0"))
+  end
+  if cmp > 0
+    ret bigWithSign(magSub(ma, mb), sa)
+  end
+  ret bigWithSign(magSub(mb, ma), sb)
+end
+
+fun bigNegate(a int) int
+  ret bigWithSign(bigMag(a), 0 - bigSign(a))
+end
+
+fun rt_big_from_int(v int) int
+  clearError()
+  ret rt_int_str(v)
+end
+
+fun rt_big_add(a int, b int) int
+  var na int = bigNorm(a, "big.add: not a big integer: ")
+  if na == 0
+    ret emptyStr()
+  end
+  var nb int = bigNorm(b, "big.add: not a big integer: ")
+  if nb == 0
+    ret emptyStr()
+  end
+  clearError()
+  ret bigAddSigned(na, nb)
+end
+
+fun rt_big_sub(a int, b int) int
+  var na int = bigNorm(a, "big.sub: not a big integer: ")
+  if na == 0
+    ret emptyStr()
+  end
+  var nb int = bigNorm(b, "big.sub: not a big integer: ")
+  if nb == 0
+    ret emptyStr()
+  end
+  clearError()
+  ret bigAddSigned(na, bigNegate(nb))
+end
+
+fun rt_big_mul(a int, b int) int
+  var na int = bigNorm(a, "big.mul: not a big integer: ")
+  if na == 0
+    ret emptyStr()
+  end
+  var nb int = bigNorm(b, "big.mul: not a big integer: ")
+  if nb == 0
+    ret emptyStr()
+  end
+  clearError()
+  ret bigWithSign(magMul(bigMag(na), bigMag(nb)), bigSign(na) * bigSign(nb))
+end
+
+// Truncating division, like int / and %: the remainder takes
+// the dividend's sign.
+fun bigDivModSigned(a int, b int, who str, wantRem bool) int
+  var na int = bigNorm(a, who)
+  if na == 0
+    ret emptyStr()
+  end
+  var nb int = bigNorm(b, who)
+  if nb == 0
+    ret emptyStr()
+  end
+  if bigSign(nb) == 0
+    libFail("big: division by zero")
+    ret emptyStr()
+  end
+  var qr int = magDivMod(bigMag(na), bigMag(nb))
+  clearError()
+  if wantRem
+    ret bigWithSign(raw.load64(qr + 8), bigSign(na))
+  end
+  ret bigWithSign(raw.load64(qr), bigSign(na) * bigSign(nb))
+end
+
+fun rt_big_div(a int, b int) int
+  ret bigDivModSigned(a, b, "big.div: not a big integer: ", false)
+end
+
+fun rt_big_mod(a int, b int) int
+  ret bigDivModSigned(a, b, "big.mod: not a big integer: ", true)
+end
+
+fun rt_big_cmp(a int, b int) int
+  var na int = bigNorm(a, "big.cmp: not a big integer: ")
+  if na == 0
+    ret 0
+  end
+  var nb int = bigNorm(b, "big.cmp: not a big integer: ")
+  if nb == 0
+    ret 0
+  end
+  clearError()
+  var sa int = bigSign(na)
+  var sb int = bigSign(nb)
+  if sa != sb
+    if sa > sb
+      ret 1
+    end
+    ret -1
+  end
+  if sa == 0
+    ret 0
+  end
+  ret sa * magCmp(bigMag(na), bigMag(nb))
+end
+
+fun rt_big_pow(a int, exp int) int
+  var na int = bigNorm(a, "big.pow: not a big integer: ")
+  if na == 0
+    ret emptyStr()
+  end
+  if exp < 0
+    libFail("big.pow: exponent must be 0 or more")
+    ret emptyStr()
+  end
+  if exp > 0 and strLen(bigMag(na)) * exp > 1000000
+    libFail("big.pow: result would have over 1000000 digits")
+    ret emptyStr()
+  end
+  var result int = strFromCstr(litBytes("1"))
+  var base int = na
+  var e int = exp
+  while e > 0
+    if e % 2 == 1
+      result = bigWithSign(magMul(bigMag(result), bigMag(base)), bigSign(result) * bigSign(base))
+    end
+    e = e / 2
+    if e > 0
+      base = bigWithSign(magMul(bigMag(base), bigMag(base)), 1)
+    end
+  end
+  clearError()
+  ret result
+end
+
+// Parse a dec string into a block {sign, digits, scale}: value
+// is sign * digits * 10^-scale. Returns 0 after recording the
+// error. Accepts "12", "12.34", ".5", "5.", optional sign.
+fun decParse(s int, who str) int
+  var b int = strBytes(s)
+  var n int = strLen(s)
+  var i int = 0
+  var sign int = 1
+  if i < n and raw.load8(b + i) == 45
+    sign = -1
+    i += 1
+  else if i < n and raw.load8(b + i) == 43
+    i += 1
+  end
+  var digits int = libBufNew(n + 2)
+  var scale int = 0
+  var seenDot bool = false
+  var anyDigit bool = false
+  while i < n
+    var c int = raw.load8(b + i)
+    if c == 46 and not seenDot
+      seenDot = true
+    else if c >= 48 and c <= 57
+      libBufByte(digits, c)
+      anyDigit = true
+      if seenDot
+        scale += 1
+      end
+    else
+      libFailDetail(who, s)
+      ret 0
+    end
+    i += 1
+  end
+  if not anyDigit
+    libFailDetail(who, s)
+    ret 0
+  end
+  var mag int = magStripZeros(libBufToStr(digits))
+  if strLen(mag) == 1 and raw.load8(strBytes(mag)) == 48
+    sign = 0
+  end
+  var outBlock int = gcAllocCommon(24, 0, 1)
+  raw.store64(outBlock, sign)
+  raw.store64(outBlock + 8, mag)
+  raw.store64(outBlock + 16, scale)
+  ret outBlock
+end
+
+// Format sign * digits * 10^-scale with exactly `scale`
+// fractional digits (scale 0 prints a plain integer).
+fun decFormat(sign int, digits int, scale int) int
+  var mag int = magStripZeros(digits)
+  var buf int = libBufNew(strLen(mag) + scale + 4)
+  if sign < 0 and not (strLen(mag) == 1 and raw.load8(strBytes(mag)) == 48)
+    libBufByte(buf, 45)
+  end
+  if scale == 0
+    libBufStr(buf, mag)
+    ret libBufToStr(buf)
+  end
+  var intLen int = strLen(mag) - scale
+  if intLen <= 0
+    libBufLit(buf, "0.")
+    var z int = 0
+    while z < 0 - intLen
+      libBufByte(buf, 48)
+      z += 1
+    end
+    libBufStr(buf, mag)
+  else
+    libBufBytes(buf, strBytes(mag), intLen)
+    libBufByte(buf, 46)
+    libBufBytes(buf, strBytes(mag) + intLen, scale)
+  end
+  ret libBufToStr(buf)
+end
+
+fun decShift(digits int, zeros int) int
+  if zeros <= 0 or (strLen(digits) == 1 and raw.load8(strBytes(digits)) == 48)
+    ret digits
+  end
+  var buf int = libBufNew(strLen(digits) + zeros + 2)
+  libBufStr(buf, digits)
+  var i int = 0
+  while i < zeros
+    libBufByte(buf, 48)
+    i += 1
+  end
+  ret libBufToStr(buf)
+end
+
+fun decAddSub(a int, b int, who str, subtract bool) int
+  var pa int = decParse(a, who)
+  if pa == 0
+    ret emptyStr()
+  end
+  var pb int = decParse(b, who)
+  if pb == 0
+    ret emptyStr()
+  end
+  var scaleA int = raw.load64(pa + 16)
+  var scaleB int = raw.load64(pb + 16)
+  var scale int = scaleA
+  if scaleB > scale
+    scale = scaleB
+  end
+  var da int = decShift(raw.load64(pa + 8), scale - scaleA)
+  var db int = decShift(raw.load64(pb + 8), scale - scaleB)
+  var sa int = bigWithSign(da, raw.load64(pa))
+  var signB int = raw.load64(pb)
+  if subtract
+    signB = 0 - signB
+  end
+  var sb int = bigWithSign(db, signB)
+  var sum int = bigAddSigned(sa, sb)
+  clearError()
+  ret decFormat(bigSign(sum), bigMag(sum), scale)
+end
+
+fun rt_dec_add(a int, b int) int
+  ret decAddSub(a, b, "dec.add: not a decimal: ", false)
+end
+
+fun rt_dec_sub(a int, b int) int
+  ret decAddSub(a, b, "dec.sub: not a decimal: ", true)
+end
+
+fun rt_dec_mul(a int, b int) int
+  var pa int = decParse(a, "dec.mul: not a decimal: ")
+  if pa == 0
+    ret emptyStr()
+  end
+  var pb int = decParse(b, "dec.mul: not a decimal: ")
+  if pb == 0
+    ret emptyStr()
+  end
+  var mag int = magMul(raw.load64(pa + 8), raw.load64(pb + 8))
+  clearError()
+  ret decFormat(raw.load64(pa) * raw.load64(pb), mag, raw.load64(pa + 16) + raw.load64(pb + 16))
+end
+
+// Round a magnitude digit string from fromScale to toScale
+// fractional digits, half away from zero. Returns digits at
+// toScale (may grow by one digit on carry).
+fun decRoundMag(digits int, fromScale int, toScale int) int
+  if toScale >= fromScale
+    ret decShift(digits, toScale - fromScale)
+  end
+  var drop int = fromScale - toScale
+  var keepLen int = strLen(digits) - drop
+  var keep int = strFromCstr(litBytes("0"))
+  var firstDropped int = 48
+  if keepLen > 0
+    keep = rt_str_new(strBytes(digits), keepLen)
+    firstDropped = raw.load8(strBytes(digits) + keepLen)
+  else if keepLen == 0
+    firstDropped = raw.load8(strBytes(digits))
+  end
+  if firstDropped >= 53
+    keep = magAdd(keep, strFromCstr(litBytes("1")))
+  end
+  ret keep
+end
+
+fun rt_dec_round(a int, scale int) int
+  if scale < 0 or scale > 10000
+    libFail("dec.round: scale must be between 0 and 10000")
+    ret emptyStr()
+  end
+  var pa int = decParse(a, "dec.round: not a decimal: ")
+  if pa == 0
+    ret emptyStr()
+  end
+  var mag int = decRoundMag(raw.load64(pa + 8), raw.load64(pa + 16), scale)
+  clearError()
+  ret decFormat(raw.load64(pa), mag, scale)
+end
+
+fun rt_dec_div(a int, b int, scale int) int
+  if scale < 0 or scale > 10000
+    libFail("dec.div: scale must be between 0 and 10000")
+    ret emptyStr()
+  end
+  var pa int = decParse(a, "dec.div: not a decimal: ")
+  if pa == 0
+    ret emptyStr()
+  end
+  var pb int = decParse(b, "dec.div: not a decimal: ")
+  if pb == 0
+    ret emptyStr()
+  end
+  if raw.load64(pb) == 0
+    libFail("dec.div: division by zero")
+    ret emptyStr()
+  end
+  // quotient digits at `scale`: A * 10^(scale + scaleB - scaleA) / B
+  var shift int = scale + raw.load64(pb + 16) - raw.load64(pa + 16)
+  var num int = raw.load64(pa + 8)
+  var den int = raw.load64(pb + 8)
+  if shift >= 0
+    num = decShift(num, shift)
+  else
+    den = decShift(den, 0 - shift)
+  end
+  var qr int = magDivMod(num, den)
+  var q int = raw.load64(qr)
+  var rem int = raw.load64(qr + 8)
+  // Round half away from zero: bump when 2*rem >= den.
+  if magCmp(magMulSmall(rem, 2), den) >= 0
+    q = magAdd(q, strFromCstr(litBytes("1")))
+  end
+  clearError()
+  ret decFormat(raw.load64(pa) * raw.load64(pb), q, scale)
+end
+
+fun rt_dec_cmp(a int, b int) int
+  var pa int = decParse(a, "dec.cmp: not a decimal: ")
+  if pa == 0
+    ret 0
+  end
+  var pb int = decParse(b, "dec.cmp: not a decimal: ")
+  if pb == 0
+    ret 0
+  end
+  clearError()
+  var sa int = raw.load64(pa)
+  var sb int = raw.load64(pb)
+  if sa != sb
+    if sa > sb
+      ret 1
+    end
+    ret -1
+  end
+  if sa == 0
+    ret 0
+  end
+  var scaleA int = raw.load64(pa + 16)
+  var scaleB int = raw.load64(pb + 16)
+  var scale int = scaleA
+  if scaleB > scale
+    scale = scaleB
+  end
+  var da int = decShift(raw.load64(pa + 8), scale - scaleA)
+  var db int = decShift(raw.load64(pb + 8), scale - scaleB)
+  ret sa * magCmp(da, db)
+end
+
+// ---------------------------------------------------------------- math extras
+// Statistics and number formatting (3.3.0), in the math module.
+
+fun rt_math_gcd(a int, b int) int
+  clearError()
+  var x int = a
+  var y int = b
+  if x < 0
+    x = 0 - x
+  end
+  if y < 0
+    y = 0 - y
+  end
+  while y != 0
+    var t int = x % y
+    x = y
+    y = t
+  end
+  ret x
+end
+
+fun rt_math_lcm(a int, b int) int
+  if a == 0 or b == 0
+    clearError()
+    ret 0
+  end
+  var g int = rt_math_gcd(a, b)
+  var x int = a / g
+  // Overflow check before multiplying.
+  var limit int = 9223372036854775807
+  var ax int = x
+  if ax < 0
+    ax = 0 - ax
+  end
+  var ab int = b
+  if ab < 0
+    ab = 0 - ab
+  end
+  if ax > limit / ab
+    libFail("math.lcm: result overflows int (use big for exact large values)")
+    ret 0
+  end
+  clearError()
+  var r int = x * b
+  if r < 0
+    ret 0 - r
+  end
+  ret r
+end
+
+fun mathListSum(xs int) float
+  var total float = 0.0
+  var i int = 0
+  while i < listLen(xs)
+    total += raw.bitsFloat(listElem(xs, i))
+    i += 1
+  end
+  ret total
+end
+
+fun rt_math_sum(xs int) float
+  clearError()
+  ret mathListSum(xs)
+end
+
+fun rt_math_mean(xs int) float
+  if listLen(xs) == 0
+    libFail("math.mean: empty list")
+    ret 0.0
+  end
+  clearError()
+  ret mathListSum(xs) / float(listLen(xs))
+end
+
+fun rt_math_min_of(xs int) float
+  if listLen(xs) == 0
+    libFail("math.minOf: empty list")
+    ret 0.0
+  end
+  clearError()
+  var best float = raw.bitsFloat(listElem(xs, 0))
+  var i int = 1
+  while i < listLen(xs)
+    var v float = raw.bitsFloat(listElem(xs, i))
+    if v < best
+      best = v
+    end
+    i += 1
+  end
+  ret best
+end
+
+fun rt_math_max_of(xs int) float
+  if listLen(xs) == 0
+    libFail("math.maxOf: empty list")
+    ret 0.0
+  end
+  clearError()
+  var best float = raw.bitsFloat(listElem(xs, 0))
+  var i int = 1
+  while i < listLen(xs)
+    var v float = raw.bitsFloat(listElem(xs, i))
+    if v > best
+      best = v
+    end
+    i += 1
+  end
+  ret best
+end
+
+fun rt_math_median(xs int) float
+  var n int = listLen(xs)
+  if n == 0
+    libFail("math.median: empty list")
+    ret 0.0
+  end
+  clearError()
+  // Copy and insertion-sort; statistics lists are small and the
+  // caller's list must not be reordered.
+  var copy int = gcAllocCommon(n * 8, 8, 1)
+  var i int = 0
+  while i < n
+    raw.store64(copy + i * 8, listElem(xs, i))
+    i += 1
+  end
+  i = 1
+  while i < n
+    var v float = raw.bitsFloat(raw.load64(copy + i * 8))
+    var j int = i - 1
+    while j >= 0 and raw.bitsFloat(raw.load64(copy + j * 8)) > v
+      raw.store64(copy + (j + 1) * 8, raw.load64(copy + j * 8))
+      j -= 1
+    end
+    raw.store64(copy + (j + 1) * 8, raw.floatBits(v))
+    i += 1
+  end
+  if n % 2 == 1
+    ret raw.bitsFloat(raw.load64(copy + (n / 2) * 8))
+  end
+  ret (raw.bitsFloat(raw.load64(copy + (n / 2 - 1) * 8)) + raw.bitsFloat(raw.load64(copy + (n / 2) * 8))) / 2.0
+end
+
+// Population variance (divides by n). For a sample, multiply by
+// n / (n - 1); see SPEC.
+fun rt_math_variance(xs int) float
+  var n int = listLen(xs)
+  if n == 0
+    libFail("math.variance: empty list")
+    ret 0.0
+  end
+  clearError()
+  var mean float = mathListSum(xs) / float(n)
+  var acc float = 0.0
+  var i int = 0
+  while i < n
+    var d float = raw.bitsFloat(listElem(xs, i)) - mean
+    acc += d * d
+    i += 1
+  end
+  ret acc / float(n)
+end
+
+fun mathSqrt(x float) float
+  if x <= 0.0
+    ret 0.0
+  end
+  var guess float = x
+  if guess < 1.0
+    guess = 1.0
+  end
+  var i int = 0
+  while i < 200
+    var next float = (guess + x / guess) / 2.0
+    if next == guess
+      ret next
+    end
+    guess = next
+    i += 1
+  end
+  ret guess
+end
+
+fun rt_math_stddev(xs int) float
+  var n int = listLen(xs)
+  if n == 0
+    libFail("math.stddev: empty list")
+    ret 0.0
+  end
+  clearError()
+  ret mathSqrt(rt_math_variance(xs))
+end
+
+// Format with exactly `decimals` digits after the point,
+// rounding half away from zero on the shortest decimal form of
+// the value (so math.fixed(2.675, 2) is "2.68").
+fun rt_math_fixed(x float, decimals int) int
+  if decimals < 0 or decimals > 15
+    libFail("math.fixed: decimals must be between 0 and 15")
+    ret emptyStr()
+  end
+  var text int = rt_float_str(x)
+  // Expand exponent form ("1.5e+20") into plain digits for dec.
+  var b int = strBytes(text)
+  var n int = strLen(text)
+  var ePos int = -1
+  var i int = 0
+  while i < n
+    if raw.load8(b + i) == 101
+      ePos = i
+    end
+    i += 1
+  end
+  if ePos >= 0
+    var mantissa int = rt_str_new(b, ePos)
+    var exp int = rt_parse_int(rt_str_new(b + ePos + 1, n - ePos - 1))
+    var parsed int = decParse(mantissa, "math.fixed: ")
+    if parsed == 0
+      ret emptyStr()
+    end
+    var scale int = raw.load64(parsed + 16) - exp
+    var digits int = raw.load64(parsed + 8)
+    if scale < 0
+      digits = decShift(digits, 0 - scale)
+      scale = 0
+    end
+    text = decFormat(raw.load64(parsed), digits, scale)
+  end
+  var result int = rt_dec_round(text, decimals)
+  if strLen(result) == 0
+    ret emptyStr()
+  end
+  clearError()
+  ret result
+end
+
+// Integer with thousands separators: math.grouped(1234567) is
+// "1,234,567".
+fun rt_math_grouped(v int) int
+  clearError()
+  var digits int = rt_int_str(v)
+  var neg bool = bigSign(digits) < 0
+  var mag int = bigMag(digits)
+  var n int = strLen(mag)
+  var buf int = libBufNew(n + n / 3 + 2)
+  if neg
+    libBufByte(buf, 45)
+  end
+  var i int = 0
+  while i < n
+    if i > 0 and (n - i) % 3 == 0
+      libBufByte(buf, 44)
+    end
+    libBufByte(buf, raw.load8(strBytes(mag) + i))
+    i += 1
+  end
+  ret libBufToStr(buf)
+end
+
+// ---------------------------------------------------------------- str extras
+// Padding and grapheme clusters (3.3.0), in the str module.
+// Widths count Unicode code points, like str.charLen.
+
+fun strPadTo(s int, width int, pad int, who str, mode int) int
+  if width < 0
+    libFail("str pad width must be 0 or more")
+    ret emptyStr()
+  end
+  var cur int = utf8Count(s, who)
+  if cur < 0
+    ret emptyStr()
+  end
+  if cur >= width
+    clearError()
+    ret s
+  end
+  var padLen int = utf8Count(pad, who)
+  if padLen < 0
+    ret emptyStr()
+  end
+  if padLen == 0
+    libFail("str pad string must not be empty")
+    ret emptyStr()
+  end
+  var need int = width - cur
+  var left int = 0
+  if mode == 0
+    left = need
+  else if mode == 2
+    left = need / 2
+  end
+  var right int = need - left
+  var buf int = libBufNew(strLen(s) + need * strLen(pad) + 2)
+  var side int = 0
+  while side < 2
+    var count int = left
+    if side == 1
+      count = right
+      libBufStr(buf, s)
+    end
+    var done int = 0
+    while done < count
+      // Append pad code point by code point, truncating the
+      // final repeat so the width is exact.
+      var take int = padLen
+      if take > count - done
+        take = count - done
+      end
+      var byteEnd int = utf8CharOffset(pad, take, who)
+      if byteEnd < 0
+        ret emptyStr()
+      end
+      libBufBytes(buf, strBytes(pad), byteEnd)
+      done += take
+    end
+    side += 1
+  end
+  clearError()
+  ret libBufToStr(buf)
+end
+
+fun rt_str_pad_left(s int, width int, pad int) int
+  ret strPadTo(s, width, pad, "str.padLeft", 0)
+end
+
+fun rt_str_pad_right(s int, width int, pad int) int
+  ret strPadTo(s, width, pad, "str.padRight", 1)
+end
+
+fun rt_str_center(s int, width int, pad int) int
+  ret strPadTo(s, width, pad, "str.center", 2)
+end
+
+// Grapheme cluster breaks: a practical subset of Unicode
+// UAX #29 covering combining marks, variation selectors, emoji
+// modifiers and ZWJ sequences, regional-indicator flag pairs,
+// Hangul jamo, spacing marks in the main Indic blocks, keycaps,
+// tag characters, and CR LF. Rare scripts may split where full
+// UAX #29 would join; see LIMITATIONS.
+fun graphemeExtend(cp int) bool
+  if cp >= 768 and cp <= 879
+    ret true
+  end
+  if cp >= 1155 and cp <= 1161
+    ret true
+  end
+  if cp >= 1425 and cp <= 1469
+    ret true
+  end
+  if cp >= 1471 and cp <= 1477
+    ret true
+  end
+  if cp >= 1479 and cp <= 1480
+    ret true
+  end
+  if cp >= 1611 and cp <= 1631
+    ret true
+  end
+  if cp == 1648
+    ret true
+  end
+  if cp >= 1750 and cp <= 1766
+    ret true
+  end
+  if cp >= 1767 and cp <= 1773
+    ret true
+  end
+  if cp >= 1774 and cp <= 1775
+    ret true
+  end
+  if cp >= 2304 and cp <= 2306
+    ret true
+  end
+  if cp == 2362
+    ret true
+  end
+  if cp >= 2364 and cp <= 2364
+    ret true
+  end
+  if cp >= 2369 and cp <= 2376
+    ret true
+  end
+  if cp >= 2377 and cp <= 2380
+    ret true
+  end
+  if cp == 2381
+    ret true
+  end
+  if cp >= 2385 and cp <= 2391
+    ret true
+  end
+  if cp >= 2402 and cp <= 2403
+    ret true
+  end
+  if cp >= 2433 and cp <= 2435
+    ret true
+  end
+  if cp >= 2492 and cp <= 2492
+    ret true
+  end
+  if cp >= 2494 and cp <= 2500
+    ret true
+  end
+  if cp >= 2503 and cp <= 2504
+    ret true
+  end
+  if cp >= 2507 and cp <= 2508
+    ret true
+  end
+  if cp >= 2510 and cp <= 2510
+    ret true
+  end
+  if cp >= 2519 and cp <= 2519
+    ret true
+  end
+  if cp >= 2530 and cp <= 2531
+    ret true
+  end
+  if cp >= 2561 and cp <= 2563
+    ret true
+  end
+  if cp >= 2620 and cp <= 2620
+    ret true
+  end
+  if cp >= 2622 and cp <= 2626
+    ret true
+  end
+  if cp >= 2631 and cp <= 2632
+    ret true
+  end
+  if cp >= 2635 and cp <= 2637
+    ret true
+  end
+  if cp >= 2641 and cp <= 2641
+    ret true
+  end
+  if cp >= 2672 and cp <= 2673
+    ret true
+  end
+  if cp >= 2677 and cp <= 2677
+    ret true
+  end
+  if cp >= 2689 and cp <= 2691
+    ret true
+  end
+  if cp >= 2748 and cp <= 2748
+    ret true
+  end
+  if cp >= 2750 and cp <= 2757
+    ret true
+  end
+  if cp >= 2759 and cp <= 2760
+    ret true
+  end
+  if cp >= 2763 and cp <= 2764
+    ret true
+  end
+  if cp >= 2765 and cp <= 2765
+    ret true
+  end
+  if cp >= 2786 and cp <= 2787
+    ret true
+  end
+  if cp >= 2817 and cp <= 2819
+    ret true
+  end
+  if cp >= 2876 and cp <= 2876
+    ret true
+  end
+  if cp >= 2878 and cp <= 2884
+    ret true
+  end
+  if cp >= 2887 and cp <= 2888
+    ret true
+  end
+  if cp >= 2891 and cp <= 2892
+    ret true
+  end
+  if cp >= 2893 and cp <= 2893
+    ret true
+  end
+  if cp >= 2902 and cp <= 2903
+    ret true
+  end
+  if cp >= 2946 and cp <= 2946
+    ret true
+  end
+  if cp >= 3008 and cp <= 3008
+    ret true
+  end
+  if cp >= 3021 and cp <= 3021
+    ret true
+  end
+  if cp >= 3072 and cp <= 3076
+    ret true
+  end
+  if cp >= 3134 and cp <= 3136
+    ret true
+  end
+  if cp >= 3142 and cp <= 3144
+    ret true
+  end
+  if cp >= 3146 and cp <= 3149
+    ret true
+  end
+  if cp >= 3157 and cp <= 3158
+    ret true
+  end
+  if cp >= 3170 and cp <= 3171
+    ret true
+  end
+  if cp >= 3201 and cp <= 3203
+    ret true
+  end
+  if cp >= 3260 and cp <= 3260
+    ret true
+  end
+  if cp >= 3263 and cp <= 3263
+    ret true
+  end
+  if cp >= 3264 and cp <= 3268
+    ret true
+  end
+  if cp >= 3270 and cp <= 3270
+    ret true
+  end
+  if cp >= 3274 and cp <= 3275
+    ret true
+  end
+  if cp >= 3277 and cp <= 3277
+    ret true
+  end
+  if cp >= 3285 and cp <= 3286
+    ret true
+  end
+  if cp >= 3298 and cp <= 3299
+    ret true
+  end
+  if cp >= 3328 and cp <= 3331
+    ret true
+  end
+  if cp >= 3387 and cp <= 3388
+    ret true
+  end
+  if cp >= 3390 and cp <= 3396
+    ret true
+  end
+  if cp >= 3398 and cp <= 3400
+    ret true
+  end
+  if cp >= 3402 and cp <= 3405
+    ret true
+  end
+  if cp >= 3415 and cp <= 3415
+    ret true
+  end
+  if cp >= 3426 and cp <= 3427
+    ret true
+  end
+  if cp >= 3457 and cp <= 3459
+    ret true
+  end
+  if cp >= 3530 and cp <= 3530
+    ret true
+  end
+  if cp >= 3535 and cp <= 3540
+    ret true
+  end
+  if cp >= 3542 and cp <= 3542
+    ret true
+  end
+  if cp >= 3544 and cp <= 3551
+    ret true
+  end
+  if cp >= 3570 and cp <= 3571
+    ret true
+  end
+  if cp >= 3633 and cp <= 3633
+    ret true
+  end
+  if cp >= 3636 and cp <= 3642
+    ret true
+  end
+  if cp >= 3655 and cp <= 3662
+    ret true
+  end
+  if cp >= 3761 and cp <= 3761
+    ret true
+  end
+  if cp >= 3764 and cp <= 3772
+    ret true
+  end
+  if cp >= 3784 and cp <= 3790
+    ret true
+  end
+  if cp >= 3864 and cp <= 3865
+    ret true
+  end
+  if cp >= 3893 and cp <= 3893
+    ret true
+  end
+  if cp >= 3895 and cp <= 3895
+    ret true
+  end
+  if cp >= 3897 and cp <= 3897
+    ret true
+  end
+  if cp >= 3902 and cp <= 3903
+    ret true
+  end
+  if cp >= 3953 and cp <= 3966
+    ret true
+  end
+  if cp >= 3968 and cp <= 3972
+    ret true
+  end
+  if cp >= 3974 and cp <= 3975
+    ret true
+  end
+  if cp >= 3981 and cp <= 3991
+    ret true
+  end
+  if cp >= 3993 and cp <= 4028
+    ret true
+  end
+  if cp == 4038
+    ret true
+  end
+  if cp >= 4141 and cp <= 4151
+    ret true
+  end
+  if cp >= 4153 and cp <= 4154
+    ret true
+  end
+  if cp >= 4157 and cp <= 4158
+    ret true
+  end
+  if cp >= 4182 and cp <= 4185
+    ret true
+  end
+  if cp >= 4190 and cp <= 4192
+    ret true
+  end
+  if cp >= 4209 and cp <= 4212
+    ret true
+  end
+  if cp >= 4226 and cp <= 4226
+    ret true
+  end
+  if cp >= 4228 and cp <= 4228
+    ret true
+  end
+  if cp >= 4230 and cp <= 4236
+    ret true
+  end
+  if cp >= 4253 and cp <= 4253
+    ret true
+  end
+  if cp >= 4957 and cp <= 4959
+    ret true
+  end
+  if cp >= 5906 and cp <= 5908
+    ret true
+  end
+  if cp >= 5938 and cp <= 5939
+    ret true
+  end
+  if cp >= 5970 and cp <= 5971
+    ret true
+  end
+  if cp >= 6002 and cp <= 6003
+    ret true
+  end
+  if cp >= 6068 and cp <= 6069
+    ret true
+  end
+  if cp >= 6071 and cp <= 6077
+    ret true
+  end
+  if cp >= 6086 and cp <= 6086
+    ret true
+  end
+  if cp >= 6089 and cp <= 6099
+    ret true
+  end
+  if cp >= 6109 and cp <= 6109
+    ret true
+  end
+  if cp >= 6155 and cp <= 6158
+    ret true
+  end
+  if cp >= 6277 and cp <= 6278
+    ret true
+  end
+  if cp >= 6313 and cp <= 6313
+    ret true
+  end
+  if cp >= 6432 and cp <= 6434
+    ret true
+  end
+  if cp >= 6439 and cp <= 6440
+    ret true
+  end
+  if cp >= 6441 and cp <= 6449
+    ret true
+  end
+  if cp >= 6450 and cp <= 6450
+    ret true
+  end
+  if cp >= 6457 and cp <= 6459
+    ret true
+  end
+  if cp >= 6679 and cp <= 6680
+    ret true
+  end
+  if cp == 6683
+    ret true
+  end
+  if cp >= 6741 and cp <= 6741
+    ret true
+  end
+  if cp >= 6742 and cp <= 6742
+    ret true
+  end
+  if cp >= 6744 and cp <= 6750
+    ret true
+  end
+  if cp >= 6752 and cp <= 6752
+    ret true
+  end
+  if cp >= 6754 and cp <= 6754
+    ret true
+  end
+  if cp >= 6757 and cp <= 6764
+    ret true
+  end
+  if cp >= 6771 and cp <= 6780
+    ret true
+  end
+  if cp >= 6783 and cp <= 6783
+    ret true
+  end
+  if cp >= 6832 and cp <= 6911
+    ret true
+  end
+  if cp >= 6964 and cp <= 6964
+    ret true
+  end
+  if cp >= 6966 and cp <= 6970
+    ret true
+  end
+  if cp >= 6972 and cp <= 6972
+    ret true
+  end
+  if cp >= 6978 and cp <= 6978
+    ret true
+  end
+  if cp >= 7019 and cp <= 7027
+    ret true
+  end
+  if cp >= 7040 and cp <= 7041
+    ret true
+  end
+  if cp >= 7073 and cp <= 7073
+    ret true
+  end
+  if cp >= 7074 and cp <= 7077
+    ret true
+  end
+  if cp >= 7078 and cp <= 7080
+    ret true
+  end
+  if cp >= 7081 and cp <= 7082
+    ret true
+  end
+  if cp >= 7083 and cp <= 7085
+    ret true
+  end
+  if cp >= 7142 and cp <= 7142
+    ret true
+  end
+  if cp >= 7144 and cp <= 7145
+    ret true
+  end
+  if cp >= 7149 and cp <= 7150
+    ret true
+  end
+  if cp >= 7151 and cp <= 7153
+    ret true
+  end
+  if cp >= 7154 and cp <= 7155
+    ret true
+  end
+  if cp >= 7203 and cp <= 7203
+    ret true
+  end
+  if cp >= 7376 and cp <= 7378
+    ret true
+  end
+  if cp >= 7380 and cp <= 7392
+    ret true
+  end
+  if cp >= 7394 and cp <= 7400
+    ret true
+  end
+  if cp >= 7405 and cp <= 7405
+    ret true
+  end
+  if cp >= 7412 and cp <= 7412
+    ret true
+  end
+  if cp >= 7416 and cp <= 7417
+    ret true
+  end
+  if cp >= 7616 and cp <= 7679
+    ret true
+  end
+  if cp >= 8400 and cp <= 8447
+    ret true
+  end
+  if cp >= 11503 and cp <= 11505
+    ret true
+  end
+  if cp >= 11647 and cp <= 11647
+    ret true
+  end
+  if cp >= 11744 and cp <= 11775
+    ret true
+  end
+  if cp >= 12330 and cp <= 12335
+    ret true
+  end
+  if cp >= 12441 and cp <= 12442
+    ret true
+  end
+  if cp >= 42607 and cp <= 42607
+    ret true
+  end
+  if cp >= 42612 and cp <= 42621
+    ret true
+  end
+  if cp >= 42654 and cp <= 42655
+    ret true
+  end
+  if cp >= 42736 and cp <= 42737
+    ret true
+  end
+  if cp >= 43010 and cp <= 43010
+    ret true
+  end
+  if cp >= 43014 and cp <= 43014
+    ret true
+  end
+  if cp >= 43019 and cp <= 43019
+    ret true
+  end
+  if cp >= 43043 and cp <= 43043
+    ret true
+  end
+  if cp >= 43045 and cp <= 43046
+    ret true
+  end
+  if cp >= 43052 and cp <= 43052
+    ret true
+  end
+  if cp >= 43065 and cp <= 43065
+    ret true
+  end
+  if cp >= 43204 and cp <= 43205
+    ret true
+  end
+  if cp >= 43232 and cp <= 43249
+    ret true
+  end
+  if cp >= 43335 and cp <= 43345
+    ret true
+  end
+  if cp >= 43392 and cp <= 43394
+    ret true
+  end
+  if cp >= 43443 and cp <= 43443
+    ret true
+  end
+  if cp >= 43456 and cp <= 43456
+    ret true
+  end
+  if cp >= 43493 and cp <= 43493
+    ret true
+  end
+  if cp >= 43561 and cp <= 43566
+    ret true
+  end
+  if cp >= 43569 and cp <= 43570
+    ret true
+  end
+  if cp >= 43573 and cp <= 43574
+    ret true
+  end
+  if cp >= 43587 and cp <= 43590
+    ret true
+  end
+  if cp >= 43596 and cp <= 43597
+    ret true
+  end
+  if cp >= 43643 and cp <= 43643
+    ret true
+  end
+  if cp >= 43696 and cp <= 43696
+    ret true
+  end
+  if cp >= 43743 and cp <= 43743
+    ret true
+  end
+  if cp >= 43755 and cp <= 43755
+    ret true
+  end
+  if cp >= 43766 and cp <= 43766
+    ret true
+  end
+  if cp >= 44005 and cp <= 44005
+    ret true
+  end
+  if cp >= 44008 and cp <= 44008
+    ret true
+  end
+  if cp >= 44013 and cp <= 44013
+    ret true
+  end
+  if cp >= 64286 and cp <= 64286
+    ret true
+  end
+  if cp >= 65024 and cp <= 65039
+    ret true
+  end
+  if cp >= 65056 and cp <= 65071
+    ret true
+  end
+  if cp >= 127995 and cp <= 127999
+    ret true
+  end
+  if cp >= 917536 and cp <= 917631
+    ret true
+  end
+  if cp >= 917760 and cp <= 917999
+    ret true
+  end
+  ret false
+end
+
+fun graphemeRegional(cp int) bool
+  ret cp >= 127462 and cp <= 127487
+end
+
+// True when a cluster break belongs before cp, given the
+// previous code point and the count of regional indicators
+// immediately before cp in the current cluster run.
+fun graphemeBreakBefore(prev int, cp int, riRun int) bool
+  if prev == 13 and cp == 10
+    ret false
+  end
+  if prev == 13 or prev == 10 or cp == 13 or cp == 10
+    ret true
+  end
+  if cp == 8205 or prev == 8205
+    ret false
+  end
+  if graphemeExtend(cp)
+    ret false
+  end
+  if graphemeRegional(cp) and graphemeRegional(prev) and riRun % 2 == 1
+    ret false
+  end
+  // Hangul jamo: L x (L|V|LV|LVT), (LV|V) x (V|T), (LVT|T) x T.
+  var prevL bool = prev >= 4352 and prev <= 4447
+  var prevV bool = prev >= 4448 and prev <= 4519
+  var prevT bool = prev >= 4520 and prev <= 4607
+  var cpV bool = cp >= 4448 and cp <= 4519
+  var cpT bool = cp >= 4520 and cp <= 4607
+  var prevLV bool = prev >= 44032 and prev <= 55203 and (prev - 44032) % 28 == 0
+  var prevLVT bool = prev >= 44032 and prev <= 55203 and (prev - 44032) % 28 != 0
+  if prevL and (cpV or cpT or (cp >= 44032 and cp <= 55203))
+    ret false
+  end
+  if (prevLV or prevV) and (cpV or cpT)
+    ret false
+  end
+  if (prevLVT or prevT) and cpT
+    ret false
+  end
+  ret true
+end
+
+// Byte offsets of cluster starts, plus the final end offset.
+// Returns a block {offsets, count} or 0 on invalid UTF-8.
+fun graphemeOffsets(s int, who str) int
+  var bad int = utf8BadOffset(s)
+  if bad >= 0
+    utf8Fail(who, bad)
+    ret 0
+  end
+  var b int = strBytes(s)
+  var n int = strLen(s)
+  var offsets int = gcAllocCommon((n + 2) * 8, 8, 1)
+  var count int = 0
+  var i int = 0
+  var prev int = -1
+  var riRun int = 0
+  while i < n
+    var cp int = utf8Decode(b, n, i)
+    if prev < 0 or graphemeBreakBefore(prev, cp, riRun)
+      raw.store64(offsets + count * 8, i)
+      count += 1
+      riRun = 0
+    end
+    if graphemeRegional(cp)
+      riRun += 1
+    else
+      riRun = 0
+    end
+    prev = cp
+    i += utf8CpLen(cp)
+  end
+  raw.store64(offsets + count * 8, n)
+  var outBlock int = gcAllocCommon(16, 0, 1)
+  raw.store64(outBlock, offsets)
+  raw.store64(outBlock + 8, count)
+  ret outBlock
+end
+
+fun rt_str_grapheme_len(s int) int
+  var info int = graphemeOffsets(s, "str.graphemeLen")
+  if info == 0
+    ret 0
+  end
+  clearError()
+  ret raw.load64(info + 8)
+end
+
+fun rt_str_graphemes(s int) int
+  var info int = graphemeOffsets(s, "str.graphemes")
+  if info == 0
+    ret rt_list_new(0)
+  end
+  var offsets int = raw.load64(info)
+  var count int = raw.load64(info + 8)
+  var result int = rt_list_new(count)
+  var i int = 0
+  while i < count
+    var a int = raw.load64(offsets + i * 8)
+    var b int = raw.load64(offsets + (i + 1) * 8)
+    rt_list_push(result, rt_str_new(strBytes(s) + a, b - a))
+    i += 1
+  end
+  clearError()
+  ret result
+end
+
+fun rt_str_grapheme_slice(s int, startPos int, endPos int) int
+  var info int = graphemeOffsets(s, "str.graphemeSlice")
+  if info == 0
+    ret emptyStr()
+  end
+  var offsets int = raw.load64(info)
+  var total int = raw.load64(info + 8)
+  if startPos < 0
+    startPos = 0
+  end
+  if endPos > total
+    endPos = total
+  end
+  if startPos > total
+    startPos = total
+  end
+  if endPos < startPos
+    endPos = startPos
+  end
+  var a int = raw.load64(offsets + startPos * 8)
+  var b int = raw.load64(offsets + endPos * 8)
+  clearError()
+  ret rt_str_new(strBytes(s) + a, b - a)
+end

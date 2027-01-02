@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SITE = os.path.join(ROOT, "website")
 DIST = os.path.join(SITE, "dist")
 GITHUB = "https://github.com/nardjay/born-language"
-VERSION = "3.1.0"
+VERSION = "3.3.0"
 
 # ---------------------------------------------------------------- css/js
 
@@ -271,6 +271,9 @@ LINK_MAP = {
  "SPEC.md": "docs.html", "LIMITATIONS.md": "limitations.html",
  "CHANGELOG.md": "changelog.html", "SECURITY.md": "limitations.html#security",
  "STABILITY.md": "stability.html",
+ "docs/STDLIB.md": "stdlib.html", "STDLIB.md": "stdlib.html",
+ "docs/FAQ.md": "faq.html", "FAQ.md": "faq.html",
+ "docs/TUTORIAL-FULL.md": "tutorial.html",
  "ROADMAP.md": f"{GITHUB}/blob/main/ROADMAP.md",
  "CONTRIBUTING.md": f"{GITHUB}/blob/main/CONTRIBUTING.md",
  "benchmarks/RESULTS.md": f"{GITHUB}/blob/main/benchmarks/RESULTS.md",
@@ -362,9 +365,11 @@ def render_md(text):
 # ------------------------------------------------------------------ pages
 
 NAV = [("index.html", "Home"), ("tutorial.html", "Tutorial"),
-       ("docs.html", "Docs"), ("examples.html", "Examples"),
+       ("docs.html", "Docs"), ("stdlib.html", "Stdlib"),
+       ("examples.html", "Examples"),
        ("playground.html", "Playground"),
-       ("download.html", "Download"), ("limitations.html", "Limitations")]
+       ("download.html", "Download"), ("faq.html", "FAQ"),
+       ("limitations.html", "Limitations")]
 
 def page(title, desc, body, active):
     links = "".join(
@@ -385,6 +390,7 @@ def page(title, desc, body, active):
 {body}
 <footer><div class="wrap"><span>Born {VERSION} — MIT license. Windows + Linux (x86-64), Android (ARM64), WebAssembly.</span>
 <nav><a href="tutorial.html">Tutorial</a><a href="docs.html">Docs</a>
+<a href="stdlib.html">Stdlib</a><a href="faq.html">FAQ</a>
 <a href="examples.html">Examples</a><a href="playground.html">Playground</a>
 <a href="download.html">Download</a>
 <a href="limitations.html">Limitations</a><a href="stability.html">Stability</a><a href="changelog.html">Changelog</a>
@@ -468,7 +474,7 @@ compiler and the runtime are written in Born itself.</p>
 </div><div>{codebox(HELLO, "hello.born")}</div></div>
 <div class="facts">
 <div class="fact"><b>0.20x</b><span>fib(32) time vs C (gcc -O2)</span></div>
-<div class="fact"><b>249 / 249</b><span>tests pass, both compilers</span></div>
+<div class="fact"><b>283 / 284</b><span>tests pass, both compilers (1 UDP case sandbox-skipped)</span></div>
 <div class="fact"><b>22.4 ms</b><span>for the Born compiler to compile the fib program (median)</span></div>
 <div class="fact"><b>~26 KB</b><span>size of a small program</span></div>
 <div class="fact"><b>Zero C</b><span>in shipped compiler and programs</span></div>
@@ -590,9 +596,14 @@ programs contain no C-compiled code.</p>
 <section><div class="wrap">
 <h2>Standard library</h2>
 <p class="sub">Imported per file, nothing loaded that you did not ask
-for. On the WebAssembly target, <code>net</code>/<code>gui</code>/
-<code>thread</code>/<code>server</code> are unsupported (compile
-error); the rest run in the browser playground.</p>
+for. All 276 public functions are documented with an example in
+the <a href="stdlib.html">standard library reference</a>,
+generated from the compiler's own signature table. On the
+WebAssembly target, <code>net</code>/<code>gui</code>/
+<code>thread</code>/<code>server</code>/<code>audio</code>/
+<code>notify</code>/<code>ffi</code>/<code>socket</code> are
+unsupported (compile error); the rest run in the browser
+playground.</p>
 <div class="stdlib">
 <div><code>fs</code> — read, write and append files, byte-exact IO</div>
 <div><code>net</code> — HTTP and HTTPS, certificates verified, redirects, IPv6</div>
@@ -605,8 +616,20 @@ error); the rest run in the browser playground.</p>
 <div><code>gui</code> — dark window: widgets, row/col layout, BMP/PNG images, menus, timers, pixel canvas (desktop and Android)</div>
 <div><code>thread</code> — real OS threads: spawn/join, mutexes, channels</div>
 <div><code>server</code> — HTTP/1.1 and HTTPS server, dual-stack IPv6+IPv4, keep-alive, strict size limits</div>
+<div><code>crypto</code> — SHA-256/HMAC, OS random bytes, hex/base64 (3.2.0)</div>
+<div><code>db</code> — embedded persistent store, binary-safe, CRC-checked (3.2.0)</div>
+<div><code>regex</code> — match/find/replace/split with bounded backtracking (3.2.0)</div>
+<div><code>zip</code> — deflate write, CRC-verified read, traversal names rejected (3.2.0)</div>
+<div><code>csv</code> — quoted fields, embedded newlines, CRLF (3.2.0)</div>
+<div><code>audio</code> / <code>notify</code> — tones, WAV, notifications; honest false where unavailable (3.2.0)</div>
+<div><code>game</code> — clamp, lerp, distance, rectangle/circle hit tests (3.2.0)</div>
+<div><code>ffi</code> — UNSAFE native .dll/.so calls with typed variants (3.2.0)</div>
+<div><code>socket</code> — raw TCP/UDP with timeouts, binary-safe (3.3.0)</div>
+<div><code>stream</code> — buffered file streams, line by line (3.3.0)</div>
+<div><code>big</code> / <code>dec</code> — exact big integers and decimals as strings (3.3.0)</div>
+<div><code>gc.pin</code> — pin a heap value for FFI pointers (3.3.0)</div>
 <div><code>born fmt</code> / <code>born check</code> — formatter and JSON diagnostics</div>
-<div><code>born add</code> / <code>born search</code> / <code>born install</code> — registry, git, and path packages with lockfile hashes</div>
+<div><code>born add</code> / <code>born search</code> / <code>born install</code> — registry, git, and path packages with lockfile hashes; direct <code>import "https://github.com/user/repo"</code> in code (3.3.0)</div>
 <div><code>born lsp</code> — language server for editors (diagnostics, completion, hover, definition)</div>
 <div><code>born debug</code> — interactive debugger (breakpoints, step/next/finish, print, backtrace)</div>
 </div>
@@ -618,10 +641,10 @@ GitHub Actions (Linux and Windows) on every push and is green.
 Windows output is verified under Wine and in CI; a run on a physical
 Windows PC is still to do. Releases are on
 <a href="{GITHUB}/releases">GitHub Releases</a>.
-Android (3.1.0) builds signed ARM64 APKs with a minimal Java host
+Android builds signed ARM64 APKs with a minimal Java host
 shell; Born Notes was tested on a real OPPO A18 — UI working,
 keyboard working, no crash. Memory
-is garbage-collected with a 512 MiB heap cap (128 MiB on Android),
+is garbage-collected with a 1 GiB heap cap (128 MiB on Android),
 and strings are bytes.
 The full list is in
 <a href="limitations.html">Limitations</a>.</div>
@@ -659,6 +682,12 @@ EXAMPLES = [
  ("net.born", "HTTP requests (import net)"),
  ("https.born", "HTTPS with certificate verification"),
  ("selfhost-ready.born", "Maps, args, bits and byte IO — the compiler toolkit"),
+ ("libs.born", "Library pack: crypto, db, regex, zip, csv, game (3.2.0)"),
+ ("ffi.born", "UNSAFE native library calls with ffi (3.2.0)"),
+ ("socket.born", "Raw TCP and UDP sockets (3.3.0)"),
+ ("stream.born", "Buffered file streams, 1000 lines (3.3.0)"),
+ ("gc-pin.born", "Pin a string for C with gc.pin (3.3.0)"),
+ ("big-dec.born", "Exact big/dec math, statistics, formatting, graphemes (3.3.0)"),
 ]
 
 def examples_page():
@@ -778,15 +807,16 @@ is the complete reference. Source, issues and releases live on
 FAQ = """
 <h2 id="faq">FAQ</h2>
 <h3>Is Born production-ready?</h3>
-<p>For your own tools and small apps, yes: self-hosted, 249/249 native tests
-(plus 127/127 applicable cases on the WebAssembly target),
+<p>For your own tools and small apps, yes: self-hosted, 283/284 native tests
+(the UDP loopback case is skipped in the build sandbox; plus
+139/139 applicable cases on the WebAssembly target),
 fuzz-tested, HTTPS client and server with verification, IPv6,
 Unicode strings, explicit errors, and a garbage
 collector that bounds long-running allocating programs. For large
-systems, read the limits above first: a 512 MiB heap cap (128 MiB
+systems, read the limits above first: a 1 GiB heap cap (128 MiB
 on Android) with
-stop-the-world pauses, byte strings with code-point (not
-grapheme-cluster) Unicode tools, no
+stop-the-world pauses, byte strings with code-point and
+grapheme-cluster Unicode tools, no
 physical-Windows-PC verification yet. Android is device-tested
 on an OPPO A18; other Android devices are not yet tested.</p>
 <h3>Does Born handle Unicode?</h3>
@@ -798,8 +828,11 @@ bytes, UTF-8 passes through files, HTTP and JSON unchanged), and the
 <code>str.validUtf8</code> and friends. Invalid UTF-8 is a catchable
 error naming the byte offset, never silently replaced.
 <code>str.upper</code>/<code>str.lower</code> handle ASCII and Latin-1
-letters. A character is one code point, not a grapheme cluster, and
-there is no locale handling yet. Try the Unicode preset in the
+letters. Since 3.3.0 <code>str.graphemes</code> /
+<code>str.graphemeLen</code> / <code>str.graphemeSlice</code>
+count user-perceived characters (flags, ZWJ emoji, combining
+marks stay together; a practical UAX #29 subset). There is no
+locale handling yet. Try the Unicode preset in the
 <a href="playground.html">playground</a>.</p>
 <h3>Where do I download Born?</h3>
 <p>Release zips are on
@@ -812,7 +845,7 @@ is also one command; see <a href="download.html">Download</a>.</p>
 programs contain no C-compiled code. A C++ compiler is only needed to
 build the bootstrap compiler the first time. The one exception to
 "all Born" is the Android APK host: a minimal Java Activity shell
-(about 8.2 KB of dex) hosts the Born ARM64 library over JNI, as
+(13,624 bytes of dex) hosts the Born ARM64 library over JNI, as
 host glue only — the same role JavaScript plays in the playground.
 Your app code, the runtime, and the GUI rendering are Born, and
 building an APK needs no Java toolchain.</p>
@@ -832,7 +865,13 @@ on x86-64 natively, plus WebAssembly for the browser console core.</p>
 real Born compiler compiled to WebAssembly on your device — no server,
 nothing uploaded. It is the console core: <code>net</code>,
 <code>gui</code>, <code>thread</code> and <code>server</code> are not
-supported on the wasm target, and <code>fs</code> is an in-memory file
+supported on the wasm target (nor are <code>audio</code>,
+<code>notify</code>, <code>ffi</code>, or <code>socket</code>;
+<code>crypto</code>, <code>db</code>, <code>regex</code>,
+<code>zip</code>, <code>csv</code>, <code>game</code>,
+<code>stream</code>, <code>big</code>, and <code>dec</code> do
+run there), and
+<code>fs</code> is an in-memory file
 system that starts empty on every run.</p>
 <h3>Is there a GUI?</h3>
 <p>Yes, since 2.5.0: <code>import gui</code> opens one dark window
@@ -863,6 +902,18 @@ errors stop in the debugger with variables inspectable.
 debug info. It is native-only (not wasm), variables are snapshots
 (no assignment from the prompt yet), and the full rules are in the
 spec, section 13.4.</p>
+<h3>Can Born call native libraries?</h3>
+<p>Yes, since 3.2.0, with <code>import ffi</code> — and it is
+<strong>unsafe</strong>. <code>ffi.load</code> loads a
+<code>.dll</code>/<code>.so</code>, and
+<code>callInt</code>/<code>callVoid</code>/<code>callStr</code>/
+<code>callFloat</code> call C functions by name (max 8
+arguments, no variadic/struct-by-value/callbacks). A wrong
+signature can crash your program, so only load libraries you
+trust. It is a compile error on WebAssembly. Since 3.3.0
+<code>gc.pin(value)</code> gives C a stable address for a Born
+string/list/map/record that survives garbage collection;
+<code>gc.unpin(addr)</code> releases it.</p>
 <h3>Is there a package manager?</h3>
 <p>Yes, since 2.8.0: dependencies are git URLs or local paths in a
 <code>born.toml</code>, imported as namespaces
@@ -871,7 +922,22 @@ spec, section 13.4.</p>
 name from a JSON registry index (<code>born search math</code>,
 <code>born add mathx</code>); the index is one file in the Born
 repository, anyone can host their own, and publishing is a pull
-request. Installing never runs package code.</p>
+request. Installing never runs package code. Since 3.3.0 you
+can also import a repo directly in code:
+<code>import "https://github.com/user/repo@v1.0.0"</code> —
+the first build fetches it into the cache and pins it in
+<code>born.lock</code>, later builds verify and work offline.</p>
+<h3>Raw sockets, large files, exact money?</h3>
+<p>Since 3.3.0: <code>import socket</code> is raw TCP/UDP with
+timeouts and binary-safe data (no TLS — <code>net</code>/
+<code>server</code> do HTTPS; compile error on WebAssembly).
+<code>import stream</code> reads and writes files through
+64 KiB buffers, a line at a time, on every target.
+<code>import big</code> and <code>import dec</code> do exact
+big-integer and decimal arithmetic on strings, so
+<code>dec.add("0.1", "0.2")</code> is <code>"0.3"</code>.
+Every function is in the
+<a href="stdlib.html">standard library reference</a>.</p>
 """
 
 # ------------------------------------------------------------- playground
@@ -978,14 +1044,37 @@ end
  {"name": "Unicode strings", "stdin": "", "code": """import str
 
 start
-  var text = "Kumusta 😀 ñ"
+  var text = "Hello 😀 ñ"
   out "bytes: {len(text)}"
   out "characters: {str.charLen(text)}"
-  out "character 8: {str.charAt(text, 8)}"
-  out "first word: {str.charSlice(text, 0, 7)}"
+  out "character 6: {str.charAt(text, 6)}"
+  out "first word: {str.charSlice(text, 0, 5)}"
+  out "graphemes: {str.graphemeLen("a👨‍👩‍👧b")}"
   out "reversed: {str.reverse(text)}"
   out "upper: {str.upper("café ñandú")}"
   out "valid UTF-8: {str.validUtf8(text)}"
+end
+"""},
+ {"name": "Exact numbers (3.3.0)", "stdin": "", "code": """import big
+import dec
+import math
+import str
+import stream
+
+start
+  out big.pow("2", 100)
+  out dec.add("0.1", "0.2")
+  out dec.mul("19.99", "3")
+  out math.fixed(2.675, 2)
+  out math.grouped(1234567)
+  out math.mean([1.0, 2.0, 3.0, 4.0])
+  out str.padLeft("42", 5, "0")
+  var w = stream.openWrite("notes.txt")
+  stream.writeLine(w, "buffered")
+  stream.close(w)
+  var r = stream.openRead("notes.txt")
+  out stream.readLine(r)
+  stream.close(r)
 end
 """},
  {"name": "Ask (input)", "stdin": "Xay\n20\n", "code": """start
@@ -1500,6 +1589,14 @@ def main():
             "Install Born, write hello, make a window app, build an Android APK. Short steps, copy-paste code.", "tutorial.html"),
         "docs.html": doc_page("SPEC.md", "Language spec — Born",
             "The complete Born language reference.", "docs.html", search=True),
+        "stdlib.html": doc_page("docs/STDLIB.md",
+            "Standard library reference — Born",
+            "Every Born standard library function (276) with an example, "
+            "generated from the compiler signature table.",
+            "stdlib.html", search=True),
+        "faq.html": doc_page("docs/FAQ.md", "FAQ — Born",
+            "Common questions about Born: install, targets, packages, "
+            "errors, and limits.", "faq.html", search=True),
         "examples.html": examples_page(),
         "playground.html": playground_page(),
         "download.html": download_page(),

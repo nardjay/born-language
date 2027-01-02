@@ -1795,6 +1795,218 @@ fun anModuleRt(key str) str
     ret "rt_server_close_client|i"
   else if key == "server.close"
     ret "rt_server_close|i"
+  else if key == "crypto.sha256"
+    ret "rt_crypto_sha256|i"
+  else if key == "crypto.sha256Bytes"
+    ret "rt_crypto_sha256_bytes|i"
+  else if key == "crypto.hmac"
+    ret "rt_crypto_hmac|ii"
+  else if key == "crypto.randomBytes"
+    ret "rt_crypto_random_bytes|i"
+  else if key == "crypto.hexEncode"
+    ret "rt_crypto_hex_encode|i"
+  else if key == "crypto.hexDecode"
+    ret "rt_crypto_hex_decode|i"
+  else if key == "crypto.base64Encode"
+    ret "rt_crypto_base64_encode|i"
+  else if key == "crypto.base64Decode"
+    ret "rt_crypto_base64_decode|i"
+  else if key == "crypto.base64EncodeBytes"
+    ret "rt_crypto_base64_encode_bytes|i"
+  else if key == "crypto.base64DecodeBytes"
+    ret "rt_crypto_base64_decode_bytes|i"
+  else if key == "db.open"
+    ret "rt_db_open|i"
+  else if key == "db.put"
+    ret "rt_db_put|iiii"
+  else if key == "db.get"
+    ret "rt_db_get|iii"
+  else if key == "db.has"
+    ret "rt_db_has|iii"
+  else if key == "db.delete"
+    ret "rt_db_delete|iii"
+  else if key == "db.keys"
+    ret "rt_db_keys|ii"
+  else if key == "db.count"
+    ret "rt_db_count|ii"
+  else if key == "db.tables"
+    ret "rt_db_tables|i"
+  else if key == "db.close"
+    ret "rt_db_close|i"
+  else if key == "regex.match"
+    ret "rt_regex_match|ii"
+  else if key == "regex.find"
+    ret "rt_regex_find|ii"
+  else if key == "regex.findAll"
+    ret "rt_regex_find_all|ii"
+  else if key == "regex.replace"
+    ret "rt_regex_replace|iii"
+  else if key == "regex.split"
+    ret "rt_regex_split|ii"
+  else if key == "zip.write"
+    ret "rt_zip_write|iii"
+  else if key == "zip.list"
+    ret "rt_zip_list|i"
+  else if key == "zip.read"
+    ret "rt_zip_read|ii"
+  else if key == "zip.has"
+    ret "rt_zip_has|ii"
+  else if key == "csv.parse"
+    ret "rt_csv_parse|i"
+  else if key == "csv.write"
+    ret "rt_csv_write|i"
+  else if key == "csv.parseLine"
+    ret "rt_csv_parse_line|i"
+  else if key == "csv.writeLine"
+    ret "rt_csv_write_line|i"
+  else if key == "audio.beep"
+    ret "rt_audio_beep|ii"
+  else if key == "audio.playWav"
+    ret "rt_audio_play_wav|i"
+  else if key == "notify.show"
+    ret "rt_notify_show|ii"
+  else if key == "game.clamp"
+    ret "rt_game_clamp|fff"
+  else if key == "game.lerp"
+    ret "rt_game_lerp|fff"
+  else if key == "game.distance"
+    ret "rt_game_distance|ffff"
+  else if key == "game.rectHit"
+    ret "rt_game_rect_hit|ffffffff"
+  else if key == "game.circleHit"
+    ret "rt_game_circle_hit|ffffff"
+  else if key == "ffi.load"
+    ret "rt_ffi_load|i"
+  else if key == "ffi.close"
+    ret "rt_ffi_close|i"
+  else if key == "ffi.has"
+    ret "rt_ffi_has|ii"
+  else if key == "ffi.callInt"
+    ret "rt_ffi_call_int|iii"
+  else if key == "ffi.callVoid"
+    ret "rt_ffi_call_void|iii"
+  else if key == "ffi.callStr"
+    ret "rt_ffi_call_str|iii"
+  else if key == "ffi.callFloat"
+    ret "rt_ffi_call_float|iii"
+  else if key == "ffi.cstr"
+    ret "rt_ffi_cstr|i"
+  else if key == "ffi.freeCstr"
+    ret "rt_ffi_free_cstr|i"
+  else if key == "ffi.readCstr"
+    ret "rt_ffi_read_cstr|i"
+  else if key == "gc.unpin"
+    ret "rt_gc_unpin|i"
+  else if key == "socket.connect"
+    ret "rt_socket_connect|ii"
+  else if key == "socket.listen"
+    ret "rt_socket_listen|i"
+  else if key == "socket.accept"
+    ret "rt_socket_accept|i"
+  else if key == "socket.send"
+    ret "rt_socket_send|ii"
+  else if key == "socket.recv"
+    ret "rt_socket_recv|ii"
+  else if key == "socket.udpBind"
+    ret "rt_socket_udp_bind|i"
+  else if key == "socket.sendTo"
+    ret "rt_socket_send_to|iiii"
+  else if key == "socket.recvFrom"
+    ret "rt_socket_recv_from|ii"
+  else if key == "socket.fromHost"
+    ret "rt_socket_from_host|i"
+  else if key == "socket.fromPort"
+    ret "rt_socket_from_port|i"
+  else if key == "socket.localPort"
+    ret "rt_socket_local_port|i"
+  else if key == "socket.setTimeout"
+    ret "rt_socket_set_timeout|ii"
+  else if key == "socket.close"
+    ret "rt_socket_close|i"
+  else if key == "stream.openRead"
+    ret "rt_stream_open_read|i"
+  else if key == "stream.openWrite"
+    ret "rt_stream_open_write|i"
+  else if key == "stream.openAppend"
+    ret "rt_stream_open_append|i"
+  else if key == "stream.readLine"
+    ret "rt_stream_read_line|i"
+  else if key == "stream.readBytes"
+    ret "rt_stream_read_bytes|ii"
+  else if key == "stream.write"
+    ret "rt_stream_write|ii"
+  else if key == "stream.writeBytes"
+    ret "rt_stream_write_bytes|ii"
+  else if key == "stream.writeLine"
+    ret "rt_stream_write_line|ii"
+  else if key == "stream.flush"
+    ret "rt_stream_flush|i"
+  else if key == "stream.eof"
+    ret "rt_stream_eof|i"
+  else if key == "stream.close"
+    ret "rt_stream_close|i"
+  else if key == "big.fromInt"
+    ret "rt_big_from_int|i"
+  else if key == "big.add"
+    ret "rt_big_add|ii"
+  else if key == "big.sub"
+    ret "rt_big_sub|ii"
+  else if key == "big.mul"
+    ret "rt_big_mul|ii"
+  else if key == "big.div"
+    ret "rt_big_div|ii"
+  else if key == "big.mod"
+    ret "rt_big_mod|ii"
+  else if key == "big.cmp"
+    ret "rt_big_cmp|ii"
+  else if key == "big.pow"
+    ret "rt_big_pow|ii"
+  else if key == "dec.add"
+    ret "rt_dec_add|ii"
+  else if key == "dec.sub"
+    ret "rt_dec_sub|ii"
+  else if key == "dec.mul"
+    ret "rt_dec_mul|ii"
+  else if key == "dec.div"
+    ret "rt_dec_div|iii"
+  else if key == "dec.round"
+    ret "rt_dec_round|ii"
+  else if key == "dec.cmp"
+    ret "rt_dec_cmp|ii"
+  else if key == "math.gcd"
+    ret "rt_math_gcd|ii"
+  else if key == "math.lcm"
+    ret "rt_math_lcm|ii"
+  else if key == "math.sum"
+    ret "rt_math_sum|i"
+  else if key == "math.mean"
+    ret "rt_math_mean|i"
+  else if key == "math.median"
+    ret "rt_math_median|i"
+  else if key == "math.variance"
+    ret "rt_math_variance|i"
+  else if key == "math.stddev"
+    ret "rt_math_stddev|i"
+  else if key == "math.minOf"
+    ret "rt_math_min_of|i"
+  else if key == "math.maxOf"
+    ret "rt_math_max_of|i"
+  else if key == "math.fixed"
+    ret "rt_math_fixed|fi"
+  else if key == "math.grouped"
+    ret "rt_math_grouped|i"
+  else if key == "str.padLeft"
+    ret "rt_str_pad_left|iii"
+  else if key == "str.padRight"
+    ret "rt_str_pad_right|iii"
+  else if key == "str.center"
+    ret "rt_str_center|iii"
+  else if key == "str.graphemes"
+    ret "rt_str_graphemes|i"
+  else if key == "str.graphemeLen"
+    ret "rt_str_grapheme_len|i"
+  else if key == "str.graphemeSlice"
+    ret "rt_str_grapheme_slice|iii"
   end
   ret ""
 end
@@ -2017,6 +2229,21 @@ fun anGenModuleCall(e Node)
     end
     anWord(2657484800)
     anGenFloatToInt()
+    ret
+  end
+  if key == "gc.pin"
+    var pinKind = 2
+    if e.kids[0].typ == "str"
+      pinKind = 0
+    else if isListType(e.kids[0].typ)
+      pinKind = 1
+    end
+    var pinBase = anEvalArgs(e.kids, [e.kids[0].typ])
+    anMovImm(0, pinKind)
+    anStoreTemp(pinBase + 1)
+    anTempDepth = pinBase + 2
+    anCallAt(0, "r:rt_gc_pin", "", pinBase, 2)
+    anTempDepth = pinBase
     ret
   end
   var info = anModuleRt(key)
@@ -2254,6 +2481,47 @@ fun anGenRawCall(e Node)
       anWord(2657484800)
     end
     anTempDepth = base7
+    ret
+  end
+  if fn == "callAddr" or fn == "callAddrF"
+    // Call a C function by address (ffi, AAPCS64): integer args
+    // in x0..x7, double args in d0..d7, fn in x16, blr x16.
+    var argNodesA list Node = []
+    var argTypesA list str = []
+    for i in 1..len(e.kids)
+      push(argNodesA, e.kids[i])
+      if fn == "callAddrF"
+        push(argTypesA, "float")
+      else
+        push(argTypesA, "int")
+      end
+    end
+    var fnNode list Node = [e.kids[0]]
+    var baseA = anEvalArgs(fnNode, ["int"])
+    var baseArgs = anTempDepth
+    for i in 0..len(argNodesA)
+      anTempDepth = baseArgs + i + 1
+      anGenExpr(argNodesA[i])
+      anConvert(argNodesA[i].typ, argTypesA[i])
+      anStoreTemp(baseArgs + i)
+    end
+    anTempDepth = baseArgs + len(argNodesA)
+    if fn == "callAddrF"
+      for i in 0..len(argNodesA)
+        anLoadSlot(16, anTempBase + baseArgs + i)
+        anWord(bit.or(2657550336, bit.or(bit.shl(16, 5), i)))
+      end
+    else
+      for i in 0..len(argNodesA)
+        anLoadSlot(i, anTempBase + baseArgs + i)
+      end
+    end
+    anLoadSlot(16, anTempBase + baseA)
+    anWord(bit.or(3594452992, bit.shl(16, 5)))
+    if fn == "callAddrF"
+      anWord(2657484800)
+    end
+    anTempDepth = baseA
     ret
   end
   if fn == "callPtr"

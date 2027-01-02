@@ -1891,6 +1891,166 @@ fun waModuleRt(key str) str
     ret "rt_gc_collections||i"
   else if key == "gc.allocations"
     ret "rt_gc_allocations||i"
+  else if key == "crypto.sha256"
+    ret "rt_crypto_sha256|i|i"
+  else if key == "crypto.sha256Bytes"
+    ret "rt_crypto_sha256_bytes|i|i"
+  else if key == "crypto.hmac"
+    ret "rt_crypto_hmac|ii|i"
+  else if key == "crypto.randomBytes"
+    ret "rt_crypto_random_bytes|i|i"
+  else if key == "crypto.hexEncode"
+    ret "rt_crypto_hex_encode|i|i"
+  else if key == "crypto.hexDecode"
+    ret "rt_crypto_hex_decode|i|i"
+  else if key == "crypto.base64Encode"
+    ret "rt_crypto_base64_encode|i|i"
+  else if key == "crypto.base64Decode"
+    ret "rt_crypto_base64_decode|i|i"
+  else if key == "crypto.base64EncodeBytes"
+    ret "rt_crypto_base64_encode_bytes|i|i"
+  else if key == "crypto.base64DecodeBytes"
+    ret "rt_crypto_base64_decode_bytes|i|i"
+  else if key == "db.open"
+    ret "rt_db_open|i|i"
+  else if key == "db.put"
+    ret "rt_db_put|iiii|i"
+  else if key == "db.get"
+    ret "rt_db_get|iii|i"
+  else if key == "db.has"
+    ret "rt_db_has|iii|i"
+  else if key == "db.delete"
+    ret "rt_db_delete|iii|i"
+  else if key == "db.keys"
+    ret "rt_db_keys|ii|i"
+  else if key == "db.count"
+    ret "rt_db_count|ii|i"
+  else if key == "db.tables"
+    ret "rt_db_tables|i|i"
+  else if key == "db.close"
+    ret "rt_db_close|i|v"
+  else if key == "regex.match"
+    ret "rt_regex_match|ii|i"
+  else if key == "regex.find"
+    ret "rt_regex_find|ii|i"
+  else if key == "regex.findAll"
+    ret "rt_regex_find_all|ii|i"
+  else if key == "regex.replace"
+    ret "rt_regex_replace|iii|i"
+  else if key == "regex.split"
+    ret "rt_regex_split|ii|i"
+  else if key == "zip.write"
+    ret "rt_zip_write|iii|i"
+  else if key == "zip.list"
+    ret "rt_zip_list|i|i"
+  else if key == "zip.read"
+    ret "rt_zip_read|ii|i"
+  else if key == "zip.has"
+    ret "rt_zip_has|ii|i"
+  else if key == "csv.parse"
+    ret "rt_csv_parse|i|i"
+  else if key == "csv.write"
+    ret "rt_csv_write|i|i"
+  else if key == "csv.parseLine"
+    ret "rt_csv_parse_line|i|i"
+  else if key == "csv.writeLine"
+    ret "rt_csv_write_line|i|i"
+  else if key == "game.clamp"
+    ret "rt_game_clamp|fff|f"
+  else if key == "game.lerp"
+    ret "rt_game_lerp|fff|f"
+  else if key == "game.distance"
+    ret "rt_game_distance|ffff|f"
+  else if key == "game.rectHit"
+    ret "rt_game_rect_hit|ffffffff|i"
+  else if key == "game.circleHit"
+    ret "rt_game_circle_hit|ffffff|i"
+  else if key == "gc.unpin"
+    ret "rt_gc_unpin|i|i"
+  else if key == "stream.openRead"
+    ret "rt_stream_open_read|i|i"
+  else if key == "stream.openWrite"
+    ret "rt_stream_open_write|i|i"
+  else if key == "stream.openAppend"
+    ret "rt_stream_open_append|i|i"
+  else if key == "stream.readLine"
+    ret "rt_stream_read_line|i|i"
+  else if key == "stream.readBytes"
+    ret "rt_stream_read_bytes|ii|i"
+  else if key == "stream.write"
+    ret "rt_stream_write|ii|i"
+  else if key == "stream.writeBytes"
+    ret "rt_stream_write_bytes|ii|i"
+  else if key == "stream.writeLine"
+    ret "rt_stream_write_line|ii|i"
+  else if key == "stream.flush"
+    ret "rt_stream_flush|i|i"
+  else if key == "stream.eof"
+    ret "rt_stream_eof|i|i"
+  else if key == "stream.close"
+    ret "rt_stream_close|i|i"
+  else if key == "big.fromInt"
+    ret "rt_big_from_int|i|i"
+  else if key == "big.add"
+    ret "rt_big_add|ii|i"
+  else if key == "big.sub"
+    ret "rt_big_sub|ii|i"
+  else if key == "big.mul"
+    ret "rt_big_mul|ii|i"
+  else if key == "big.div"
+    ret "rt_big_div|ii|i"
+  else if key == "big.mod"
+    ret "rt_big_mod|ii|i"
+  else if key == "big.cmp"
+    ret "rt_big_cmp|ii|i"
+  else if key == "big.pow"
+    ret "rt_big_pow|ii|i"
+  else if key == "dec.add"
+    ret "rt_dec_add|ii|i"
+  else if key == "dec.sub"
+    ret "rt_dec_sub|ii|i"
+  else if key == "dec.mul"
+    ret "rt_dec_mul|ii|i"
+  else if key == "dec.div"
+    ret "rt_dec_div|iii|i"
+  else if key == "dec.round"
+    ret "rt_dec_round|ii|i"
+  else if key == "dec.cmp"
+    ret "rt_dec_cmp|ii|i"
+  else if key == "math.gcd"
+    ret "rt_math_gcd|ii|i"
+  else if key == "math.lcm"
+    ret "rt_math_lcm|ii|i"
+  else if key == "math.sum"
+    ret "rt_math_sum|i|f"
+  else if key == "math.mean"
+    ret "rt_math_mean|i|f"
+  else if key == "math.median"
+    ret "rt_math_median|i|f"
+  else if key == "math.variance"
+    ret "rt_math_variance|i|f"
+  else if key == "math.stddev"
+    ret "rt_math_stddev|i|f"
+  else if key == "math.minOf"
+    ret "rt_math_min_of|i|f"
+  else if key == "math.maxOf"
+    ret "rt_math_max_of|i|f"
+  else if key == "math.fixed"
+    ret "rt_math_fixed|fi|i"
+  else if key == "math.grouped"
+    ret "rt_math_grouped|i|i"
+  else if key == "str.padLeft"
+    ret "rt_str_pad_left|iii|i"
+  else if key == "str.padRight"
+    ret "rt_str_pad_right|iii|i"
+  else if key == "str.center"
+    ret "rt_str_center|iii|i"
+  else if key == "str.graphemes"
+    ret "rt_str_graphemes|i|i"
+  else if key == "str.graphemeLen"
+    ret "rt_str_grapheme_len|i|i"
+  else if key == "str.graphemeSlice"
+    ret "rt_str_grapheme_slice|iii|i"
   end
   ret ""
 end
@@ -2206,9 +2366,24 @@ fun waGenModuleCall(e Node)
     waGenFloatToInt()
     ret
   end
+  if key == "gc.pin"
+    var pinKind = 2
+    if e.kids[0].typ == "str"
+      pinKind = 0
+    else if isListType(e.kids[0].typ)
+      pinKind = 1
+    end
+    var pinBase = waEvalArgs(e.kids, [e.kids[0].typ])
+    waI64Const(pinKind)
+    waStoreTemp(pinBase + 1)
+    waTempDepth = pinBase + 2
+    waCallRtAt("rt_gc_pin", pinBase, "ii", "i", true)
+    waTempDepth = pinBase
+    ret
+  end
   var info = waModuleRt(key)
   if info == ""
-    if waStartsWith(key, "net.") or waStartsWith(key, "gui.") or waStartsWith(key, "thread.") or waStartsWith(key, "server.")
+    if waStartsWith(key, "net.") or waStartsWith(key, "gui.") or waStartsWith(key, "thread.") or waStartsWith(key, "server.") or waStartsWith(key, "socket.")
       var mod = str.slice(key, 0, str.indexOf(key, "."))
       compileError(e.file, e.line, e.col, "module '" + mod + "' is not supported on the wasm target")
     end
@@ -2462,7 +2637,7 @@ fun waGenRawCall(e Node)
     waI64Const(0)
     ret
   end
-  if fn == "syscall" or fn == "call" or fn == "callPtr" or fn == "cloneCall"
+  if fn == "syscall" or fn == "call" or fn == "callF" or fn == "callAddr" or fn == "callAddrF" or fn == "callPtr" or fn == "cloneCall"
     for kid in e.kids
       if kid.kind != "StrLit"
         waGenExpr(kid)
@@ -3430,7 +3605,7 @@ end
 
 fun waCheckUnsupported(prog Program)
   for entry in prog.imports
-    if entry == "net" or entry == "gui" or entry == "thread" or entry == "server"
+    if entry == "net" or entry == "gui" or entry == "thread" or entry == "server" or entry == "audio" or entry == "notify" or entry == "ffi" or entry == "socket"
       var file = ""
       var line = 1
       var col = 1
@@ -4027,12 +4202,13 @@ fun waAssembleModule(imports list WaChunk, defined list WaChunk, rtChunks list W
     waUlebInto(payload, c.typeIdx)
   end
   waSection(buf, 3, payload)
-  // Memory: initial 1024 pages, max 9216.
+  // Memory: initial 2048 pages (128 MiB), max 17664 pages
+  // (heap end 0x45000000; see platform-wasm.born memory map).
   payload = []
   waUlebInto(payload, 1)
   push(payload, 1)
-  waUlebInto(payload, 1024)
-  waUlebInto(payload, 9216)
+  waUlebInto(payload, 2048)
+  waUlebInto(payload, 17664)
   waSection(buf, 5, payload)
   // Globals: sp, fail flag, call depth (i32 mutable).
   payload = []

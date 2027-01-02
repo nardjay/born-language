@@ -18,7 +18,7 @@
 //   map    { len, cap, entryLen, entries, slots, slotCap, slotUsed }
 //   record block of 64-bit fields
 // Memory is managed by a conservative, non-moving mark-sweep garbage
-// collector over one 512 MiB OS region (see "init/gc" below). Every
+// collector over one 1 GiB OS region (see "init/gc" below). Every
 // allocation has a 16-byte header; user pointers stay valid for the
 // life of the object and cycles are collected. `import gc` exposes
 // gc.collect() and heap statistics to programs.
@@ -81,12 +81,12 @@ var gMainStackLow int = 0
 var gMainHandle int = 0
 var gCtxBuf int = 0
 // GC state. gHeap is the bump top, gHeapEnd the heap end; the heap
-// base is always gHeapEnd - gHeapSize (fixed 512 MiB heap), so no
+// base is always gHeapEnd - gHeapSize (fixed 1 GiB heap), so no
 // global ever holds the heap base itself (it would look like a root
 // pointer to the first block when runtime globals are scanned).
 // gGcMeta points at the GC metadata region outside the heap.
 var gGcMeta int = 0
-var gHeapSize int = 536870912
+var gHeapSize int = 1073741824
 var gGcReady int = 0
 var gGcInProgress int = 0
 var gGcBytesSince int = 0
@@ -102,6 +102,14 @@ var gGcAllocFlags int = 0
 var gGcBitmapTop int = 0
 var gUserGlobals int = 0
 var gUserGlobalsCount int = 0
+// Pinned objects (gc.pin, 3.3.0): a GC-allocated table block
+// { count, cap, entries... }, each entry 3 words { object,
+// returned address, refcount }. The table is a runtime global,
+// so the collector scans it and every pinned object (and what
+// it references) stays alive until gc.unpin drops the count to
+// zero. The collector is non-moving, so a pinned address never
+// changes while pinned.
+var gPinTable int = 0
 
 // ---------------------------------------------------------------- memory
 
@@ -575,7 +583,7 @@ end
 //
 // Conservative, non-moving mark-sweep garbage collector (2.4.0).
 //
-// Heap: one 512 MiB OS region. Every allocation is a block with a
+// Heap: one 1 GiB OS region. Every allocation is a block with a
 // 16-byte header immediately before the user pointer:
 //   header word 0: total block size (multiple of 16, at least 32)
 //                  | flags (1 = free, 2 = mark epoch bit: a block
@@ -638,10 +646,10 @@ end
 // then a clean out-of-memory error, catchable in try). Programs may
 // also call gc.collect() explicitly.
 //
-// Metadata region layout (21 MiB, outside the heap):
+// Metadata region layout (about 24.25 MiB, outside the heap):
 //   +0        free-list heads, 128 entries (size classes)
 //   +1024     nonempty-class bitmap, 2 words
-//   +4096     summary bitmap, 65536 bytes
+//   +4096     summary bitmap, 131072 bytes
 //   +131072   block-start bitmap, 4194304 bytes
 //   +4325376  mark stack, 16777216 bytes (2097152 block addresses)
 
@@ -687,7 +695,7 @@ end
 fun gcSetStartBit(block int)
   var unit int = raw.ushr(block - gcHeapBase(), 4)
   var wi int = raw.ushr(unit, 6)
-  var addr int = gGcMeta + 131072 + wi * 8
+  var addr int = gGcMeta + 262144 + wi * 8
   raw.store64(addr, raw.bor(raw.load64(addr), raw.shl(1, raw.band(unit, 63))))
   var si int = raw.ushr(wi, 6)
   var saddr int = gGcMeta + 4096 + si * 8
@@ -697,7 +705,7 @@ end
 fun gcClearStartBit(block int)
   var unit int = raw.ushr(block - gcHeapBase(), 4)
   var wi int = raw.ushr(unit, 6)
-  var addr int = gGcMeta + 131072 + wi * 8
+  var addr int = gGcMeta + 262144 + wi * 8
   var w int = raw.band(raw.load64(addr), raw.bnot(raw.shl(1, raw.band(unit, 63))))
   raw.store64(addr, w)
   if w == 0
@@ -720,7 +728,7 @@ fun gcClearStartRange(from int, upto int)
   var wi int = raw.ushr(firstUnit, 6)
   var lastWi int = raw.ushr(endUnit - 1, 6)
   while wi <= lastWi
-    var addr int = gGcMeta + 131072 + wi * 8
+    var addr int = gGcMeta + 262144 + wi * 8
     var w int = raw.load64(addr)
     var keep int = 0
     if wi == raw.ushr(firstUnit, 6)
@@ -747,7 +755,7 @@ fun gcClearStartRange(from int, upto int)
 end
 
 fun gcStartBitAt(unit int) bool
-  var w int = raw.load64(gGcMeta + 131072 + raw.ushr(unit, 6) * 8)
+  var w int = raw.load64(gGcMeta + 262144 + raw.ushr(unit, 6) * 8)
   ret raw.band(w, raw.shl(1, raw.band(unit, 63))) != 0
 end
 
@@ -809,7 +817,7 @@ fun gcFindBlock(p int, base int) int
   if bit != 63
     mask = raw.shl(1, bit + 1) - 1
   end
-  var w int = raw.band(raw.load64(gGcMeta + 131072 + wi * 8), mask)
+  var w int = raw.band(raw.load64(gGcMeta + 262144 + wi * 8), mask)
   while w == 0
     // Skip to the previous nonzero bitmap word via the summary.
     var si int = raw.ushr(wi, 6)
@@ -827,7 +835,7 @@ fun gcFindBlock(p int, base int) int
       sw = raw.load64(gGcMeta + 4096 + si * 8)
     end
     wi = si * 64 + gcHighestBit(sw)
-    w = raw.load64(gGcMeta + 131072 + wi * 8)
+    w = raw.load64(gGcMeta + 262144 + wi * 8)
   end
   var block int = base + (wi * 64 + gcHighestBit(w)) * 16
   if p >= block + gcBlockSize(block)
@@ -850,7 +858,7 @@ fun gcConsider(p int, base int)
     ret
   end
   if gGcMarkTop < 2097152
-    raw.store64(gGcMeta + 4325376 + gGcMarkTop * 8, block)
+    raw.store64(gGcMeta + 8650752 + gGcMarkTop * 8, block)
     gGcMarkTop += 1
   else
     gGcOverflow = 1
@@ -861,7 +869,7 @@ end
 // common case (a user pointer one unit past its block start) is
 // resolved inline; anything else goes through gcConsider.
 fun gcScanRange(from int, upto int, base int, bump int)
-  var bitmap int = gGcMeta + 131072
+  var bitmap int = gGcMeta + 262144
   var epoch int = gGcMarkEpoch
   var unmarked int = gGcAllocFlags
   var top int = gGcMarkTop
@@ -895,7 +903,7 @@ fun gcScanRange(from int, upto int, base int, bump int)
           // nothing to drain from them.
           if raw.band(hdr, 8) == 0
             if top < 2097152
-              raw.store64(gGcMeta + 4325376 + top * 8, block)
+              raw.store64(gGcMeta + 8650752 + top * 8, block)
               top += 1
             else
               gGcOverflow = 1
@@ -913,7 +921,7 @@ end
 // potential pointers (same inline fast path as gcScanRange; this
 // loop runs once per live block, so it does not call out per block).
 fun gcDrain(base int, bump int)
-  var bitmap int = gGcMeta + 131072
+  var bitmap int = gGcMeta + 262144
   var epoch int = gGcMarkEpoch
   var unmarked int = gGcAllocFlags
   var top int = gGcMarkTop
@@ -921,7 +929,7 @@ fun gcDrain(base int, bump int)
   var lastBw int = 0
   while top > 0
     top -= 1
-    var block int = raw.load64(gGcMeta + 4325376 + top * 8)
+    var block int = raw.load64(gGcMeta + 8650752 + top * 8)
     var hdr int = raw.load64(block)
     // Only scan blocks are ever pushed (see gcScanRange/gcConsider).
     var p int = block + 16
@@ -951,7 +959,7 @@ fun gcDrain(base int, bump int)
               raw.store64(target, raw.bor(raw.band(thdr, raw.bnot(2)), epoch))
             if raw.band(thdr, 8) == 0
               if top < 2097152
-                raw.store64(gGcMeta + 4325376 + top * 8, target)
+                raw.store64(gGcMeta + 8650752 + top * 8, target)
                 top += 1
               else
                 gGcOverflow = 1
@@ -976,7 +984,7 @@ fun gcBitmapCatchUp(upto int)
     ret
   end
   var base int = gcHeapBase()
-  var bitmap int = gGcMeta + 131072
+  var bitmap int = gGcMeta + 262144
   var wi int = -1
   var bw int = 0
   while p < upto
@@ -1157,7 +1165,7 @@ fun gcAllocCommon(size int, noscan int, zero int) int
   // so the lock is released before oomThrow unwinds (an unwind
   // while holding the allocator lock would deadlock every later
   // allocation). Single-threaded programs skip the lock entirely.
-  if size < 0 or size > 536870912 - 16
+  if size < 0 or size > 1073741824 - 16
     oomThrow()
     ret 0
   end
@@ -1200,7 +1208,7 @@ fun gcAllocInner(size int, noscan int, zero int) int
     // that bound the search below reuses free space first, which
     // keeps garbage-heavy programs' heap (and RSS) bounded by a
     // small multiple of live data instead of growing to the full
-    // 512 MiB region before reusing anything.
+    // 1 GiB region before reusing anything.
     if need <= 512 and gGcMeta != 0
       var fc int = raw.ushr(need, 4) - 2
       var fhead int = raw.load64(gGcMeta + fc * 8)
@@ -1331,7 +1339,7 @@ fun gcAllocInner(size int, noscan int, zero int) int
               raw.store64(rem, raw.bor(remSize, 1))
               var runit int = raw.ushr(rem - base, 4)
               var rwi int = raw.ushr(runit, 6)
-              var raddr int = gGcMeta + 131072 + rwi * 8
+              var raddr int = gGcMeta + 262144 + rwi * 8
               var roldw int = raw.load64(raddr)
               raw.store64(raddr, raw.bor(roldw, raw.shl(1, raw.band(runit, 63))))
               if roldw == 0
@@ -1410,7 +1418,7 @@ end
 // unchanged) user pointer; noscan must match the block's existing
 // no-scan classification.
 fun gcGrow(user int, copyBytes int, newSize int, noscan int) int
-  if newSize < 0 or newSize > 536870912 - 16
+  if newSize < 0 or newSize > 1073741824 - 16
     oomThrow()
     ret 0
   end
@@ -1586,7 +1594,7 @@ end
 // reporting out of memory, so this is only a pre-check for callers
 // that prefer a library error over an out-of-memory throw.
 fun allocWouldOom(size int) bool
-  if size < 0 or size > 536870912 - 16
+  if size < 0 or size > 1073741824 - 16
     ret true
   end
   var need int = raw.band(size + 31, raw.bnot(15))
@@ -1612,7 +1620,7 @@ fun rt_init(initialStack int, userGlobals int, userGlobalsCount int)
   // initializer code), so GC state with a nonzero start value is
   // set here, before the first allocation.
   gGcThreshold = 8388608
-  gHeapSize = 536870912
+  gHeapSize = 1073741824
   gGcMarkEpoch = 2
   gInitialStack = initialStack
   gUserGlobals = userGlobals
@@ -1648,7 +1656,7 @@ fun rt_init(initialStack int, userGlobals int, userGlobalsCount int)
   if gMainStackTop != 0
     raw.store64(gThreadSlots + 32, gMainStackTop)
   end
-  // Android apps can refuse a 512 MiB mmap (virtual-memory
+  // Android apps can refuse a large mmap (virtual-memory
   // limits on low-RAM phones); shrink until one succeeds.
   var size int = gHeapSize
   gHeap = platArena(size)
@@ -1664,7 +1672,7 @@ fun rt_init(initialStack int, userGlobals int, userGlobalsCount int)
   gHeapEnd = gHeap + size
   gMemCommitted = platCommittedEnd()
   gGcBitmapTop = gHeap
-  gGcMeta = platArena(22020096)
+  gGcMeta = platArena(25427968)
   if gGcMeta == 0
     platWrite(2, litBytes("runtime error: cannot allocate memory\n"), 38)
     platExit(1)
@@ -1739,6 +1747,99 @@ end
 fun rt_gc_allocations() int
   clearError()
   ret gGcAllocations
+end
+
+// gc.pin(value) / gc.unpin(addr) (3.3.0, UNSAFE like ffi): pin a
+// heap object so C code reached through ffi can hold its address
+// across garbage collections. kind is chosen by the checker from
+// the value's type: 0 str (address of the NUL-terminated bytes;
+// the byte length sits at addr - 8), 1 list (address of the
+// element array, one 8-byte slot per element; growing the list
+// may move the array, so do not push while pinned), 2 map/record
+// (address of the object; record fields are 8-byte slots in
+// declaration order, maps are opaque). Pinning the same object
+// again returns the same address and raises the count; unpin
+// lowers it and returns false when addr is not pinned (a double
+// unpin is false, never a crash). C must not use the address
+// after the last unpin, and must not write past the object's
+// size: pinning keeps memory alive, it does not make raw access
+// safe.
+fun rt_gc_pin(obj int, kind int) int
+  clearError()
+  var addr int = obj
+  if kind == 0
+    addr = obj + 8
+  else if kind == 1
+    addr = raw.load64(obj + 16)
+  end
+  allocLock()
+  if gPinTable == 0
+    var table int = gcAllocCommon(16 + 16 * 24, 0, 1)
+    raw.store64(table, 0)
+    raw.store64(table + 8, 16)
+    gPinTable = table
+  end
+  var count int = raw.load64(gPinTable)
+  var i int = 0
+  while i < count
+    var entry int = gPinTable + 16 + i * 24
+    if raw.load64(entry) == obj and raw.load64(entry + 8) == addr
+      raw.store64(entry + 16, raw.load64(entry + 16) + 1)
+      allocUnlock()
+      ret addr
+    end
+    i += 1
+  end
+  var cap int = raw.load64(gPinTable + 8)
+  if count >= cap
+    var ncap int = cap * 2
+    var grown int = gcAllocCommon(16 + ncap * 24, 0, 1)
+    memCopy(grown, gPinTable, 16 + count * 24)
+    raw.store64(grown + 8, ncap)
+    gPinTable = grown
+  end
+  var slot int = gPinTable + 16 + count * 24
+  raw.store64(slot, obj)
+  raw.store64(slot + 8, addr)
+  raw.store64(slot + 16, 1)
+  raw.store64(gPinTable, count + 1)
+  allocUnlock()
+  ret addr
+end
+
+fun rt_gc_unpin(addr int) int
+  clearError()
+  if gPinTable == 0 or addr == 0
+    ret 0
+  end
+  allocLock()
+  var count int = raw.load64(gPinTable)
+  var i int = 0
+  while i < count
+    var entry int = gPinTable + 16 + i * 24
+    if raw.load64(entry + 8) == addr
+      var refs int = raw.load64(entry + 16) - 1
+      if refs > 0
+        raw.store64(entry + 16, refs)
+        allocUnlock()
+        ret 1
+      end
+      // Drop the entry: move the last one into its place.
+      var last int = gPinTable + 16 + (count - 1) * 24
+      raw.store64(entry, raw.load64(last))
+      raw.store64(entry + 8, raw.load64(last + 8))
+      raw.store64(entry + 16, raw.load64(last + 16))
+      raw.store64(last, 0)
+      raw.store64(last + 8, 0)
+      raw.store64(last + 16, 0)
+      raw.store64(gPinTable, count - 1)
+      allocUnlock()
+      ret 1
+    end
+    i += 1
+  end
+  allocUnlock()
+  ret 0
 end
 
 // ---------------------------------------------------------------- strings

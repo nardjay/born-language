@@ -1526,6 +1526,45 @@ fun lspModuleDoc(mod str) str
   if mod == "server"
     ret "HTTP/1.1 server with keep-alive and strict size limits; one thread per client."
   end
+  if mod == "crypto"
+    ret "SHA-256, HMAC-SHA256, OS random bytes, hex and base64."
+  end
+  if mod == "db"
+    ret "Embedded persistent key-value store: tables of string keys to binary-safe string values in one file."
+  end
+  if mod == "regex"
+    ret "Regular expressions: match/find/findAll/replace/split with classes, groups, alternation, and bounded backtracking."
+  end
+  if mod == "zip"
+    ret "Zip archives: write with deflate, list/read/has with CRC verification. Unsafe entry names are rejected."
+  end
+  if mod == "csv"
+    ret "CSV text: parse/write rows with quoted fields, commas, CRLF, and embedded newlines."
+  end
+  if mod == "audio"
+    ret "Tone and WAV playback where the platform has audio output; honest false where it does not."
+  end
+  if mod == "notify"
+    ret "Desktop/Android notifications where available; honest false where not."
+  end
+  if mod == "game"
+    ret "Pure game math helpers: clamp, lerp, distance, rectangle and circle hit tests."
+  end
+  if mod == "ffi"
+    ret "UNSAFE foreign functions: load a native .dll/.so and call C functions. Wrong signatures can crash the program."
+  end
+  if mod == "socket"
+    ret "Raw TCP and UDP sockets: connect/listen/accept/send/recv, udpBind/sendTo/recvFrom, timeouts. Binary-safe strings. Not on wasm."
+  end
+  if mod == "stream"
+    ret "Buffered file streams: openRead/openWrite/openAppend, readLine/readBytes, write/writeLine, flush/close. Works on wasm too."
+  end
+  if mod == "big"
+    ret "Exact arbitrary-precision integers as decimal strings: add/sub/mul/div/mod/cmp/pow/fromInt."
+  end
+  if mod == "dec"
+    ret "Exact fixed-point decimals as strings (money-safe): add/sub/mul/div/round/cmp with scale preserved."
+  end
   ret ""
 end
 
@@ -1594,6 +1633,9 @@ fun lspInitStdDocs()
   lspStdDocs["json.escape"] = "text with JSON special characters escaped."
   lspStdDocs["json.quote"] = "text escaped and wrapped in double quotes, as a JSON string."
   lspStdDocs["math.sqrt"] = "Square root."
+  lspStdDocs["math.abs"] = "Absolute value of an int or float."
+  lspStdDocs["math.min"] = "Smaller of two numbers."
+  lspStdDocs["math.max"] = "Larger of two numbers."
   lspStdDocs["math.pow"] = "base raised to exp."
   lspStdDocs["math.sin"] = "Sine of radians."
   lspStdDocs["math.cos"] = "Cosine of radians."
@@ -1685,6 +1727,131 @@ fun lspInitStdDocs()
   lspStdDocs["gui.keyPressed"] = "Whether the last key event was a press (not release)."
   lspStdDocs["gui.keyHeld"] = "Whether a key code is currently held down."
   lspStdDocs["gui.imagePixelAt"] = "Loaded image pixel as A<<24|R<<16|G<<8|B, or -1 outside."
+  lspStdDocs["gui.checkbox"] = "Create a checkbox with a label; returns the widget id."
+  lspStdDocs["gui.list"] = "Create a selectable list box; returns the widget id."
+  lspStdDocs["gui.listAdd"] = "Append a row to a list box."
+  lspStdDocs["gui.listClear"] = "Remove all rows from a list box."
+  lspStdDocs["gui.selected"] = "Selected row index of a list box, or -1."
+  lspStdDocs["gui.setText"] = "Set the text of a label, button, input, or checkbox."
+  lspStdDocs["gui.text"] = "Current text of a label, button, input, or checkbox."
+  lspStdDocs["gui.setChecked"] = "Set a checkbox state."
+  lspStdDocs["gui.checked"] = "Whether a checkbox is checked."
+  lspStdDocs["gui.clicked"] = "Whether this button was clicked in the last poll."
+  lspStdDocs["gui.changed"] = "Whether this input or checkbox changed in the last poll."
+  lspStdDocs["gui.close"] = "Close the window; the next gui.poll returns false."
+  lspStdDocs["gui.width"] = "Current window client width in pixels."
+  lspStdDocs["gui.height"] = "Current window client height in pixels."
+  lspStdDocs["thread.sleep"] = "Sleep the current thread for ms milliseconds."
+  lspStdDocs["thread.yield"] = "Yield the CPU to another thread."
+  lspStdDocs["thread.id"] = "Id of the current thread (main thread is 0)."
+  lspStdDocs["thread.close"] = "Close a channel; blocked receivers wake with an error."
+  lspStdDocs["crypto.sha256"] = "SHA-256 of text as lowercase hex."
+  lspStdDocs["crypto.sha256Bytes"] = "SHA-256 of bytes as a list of 32 bytes."
+  lspStdDocs["crypto.hmac"] = "HMAC-SHA256 of msg under key, as lowercase hex."
+  lspStdDocs["crypto.randomBytes"] = "n bytes from the OS random source. Fails clearly where none exists (wasm)."
+  lspStdDocs["crypto.hexEncode"] = "Bytes as lowercase hex text."
+  lspStdDocs["crypto.hexDecode"] = "Hex text (either case) as bytes. Invalid hex is an error."
+  lspStdDocs["crypto.base64Encode"] = "Text as base64."
+  lspStdDocs["crypto.base64Decode"] = "Base64 as text. Invalid base64 is an error."
+  lspStdDocs["crypto.base64EncodeBytes"] = "Bytes as base64."
+  lspStdDocs["crypto.base64DecodeBytes"] = "Base64 as bytes. Invalid base64 is an error."
+  lspStdDocs["db.open"] = "Open (or create) an embedded database file; returns the handle. A corrupt file is an error."
+  lspStdDocs["db.put"] = "Store value under table/key and persist it. Binary-safe."
+  lspStdDocs["db.get"] = "Value for table/key. A missing key is an error; db.has tests first."
+  lspStdDocs["db.has"] = "Whether table/key exists."
+  lspStdDocs["db.delete"] = "Delete table/key and persist. False when it did not exist."
+  lspStdDocs["db.keys"] = "Sorted keys in a table."
+  lspStdDocs["db.count"] = "Number of keys in a table."
+  lspStdDocs["db.tables"] = "Sorted names of tables that hold at least one key."
+  lspStdDocs["db.close"] = "Close a database handle. Later use of it is an error."
+  lspStdDocs["regex.match"] = "Whether pattern matches anywhere in text. Anchor with ^...$ for a full match."
+  lspStdDocs["regex.find"] = "First match of pattern in text, or empty when there is none."
+  lspStdDocs["regex.findAll"] = "All non-overlapping matches of pattern in text."
+  lspStdDocs["regex.replace"] = "text with every match replaced by the literal replacement."
+  lspStdDocs["regex.split"] = "text split at every match of pattern."
+  lspStdDocs["zip.write"] = "Write a zip archive (deflate) with the given entry names and contents."
+  lspStdDocs["zip.list"] = "Entry names in a zip archive, in archive order."
+  lspStdDocs["zip.read"] = "Contents of one zip entry, CRC-verified. Binary-safe."
+  lspStdDocs["zip.has"] = "Whether a zip archive holds an entry."
+  lspStdDocs["csv.parse"] = "Parse CSV text into rows of fields. Quoted fields may hold commas, quotes, and newlines."
+  lspStdDocs["csv.write"] = "Rows as CSV text with CRLF row ends; fields are quoted only when needed."
+  lspStdDocs["csv.parseLine"] = "Parse one CSV row into fields."
+  lspStdDocs["csv.writeLine"] = "One row as CSV text, without a trailing newline."
+  lspStdDocs["audio.beep"] = "Play a tone: frequency Hz, duration ms. False when no audio output is available."
+  lspStdDocs["audio.playWav"] = "Play a WAV file to completion. False when no audio output is available."
+  lspStdDocs["notify.show"] = "Show a desktop/Android notification. False where notifications are unavailable."
+  lspStdDocs["game.clamp"] = "x limited to the lo..hi range (bounds may be given in either order)."
+  lspStdDocs["game.lerp"] = "Linear interpolation from a to b by t (t is not clamped)."
+  lspStdDocs["game.distance"] = "Distance between two points."
+  lspStdDocs["game.rectHit"] = "Whether two rectangles (x, y, w, h each) overlap with positive area."
+  lspStdDocs["game.circleHit"] = "Whether two circles (x, y, r each) touch or overlap."
+  lspStdDocs["ffi.load"] = "UNSAFE: load a native shared library (.dll/.so); returns a handle. Only load libraries you trust."
+  lspStdDocs["ffi.close"] = "Unload a library handle. Pointers from it must not be used afterwards."
+  lspStdDocs["ffi.has"] = "Whether the library exports a function with this name."
+  lspStdDocs["ffi.callInt"] = "UNSAFE: call a C function with integer/pointer arguments (max 8); returns integer/pointer."
+  lspStdDocs["ffi.callVoid"] = "UNSAFE: call a C void function with integer/pointer arguments (max 8)."
+  lspStdDocs["ffi.callStr"] = "UNSAFE: call a C function returning char*; the string is copied. NULL is an error."
+  lspStdDocs["ffi.callFloat"] = "UNSAFE: call a C function with double arguments (max 8) returning double."
+  lspStdDocs["ffi.cstr"] = "NUL-terminated copy of text as a pointer for C calls; free with ffi.freeCstr."
+  lspStdDocs["ffi.freeCstr"] = "Free a pointer from ffi.cstr. C must not use it afterwards."
+  lspStdDocs["ffi.readCstr"] = "Copy a NUL-terminated C string at a pointer into a Born string."
+  lspStdDocs["gc.pin"] = "UNSAFE: pin a heap value (str/list/map/record) against collection; returns its data address for ffi. Unpin when C is done."
+  lspStdDocs["gc.unpin"] = "Release one gc.pin of this address. False when the address is not pinned."
+  lspStdDocs["socket.connect"] = "TCP connect to host:port (name, IPv4, or IPv6); returns the socket id."
+  lspStdDocs["socket.listen"] = "TCP listener on a port (0 picks a free port, dual-stack); returns the socket id."
+  lspStdDocs["socket.accept"] = "Accept the next TCP connection on a listener; returns the new socket id."
+  lspStdDocs["socket.send"] = "Send all of data on a TCP socket; returns the byte count. Binary-safe."
+  lspStdDocs["socket.recv"] = "Receive up to maxBytes from a TCP socket. Empty string means the peer closed; timeout is an error."
+  lspStdDocs["socket.udpBind"] = "UDP socket bound to a local port (0 picks a free port); returns the socket id."
+  lspStdDocs["socket.sendTo"] = "Send one UDP datagram to host:port; returns the byte count. Binary-safe."
+  lspStdDocs["socket.recvFrom"] = "Receive one UDP datagram (up to maxBytes). Sender via socket.fromHost/fromPort."
+  lspStdDocs["socket.fromHost"] = "Sender host of the last datagram received on this UDP socket."
+  lspStdDocs["socket.fromPort"] = "Sender port of the last datagram received on this UDP socket."
+  lspStdDocs["socket.localPort"] = "Local port this socket is bound to (after listen/udpBind with port 0)."
+  lspStdDocs["socket.setTimeout"] = "Timeout in ms for recv/send/accept/recvFrom; 0 waits forever. Default 30000."
+  lspStdDocs["socket.close"] = "Close a socket. False when the id is bad or already closed."
+  lspStdDocs["stream.openRead"] = "Open a buffered file reader; returns the stream id."
+  lspStdDocs["stream.openWrite"] = "Open a buffered file writer (truncates); returns the stream id."
+  lspStdDocs["stream.openAppend"] = "Open a buffered file writer appending to the end; returns the stream id."
+  lspStdDocs["stream.readLine"] = "Next line without its newline. Empty plus stream.eof true at end of file."
+  lspStdDocs["stream.readBytes"] = "Up to n bytes as a list of byte values; fewer at end of file."
+  lspStdDocs["stream.write"] = "Buffer text for writing; flushed when full, on flush, or on close."
+  lspStdDocs["stream.writeBytes"] = "Buffer a list of byte values for writing."
+  lspStdDocs["stream.writeLine"] = "Buffer text plus a newline for writing."
+  lspStdDocs["stream.flush"] = "Write buffered bytes to the file now."
+  lspStdDocs["stream.eof"] = "Whether a reader has reached end of file (no buffered bytes left)."
+  lspStdDocs["stream.close"] = "Flush (writers) and close a stream. False when already closed."
+  lspStdDocs["big.fromInt"] = "Big integer string from an int."
+  lspStdDocs["big.add"] = "Exact sum of two big integer strings."
+  lspStdDocs["big.sub"] = "Exact difference of two big integer strings."
+  lspStdDocs["big.mul"] = "Exact product of two big integer strings."
+  lspStdDocs["big.div"] = "Truncating quotient of two big integer strings; division by zero is an error."
+  lspStdDocs["big.mod"] = "Remainder of big division; sign follows the dividend."
+  lspStdDocs["big.cmp"] = "Compare big integers: -1, 0, or 1."
+  lspStdDocs["big.pow"] = "Big integer to a non-negative int power, exact."
+  lspStdDocs["dec.add"] = "Exact decimal sum; result scale is the larger input scale."
+  lspStdDocs["dec.sub"] = "Exact decimal difference; result scale is the larger input scale."
+  lspStdDocs["dec.mul"] = "Exact decimal product; result scale is the sum of input scales."
+  lspStdDocs["dec.div"] = "Decimal quotient at the given scale, rounding half away from zero."
+  lspStdDocs["dec.round"] = "Round a decimal to the given scale, half away from zero."
+  lspStdDocs["dec.cmp"] = "Compare decimals: -1, 0, or 1."
+  lspStdDocs["math.gcd"] = "Greatest common divisor of two ints (non-negative)."
+  lspStdDocs["math.lcm"] = "Least common multiple of two ints (non-negative); overflow is an error."
+  lspStdDocs["math.sum"] = "Sum of a list of floats; empty list sums to 0.0."
+  lspStdDocs["math.mean"] = "Mean of a list of floats; empty list is an error."
+  lspStdDocs["math.median"] = "Median of a list of floats; empty list is an error."
+  lspStdDocs["math.variance"] = "Population variance of a list of floats; empty list is an error."
+  lspStdDocs["math.stddev"] = "Population standard deviation of a list of floats."
+  lspStdDocs["math.minOf"] = "Smallest value in a list of floats; empty list is an error."
+  lspStdDocs["math.maxOf"] = "Largest value in a list of floats; empty list is an error."
+  lspStdDocs["math.fixed"] = "Format a float with exactly N decimals, rounding half away from zero."
+  lspStdDocs["math.grouped"] = "Integer string with thousands separators, like 1,234,567."
+  lspStdDocs["str.padLeft"] = "Pad on the left to a code-point width with a pad string."
+  lspStdDocs["str.padRight"] = "Pad on the right to a code-point width with a pad string."
+  lspStdDocs["str.center"] = "Pad both sides to a code-point width (extra pad on the right)."
+  lspStdDocs["str.graphemes"] = "Split into grapheme clusters (user-perceived characters)."
+  lspStdDocs["str.graphemeLen"] = "Number of grapheme clusters in a string."
+  lspStdDocs["str.graphemeSlice"] = "Slice by grapheme cluster indexes, clamped like str.charSlice."
 end
 
 fun lspStdDoc(key str) str
@@ -1700,6 +1867,9 @@ end
 fun lspStdSig(key str) str
   if key == "thread.spawn"
     ret "thread.spawn(worker fun(int) int, arg int) int"
+  end
+  if key == "gc.pin"
+    ret "gc.pin(value str|list|map|record) int"
   end
   chkInitModuleSigs()
   if not has(chkModuleSigs, key)
@@ -1732,12 +1902,15 @@ fun lspStdMembers(mod str) list str
   if mod == "thread" and not containsStr(result, "spawn")
     push(result, "spawn")
   end
+  if mod == "gc" and not containsStr(result, "pin")
+    push(result, "pin")
+  end
   sort(result)
   ret result
 end
 
 fun lspStdModules() list str
-  var result = ["fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "thread", "server"]
+  var result = ["fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "thread", "server", "crypto", "db", "regex", "zip", "csv", "audio", "notify", "game", "ffi", "socket", "stream", "big", "dec"]
   ret result
 end
 

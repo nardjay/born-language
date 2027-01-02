@@ -76,6 +76,7 @@ any test fails.
 import argparse
 import os
 import json
+import shutil
 import socket
 import ssl
 import subprocess
@@ -259,6 +260,8 @@ def run_case(born, source_path, net_usable, tls_usable=False):
         return "SKIP", f"net test server unavailable on port {NET_PORT}"
     if "[::1]" in source_text and not ipv6_loopback_available():
         return "SKIP", "IPv6 loopback unavailable on this machine"
+    if "socket.udpBind" in source_text and not udp_loopback_available():
+        return "SKIP", "UDP loopback unavailable on this machine"
     env = None
     trusted_https = (str(TLS_PORT) in source_text
                      or ("listenTls" in source_text
@@ -465,6 +468,33 @@ def ipv6_loopback_available():
         except OSError:
             _ipv6_loopback = False
     return _ipv6_loopback
+
+_udp_loopback = None
+
+
+def udp_loopback_available():
+    """True when UDP datagrams actually round-trip on loopback.
+
+    Some sandboxes block UDP sendto/delivery entirely (EPERM);
+    the socket.udpBind case is skipped there with a warning,
+    like the net cases when their test server is unavailable.
+    """
+    global _udp_loopback
+    if _udp_loopback is None:
+        try:
+            a = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            a.bind(("127.0.0.1", 0))
+            b.bind(("127.0.0.1", 0))
+            b.settimeout(1)
+            a.sendto(b"ping", b.getsockname())
+            data, _ = b.recvfrom(16)
+            _udp_loopback = data == b"ping"
+            a.close()
+            b.close()
+        except OSError:
+            _udp_loopback = False
+    return _udp_loopback
 
 
 def run_server_tests(born):
@@ -856,6 +886,93 @@ def run_package_tests(born):
             out = run([exe], root / "gapp", env).stdout
         ok = out == "42\n"
         results.append(("PASS" if ok else "FAIL", "packages/git-build",
+                        "" if ok else r.stdout + r.stderr + repr(out)))
+        # Direct URL import (3.3.0): import "file://.../gitx@v1.0.0"
+        # with no born.toml. The first build fetches into the cache
+        # and pins commit+sha in a born.lock beside the source;
+        # --offline then builds from the cache. Fetching runs no
+        # package code (the marker script in the repo never runs).
+        write(root / "gitx" / "marker.sh",
+              "touch marker-ran\n")
+        run(["git", "add", "-A"], root / "gitx", git_env)
+        run(["git", "commit", "--quiet", "-m", "marker"], root / "gitx",
+            git_env)
+        run(["git", "tag", "v1.0.1"], root / "gitx", git_env)
+        write(root / "uapp" / "main.born",
+              f'import "{url}@v1.0.1"\n\nstart\n'
+              '  out gitx.value()\nend\n')
+        r = run([born, "build", "main.born", "-o",
+                 "uapp" + EXE_SUFFIX], root / "uapp", env)
+        exe = root / "uapp" / ("uapp" + EXE_SUFFIX)
+        out = run([exe], root / "uapp", env).stdout \
+            if r.returncode == 0 and exe.exists() else ""
+        lock_text = (root / "uapp" / "born.lock").read_text() \
+            if (root / "uapp" / "born.lock").exists() else ""
+        ok = out == "42\n" and "commit" in lock_text \
+            and "sha256" in lock_text \
+            and not (root / "uapp" / "marker-ran").exists() \
+            and not list((root / "cache").rglob("marker-ran"))
+        results.append(("PASS" if ok else "FAIL",
+                        "packages/url-import",
+                        "" if ok else r.stdout + r.stderr + repr(out)
+                        + lock_text))
+        r = run([born, "build", "main.born", "--offline", "-o",
+                 "uapp2" + EXE_SUFFIX], root / "uapp", env)
+        exe = root / "uapp" / ("uapp2" + EXE_SUFFIX)
+        out = run([exe], root / "uapp", env).stdout \
+            if r.returncode == 0 and exe.exists() else ""
+        ok = out == "42\n"
+        results.append(("PASS" if ok else "FAIL",
+                        "packages/url-import-offline",
+                        "" if ok else r.stdout + r.stderr + repr(out)))
+        # Tampered lock pin is a clear error, not a silent refetch.
+        lock_path = root / "uapp" / "born.lock"
+        good_lock = lock_path.read_text()
+        lock_path.write_text(good_lock.replace(
+            good_lock.split('sha256 = "')[1][:8], "deadbeef"))
+        r = run([born, "build", "main.born", "-o",
+                 "uapp3" + EXE_SUFFIX], root / "uapp", env)
+        ok = r.returncode != 0 and "born.lock" in (r.stdout + r.stderr)
+        results.append(("PASS" if ok else "FAIL",
+                        "packages/url-import-lock-tamper",
+                        "" if ok else r.stdout + r.stderr))
+        lock_path.write_text(good_lock)
+        # Alias form + transitive URL import: wrap imports gitx by
+        # URL; the app imports wrap by URL with an alias.
+        write(root / "wrap" / "born.toml",
+              '[package]\nname = "wrap"\nversion = "1.0.0"\n'
+              'main = "main.born"\n')
+        write(root / "wrap" / "main.born",
+              f'import "{url}@v1.0.1"\n\n'
+              'pub fun value() int\n  ret gitx.value() + 1\nend\n')
+        for cmd in (["git", "init", "--quiet"], ["git", "add", "-A"],
+                    ["git", "commit", "--quiet", "-m", "wrap"],
+                    ["git", "tag", "v1.0.0"]):
+            run(cmd, root / "wrap", git_env)
+        wrap_url = (root / "wrap").as_uri()
+        write(root / "uapp2" / "main.born",
+              f'import "{wrap_url}@v1.0.0" as w\n\nstart\n'
+              '  out w.value()\nend\n')
+        r = run([born, "build", "main.born", "-o",
+                 "uapp2" + EXE_SUFFIX], root / "uapp2", env)
+        exe = root / "uapp2" / ("uapp2" + EXE_SUFFIX)
+        out = run([exe], root / "uapp2", env).stdout \
+            if r.returncode == 0 and exe.exists() else ""
+        lock_text = (root / "uapp2" / "born.lock").read_text() \
+            if (root / "uapp2" / "born.lock").exists() else ""
+        ok = out == "43\n" and lock_text.count("[[package]]") == 2
+        results.append(("PASS" if ok else "FAIL",
+                        "packages/url-import-transitive",
+                        "" if ok else r.stdout + r.stderr + repr(out)
+                        + lock_text))
+        r = run([born, "build", "main.born", "--offline", "-o",
+                 "uapp2b" + EXE_SUFFIX], root / "uapp2", env)
+        exe = root / "uapp2" / ("uapp2b" + EXE_SUFFIX)
+        out = run([exe], root / "uapp2", env).stdout \
+            if r.returncode == 0 and exe.exists() else ""
+        ok = out == "43\n"
+        results.append(("PASS" if ok else "FAIL",
+                        "packages/url-import-transitive-offline",
                         "" if ok else r.stdout + r.stderr + repr(out)))
         # Manifest errors are clear, not crashes.
         write(root / "bad" / "born.toml",
@@ -2103,6 +2220,179 @@ def run_debug_tests(born):
     return results
 
 
+
+class SkipLibrary(Exception):
+    pass
+
+
+def run_library_tests(born):
+    """Library pack (3.2.0) interop: Python zipfile <-> Born zip,
+    db persistence across two separate program runs, and ffi
+    calls into a C shared library built by the runner."""
+    import zipfile
+    results = []
+
+    def record(name, fn):
+        try:
+            fn()
+            results.append(("PASS", name, ""))
+        except Exception as exc:
+            results.append(("FAIL", name, str(exc)))
+
+    def build_run(tmp, name, source):
+        src = tmp / (name + ".born")
+        src.write_text(source)
+        prog = tmp / (name + EXE_SUFFIX)
+        build = subprocess.run(
+            [str(born), "build", str(src), "-o", str(prog),
+             "--target", HOST_TARGET],
+            capture_output=True, text=True, timeout=BUILD_TIMEOUT)
+        if build.returncode != 0:
+            raise AssertionError("build failed: " + build.stdout
+                                 + build.stderr)
+        run = subprocess.run([str(prog)], capture_output=True,
+                             text=True, timeout=RUN_TIMEOUT, cwd=tmp)
+        if run.returncode != 0:
+            raise AssertionError("run failed: " + run.stdout
+                                 + run.stderr)
+        return run.stdout
+
+    def zip_interop():
+        with tempfile.TemporaryDirectory(prefix="born-lib-") as td:
+            tmp = Path(td)
+            big = "abcd" * 5000
+            with zipfile.ZipFile(tmp / "py.zip", "w",
+                                 zipfile.ZIP_DEFLATED) as z:
+                z.writestr("big.txt", big)
+                z.writestr("bin.dat", bytes(range(256)) * 4)
+            with zipfile.ZipFile(tmp / "py-store.zip", "w",
+                                 zipfile.ZIP_STORED) as z:
+                z.writestr("s.txt", "stored data")
+            out = build_run(tmp, "zipread", (
+                "import zip\nimport str\n\nstart\n"
+                "  out zip.read(\"py.zip\", \"big.txt\")"
+                " == str.repeat(\"abcd\", 5000)\n"
+                "  out len(zip.read(\"py.zip\", \"bin.dat\"))\n"
+                "  out zip.read(\"py-store.zip\", \"s.txt\")\n"
+                "  out zip.write(\"born.zip\","
+                " [\"a.txt\", \"dir/b.txt\"],"
+                " [\"hello hello hello\", str.repeat(\"xy\", 3000)])\n"
+                "end\n"))
+            assert out == "true\n1024\nstored data\ntrue\n", repr(out)
+            with zipfile.ZipFile(tmp / "born.zip") as z:
+                assert z.testzip() is None
+                assert z.namelist() == ["a.txt", "dir/b.txt"]
+                assert z.read("a.txt") == b"hello hello hello"
+                assert z.read("dir/b.txt") == b"xy" * 3000
+                methods = {i.compress_type for i in z.infolist()}
+                assert methods == {zipfile.ZIP_DEFLATED}, methods
+
+    def db_persistence():
+        with tempfile.TemporaryDirectory(prefix="born-lib-") as td:
+            tmp = Path(td)
+            out = build_run(tmp, "dbwrite", (
+                "import db\n\nstart\n"
+                "  var d = db.open(\"app.db\")\n"
+                "  out db.put(d, \"users\", \"xay\", \"admin\")\n"
+                "  db.close(d)\nend\n"))
+            assert out == "true\n", repr(out)
+            out = build_run(tmp, "dbread", (
+                "import db\n\nstart\n"
+                "  var d = db.open(\"app.db\")\n"
+                "  out db.get(d, \"users\", \"xay\")\n"
+                "  db.close(d)\nend\n"))
+            assert out == "admin\n", repr(out)
+            # A truncated file is a clear error, not a guess.
+            data = (tmp / "app.db").read_bytes()
+            (tmp / "app.db").write_bytes(data[:len(data) - 3])
+            out = build_run(tmp, "dbcorrupt", (
+                "import db\n\nstart\n"
+                "  try\n    out db.open(\"app.db\")\n"
+                "  else err\n    out err\n  end\nend\n"))
+            assert "corrupt database file" in out, repr(out)
+
+    def ffi_native():
+        # Compile a tiny C shared library and call it from Born.
+        # Skips (by raising SkipTest-style message handled below as
+        # a pass-with-note is wrong; instead record SKIP) when no
+        # C compiler is available.
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if os.name == "nt":
+            cc = shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            raise SkipLibrary("no C compiler available for the ffi fixture")
+        with tempfile.TemporaryDirectory(prefix="born-lib-") as td:
+            tmp = Path(td)
+            (tmp / "fixture.c").write_text(
+                "#include <string.h>\n"
+                "static int counter = 0;\n"
+                "long born_add(long a, long b) { return a + b; }\n"
+                "long born_sum8(long a,long b,long c,long d,"
+                "long e,long f,long g,long h)"
+                "{ return a+b+c+d+e+f+g+h; }\n"
+                "const char* born_greet(const char* name) {"
+                " static char buf[128]; strcpy(buf, \"hello \");"
+                " strcat(buf, name); return buf; }\n"
+                "const char* born_null(void) { return 0; }\n"
+                "void born_bump(long n) { counter += (int)n; }\n"
+                "long born_counter(void) { return counter; }\n"
+                "double born_mix(double a, double b)"
+                " { return a * b + 0.5; }\n")
+            lib_name = "fixture.dll" if os.name == "nt" else "libfixture.so"
+            cmd = [cc, "-shared", "-fPIC", "-o", str(tmp / lib_name),
+                   str(tmp / "fixture.c")]
+            if os.name == "nt":
+                cmd = [cc, "-shared", "-o", str(tmp / lib_name),
+                       str(tmp / "fixture.c")]
+            build = subprocess.run(cmd, capture_output=True, text=True,
+                                   timeout=BUILD_TIMEOUT)
+            if build.returncode != 0:
+                raise SkipLibrary("C compiler could not build the ffi "
+                                  "fixture: " + build.stderr[:200])
+            out = build_run(tmp, "fficall", (
+                "import ffi\n\nstart\n"
+                "  var lib = ffi.load(\"./" + lib_name + "\")\n"
+                "  out ffi.has(lib, \"born_add\")\n"
+                "  out ffi.has(lib, \"born_nope\")\n"
+                "  out ffi.callInt(lib, \"born_add\", [40, 2])\n"
+                "  out ffi.callInt(lib, \"born_sum8\","
+                " [1, 2, 3, 4, 5, 6, 7, 8])\n"
+                "  var name = ffi.cstr(\"Xay\")\n"
+                "  out ffi.callStr(lib, \"born_greet\", [name])\n"
+                "  out ffi.readCstr(name)\n"
+                "  out ffi.freeCstr(name)\n"
+                "  out ffi.callVoid(lib, \"born_bump\", [5])\n"
+                "  out ffi.callInt(lib, \"born_counter\", [])\n"
+                "  out ffi.callFloat(lib, \"born_mix\", [2.0, 3.0])\n"
+                "  try\n    out ffi.callStr(lib, \"born_null\", [])\n"
+                "  else err\n    out err\n  end\n"
+                "  try\n    out ffi.callInt(lib, \"born_nope\", [])\n"
+                "  else err\n    out \"missing symbol caught\"\n  end\n"
+                "  try\n    out ffi.load(\"./missing-lib.so\")\n"
+                "  else err\n    out \"missing library caught\"\n  end\n"
+                "  out ffi.close(lib)\n"
+                "  try\n    out ffi.callInt(lib, \"born_add\", [1, 2])\n"
+                "  else err\n    out err\n  end\n"
+                "end\n"))
+            assert out == (
+                "true\nfalse\n42\n36\nhello Xay\nXay\ntrue\n"
+                "true\n5\n6.5\n"
+                "ffi.callStr: function returned a null pointer\n"
+                "missing symbol caught\nmissing library caught\n"
+                "true\n"
+                "ffi.callInt: invalid or closed library handle\n"), repr(out)
+
+    record("library/zip-python-interop", zip_interop)
+    record("library/db-persistence", db_persistence)
+    try:
+        ffi_native()
+        results.append(("PASS", "library/ffi-native", ""))
+    except SkipLibrary as exc:
+        results.append(("SKIP", "library/ffi-native", str(exc)))
+    except Exception as exc:
+        results.append(("FAIL", "library/ffi-native", str(exc)))
+    return results
+
 def main():
     parser = argparse.ArgumentParser(description="Run the Born test suite.")
     parser.add_argument("--born", default=None,
@@ -2133,7 +2423,7 @@ def main():
     if not cases and not errors and not any(
             word in args.filter
             for word in ("package", "registry", "tooling", "fmt",
-                         "json", "lsp", "server", "debug")):
+                         "json", "lsp", "server", "debug", "library")):
         print("no tests matched")
         return 2
 
@@ -2182,6 +2472,15 @@ def main():
         if not args.filter or "tooling" in args.filter or "fmt" in args.filter \
                 or "json" in args.filter:
             for status, name, detail in run_tooling_tests(born):
+                print(f"{status} {name}")
+                if detail:
+                    for line in detail.splitlines():
+                        print(f"     {line}")
+                passed += status == "PASS"
+                failed += status == "FAIL"
+                skipped += status == "SKIP"
+        if not args.filter or "library" in args.filter:
+            for status, name, detail in run_library_tests(born):
                 print(f"{status} {name}")
                 if detail:
                     for line in detail.splitlines():

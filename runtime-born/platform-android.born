@@ -68,6 +68,8 @@ fun sys6(n int, a int, b int, c int, d int, e int, f int) int
     ret raw.syscall(200, a, b, c, d, e, f)
   else if n == 50
     ret raw.syscall(201, a, b, c, d, e, f)
+  else if n == 51
+    ret raw.syscall(204, a, b, c, d, e, f)
   else if n == 54
     ret raw.syscall(208, a, b, c, d, e, f)
   else if n == 55
@@ -102,6 +104,10 @@ fun sys6(n int, a int, b int, c int, d int, e int, f int) int
     ret raw.syscall(131, a, b, c, d, e, f)
   else if n == 262
     ret raw.syscall(79, a, b, c, d, e, f)
+  else if n == 82
+    ret raw.syscall(38, -100, a, -100, b, 0, 0)
+  else if n == 318
+    ret raw.syscall(278, a, b, c, 0, 0, 0)
   else if n == 293
     ret raw.syscall(59, a, b, c, d, e, f)
   end
@@ -189,7 +195,7 @@ fun platInit()
     end
   end
   if gAnActivity != 0
-    // 128 MiB heap on Android: a 512 MiB mmap plus ART and the
+    // 128 MiB heap on Android: a 1 GiB mmap plus ART and the
     // 8 MiB thread stack can exceed low-RAM app VA limits.
     gHeapSize = 134217728
     platStage(1)
@@ -571,6 +577,88 @@ end
 
 fun platOsName() int
   ret litStr("android")
+end
+
+// ---------------------------------------------------------------- library pack hooks (3.2.0)
+
+fun platRandomBytes(buf int, n int) bool
+  var done int = 0
+  while done < n
+    var got int = sys6(318, buf + done, n - done, 0, 0, 0, 0)
+    if got == -4
+      continue
+    end
+    if got <= 0
+      ret false
+    end
+    done += got
+  end
+  ret true
+end
+
+fun platRename(fromPath int, toPath int) bool
+  ret sys6(82, fromPath, toPath, 0, 0, 0, 0) == 0
+end
+
+// notify/audio in an APK go through the Java shell: the runtime
+// writes a small request file in the app internal storage (the
+// cwd) and BornActivity polls for it, shows/plays it, and
+// deletes it. True means the request was queued to the shell;
+// delivery is asynchronous and needs the activity alive. In an
+// android-console ELF there is no shell, so these return false.
+fun platShellQueue(fileName str, content int) bool
+  if gAnActivity == 0 or not anJavaMode()
+    ret false
+  end
+  slotSuppressAdd(1)
+  var ok bool = libWriteFileAtomic(litStr(fileName), content, "notify.show")
+  slotSuppressAdd(0 - 1)
+  ret ok
+end
+
+// FFI loading via bionic libdl. In an APK, Android's linker
+// namespace and W^X rules decide what may load: system libraries
+// and libraries packaged with the app work; an arbitrary .so in
+// app storage usually does not. android-console can load paths
+// the shell user can read. RTLD_NOW is 2.
+fun platFfiLoad(path int) int
+  raw.call("libdl.so", "dlerror")
+  ret raw.call("libdl.so", "dlopen", path, 2)
+end
+
+fun platFfiSymbol(handle int, name int) int
+  raw.call("libdl.so", "dlerror")
+  ret raw.call("libdl.so", "dlsym", handle, name)
+end
+
+fun platFfiClose(handle int) bool
+  ret raw.call("libdl.so", "dlclose", handle) == 0
+end
+
+fun platFfiError() int
+  var e int = raw.call("libdl.so", "dlerror")
+  if e == 0
+    ret 0
+  end
+  ret strFromCstr(e)
+end
+
+fun platNotify(title int, body int) bool
+  var content int = rt_str_concat(title, litStr("\n"))
+  content = rt_str_concat(content, body)
+  ret platShellQueue("born-notify.txt", content)
+end
+
+fun platBeep(freq int, ms int) bool
+  var content int = rt_str_concat(litStr("beep "), rt_int_str(freq))
+  content = rt_str_concat(content, litStr(" "))
+  content = rt_str_concat(content, rt_int_str(ms))
+  ret platShellQueue("born-audio.txt", content)
+end
+
+fun platPlayWav(path int) bool
+  var content int = rt_str_concat(litStr("wav "), strFromCstr(path))
+  ret platShellQueue("born-audio.txt", content)
 end
 
 // ---------------------------------------------------------------- os.run
@@ -2363,6 +2451,170 @@ fun platAccept(srv int) int
       continue
     end
     ret c
+  end
+  ret -1
+end
+
+// Wait up to ms for a pending connection (poll POLLIN). Accept
+// timeouts go through here instead of SO_RCVTIMEO, which some
+// stacks (Wine) ignore on a listening socket.
+fun platAcceptWait(srv int, ms int) bool
+  var deadline int = rt_time_millis() + ms
+  while true
+    var remain int = deadline - rt_time_millis()
+    if remain <= 0
+      ret false
+    end
+    var pfd int = gcAllocCommon(16, 8, 1)
+    raw.store32(pfd, srv)
+    raw.store16(pfd + 4, 1)
+    raw.store16(pfd + 6, 0)
+    var pr int = sys6(7, pfd, 1, remain, 0, 0, 0)
+    if pr == -4
+      continue
+    end
+    ret pr > 0
+  end
+  ret false
+end
+
+// ---------------------------------------------------------------- socket module hooks (3.3.0)
+// UDP bind/sendTo/recvFrom, local port, and timeouts for
+// runtime-born/socket.born, reusing dnsCandidates for name
+// resolution exactly like netConnect does.
+
+fun platSockSetTimeout(sock int, ms int)
+  // ms 0 clears the timeout (wait forever): a zero timeval.
+  var tv int = gcAllocCommon(16, 8, 1)
+  raw.store64(tv, ms / 1000)
+  raw.store64(tv + 8, (ms % 1000) * 1000)
+  sys6(54, sock, 1, 20, tv, 16, 0)
+  sys6(54, sock, 1, 21, tv, 16, 0)
+end
+
+fun platSockTimedOut() bool
+  // POSIX socket calls return -EAGAIN (-11) directly on timeout;
+  // socket.born checks the return value, so nothing to ask here.
+  ret false
+end
+
+fun platLocalPort(sock int) int
+  var addr int = gcAllocCommon(32, 8, 1)
+  var lenBox int = gcAllocCommon(16, 8, 1)
+  raw.store32(lenBox, 32)
+  if sys6(51, sock, addr, lenBox, 0, 0, 0) != 0
+    ret -1
+  end
+  ret raw.shl(raw.load8(addr + 2), 8) + raw.load8(addr + 3)
+end
+
+// Bind a UDP socket on all interfaces, dual-stack IPv6+IPv4
+// where available, falling back to IPv4 (like platListen).
+fun platUdpBind(port int) int
+  var s int = sys6(41, 10, 2, 17, 0, 0, 0)
+  if s >= 0
+    var opt int = gcAllocCommon(16, 8, 1)
+    raw.store32(opt, 0)
+    sys6(54, s, 41, 26, opt, 4, 0)
+    var addr int = gcAllocCommon(32, 8, 1)
+    memSet(addr, 0, 32)
+    raw.store8(addr, 10)
+    raw.store8(addr + 2, raw.ushr(port, 8))
+    raw.store8(addr + 3, raw.band(port, 255))
+    if sys6(49, s, addr, 28, 0, 0, 0) == 0
+      ret s
+    end
+    sys6(3, s, 0, 0, 0, 0, 0)
+  end
+  var s4 int = sys6(41, 2, 2, 17, 0, 0, 0)
+  if s4 < 0
+    ret -1
+  end
+  var addr4 int = gcAllocCommon(16, 8, 1)
+  memSet(addr4, 0, 16)
+  raw.store8(addr4, 2)
+  raw.store8(addr4 + 2, raw.ushr(port, 8))
+  raw.store8(addr4 + 3, raw.band(port, 255))
+  if sys6(49, s4, addr4, 16, 0, 0, 0) != 0
+    sys6(3, s4, 0, 0, 0, 0, 0)
+    ret -1
+  end
+  ret s4
+end
+
+fun platSendTo(sock int, host int, port int, buf int, len int) int
+  var cands int = gcAllocCommon(16 * 24, 8, 1)
+  var count int = dnsCandidates(host, cands)
+  if count == 0
+    ret -1
+  end
+  var i int = 0
+  while i < count
+    var family int = raw.load64(cands + i * 24)
+    var addr int = gcAllocCommon(32, 8, 1)
+    memSet(addr, 0, 32)
+    raw.store8(addr, family)
+    raw.store8(addr + 2, raw.ushr(port, 8))
+    raw.store8(addr + 3, raw.band(port, 255))
+    var addrLen int = 16
+    if family == 2
+      memCopy(addr + 4, cands + i * 24 + 8, 4)
+    else
+      memCopy(addr + 8, cands + i * 24 + 8, 16)
+      addrLen = 28
+    end
+    var sent int = sys6(44, sock, buf, len, 0, addr, addrLen)
+    while sent == -4
+      sent = sys6(44, sock, buf, len, 0, addr, addrLen)
+    end
+    if sent < 0 and family == 2
+      // The UDP socket is dual-stack IPv6 when available, and an
+      // IPv4 sockaddr on it is EAFNOSUPPORT; retry IPv4-mapped.
+      var mapped int = gcAllocCommon(32, 8, 1)
+      memSet(mapped, 0, 32)
+      raw.store8(mapped, 10)
+      raw.store8(mapped + 2, raw.ushr(port, 8))
+      raw.store8(mapped + 3, raw.band(port, 255))
+      raw.store8(mapped + 18, 255)
+      raw.store8(mapped + 19, 255)
+      memCopy(mapped + 20, cands + i * 24 + 8, 4)
+      sent = sys6(44, sock, buf, len, 0, mapped, 28)
+      while sent == -4
+        sent = sys6(44, sock, buf, len, 0, mapped, 28)
+      end
+    end
+    if sent >= 0
+      ret sent
+    end
+    i += 1
+  end
+  ret -1
+end
+
+// addrOut (64 bytes): family +0 (2 or 10), port +8, address
+// bytes +16 (4 or 16 bytes), for socket.born to format.
+fun platRecvFrom(sock int, buf int, cap int, addrOut int) int
+  var addr int = gcAllocCommon(32, 8, 1)
+  var lenBox int = gcAllocCommon(16, 8, 1)
+  while true
+    raw.store32(lenBox, 32)
+    var got int = sys6(45, sock, buf, cap, 0, addr, lenBox)
+    if got == -4
+      continue
+    end
+    if got < 0
+      ret got
+    end
+    var family int = raw.load8(addr)
+    raw.store64(addrOut, family)
+    raw.store64(addrOut + 8, raw.shl(raw.load8(addr + 2), 8) + raw.load8(addr + 3))
+    memSet(addrOut + 16, 0, 16)
+    if family == 2
+      memCopy(addrOut + 16, addr + 4, 4)
+    else
+      memCopy(addrOut + 16, addr + 8, 16)
+    end
+    ret got
   end
   ret -1
 end

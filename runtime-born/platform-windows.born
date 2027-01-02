@@ -80,19 +80,54 @@ fun platExit(code int)
 end
 
 fun platArena(size int) int
+  if size >= 67108864
+    // The GC heap (1 GiB, or a shrunk retry): reserve the whole
+    // region but commit only the first 16 MiB, so a small program
+    // does not carry a 1 GiB commit charge. platCommit commits
+    // more as the bump top advances (same contract as wasm).
+    var base int = raw.call("kernel32.dll", "VirtualAlloc", 0, size, 8192, 4)
+    if base != 0
+      var first int = size
+      if first > 16777216
+        first = 16777216
+      end
+      if raw.call("kernel32.dll", "VirtualAlloc", base, first, 4096, 4) == 0
+        raw.call("kernel32.dll", "VirtualFree", base, 0, 32768)
+        ret 0
+      end
+    end
+    ret base
+  end
   ret raw.call("kernel32.dll", "VirtualAlloc", 0, size, 12288, 4)
 end
 
-// The native heap is one VirtualAlloc MEM_COMMIT region, so the
-// whole heap counts as committed and bump allocation never calls
-// platCommit. Wasm grows memory instead.
+// Only the first 16 MiB of the heap is committed at startup (see
+// platArena); rt_init records this as the committed end.
 fun platCommittedEnd() int
-  ret gHeapEnd
+  var endAddr int = gHeapEnd - gHeapSize + 16777216
+  if endAddr > gHeapEnd
+    endAddr = gHeapEnd
+  end
+  ret endAddr
 end
 
+// Commit [gMemCommitted, endAddr) rounded up to a 16 MiB step, so
+// allocation-heavy programs do not pay a VirtualAlloc per block
+// and the inline bump fast path always has slack. Returns false
+// when the commit fails; callers then collect/retry or report OOM.
 fun platCommit(endAddr int) bool
-  gMemCommitted = gHeapEnd
-  ret endAddr <= gHeapEnd
+  if endAddr <= gMemCommitted
+    ret true
+  end
+  var target int = raw.band(endAddr + 16777215, raw.bnot(16777215))
+  if target > gHeapEnd
+    target = gHeapEnd
+  end
+  if raw.call("kernel32.dll", "VirtualAlloc", gMemCommitted, target - gMemCommitted, 4096, 4) == 0
+    ret false
+  end
+  gMemCommitted = target
+  ret true
 end
 
 fun installStackGuard()
@@ -344,6 +379,60 @@ fun platOsName() int
   ret litStr("windows")
 end
 
+// ---------------------------------------------------------------- library pack hooks (3.2.0)
+
+fun platRandomBytes(buf int, n int) bool
+  // BCryptGenRandom with BCRYPT_USE_SYSTEM_PREFERRED_RNG (2);
+  // returns an NTSTATUS, 0 on success.
+  ret raw.call("bcrypt.dll", "BCryptGenRandom", 0, buf, n, 2) == 0
+end
+
+fun platRename(fromPath int, toPath int) bool
+  // MoveFileExA with MOVEFILE_REPLACE_EXISTING | WRITE_THROUGH.
+  ret raw.call("kernel32.dll", "MoveFileExA", fromPath, toPath, 9) != 0
+end
+
+fun platBeep(freq int, ms int) bool
+  ret raw.call("kernel32.dll", "Beep", freq, ms) != 0
+end
+
+fun platPlayWav(path int) bool
+  // PlaySoundA with SND_FILENAME | SND_SYNC | SND_NODEFAULT:
+  // plays to completion, and a missing/invalid file is false
+  // instead of the default system sound.
+  ret raw.call("winmm.dll", "PlaySoundA", path, 0, 131074) != 0
+end
+
+// No honest one-call desktop notification exists on Windows
+// without a tray icon and message loop, so notify.show reports
+// unavailable here instead of faking it with a dialog.
+// FFI loading via kernel32 LoadLibraryA/GetProcAddress/
+// FreeLibrary. Paths and symbol names are ANSI, like the rest
+// of the Windows runtime.
+fun platFfiLoad(path int) int
+  ret raw.call("kernel32.dll", "LoadLibraryA", path)
+end
+
+fun platFfiSymbol(handle int, name int) int
+  ret raw.call("kernel32.dll", "GetProcAddress", handle, name)
+end
+
+fun platFfiClose(handle int) bool
+  ret raw.call("kernel32.dll", "FreeLibrary", handle) != 0
+end
+
+fun platFfiError() int
+  var code int = raw.call("kernel32.dll", "GetLastError")
+  if code == 0
+    ret 0
+  end
+  ret rt_str_concat(litStr("Windows error "), rt_int_str(code))
+end
+
+fun platNotify(title int, body int) bool
+  ret false
+end
+
 // ---------------------------------------------------------------- os.run
 // Build a quoted command line for CreateProcessA. Arguments with
 // spaces or quotes are wrapped in quotes with backslash escaping
@@ -542,7 +631,7 @@ fun winConnectOne(ai int, timeoutMs int) int
     var tv int = gcAllocCommon(16, 8, 1)
     raw.store32(tv, timeoutMs / 1000)
     raw.store32(tv + 4, (timeoutMs % 1000) * 1000)
-    var ready int = raw.call("ws2_32.dll", "select", 0, 0, writeFds, 0, tv)
+    var ready int = wsaInt(raw.call("ws2_32.dll", "select", 0, 0, writeFds, 0, tv))
     if ready <= 0
       raw.call("ws2_32.dll", "closesocket", s)
       ret -1
@@ -608,6 +697,16 @@ fun netConnect(host int, port int) int
   ret sock
 end
 
+// Winsock byte-count/select calls return a 32-bit int in eax;
+// the upper half of rax is zero, so SOCKET_ERROR arrives as
+// 4294967295, not -1. Sign-extend before comparing.
+fun wsaInt(r int) int
+  if r >= 2147483648
+    ret r - 4294967296
+  end
+  ret r
+end
+
 fun netSendAll(sock int, buf int, len int) bool
   var p int = buf
   var left int = len
@@ -616,7 +715,7 @@ fun netSendAll(sock int, buf int, len int) bool
     if chunk > 1048576
       chunk = 1048576
     end
-    var w int = raw.call("ws2_32.dll", "send", sock, p, chunk, 0)
+    var w int = wsaInt(raw.call("ws2_32.dll", "send", sock, p, chunk, 0))
     if w <= 0
       ret false
     end
@@ -627,7 +726,7 @@ fun netSendAll(sock int, buf int, len int) bool
 end
 
 fun netRecv(sock int, buf int, cap int) int
-  var r int = raw.call("ws2_32.dll", "recv", sock, buf, cap, 0)
+  var r int = wsaInt(raw.call("ws2_32.dll", "recv", sock, buf, cap, 0))
   if r < 0
     ret -1
   end
@@ -2772,4 +2871,158 @@ end
 fun platAccept(srv int) int
   var c int = raw.call("ws2_32.dll", "accept", srv, 0, 0)
   ret c
+end
+
+// Wait up to ms for a pending connection (select). Accept
+// timeouts go through here instead of SO_RCVTIMEO, which Wine
+// ignores on a listening socket.
+fun platAcceptWait(srv int, ms int) bool
+  var readFds int = gcAllocCommon(520, 8, 1)
+  raw.store32(readFds, 1)
+  raw.store64(readFds + 8, srv)
+  var tv int = gcAllocCommon(16, 8, 1)
+  raw.store32(tv, ms / 1000)
+  raw.store32(tv + 4, (ms % 1000) * 1000)
+  var ready int = wsaInt(raw.call("ws2_32.dll", "select", 0, readFds, 0, 0, tv))
+  ret ready > 0
+end
+
+// ---------------------------------------------------------------- socket module hooks (3.3.0)
+// UDP bind/sendTo/recvFrom, local port, and timeouts for
+// runtime-born/socket.born (Winsock; AF_INET6 is 23 here and is
+// normalized to the POSIX 10 in platRecvFrom).
+
+fun platSockSetTimeout(sock int, ms int)
+  // ms 0 clears the timeout (wait forever) on Winsock too.
+  var tmo int = gcAllocCommon(16, 8, 1)
+  raw.store32(tmo, ms)
+  raw.call("ws2_32.dll", "setsockopt", sock, 65535, 4102, tmo, 4)
+  raw.call("ws2_32.dll", "setsockopt", sock, 65535, 4101, tmo, 4)
+end
+
+fun platSockTimedOut() bool
+  // WSAETIMEDOUT, read immediately after the failed call.
+  ret raw.call("ws2_32.dll", "WSAGetLastError") == 10060
+end
+
+fun platLocalPort(sock int) int
+  var addr int = gcAllocCommon(32, 8, 1)
+  var lenBox int = gcAllocCommon(16, 8, 1)
+  raw.store32(lenBox, 32)
+  if raw.call("ws2_32.dll", "getsockname", sock, addr, lenBox) != 0
+    ret -1
+  end
+  ret raw.shl(raw.load8(addr + 2), 8) + raw.load8(addr + 3)
+end
+
+// Bind a UDP socket on all interfaces, dual-stack IPv6+IPv4
+// where available, falling back to IPv4 (like platListen).
+fun platUdpBind(port int) int
+  if not wsaStart()
+    ret -1
+  end
+  var s int = raw.call("ws2_32.dll", "socket", 23, 2, 17)
+  if s != -1
+    var opt int = gcAllocCommon(16, 8, 1)
+    raw.store32(opt, 0)
+    raw.call("ws2_32.dll", "setsockopt", s, 41, 27, opt, 4)
+    raw.store32(opt, 1)
+    raw.call("ws2_32.dll", "setsockopt", s, 65535, -5, opt, 4)
+    var addr int = gcAllocCommon(32, 8, 1)
+    memSet(addr, 0, 32)
+    raw.store8(addr, 23)
+    raw.store8(addr + 2, raw.ushr(port, 8))
+    raw.store8(addr + 3, raw.band(port, 255))
+    if raw.call("ws2_32.dll", "bind", s, addr, 28) == 0
+      ret s
+    end
+    raw.call("ws2_32.dll", "closesocket", s)
+  end
+  var s4 int = raw.call("ws2_32.dll", "socket", 2, 2, 17)
+  if s4 == -1
+    ret -1
+  end
+  var one int = gcAllocCommon(16, 8, 1)
+  raw.store32(one, 1)
+  raw.call("ws2_32.dll", "setsockopt", s4, 65535, -5, one, 4)
+  var addr4 int = gcAllocCommon(16, 8, 1)
+  memSet(addr4, 0, 16)
+  raw.store8(addr4, 2)
+  raw.store8(addr4 + 2, raw.ushr(port, 8))
+  raw.store8(addr4 + 3, raw.band(port, 255))
+  if raw.call("ws2_32.dll", "bind", s4, addr4, 16) != 0
+    raw.call("ws2_32.dll", "closesocket", s4)
+    ret -1
+  end
+  ret s4
+end
+
+fun platSendTo(sock int, host int, port int, buf int, len int) int
+  if not wsaStart()
+    ret -1
+  end
+  var portbuf int = gcAllocCommon(16, 8, 1)
+  fmtInt(portbuf, port)
+  var hints int = gcAllocCommon(48, 8, 1)
+  memSet(hints, 0, 48)
+  raw.store32(hints + 4, 0)
+  raw.store32(hints + 8, 2)
+  raw.store32(hints + 12, 17)
+  var res int = gcAllocCommon(16, 8, 1)
+  raw.store64(res, 0)
+  if raw.call("ws2_32.dll", "getaddrinfo", host, portbuf, hints, res) != 0 or raw.load64(res) == 0
+    ret -1
+  end
+  var first int = raw.load64(res)
+  var ai int = first
+  var sent int = -1
+  while ai != 0 and sent < 0
+    var chunk int = len
+    if chunk > 65507
+      chunk = 65507
+    end
+    var r int = wsaInt(raw.call("ws2_32.dll", "sendto", sock, buf, chunk, 0, raw.load64(ai + 32), raw.load64(ai + 16)))
+    if r < 0 and raw.load32(ai + 4) == 2
+      // Dual-stack IPv6 UDP socket: retry IPv4-mapped.
+      var mapped int = gcAllocCommon(32, 8, 1)
+      memSet(mapped, 0, 32)
+      raw.store8(mapped, 23)
+      memCopy(mapped + 2, raw.load64(ai + 32) + 2, 2)
+      raw.store8(mapped + 18, 255)
+      raw.store8(mapped + 19, 255)
+      memCopy(mapped + 20, raw.load64(ai + 32) + 4, 4)
+      r = wsaInt(raw.call("ws2_32.dll", "sendto", sock, buf, chunk, 0, mapped, 28))
+    end
+    if r >= 0
+      sent = r
+    end
+    ai = raw.load64(ai + 40)
+  end
+  raw.call("ws2_32.dll", "freeaddrinfo", first)
+  ret sent
+end
+
+// addrOut (64 bytes): family +0 (2 or 10), port +8, address
+// bytes +16 (4 or 16 bytes), for socket.born to format.
+fun platRecvFrom(sock int, buf int, cap int, addrOut int) int
+  var addr int = gcAllocCommon(32, 8, 1)
+  var lenBox int = gcAllocCommon(16, 8, 1)
+  raw.store32(lenBox, 32)
+  var got int = wsaInt(raw.call("ws2_32.dll", "recvfrom", sock, buf, cap, 0, addr, lenBox))
+  if got < 0
+    ret -1
+  end
+  var family int = raw.load8(addr)
+  if family == 23
+    family = 10
+  end
+  raw.store64(addrOut, family)
+  raw.store64(addrOut + 8, raw.shl(raw.load8(addr + 2), 8) + raw.load8(addr + 3))
+  memSet(addrOut + 16, 0, 16)
+  if family == 2
+    memCopy(addrOut + 16, addr + 4, 4)
+  else
+    memCopy(addrOut + 16, addr + 8, 16)
+  end
+  ret got
 end
