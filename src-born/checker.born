@@ -462,6 +462,34 @@ fun chkInitModuleSigs()
   chkModuleSigs["raw.tid"] = ">int"
   chkModuleSigs["raw.cloneCall"] = "int,int,int>int"
   chkModuleSigs["raw.winThreadEntry"] = ">int"
+  // Wasm host imports (platform-wasm.born only): all int args and
+  // returns; the wasm backend wraps/extends at the env.* import
+  // call. Native codegen leaves these unmapped (internal error).
+  chkModuleSigs["raw.hostWrite"] = "int,int,int>int"
+  chkModuleSigs["raw.hostReadStdin"] = "int,int>int"
+  chkModuleSigs["raw.hostExit"] = "int>void"
+  chkModuleSigs["raw.hostNowMs"] = ">int"
+  chkModuleSigs["raw.hostSleepMs"] = "int>void"
+  chkModuleSigs["raw.hostFsOpenRead"] = "int,int>int"
+  chkModuleSigs["raw.hostFsRead"] = "int,int,int>int"
+  chkModuleSigs["raw.hostFsOpenWrite"] = "int,int,int>int"
+  chkModuleSigs["raw.hostFsWrite"] = "int,int,int>int"
+  chkModuleSigs["raw.hostFsClose"] = "int>void"
+  chkModuleSigs["raw.hostFsExists"] = "int,int>int"
+  chkModuleSigs["raw.hostFsRemove"] = "int,int>int"
+  chkModuleSigs["raw.hostFsSize"] = "int,int>int"
+  chkModuleSigs["raw.hostFsIsDir"] = "int,int>int"
+  chkModuleSigs["raw.hostFsMkdir"] = "int,int>int"
+  chkModuleSigs["raw.hostFsList"] = "int,int,int,int>int"
+  chkModuleSigs["raw.hostFsChmod"] = "int,int,int>int"
+  chkModuleSigs["raw.hostArgCount"] = ">int"
+  chkModuleSigs["raw.hostArgLen"] = "int>int"
+  chkModuleSigs["raw.hostArgCopy"] = "int,int,int>int"
+  chkModuleSigs["raw.hostEnvLen"] = "int,int>int"
+  chkModuleSigs["raw.hostEnvCopy"] = "int,int,int,int>int"
+  chkModuleSigs["raw.hostCwdCopy"] = "int,int>int"
+  chkModuleSigs["raw.hostMemGrow"] = "int>int"
+  chkModuleSigs["raw.hostMemSize"] = ">int"
 end
 
 fun chkModuleImported(node Node) bool

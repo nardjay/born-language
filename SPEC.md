@@ -2,12 +2,14 @@
 
 Born is a programming language designed to be easy for humans and AI to
 write, and stupidly fast to run. It has a C++-like structure with cleaner
-syntax, and it compiles directly to native x86-64 machine code. There is
+syntax, and it compiles directly to native x86-64 machine code or,
+since 2.7.0, to a WebAssembly module. There is
 no interpreter and no transpiler: a Born program becomes a native
-executable.
+executable or a real `.wasm` module.
 
-- Target platform: Windows PC (`.exe`), with Linux (ELF) also supported
-  with the same semantics.
+- Target platforms: Windows PC (`.exe`) and Linux (ELF) with the same
+  semantics, plus WebAssembly (`.wasm`, section 13.2) for the console
+  core of the language.
 - Source files use the `.born` extension.
 - Born is open source under the MIT license (see `LICENSE`).
 
@@ -693,6 +695,11 @@ import thread
 import server
 ```
 
+On the WebAssembly target (section 13.2), `net`, `gui`, `thread`,
+and `server` are unsupported and importing one is a compile error;
+the other modules work, with `fs`/`os` backed by the host's virtual
+file system.
+
 ### 10.1 `fs` — files
 
 | Function                  | Returns     | Meaning                                          |
@@ -964,7 +971,7 @@ copies the whole string each time and is quadratic for many parts.
 | `os.env(name)`  | `str`       | Environment variable value, or `""` when unset (an answer, not a failure). |
 | `os.exit(code)` | —           | Exit the process immediately with `code`.         |
 | `os.err(text)`  | —           | Print `text` plus a newline to standard error.   |
-| `os.name()`     | `str`       | `"windows"` or `"linux"`, the target the program was built for. |
+| `os.name()`     | `str`       | `"windows"`, `"linux"`, or `"wasm"`, the target the program was built for. |
 | `os.cwd()`      | `str`       | Current working directory. Failure raises in `try`, else `""`. |
 
 ```text
@@ -1318,7 +1325,13 @@ Threads resume after the sweep. A long-running program that keeps
 only a small live set therefore runs in bounded memory: the
 reference stress program (42M allocations of strings, lists, maps,
 and cyclic records with about 82 KB live) holds its heap flat at
-about 8.5 MiB. See LIMITATIONS.md for the stated costs.
+about 8.5 MiB. See LIMITATIONS.md for the stated costs. On the
+WebAssembly target the same collector and 512 MiB heap live inside
+the module's linear memory (section 13.2). On the
+WebAssembly target the same collector and 512 MiB heap live inside
+the module's linear memory (section 13.2). On the
+WebAssembly target the same collector and 512 MiB heap live inside
+the module's linear memory (section 13.2).
 
 ## 13. Compiler CLI
 
@@ -1329,12 +1342,18 @@ born build main.born                 compile main.born
 born build main.born -o app          name the output executable "app"
 born build main.born --target windows
 born build main.born --target linux
+born build main.born --target wasm      WebAssembly module + host .html
+born build main.born --target wasm      WebAssembly module + host .html
+born build main.born --target wasm      WebAssembly module + host .html
 born check main.born                 check the program, produce no executable
 born fmt main.born                   rewrite main.born in the canonical style
 born fmt --check main.born           report whether main.born is formatted
 born check --json main.born          machine-readable diagnostics
 born --version                       print the compiler version
 born emit-runtime runtime-born/main-linux.born --target linux
+born emit-runtime runtime-born/main-wasm.born --target wasm
+born emit-runtime runtime-born/main-wasm.born --target wasm
+born emit-runtime runtime-born/main-wasm.born --target wasm
                                      compile the Born runtime to chunks (maintainers)
 ```
 
@@ -1342,8 +1361,12 @@ born emit-runtime runtime-born/main-linux.born --target linux
   everything it imports) to a native executable. The default target
   is the operating system the compiler itself is running on. On
   Windows the output is a `.exe`; on Linux it is an ELF executable.
-- `--target windows|linux` selects the target operating system
-  explicitly. Both targets have the same language semantics.
+- `--target windows|linux|wasm` selects the target explicitly.
+  Windows and Linux have the same language semantics; `wasm`
+  (section 13.2) writes a WebAssembly module (`<name>.wasm`) plus a
+  small host page (`<name>.html`) beside it. With `-o <output>`,
+  the module is `<output>` if it already ends in `.wasm`, else
+  `<output>.wasm`, and the host page takes the same base name.
 - `-o <output>` sets the output file name.
 - `born check <file.born>` parses and type-checks the program and
   reports any errors, without producing an executable.
@@ -1389,7 +1412,13 @@ runtime exactly), `raw.gcCollect()` (run the collector with all
 registers pushed as roots; the runtime's allocation path and
 `gc.collect()` go through it), `raw.tryEnter(frame)` /
 `raw.throw(frame)` (try-frame capture and unwinding), and the
-threading intrinsics `raw.cas(addr, expected, desired)` /
+host intrinsics `raw.host*` (the WebAssembly `env` imports of
+section 13.2, used only by `runtime-born/platform-wasm.born`), and
+the host intrinsics `raw.host*` (the WebAssembly `env` imports of
+section 13.2, used only by `runtime-born/platform-wasm.born`), and
+the host intrinsics `raw.host*` (the WebAssembly `env` imports of
+section 13.2, used only by `runtime-born/platform-wasm.born`), and
+the threading intrinsics `raw.cas(addr, expected, desired)` /
 `raw.atomicAdd(addr, delta)` (locked compare-exchange / fetch-add,
 returning the previous value), `raw.callPtr(fn, arg)` (call a
 Born-ABI function by address), `raw.fence()` / `raw.pause()`,
@@ -1400,14 +1429,101 @@ clearTidAddr)` (Linux thread creation), and
 the 9-byte Linux signal restorer, the 111-byte Windows
 stack-overflow exception handler, and the 12-byte Windows thread
 entry that moves the `CreateThread` parameter into the Born ABI
-register — the only non-Born machine code in a shipped program,
-because they must run with almost no stack or before any Born
-frame exists). `born emit-runtime <file> --target windows|linux [-o
-out.json]` compiles a runtime source file (no `start` block;
-`rt_*` functions use the platform ABI generated code calls them
-with, helpers keep the Born ABI) into the chunk/relocation JSON
+register — the only non-Born machine code in a shipped native
+program, because they must run with almost no stack or before any
+Born frame exists). On the wasm target the native-only intrinsics
+(syscall, OS-library call, thread creation, stub addresses) lower
+to harmless stubs that the wasm runtime never calls, and
+`raw.host*` lowers to direct `env` import calls. `born
+emit-runtime <file> --target windows|linux|wasm [-o out.json]`
+compiles a runtime source file (no `start` block; `rt_*` functions
+use the platform ABI generated code calls them with, helpers keep
+the Born ABI) into the chunk/relocation JSON
 that `tools/gen_runtime.py` embeds into both compilers. Both
-compilers emit byte-identical JSON for the same runtime source.
+compilers emit byte-identical JSON for the same runtime source,
+and byte-identical `.wasm` modules and host pages for the same
+program, with one known exception: compiling the compiler itself
+to wasm differs in 2 bytes between the compilers (a pre-existing
+Born-lexer float-literal rounding difference for
+`9223372036854775808.0`, off by 1 ulp; LIMITATIONS.md).
+
+### 13.2 WebAssembly target (since 2.7.0)
+
+`born build main.born --target wasm` compiles the program to a
+WebAssembly module with the Born runtime core linked in
+(`runtime-born/main-wasm.born`: core + `fs`/`os` + `json` +
+`platform-wasm.born`). JavaScript is host glue only; there is no
+JavaScript implementation of Born. The same backend compiles the
+Born compiler itself to the playground's `born.wasm`
+(4,513,128 bytes in 2.7.0), which compiles a hello program in the
+browser/Node in about 272 ms. A hello-world module is 54,711
+bytes; like native builds, only the runtime parts a program uses
+are linked.
+
+Module shape:
+
+- Exports: `memory` and `main() -> i32` (the exit code). There is
+  no WASI; the host provides one import module, `env`.
+- Imports (`env`, only the ones the linked runtime uses):
+  `write`, `read_stdin`, `exit`, `now_ms`, `sleep_ms`,
+  `sin`/`cos`/`pow`, the `fs_*` virtual-file-system calls
+  (`fs_open_read`, `fs_read`, `fs_open_write`, `fs_write`,
+  `fs_close`, `fs_exists`, `fs_remove`, `fs_size`, `fs_is_dir`,
+  `fs_mkdir`, `fs_list`, `fs_chmod`), and `arg_count`, `arg_len`,
+  `arg_copy`, `env_len`, `env_copy`, `cwd_copy`. The generated
+  host `.html` page and `tools/wasm-host.mjs` (Node) implement
+  this surface; the website playground implements the same surface
+  in `playground.js`.
+- Linear memory: initial 1024 pages (64 MiB), maximum 9216 pages
+  (576 MiB), grown on demand. Layout: host scratch/null guard,
+  runtime data, user data, a 16 MiB shadow stack (locals, temps,
+  and GC roots live there, so the collector scans it exactly as it
+  scans native stacks), an arena region, then the 512 MiB GC heap
+  of section 12. Values are `i64`/`f64`; pointers are offsets into
+  linear memory. Tail calls use `return_call` where the native
+  backend tail-calls. `try`/`fail` uses a fail flag checked after
+  calls that can fail, with the same observable semantics as
+  native (section 7.8).
+- `os.exit(code)` throws out of the module through the host
+  `exit` import; the host reports that code. `main` returning
+  normally yields its `ret` value, or 0.
+
+Semantics and limits, stated plainly:
+
+- **Unsupported modules.** `import net`, `import gui`,
+  `import thread`, and `import server` are compile errors on this
+  target, with the exact message
+  `module 'net' is not supported on the wasm target` (module name
+  substituted). Both compilers produce the same error. Everything
+  else — core language, `fs`, `os`, `json`, `math`, `time`, `str`,
+  `bit`, `gc` — works with native semantics.
+- **`fs`/`os` are virtual.** Files live in the host's file system
+  abstraction, not the real disk: in the playground (and the
+  generated host page) that is an in-memory map that starts empty
+  on every run; under `tools/wasm-host.mjs` it can be the real
+  file system relative to the working directory. `os.args()` is
+  exactly the host-provided argument list (no program name),
+  `os.env` reads the host-provided environment, `os.cwd()` is the
+  host-provided working directory (`"/"` in the playground), and
+  `os.name()` returns `"wasm"`.
+- **`ask` reads host stdin** (the playground's standard-input box,
+  one line per answer). Output goes to the host's stdout/stderr.
+- **`time.sleep` is a host busy-wait.** The playground caps a
+  single sleep at 5 seconds so a program cannot freeze the tab
+  for longer than that by sleeping; the Node host does not cap.
+- **Recursion is host-stack limited.** Born's shadow stack and
+  call-depth checks still apply, but each Born call is also a
+  host (browser/Node) call, so very deep recursion can hit the
+  host stack first. The host glue maps that to the same clean
+  `runtime error: stack overflow`, exit code 1. Concretely, one
+  deep-recursion test case fails under Node's default stack and
+  passes with `--stack-size=8192` (129-deep recursion); the other
+  118 applicable program cases pass, and 23
+  `net`/`gui`/`thread`/`server` cases are skipped.
+- **No preemption.** A program that loops forever runs forever:
+  in the playground it freezes the tab (no Web Worker isolation
+  yet). The same is true of a native program, but there the OS
+  can kill the process; in a tab, only the browser can.
 
 
 ## 14. Complete example

@@ -2,8 +2,9 @@
 
 Born is a programming language that is easy for humans and AI to
 write, and stupidly fast to run. It compiles directly to native
-x86-64 machine code: a Windows `.exe` or a Linux ELF executable.
-There is no interpreter and no transpiler.
+x86-64 machine code: a Windows `.exe` or a Linux ELF executable —
+or, since 2.7.0, to a WebAssembly module for the browser
+(chapter 14). There is no interpreter and no transpiler.
 
 This tutorial teaches the whole language. [SPEC.md](SPEC.md) is the
 complete reference; [LIMITATIONS.md](LIMITATIONS.md) states the
@@ -24,7 +25,7 @@ born --version
 ```
 
 ```text
-Born 2.6.0
+Born 2.7.0
 ```
 
 Create a file `hello.born`:
@@ -65,6 +66,9 @@ Useful commands:
 born build main.born                  compile to a native executable
 born build main.born -o app           name the output
 born build main.born --target linux   build for the other OS
+born build main.born --target wasm    build a WebAssembly module
+born build main.born --target wasm    build a WebAssembly module
+born build main.born --target wasm    build a WebAssembly module
 born check main.born                  check only, no executable
 born fmt main.born                    format the file (canonical style)
 born check --json main.born           machine-readable errors (for AI/tools)
@@ -661,8 +665,61 @@ $ born check --json main.born
 {"ok":false,"diagnostics":[{"file":"main.born","line":3,"column":7,"message":"unknown name 'coutn' (did you mean 'count'?)","suggestion":"count","source":"  out coutn"}]}
 ```
 
-## 14. Where to go next
+## 14. WebAssembly and the playground
 
+Since 2.7.0 Born also compiles to WebAssembly, so a Born program
+can run in a browser. The fastest way to see it is the
+[playground](https://born-language.vercel.app/playground.html):
+the real Born compiler, itself compiled to WebAssembly
+(`born.wasm`, about 4.5 MB, downloaded only when you first press
+Run), compiles your code on your device and runs the module it
+produced. Nothing is sent to a server. Pick a preset example or
+write your own, press Run (or Ctrl+Enter), and use Share to copy a
+link with your code encoded in the URL. The standard-input box
+feeds `ask`, one line per answer.
+
+To build a module yourself:
+
+```text
+born build hello.born --target wasm
+```
+
+That writes `hello.wasm` (a hello-world module is about 55 KB)
+and a small host page `hello.html` beside it; serve both from the
+same folder and open the page. The JavaScript in the host page is
+glue only — stdout/stdin, clock, math, and an in-memory virtual
+file system. The Born program itself, garbage collector and
+`try`/`fail` included, runs as WebAssembly. Under Node,
+`node tools/wasm-host.mjs hello.wasm` runs a module from the
+command line (in a source checkout).
+
+What works in the browser is the console core: the full language
+plus `fs`, `os`, `json`, `math`, `time`, `str`, `bit`, and `gc`.
+Two things to know:
+
+- `net`, `gui`, `thread`, and `server` are not supported on the
+  wasm target. Importing one is a compile error:
+  `module 'net' is not supported on the wasm target`. For those,
+  build natively for Windows or Linux.
+- `fs` reads and writes an in-memory file system that starts
+  empty on every run (your real files are never touched),
+  `os.name()` returns `"wasm"`, a single `time.sleep` is capped
+  at 5 seconds in the playground, very deep recursion ends in the
+  clean stack-overflow error, and an infinite loop freezes the
+  tab — there is no worker isolation yet, so save your code with
+  Share before running something that might not stop.
+
+The reference is SPEC.md section 13.2; the limits are stated in
+LIMITATIONS.md.
+
+## 15. Where to go next
+
+- The [playground](https://born-language.vercel.app/playground.html)
+  — run Born in the browser, no install.
+- The [playground](https://born-language.vercel.app/playground.html)
+  — run Born in the browser, no install.
+- The [playground](https://born-language.vercel.app/playground.html)
+  — run Born in the browser, no install.
 - `examples/` — runnable programs for every feature, including
   `examples/modules/` for multi-file programs and
   `examples/apps/api-client/` for a real-world sample app

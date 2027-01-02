@@ -2,8 +2,9 @@
 // embedded into every Born program: garbage-collected allocation,
 // strings, lists, maps, sorting, formatting/parsing, output/input,
 // math, time, and the try/error machinery. Platform parts (syscalls /
-// Win32 calls, stack guard, fs/os/net transport) live in
-// platform-linux.born and platform-windows.born; fs/os in fs-os.born,
+// Win32 calls / wasm host imports, stack guard, fs/os/net transport)
+// live in platform-linux.born, platform-windows.born, and
+// platform-wasm.born (wasm links core + fs-os + json only); fs/os in fs-os.born,
 // JSON in json.born, net in net.born, threads in thread.born, and the
 // HTTP server in server.born.
 //
@@ -30,6 +31,14 @@ import raw
 
 var gHeap int = 0
 var gHeapEnd int = 0
+// End of committed heap memory. Native platforms commit the whole
+// heap region up front, so this is gHeapEnd and the bump-path
+// commit check is one predictable compare that never fires. On
+// wasm the heap is grown on demand (platCommit) and this tracks
+// the grown end; bump allocation commits before writing a header
+// past it. Always >= the bump top, so as a scanned root it never
+// points into the live heap range.
+var gMemCommitted int = 0
 var gOomError int = 0
 var gInitialStack int = 0
 var gInbuf int = 0
@@ -339,6 +348,12 @@ fun throwTo(frame int)
   if slot != 0
     raw.store64(slot + 40, raw.load64(frame))
   end
+  // Native raw.throw unwinds and never returns. On wasm it only
+  // sets the fail flag and returns, so every caller returns right
+  // after throwTo: falling through would print/exit (rt_fail,
+  // rt_error, oomThrow) for an error a try is about to catch. The
+  // wasm backend's fail check after the call propagates the flag
+  // to the handler.
   raw.throw(frame)
 end
 
@@ -352,6 +367,7 @@ fun signalError(msg int)
     var top int = raw.load64(slot + 40)
     if top != 0
       throwTo(top)
+      ret
     end
   end
 end
@@ -422,6 +438,7 @@ fun rt_fail(msg int)
     var top int = raw.load64(slot + 40)
     if top != 0 and raw.load64(slot + 56) == 0
       throwTo(top)
+      ret
     end
   end
   printRuntimeError(msg)
@@ -435,6 +452,7 @@ fun rt_error(msg int)
     if top != 0 and raw.load64(slot + 56) == 0
       raw.store64(slot + 48, strFromCstr(msg))
       throwTo(top)
+      ret
     end
   end
   platWrite(2, litBytes("runtime error: "), 15)
@@ -547,6 +565,7 @@ fun oomThrow()
     if top != 0 and raw.load64(slot + 56) == 0
       raw.store64(slot + 48, gOomError)
       throwTo(top)
+      ret
     end
   end
   rt_error(litBytes("out of memory"))
@@ -1111,9 +1130,15 @@ fun gcAllocInner(size int, noscan int, zero int) int
       var heapUsed int = gHeap - base
       if need <= gHeapEnd - gHeap and (heapUsed <= 8388608 or heapUsed <= gGcLiveBytes * 2)
         var fresh2 int = gHeap
-        gHeap = fresh2 + need
-        raw.store64(fresh2, raw.bor(need, raw.bor(noscan, gGcAllocFlags)))
-        ret fresh2 + 16
+        // Commit-on-demand (wasm grows memory; native committed
+        // is gHeapEnd, so this compare never fires there). On
+        // commit failure fall through to the general path below,
+        // which collects and retries or reports out of memory.
+        if fresh2 + need <= gMemCommitted or platCommit(fresh2 + need)
+          gHeap = fresh2 + need
+          raw.store64(fresh2, raw.bor(need, raw.bor(noscan, gGcAllocFlags)))
+          ret fresh2 + 16
+        end
       end
     end
   end
@@ -1127,9 +1152,11 @@ fun gcAllocInner(size int, noscan int, zero int) int
       // path can allocate here): bump with a header, no bitmap yet.
       if gHeap != 0 and need <= gHeapEnd - gHeap
         var b0 int = gHeap
-        gHeap = b0 + need
-        raw.store64(b0, raw.bor(need, hdrFlags))
-        ret b0 + 16
+        if b0 + need <= gMemCommitted or platCommit(b0 + need)
+          gHeap = b0 + need
+          raw.store64(b0, raw.bor(need, hdrFlags))
+          ret b0 + 16
+        end
       end
     else
       // Size class of the request (see gcClassOf).
@@ -1255,9 +1282,14 @@ fun gcAllocInner(size int, noscan int, zero int) int
       end
       if need <= gHeapEnd - gHeap
         var fresh int = gHeap
-        gHeap = fresh + need
-        raw.store64(fresh, raw.bor(need, hdrFlags))
-        ret fresh + 16
+        // Commit before writing the header (see the fast bump
+        // above); on failure the collect-and-retry below runs,
+        // since free space needs no new commit.
+        if fresh + need <= gMemCommitted or platCommit(fresh + need)
+          gHeap = fresh + need
+          raw.store64(fresh, raw.bor(need, hdrFlags))
+          ret fresh + 16
+        end
       end
     end
     if collected or gGcReady == 0
@@ -1330,7 +1362,10 @@ fun gcGrowInner(user int, copyBytes int, newSize int, noscan int) int
       end
       oldSize = raw.band(raw.load64(block), raw.bnot(15))
       delta = need - oldSize
-      if block + oldSize == gHeap and delta <= gHeapEnd - gHeap
+      // Extending into bump space commits first, like bump
+      // allocation; on commit failure fall through to absorbing
+      // a free neighbor / allocate + copy.
+      if block + oldSize == gHeap and delta <= gHeapEnd - gHeap and (gHeap + delta <= gMemCommitted or platCommit(gHeap + delta))
         gcBitmapCatchUp(gHeap)
         gHeap += delta
         gGcBitmapTop = gHeap
@@ -1433,12 +1468,17 @@ fun rt_alloc2(size int, noscan int) int
       var base int = gHeapEnd - 536870912
       var heapUsed int = gHeap - base
       if need <= gHeapEnd - gHeap and (heapUsed <= 8388608 or heapUsed <= gGcLiveBytes * 2)
-        gGcAllocations += 1
-        gGcBytesSince += need
         var fresh int = gHeap
-        gHeap = fresh + need
-        raw.store64(fresh, raw.bor(need, raw.bor(noscan, gGcAllocFlags)))
-        ret fresh + 16
+        // Commit check before any accounting: on failure this
+        // delegates to gcAllocCommon below, which must not
+        // double-count the allocation.
+        if fresh + need <= gMemCommitted or platCommit(fresh + need)
+          gGcAllocations += 1
+          gGcBytesSince += need
+          gHeap = fresh + need
+          raw.store64(fresh, raw.bor(need, raw.bor(noscan, gGcAllocFlags)))
+          ret fresh + 16
+        end
       end
     end
   end
@@ -1519,6 +1559,7 @@ fun rt_init(initialStack int, userGlobals int, userGlobalsCount int)
     platExit(1)
   end
   gHeapEnd = gHeap + size
+  gMemCommitted = platCommittedEnd()
   gGcBitmapTop = gHeap
   gGcMeta = platArena(22020096)
   if gGcMeta == 0

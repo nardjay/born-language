@@ -1,0 +1,7 @@
+// Born runtime entry (WebAssembly): core + fs/os + JSON only.
+// net/gui/thread/server are not supported on the wasm target and
+// are rejected at compile time, so their runtime parts stay out.
+import "core.born"
+import "fs-os.born"
+import "json.born"
+import "platform-wasm.born"

@@ -7,12 +7,15 @@ exactly what Born does and does not do.
 
 ## Platform
 
-- **x86-64 only.** The compiler emits native x86-64 machine code.
-  Other architectures (ARM64, 32-bit x86) are not supported.
-- **Windows and Linux targets.** `born build` targets the compiler's
-  host OS by default; `--target windows|linux` selects explicitly.
-  Both targets have the same language semantics. Other operating
-  systems are not supported.
+- **x86-64 only (native).** The compiler emits native x86-64
+  machine code. Other architectures (ARM64, 32-bit x86) are not
+  supported. Since 2.7.0 there is also a WebAssembly target
+  (below), which runs wherever a browser or Node runs.
+- **Windows, Linux, and WebAssembly targets.** `born build` targets
+  the compiler's host OS by default; `--target windows|linux|wasm`
+  selects explicitly. Windows and Linux have the same language
+  semantics; wasm is the console core (next section). Other
+  operating systems are not supported.
 - **Windows execution testing:** Windows `.exe` programs produced by
   Born, and the Windows `born.exe` compiler itself, were executed and
   verified under Wine 12.0-rc2 on Linux (2027-01-01): compiling
@@ -41,7 +44,7 @@ exactly what Born does and does not do.
   compiled the whole Born compiler to a byte-identical binary.
 - **Linux execution testing:** the full test suite runs on Linux
   under both compilers (C++ bootstrap and self-hosted Born):
-  192 tests passed, 0 failed with each, 2027-01-02 (2.6.0), including
+  192 tests passed, 0 failed with each, 2027-01-02, including
 a GUI case run both headless and against an Xvfb display, thread
 mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   compiler is also fuzz-tested (`tools/fuzz.py`, 1,200 cases
@@ -52,6 +55,64 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   (`0x140000000`). This is normal for a standalone executable; it only
   matters if that address range is already taken in the process, which
   cannot happen for the main executable image.
+
+## WebAssembly target (since 2.7.0), stated plainly
+
+- **Console core only.** `--target wasm` supports the full core
+  language plus `fs`, `os`, `json`, `math`, `time`, `str`, `bit`,
+  and `gc`, with the same garbage collector and `try`/`fail`
+  semantics as native. `net`, `gui`, `thread`, and `server` are
+  compile errors with the exact message
+  `module 'net' is not supported on the wasm target` (name
+  substituted), in both compilers. There is no browser DOM, canvas,
+  or fetch API for Born programs; the host page is stdout/stdin
+  glue.
+- **Virtual file system.** `fs`/`os` run against the host's file
+  system abstraction. In the playground and the generated host
+  page that is an in-memory map that starts empty on every run —
+  files do not persist and real files are never touched. Under
+  `tools/wasm-host.mjs` (Node) it can be the real file system
+  relative to the working directory, which is a maintainer/test
+  harness, not a sandbox. `os.args()` is the host-provided list
+  (no program name), `os.cwd()` is host-provided (`"/"` in the
+  playground), `os.name()` returns `"wasm"`.
+- **Sizes.** A hello-world module is 54,711 bytes (the split
+  runtime still links only what a program uses, but a wasm module
+  carries more runtime than a 21-25 KB native program). The
+  compiler itself as `born.wasm` is 4,513,128 bytes; the
+  playground downloads it lazily on first Run and compiles a hello
+  program in about 272 ms (browser/Node measurement).
+- **Memory.** Linear memory starts at 64 MiB and grows to at most
+  576 MiB: runtime/user data, a 16 MiB shadow stack, an arena, and
+  the same 512 MiB GC heap cap as native. Live data beyond the
+  heap is the same catchable `out of memory` error.
+- **Recursion depth is host-limited.** Each Born call is also a
+  host call, so very deep recursion can exhaust the browser/Node
+  stack before Born's own checks; the glue maps that to the clean
+  `runtime error: stack overflow`, exit code 1. Measured: 118 of
+  119 applicable program cases pass on wasm under Node, 23
+  `net`/`gui`/`thread`/`server` cases are skipped, and the one
+  failure is a deep-recursion case under Node's default stack
+  (129-deep recursion passes with `--stack-size=8192`).
+- **Sleep and looping.** `time.sleep` is a host busy-wait; the
+  playground caps one sleep at 5 seconds. There is no Web Worker
+  isolation yet, so an infinite loop freezes the playground tab
+  until the browser intervenes. `ask` reads the host stdin (the
+  playground's input box); it cannot prompt interactively
+  mid-run beyond what was typed there.
+- **Verification.** Both compilers emit byte-identical `.wasm`
+  and host-page output for the test programs, with one known
+  exception: compiling the compiler itself to wasm differs in
+  2 bytes between the C++ bootstrap and the Born compiler. The
+  cause is pre-existing and not wasm-specific: the Born lexer's
+  float-literal parsing rounds `9223372036854775808.0` off by
+  1 ulp compared with the C++ compiler, and that literal occurs
+  in the compiler source. The wasm test runner
+  (`node tools/run_wasm_tests.mjs`) compares exact stdout, exit
+  code, and stderr against the native expectations; the compiler
+  compiled to wasm compiles hello and the output runs. Browser
+  coverage is the playground itself; no separate browser-matrix
+  testing has been done.
 
 ## Networking
 
@@ -223,12 +284,15 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
 ## Performance, stated plainly
 
 Measured on the build VM (AMD EPYC, Linux, median of 11
-interleaved whole-process runs, 2027-01-02; full method and tables
-in `benchmarks/RESULTS.md`). Fair workloads read their size from
+interleaved whole-process runs, 2027-01-02, for the 2.6.0 native
+build; full method and tables in `benchmarks/RESULTS.md`. 2.7.0
+adds the WebAssembly target and these native numbers were not
+re-measured for it; wasm performance is not benchmarked against
+C/C++ — the playground compile time above is the stated figure). Fair workloads read their size from
 stdin, so no compiler can pre-compute the answer, and outputs are
 verified before timing:
 
-| Workload | Born 2.6.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+| Workload | Born 2.6.0 (measured) | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
 |---|---:|---:|---:|---:|
 | fib(32), n from stdin | 1.91 ms | 16.12 ms | 16.37 ms | 0.12x |
 | loop sum 50M, n from stdin | 16.20 ms | 32.37 ms | 32.48 ms | 0.50x |
@@ -288,10 +352,14 @@ verified before timing:
   `benchmarks/RESULTS.md` still favors C/C++ because gcc/g++
   constant-fold the sum at compile time; that row is not a fair
   loop-throughput comparison.
-- Compiling the fib program is about 14x faster than gcc/g++ in
-  this suite. The self-hosted compiler compiles small programs in
-  a few milliseconds and the whole compiler in about 1.3 s
-  (the C++ bootstrap in about 0.6 s).
+- Compiling the fib program was about 14x faster than gcc/g++ in
+  the 2.6.0 suite above. For 2.7.0, median compile of the fib
+  program is 21.5 ms with the Born compiler vs 8.6 ms with the
+  C++ bootstrap vs about 165 ms for C — still about 0.13x C, but
+  slower than the old figure because the embedded runtime tables
+  the Born compiler hex-decodes on every build grew with the
+  gui/thread/server/wasm data. The self-hosted compiler compiles
+  the whole compiler in about 1.93 s.
 - Born executables include only the runtime parts they use: about
   21 KB for an empty program and about 25 KB for the fib/loop/list
   benchmark programs (29 KB for record, which carries the inline
@@ -303,14 +371,19 @@ verified before timing:
 
 - The Born compiler (`src-born/`), the Born runtime
   (`runtime-born/`, since 2.2.0), and the C++ bootstrap compiler
-  accept the same language and pass the same 179 tests, and the
+  accept the same language and pass the same 192 tests, and the
   Born compiler compiles itself to a byte-identical fixed point
   (stage 2 == stage 3). Their generated code matches within
   measurement noise on the benchmarks, and for
   `benchmarks/fib-input.born` the two compilers emit a
   byte-identical executable. The Born compiler compiles more
-  slowly than the C++ bootstrap (whole compiler about 1.3 s vs
-  about 0.6 s; small programs a few milliseconds).
+  slowly than the C++ bootstrap (whole compiler about 1.93 s in
+  2.7.0; fib program median 21.5 ms vs 8.6 ms, still about
+  0.13x `gcc -O2`). One known cross-compiler difference: the
+  Born lexer's float-literal parsing rounds
+  `9223372036854775808.0` off by 1 ulp vs the C++ compiler, so
+  compiling the compiler itself to wasm differs in 2 bytes
+  between the two compilers (pre-existing, not wasm-specific).
 - `fs.chmod` on Windows only maps the owner-write bit to the
   read-only attribute; the other permission bits are accepted
   and ignored (Windows has no Unix permission bits).
@@ -330,11 +403,12 @@ verified before timing:
   `src-born/codegen.born` are not `fmt --check` clean. Both
   compilers format identically; this is a cosmetic quirk.
 
-## Production readiness (2.6.0), stated plainly
+## Production readiness (2.7.0), stated plainly
 
 Born is ready for its author's own tools and small production
 programs: self-hosted compiler and runtime (zero C in the shipped
-build path), 179 tests under both compilers,
+build path), 192 native tests under both compilers plus 118/119
+applicable program cases on the WebAssembly target,
 fuzz-clean, explicit error handling, HTTPS with verification,
 custom headers and bounded redirects, a garbage collector that
 bounds long-running allocating programs, and generated code that
@@ -346,4 +420,8 @@ stop-the-world pauses proportional to live data, byte strings,
 IPv4-only networking with no proxy or cookie jar, a v1 GUI
 (one window, five widgets, no layout/images), no package
 manager, one maintainer, and no independent security
-audit.
+audit. The wasm target is new in 2.7.0: console core only, virtual
+file system, host-limited recursion, and no worker isolation in
+the playground yet. The wasm target is new in 2.7.0: console core only, virtual
+file system, host-limited recursion, and no worker isolation in
+the playground yet.

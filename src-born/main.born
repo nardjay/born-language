@@ -1,9 +1,9 @@
 // Born compiler CLI, ported from src/born.cpp (printError /
 // printJsonError / printUsage / runMain / main). Commands:
-//   born build <file.born> [-o <output>] [--target windows|linux] [--json]
+//   born build <file.born> [-o <output>] [--target windows|linux|wasm] [--json]
 //   born check <file.born> [--json]
 //   born fmt <file.born> [--check] [--json]
-//   born emit-runtime <file.born> --target windows|linux [-o <out.json>]
+//   born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]
 //   born --version
 // Exit codes match the C++ compiler: 0 success, 1 compile or file
 // error, 2 CLI usage error. --json prints exactly one JSON object
@@ -54,10 +54,11 @@ import "loader.born"
 import "optimizer.born"
 import "asm.born"
 import "codegen.born"
+import "wasm.born"
 import "runtime-data.born"
 import "fmt.born"
 
-fix BORN_VERSION = "2.6.0"
+fix BORN_VERSION = "2.7.0"
 
 type CliDiag
   file str
@@ -70,7 +71,7 @@ type CliDiag
 end
 
 fun cliPrintUsage()
-  out "Born {BORN_VERSION}\n\nUsage:\n  born build <file.born> [-o <output>] [--target windows|linux] [--json]\n  born check <file.born> [--json]\n  born fmt <file.born> [--check] [--json]\n  born emit-runtime <file.born> --target windows|linux [-o <out.json>]\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux.\nThe default target is the operating system the compiler runs on.\ncheck reports compile errors without building. fmt rewrites a\nfile in the canonical style (--check only reports). --json prints\nmachine-readable diagnostics for tools and AI."
+  out "Born {BORN_VERSION}\n\nUsage:\n  born build <file.born> [-o <output>] [--target windows|linux|wasm] [--json]\n  born check <file.born> [--json]\n  born fmt <file.born> [--check] [--json]\n  born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux,\nor a WebAssembly module with --target wasm (plus a host .html page).\nThe default target is the operating system the compiler runs on.\ncheck reports compile errors without building. fmt rewrites a\nfile in the canonical style (--check only reports). --json prints\nmachine-readable diagnostics for tools and AI."
 end
 
 fun cliTruncate(s str, cap int) str
@@ -540,6 +541,25 @@ fun cliStem(base str) str
   ret base
 end
 
+fun cliWasmHtmlPath(outputPath str) str
+  if str.endsWith(outputPath, ".wasm")
+    ret str.slice(outputPath, 0, len(outputPath) - 5) + ".html"
+  end
+  ret outputPath + ".html"
+end
+
+// Minimal host page for a Born .wasm program. Glue only: it
+// instantiates the module and provides the env imports (stdout,
+// stdin via prompt, clock, libm, an in-memory file system). The
+// program itself is Born compiled to WebAssembly.
+fun cliWasmHostHtml(wasmName str) str
+  var parts list str = []
+  push(parts, "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Born program</title>\n<style>body\{background:#121110;color:#e8e2d9;font:16px/1.6 system-ui,sans-serif;margin:24px\}pre\{background:#1b1917;border:1px solid #33302b;padding:16px;white-space:pre-wrap;word-break:break-word\}</style>\n</head><body><pre id=\"out\"></pre>\n<script>\nconst out=document.getElementById('out');\nconst dec=new TextDecoder(),enc=new TextEncoder();\nlet mem=null;const files=new Map(),handles=new Map();let nextH=3;\nlet stdin=new Uint8Array(0),stdinPos=0;\nclass BornExit extends Error\{constructor(c)\{super('exit');this.code=c\}\}\nfunction bytes()\{return new Uint8Array(mem.buffer)\}\nfunction readStr(p,l)\{return dec.decode(bytes().subarray(p,p+l))\}\nfunction writeBytes(p,b,cap)\{const n=Math.min(b.length,cap);bytes().set(b.subarray(0,n),p);return n\}\nconst env=\{\nwrite(fd,p,l)\{out.textContent+=readStr(p,l);return l\},\nread_stdin(p,cap)\{if(stdinPos>=stdin.length)\{const line=prompt('Input:');if(line===null)return 0;stdin=enc.encode(line+'\\n');stdinPos=0\}const n=Math.min(cap,stdin.length-stdinPos);bytes().set(stdin.subarray(stdinPos,stdinPos+n),p);stdinPos+=n;return n\},\nexit(c)\{throw new BornExit(c)\},\nnow_ms()\{return BigInt(Date.now())\},\nsleep_ms(ms)\{const end=Date.now()+Number(ms);while(Date.now()<end)\{\}\},\nsin:Math.sin,cos:Math.cos,pow:Math.pow,\nfs_open_read(p,l)\{const d=files.get(readStr(p,l));if(!d)return -1;const h=nextH++;handles.set(h,\{data:d,pos:0\});return h\},\nfs_read(h,p,cap)\{const e=handles.get(h);if(!e||!e.data)return -1;const n=Math.min(cap,e.data.length-e.pos);if(n<=0)return 0;bytes().set(e.data.subarray(e.pos,e.pos+n),p);e.pos+=n;return n\},\nfs_open_write(p,l,a)\{const h=nextH++;handles.set(h,\{path:readStr(p,l),chunks:[],append:!!a\});return h\},\nfs_write(h,p,l)\{const e=handles.get(h);if(!e||!e.chunks)return 0;e.chunks.push(bytes().slice(p,p+l));return 1\},\nfs_close(h)\{const e=handles.get(h);if(e&&e.chunks)\{let t=0;for(const c of e.chunks)t+=c.length;const all=new Uint8Array(t);let o=0;for(const c of e.chunks)\{all.set(c,o);o+=c.length\}if(e.append&&files.has(e.path))\{const old=files.get(e.path);const m=new Uint8Array(old.length+all.length);m.set(old);m.set(all,old.length);files.set(e.path,m)\}else files.set(e.path,all)\}handles.delete(h)\},\nfs_exists(p,l)\{return files.has(readStr(p,l))?1:0\},\nfs_remove(p,l)\{return files.delete(readStr(p,l))?1:0\},\nfs_size(p,l)\{const d=files.get(readStr(p,l));return d?BigInt(d.length):-1n\},\nfs_is_dir(p,l)\{const d=readStr(p,l);if(d==='.'||d==='/'||d==='')return 1;const k=d.replace(/\\/?$/,'/');if(files.has(k))return 1;for(const key of files.keys())if(key.startsWith(k))return 1;return 0\},fs_mkdir(p,l)\{const k=readStr(p,l).replace(/\\/?$/,'/');if(files.has(k))return 0;files.set(k,new Uint8Array(0));return 1\},\nfs_list(p,l,buf,cap)\{return writeBytes(buf,enc.encode([...files.keys()].sort().join('\\n')),cap)\},\nfs_chmod(p,l)\{return files.has(readStr(p,l))?1:0\},\narg_count()\{return 0\},arg_len()\{return -1\},arg_copy()\{return -1\},\nenv_len()\{return -1\},env_copy()\{return -1\},\ncwd_copy(p,cap)\{return writeBytes(p,enc.encode('/'),cap)\}\};\nWebAssembly.instantiateStreaming(fetch('")
+  push(parts, wasmName)
+  push(parts, "'),\{env\}).then((\{instance\})=>\{mem=instance.exports.memory;try\{const code=instance.exports.main();if(code!==0)out.textContent+='\\n[exit '+code+']'\}catch(e)\{if(e instanceof BornExit)\{if(e.code!==0)out.textContent+='\\n[exit '+e.code+']'\}else if(e instanceof RangeError)\{out.textContent+='runtime error: stack overflow\\n[exit 1]'\}else\{out.textContent+='\\n'+e\}\}\}).catch(e=>\{out.textContent+='\\n'+e\});\n</script></body></html>\n")
+  ret str.join(parts, "")
+end
+
 fun cliDefaultOutput(sourcePath str, target str) str
   var parent = cliParentPath(sourcePath)
   var stem = cliStem(cliBaseName(sourcePath))
@@ -553,6 +573,8 @@ fun cliDefaultOutput(sourcePath str, target str) str
   end
   if target == "windows"
     outputPath += ".exe"
+  else if target == "wasm"
+    outputPath += ".wasm"
   end
   ret outputPath
 end
@@ -655,14 +677,14 @@ fun cliRun(args list str, jsonMode bool) int
         ret cliFail(jsonOut, "unknown option '--target' for born " + cmd, false)
       end
       if i + 1 >= len(args)
-        ret cliFail(jsonOut, "--target needs windows or linux", false)
+        ret cliFail(jsonOut, "--target needs windows, linux or wasm", false)
       end
       i += 1
       var t = args[i]
-      if t == "windows" or t == "linux"
+      if t == "windows" or t == "linux" or t == "wasm"
         target = t
       else
-        ret cliFail(jsonOut, "unknown target '" + t + "' (use windows or linux)", false)
+        ret cliFail(jsonOut, "unknown target '" + t + "' (use windows, linux or wasm)", false)
       end
     else if arg == "--json"
       jsonOut = true
@@ -761,7 +783,12 @@ fun cliRun(args list str, jsonMode bool) int
   end
   optimizeProgram(prog)
   if cmd == "emit-runtime"
-    var jsonOut = cgEmitRuntimeJson(prog, target)
+    var jsonOut = ""
+    if target == "wasm"
+      jsonOut = waEmitRuntimeJson(prog)
+    else
+      jsonOut = cgEmitRuntimeJson(prog, target)
+    end
     if outputPath == ""
       // jsonOut already ends with a newline; out adds one, so
       // strip it to print exactly the JSON C++ prints.
@@ -772,10 +799,23 @@ fun cliRun(args list str, jsonMode bool) int
     end
     ret 0
   end
-  var image = cgGenerate(prog, target)
+  var image list int = []
+  if target == "wasm"
+    image = waGenerate(prog)
+  else
+    image = cgGenerate(prog, target)
+  end
   if not cliTryWriteBytes(outputPath, image)
     compileError(outputPath, 0, 0, "cannot write " + outputPath)
     ret 1
+  end
+  if target == "wasm"
+    // Minimal host page beside the .wasm: glue only (instantiate,
+    // stdout, virtual FS); the program itself is Born WebAssembly.
+    var htmlPath = cliWasmHtmlPath(outputPath)
+    if not cliSamePath(htmlPath, sourcePath) and not fs.isDir(htmlPath)
+      cliTryWriteText(htmlPath, cliWasmHostHtml(cliBaseName(outputPath)))
+    end
   end
   // Like the C++ compiler on a Linux host, make the output
   // executable. fs.chmod sets the exact mode (493 = rwxr-xr-x;

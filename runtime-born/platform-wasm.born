@@ -1,0 +1,365 @@
+// Born runtime, WebAssembly platform layer, written in Born.
+// Single-threaded; the host is JS glue (DOM, stdout, virtual FS)
+// reached only through the raw.host* intrinsics, which the wasm
+// backend lowers to env.* imports (see the wasm spec). The net,
+// gui, thread, and server modules are not supported on this
+// target (rejected at compile time), so this file provides only
+// what core.born + fs-os.born + json.born reference, plus no-op
+// stubs for the thread/GC-stop hooks core.born still calls.
+//
+// Linear memory map (pointers are i64 holding i32 offsets):
+//   0x0000000-0x0010000 host scratch / null guard
+//   0x0010000-0x0800000 runtime data (globals + literals)
+//   0x0800000-0x1800000 user data (globals + literals)
+//   0x1800000-0x2800000 shadow stack, grows down from 0x2800000
+//   0x2800000-0x4000000 platArena bump region (tables + GC meta)
+//   0x4000000-0x24000000 GC heap (512 MiB, grown on demand)
+// Memory starts at 1024 pages (64 MiB = 0x4000000), so everything
+// below the heap is committed from the start and the heap is
+// exactly the grown part (platCommit). Born has no hex literals;
+// the decimals below carry their hex in comments.
+
+import raw
+
+// Bump cursor in the arena region; 0 until platInit (or the first
+// platArena) sets it to 0x2800000. Never freed, never reused, so
+// arena memory is always fresh zero pages (zero-filled anyway).
+var gArenaTop int = 0
+// Epoch ms captured in platInit; platMillis is relative to it so
+// time.millis() keeps its monotonic-elapsed meaning even though
+// the one host clock (hostNowMs) is epoch time for time.now().
+var gWasmStartMs int = 0
+
+fun platInit()
+  gPid = 1
+  gMainStackLow = 25165824
+  gMainStackTop = 41943040
+  if gArenaTop == 0
+    gArenaTop = 41943040
+  end
+  if gWasmStartMs == 0
+    gWasmStartMs = raw.hostNowMs()
+  end
+end
+
+fun platWrite(fd int, buf int, len int)
+  var p int = buf
+  var left int = len
+  while left > 0
+    var w int = raw.hostWrite(fd, p, left)
+    if w <= 0
+      break
+    end
+    p += w
+    left -= w
+  end
+end
+
+fun platReadStdin(buf int, cap int) int
+  ret raw.hostReadStdin(buf, cap)
+end
+
+fun platExit(code int)
+  // The host glue throws out of the wasm call; it never returns.
+  // Loop anyway so a glue bug cannot fall through into code that
+  // assumes the process is gone.
+  raw.hostExit(code)
+  while true
+    raw.pause()
+  end
+end
+
+fun platArena(size int) int
+  if size == 536870912
+    // The GC heap: fixed base 0x4000000, grown on demand by
+    // platCommit as the bump top advances. Grown pages are zero.
+    ret 67108864
+  end
+  if size <= 0 or size > 25165824
+    ret 0
+  end
+  var need int = raw.band(size + 15, raw.bnot(15))
+  if gArenaTop == 0
+    gArenaTop = 41943040
+  end
+  if need > 67108864 - gArenaTop
+    ret 0
+  end
+  var r int = gArenaTop
+  gArenaTop = r + need
+  var i int = 0
+  while i < need
+    raw.store64(r + i, 0)
+    i += 8
+  end
+  ret r
+end
+
+// End of committed linear memory. In rt_init this is the initial
+// 64 MiB, i.e. exactly the heap base; the first heap bump grows.
+fun platCommittedEnd() int
+  ret raw.hostMemSize() * 65536
+end
+
+// Grow memory so [0, endAddr) is committed; update gMemCommitted.
+// Grows in 16 MiB steps (allocation-heavy programs should not pay
+// a host call per block), capped at the heap end 0x24000000. If
+// the slack step fails at the memory limit, retry with the exact
+// pages needed before giving up. Returns false when endAddr still is
+// not committed; callers then collect/retry or report OOM, and
+// never write past the committed end.
+fun platCommit(endAddr int) bool
+  if endAddr <= gMemCommitted
+    ret true
+  end
+  var target int = raw.band(endAddr + 16777215, raw.bnot(16777215))
+  if target > 603979776
+    target = 603979776
+  end
+  var cur int = raw.hostMemSize() * 65536
+  if target > cur
+    if raw.hostMemGrow((target - cur) / 65536) < 0
+      var exact int = raw.band(endAddr + 65535, raw.bnot(65535))
+      if exact > cur and exact < target
+        raw.hostMemGrow((exact - cur) / 65536)
+      end
+    end
+  end
+  gMemCommitted = raw.hostMemSize() * 65536
+  ret endAddr <= gMemCommitted
+end
+
+// No signal guard on wasm: the backend checks the shadow stack
+// pointer and call depth in every prologue and calls
+// rt_stack_overflow instead.
+fun installStackGuard()
+end
+
+fun rt_stack_overflow()
+  platWrite(2, litBytes("runtime error: stack overflow\n"), 30)
+  platExit(1)
+end
+
+fun platNowSec() int
+  ret raw.hostNowMs() / 1000
+end
+
+fun platMillis() int
+  if gWasmStartMs == 0
+    gWasmStartMs = raw.hostNowMs()
+    ret 0
+  end
+  ret raw.hostNowMs() - gWasmStartMs
+end
+
+fun platSleep(ms int)
+  if ms > 0
+    raw.hostSleepMs(ms)
+  end
+end
+
+// ---------------------------------------------------------------- fs/os hooks
+// Path arguments are NUL-terminated byte strings (strBytes of the
+// Born string), except platListDir/platEnv, which take the Born
+// string itself -- the same convention as the native platforms.
+// Host handles are >= 0 on success (0 is a valid handle), < 0 on
+// failure, matching what fs-os.born checks.
+
+fun platOpenRead(path int) int
+  var h int = raw.hostFsOpenRead(path, cstrLen(path))
+  if h < 0
+    ret -1
+  end
+  ret h
+end
+
+fun platRead(handle int, buf int, n int) int
+  ret raw.hostFsRead(handle, buf, n)
+end
+
+fun platCloseHandle(handle int)
+  if handle >= 0
+    raw.hostFsClose(handle)
+  end
+end
+
+fun platOpenWrite(path int, append bool) int
+  var app int = 0
+  if append
+    app = 1
+  end
+  var h int = raw.hostFsOpenWrite(path, cstrLen(path), app)
+  if h < 0
+    ret -1
+  end
+  ret h
+end
+
+fun platWriteHandle(handle int, buf int, len int) bool
+  // hostFsWrite writes the whole buffer and returns a bool.
+  ret raw.hostFsWrite(handle, buf, len) != 0
+end
+
+fun platExists(path int) bool
+  ret raw.hostFsExists(path, cstrLen(path)) != 0
+end
+
+fun platRemove(path int) bool
+  ret raw.hostFsRemove(path, cstrLen(path)) != 0
+end
+
+fun wasmIsDot(name int, len int) bool
+  if len == 1
+    ret raw.load8(name) == 46
+  end
+  if len == 2
+    ret raw.load8(name) == 46 and raw.load8(name + 1) == 46
+  end
+  ret false
+end
+
+fun platListDir(dir int) int
+  // Host writes the entry names joined by \n into the buffer and
+  // returns the byte count, or -1 when the directory cannot be
+  // opened. A count that fills the buffer may be truncated (or
+  // may be the needed size), so grow and retry until it fits.
+  var cap int = 65536
+  var buf int = gcAllocCommon(cap, 8, 1)
+  var n int = raw.hostFsList(strBytes(dir), strLen(dir), buf, cap)
+  while n >= cap
+    cap = cap * 2
+    buf = gcAllocCommon(cap, 8, 1)
+    n = raw.hostFsList(strBytes(dir), strLen(dir), buf, cap)
+  end
+  if n < 0
+    ret 0
+  end
+  var res int = listNew(16, false)
+  var nameStart int = 0
+  var i int = 0
+  while i <= n
+    if i == n or raw.load8(buf + i) == 10
+      var len int = i - nameStart
+      if len > 0 and not wasmIsDot(buf + nameStart, len)
+        rt_list_push(res, rt_str_new(buf + nameStart, len))
+      end
+      nameStart = i + 1
+    end
+    i += 1
+  end
+  ret res
+end
+
+fun platFileSize(path int) int
+  ret raw.hostFsSize(path, cstrLen(path))
+end
+
+fun platIsDir(path int) bool
+  ret raw.hostFsIsDir(path, cstrLen(path)) != 0
+end
+
+fun platMkdir(path int) bool
+  ret raw.hostFsMkdir(path, cstrLen(path)) != 0
+end
+
+fun platChmod(path int, mode int) bool
+  ret raw.hostFsChmod(path, cstrLen(path), mode) != 0
+end
+
+fun platCwd() int
+  var cap int = 4096
+  var buf int = gcAllocCommon(cap, 8, 1)
+  var n int = raw.hostCwdCopy(buf, cap)
+  while n >= cap
+    cap = cap * 2
+    buf = gcAllocCommon(cap, 8, 1)
+    n = raw.hostCwdCopy(buf, cap)
+  end
+  if n <= 0
+    ret 0
+  end
+  ret rt_str_new(buf, n)
+end
+
+fun platArgs() int
+  // The host supplies exactly the program's arguments (there is
+  // no program name to skip as on Linux): os.args() is this list.
+  var res int = listNew(8, false)
+  var count int = raw.hostArgCount()
+  var i int = 0
+  while i < count
+    var len int = raw.hostArgLen(i)
+    if len < 0
+      len = 0
+    end
+    var cap int = len + 16
+    var buf int = gcAllocCommon(cap, 8, 1)
+    var n int = raw.hostArgCopy(i, buf, cap)
+    while n >= cap
+      cap = cap * 2
+      buf = gcAllocCommon(cap, 8, 1)
+      n = raw.hostArgCopy(i, buf, cap)
+    end
+    if n < 0
+      n = 0
+    end
+    rt_list_push(res, rt_str_new(buf, n))
+    i += 1
+  end
+  ret res
+end
+
+fun platEnv(name int) int
+  var len int = raw.hostEnvLen(strBytes(name), strLen(name))
+  if len < 0
+    ret 0
+  end
+  var cap int = len + 16
+  var buf int = gcAllocCommon(cap, 8, 1)
+  var n int = raw.hostEnvCopy(strBytes(name), strLen(name), buf, cap)
+  while n >= cap
+    cap = cap * 2
+    buf = gcAllocCommon(cap, 8, 1)
+    n = raw.hostEnvCopy(strBytes(name), strLen(name), buf, cap)
+  end
+  if n < 0
+    ret 0
+  end
+  ret rt_str_new(buf, n)
+end
+
+fun platOsName() int
+  ret litStr("wasm")
+end
+
+// ---------------------------------------------------------------- thread stubs
+// Wasm is single-threaded and import thread is rejected at
+// compile time, so nothing ever spawns; core.born still calls
+// these (GC stop/resume, spinlock yield, the thread trampoline),
+// and each is a correct no-op with no other thread to stop, wake,
+// or wait for. platFree never frees: arena memory is bump-only
+// and the heap is reclaimed by the GC, not returned to the host.
+
+fun platYield()
+end
+
+fun platWaitWord(addr int, expected int)
+end
+
+fun platWakeWord(addr int, all bool)
+end
+
+fun platFree(ptr int, size int)
+end
+
+fun platInstallGcSignal()
+end
+
+fun platStopThreads()
+end
+
+fun platResumeThreads()
+end
+
+fun platThreadSetup(slot int)
+end

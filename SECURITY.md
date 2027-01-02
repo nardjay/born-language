@@ -82,17 +82,40 @@ not claim otherwise.
 - **Stack overflow is a clean error.** Unbounded recursion ends
   with `runtime error: stack overflow` and exit code 1 instead of
   a segfault.
+- **The WebAssembly playground is sandboxed by the browser.**
+  Since 2.7.0 the website playground runs the real Born compiler
+  compiled to WebAssembly (`born.wasm`) and then the module it
+  produces, entirely on the visitor's device: no code is sent to
+  a server, and there is no server-side execution to attack. A
+  Born wasm module can only touch what the host glue exposes —
+  stdout/stdin, the clock, math, and an in-memory virtual file
+  system that starts empty on every run. It has no access to the
+  visitor's real files, environment, or network: `net`, `gui`,
+  `thread`, and `server` do not exist on the wasm target, and the
+  module's memory is its own linear memory, isolated by the
+  WebAssembly sandbox. Share links encode code in the URL hash,
+  which stays in the browser (hashes are not sent to the server),
+  but a share link is still code from whoever sent it — read it
+  before pressing Run, exactly as with any snippet.
 
 ## What Born does not protect
 
-- **No sandbox.** A Born program is a native executable with the
-  full power of the user running it: it can read and write any
-  file that user can, read its arguments and environment
-  (`os.args`/`os.env`), and use the network, if the code does so.
-  Only run Born programs (source or compiled) from people you
-  trust, exactly as with any other executable. Compiling a
-  `.born` file is safe in the sense above; running the result is
-  running native code.
+- **No sandbox (native).** A Born program is a native executable
+  with the full power of the user running it: it can read and
+  write any file that user can, read its arguments and
+  environment (`os.args`/`os.env`), and use the network, if the
+  code does so. Only run Born programs (source or compiled) from
+  people you trust, exactly as with any other executable.
+  Compiling a `.born` file is safe in the sense above; running
+  the result is running native code. The wasm target is the
+  exception above, and only as far as its host glue goes: running
+  a Born `.wasm` module under `tools/wasm-host.mjs` with its
+  real-file-system mode gives it real file access relative to the
+  working directory — that harness is for your own modules, not a
+  sandbox for untrusted ones. In the browser playground, an
+  infinite loop freezes the tab (no worker isolation yet) and a
+  program can allocate up to the 512 MiB heap cap; the browser's
+  own limits are the backstop.
 - **The server is plain HTTP on all interfaces.** `server.listen`
   binds `0.0.0.0` and there is no TLS server yet: traffic is
   readable and modifiable on the network path, and the port is

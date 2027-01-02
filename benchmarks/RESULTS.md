@@ -3,6 +3,13 @@
 Measured 2027-01-02 00:28 UTC by `run_benchmarks.py` in this directory.
 Every number below comes from that run; re-run the script to reproduce.
 
+Note (2.7.0): these are the 2.6.0 native measurements (see
+"Machine" below). Born 2.7.0 adds the WebAssembly target; the
+native benchmarks were not re-measured for that release, and wasm
+performance is not compared against C/C++ here. The stated wasm
+figure is the playground compiler compiling a hello program in
+about 272 ms in the browser/Node (README.md, LIMITATIONS.md).
+
 ## Results
 
 Median wall time over 11 timed runs per program (plus 1 discarded warm-up run each), milliseconds. Lower is faster. Ratio is relative to C.

@@ -6070,13 +6070,29 @@ fun cgBuildImage() list int
     end
     i += 1
   end
+  // Reloc adjacency by patch chunk (marking is O(relocs), not
+  // O(chunks * relocs)).
+  var relByChunk list list int = []
+  i = 0
+  while i < len(rtbChunkSec)
+    var emptyRel list int = []
+    push(relByChunk, emptyRel)
+    i += 1
+  end
+  i = 0
+  while i < len(rtbRelKind)
+    var pc = rtbRelPatchChunk[i]
+    if pc >= 0 and pc < len(rtbChunkSec)
+      push(relByChunk[pc], i)
+    end
+    i += 1
+  end
   var workTop = len(work)
   while workTop > 0
     workTop -= 1
     var c = work[workTop]
-    var r = 0
-    while r < len(rtbRelKind)
-      if rtbRelPatchChunk[r] == c and rtbRelTargetSec[r] != 2
+    for r in relByChunk[c]
+      if rtbRelTargetSec[r] != 2
         var tc = rtbRelTargetChunk[r]
         if tc >= 0 and not chunkUsed[tc]
           chunkUsed[tc] = true
@@ -6088,7 +6104,6 @@ fun cgBuildImage() list int
           workTop += 1
         end
       end
-      r += 1
     end
   end
   var chunkNewOff list int = []

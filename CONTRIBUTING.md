@@ -14,9 +14,11 @@ itself. To learn the language, start with [TUTORIAL.md](TUTORIAL.md).
   that use `net` (HTTPS), and `libX11.so.6` for programs that use
   `gui`. Building the compiler does not need either.
 
-No other dependencies. Born targets Windows and Linux, x86-64 only,
-for now — please do not add macOS/Android/ARM64 work without a
-roadmap decision first.
+No other dependencies. Born targets Windows and Linux, x86-64
+natively, plus WebAssembly (`--target wasm`) — please do not add
+macOS/Android/ARM64 work without a roadmap decision first. Node is
+only needed to run the wasm test harness
+(`tools/run_wasm_tests.mjs`).
 
 ## Build
 
@@ -32,7 +34,7 @@ build.bat                  :: Windows: MinGW g++ if present, else MSVC cl
 Check:
 
 ```sh
-./born --version           # Born 2.6.0
+./born --version           # Born 2.7.0
 ./born build examples/main.born -o main && ./main
 # hello Xay / 45 / 55
 ```
@@ -54,7 +56,8 @@ chunks as hex-encoded string chunks, decoded by the compiler at
 startup for the selected target only. (Int-list literals for the
 same data made the compiler binary about 18 MB and its
 self-compile exceed the 512 MiB heap in 2.6.0 development; the
-hex form keeps the self-hosted compiler about 2.4 MB.) Never
+hex form keeps the self-hosted compiler about 3.2 MB including
+the wasm backend and wasm runtime chunks since 2.7.0.) Never
 hand-edit the generated file; regenerate it with
 `tools/gen_runtime.py` as described below.
 
@@ -87,7 +90,21 @@ unless the test CA is in the Windows store and
 
 New behavior needs a test: a case in `tests/cases/` (plus `.out`),
 an error case in `tests/errors/` (plus `.err` substring), or a
-tooling check in `run_tests.py`. Optimizer changes need a
+tooling check in `run_tests.py`. Program cases also run on the
+WebAssembly target:
+
+```sh
+node tools/run_wasm_tests.mjs              # cases vs ./born-born2
+node tools/run_wasm_tests.mjs --born ./born
+node tools/wasm-host.mjs program.wasm      # run one module
+```
+
+Cases importing `net`/`gui`/`thread`/`server` are skipped there
+(unsupported on wasm); everything else must match the native
+expected stdout/exit/stderr exactly. One deep-recursion case
+exceeds Node's default host stack and needs
+`node --stack-size=8192 tools/run_wasm_tests.mjs` to pass; that
+is a host limit, reported as a failure by default, not hidden. Optimizer changes need a
 semantics regression case proving the transformation preserves
 behavior (see `tests/cases/87-optimizer-tricky.born`).
 
@@ -108,14 +125,20 @@ speed: a faster wrong program is a bug.
 ## Runtime blobs
 
 The runtime is written in Born (`runtime-born/`) and compiled
-ahead of time into position-independent machine code chunks,
-embedded in both compilers as `src/runtime_blobs.h` and
-`src-born/runtime-data.born` (generated, checked in). The runtime
+ahead of time into position-independent chunks (native machine
+code for linux/windows, wasm function bodies/data for the wasm
+target), embedded in both compilers as `src/runtime_blobs.h` and
+`src-born/runtime-data.born` (generated, checked in).
+`tools/gen_runtime.py` regenerates all three targets
+(`main-linux.born`, `main-windows.born`, `main-wasm.born`); a
+change to shared runtime code (`core.born`, `fs-os.born`,
+`json.born`) affects every target, and a change to
+`platform-wasm.born` affects only wasm. The runtime
 uses `import raw` intrinsics that only `born emit-runtime`
 enables; normal programs cannot import `raw` (SPEC.md 13.1).
 When you change `runtime-born/`, regenerate with born-born (the
 shipped chain) or the C++ bootstrap — both emit byte-identical
-chunks:
+chunks for every target:
 
 ```sh
 ./born build src-born/main.born -o born-born   # stage 1, if needed
@@ -136,15 +159,21 @@ way. A stale header is a failing check, not a silent drift.
 ```text
 src-born/             the Born compiler, written in Born (lexer,
                       parser, checker, loader, optimizer, asm,
-                      codegen, fmt, main; DESIGN.md explains it)
+                      codegen, wasm backend, fmt, main;
+                      DESIGN.md explains it)
 src/born.cpp          the C++ bootstrap compiler (same language;
                       builds src-born/ the first time)
 runtime-born/         the Born runtime, written in Born (core,
-                      fs-os, json, net, platform-linux/windows)
+                      fs-os, json, net, gui, thread, server,
+                      platform-linux/windows/wasm)
 src/runtime_blobs.h   generated runtime machine code (do not edit)
 tools/gen_runtime.py  regenerates runtime blobs from runtime-born/
 tools/check_runtime.py  verifies runtime_blobs.h is current
 tools/fuzz.py           bounded compiler fuzz harness (see below)
+tools/run_wasm_tests.mjs  program cases on the wasm target (Node)
+tools/wasm-host.mjs     Node host glue for Born .wasm modules
+website/                website + playground (build.py; born.wasm
+                        is the compiler built --target wasm)
 examples/             runnable programs (must stay born-fmt clean)
 tests/                test runner, cases, error cases, TLS fixture
 benchmarks/           Born/C/C++ workloads and RESULTS.md
@@ -214,7 +243,13 @@ always be valid JSON. Run it after parser/checker/codegen changes.
    (`python3 tests/run_tests.py`) plus `python3 tools/fuzz.py`,
    then bootstrap the Born compiler (stage 1/2/3 above), require
    stage 2 == stage 3 byte-identical, and run the full suite and
-   fuzz against stage 2 as well.
+   fuzz against stage 2 as well. Run the wasm cases too
+   (`node tools/run_wasm_tests.mjs --born ./born-born2`) and
+   rebuild the playground compiler
+   (`./born-born2 build src-born/main.born --target wasm -o
+   website/born.wasm`), then rebuild the website
+   (`python3 website/build.py`) and verify the playground loads
+   the new `born.wasm`.
 4. Spot-check benchmarks (`benchmarks/run_benchmarks.py`); report
    numbers honestly in CHANGELOG.md/LIMITATIONS.md.
 5. Build the Windows compiler (`born.exe`, from the Born
@@ -224,13 +259,17 @@ always be valid JSON. Run it after parser/checker/codegen changes.
    run `examples/main.born` (`hello Xay` / `45` / `55`).
 6. Package `born-X.Y.Z.zip` from a clean tree (source, docs,
    examples, tests, benchmarks, tools, assets, `.github/`,
-   `born.exe`, `main.exe`; no local tool downloads, no old zips).
+   `website/` including `website/born.wasm`, `born.exe`,
+   `main.exe`; no local tool downloads, no old zips, no
+   `website/dist/` build output).
    Include `SHA256SUMS.txt` inside the zip with the SHA-256 of
-   `born.exe` and `main.exe`, and record the zip's own SHA-256 in
-   the release notes.
+   `born.exe`, `main.exe`, and `website/born.wasm`, and record
+   the zip's own SHA-256 in the release notes.
 7. Verify the zip from a clean extract: build the bootstrap,
    stage 1, stage 2, byte-compare stage 2 vs stage 3, run the
-   full test suite against stage 2.
+   full test suite against stage 2, verify the checksums, and
+   build a wasm hello with the extract's stage 2 and run it
+   under Node (`tools/wasm-host.mjs`).
 8. Tag `vX.Y.Z`, publish the GitHub Release with the zip, its
    SHA-256, and short notes — including the Linux note that
    programs using `net` need system OpenSSL (`libssl.so.3`).

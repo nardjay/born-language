@@ -79,6 +79,18 @@ fun platArena(size int) int
   ret raw.call("kernel32.dll", "VirtualAlloc", 0, size, 12288, 4)
 end
 
+// The native heap is one VirtualAlloc MEM_COMMIT region, so the
+// whole heap counts as committed and bump allocation never calls
+// platCommit. Wasm grows memory instead.
+fun platCommittedEnd() int
+  ret gHeapEnd
+end
+
+fun platCommit(endAddr int) bool
+  gMemCommitted = gHeapEnd
+  ret endAddr <= gHeapEnd
+end
+
 fun installStackGuard()
   raw.call("kernel32.dll", "AddVectoredExceptionHandler", 1, raw.vehHandler())
 end

@@ -53,6 +53,18 @@ fun platArena(size int) int
   ret r
 end
 
+// The native heap is one mmap region; NORESERVE pages fault in on
+// touch, so the whole heap counts as committed and bump
+// allocation never calls platCommit. Wasm grows memory instead.
+fun platCommittedEnd() int
+  ret gHeapEnd
+end
+
+fun platCommit(endAddr int) bool
+  gMemCommitted = gHeapEnd
+  ret endAddr <= gHeapEnd
+end
+
 // Stack-overflow guard: SIGSEGV on an alternate stack; a fault near
 // rsp becomes a clean runtime error, anything else re-faults with the
 // default handler. The restorer is a tiny compiler-emitted stub

@@ -4,6 +4,70 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 2.7.0 — WebAssembly target and playground
+
+- **`born build --target wasm`** (SPEC section 13.2): Born compiles
+  to a real WebAssembly module plus a small host `.html` page.
+  Both compilers (Born and the C++ bootstrap) implement the
+  backend and emit byte-identical `.wasm` and host-page output for
+  the same source, with one known exception below. The module exports `memory` and
+  `main() -> i32`, imports only the `env` host surface it uses
+  (stdout/stdin, exit, clock, sleep, sin/cos/pow, virtual-FS
+  `fs_*`, args/env/cwd), and links only the runtime parts the
+  program uses: a hello-world module is 54,711 bytes.
+- **Same runtime, in wasm.** `runtime-born/main-wasm.born` (core +
+  `fs`/`os` + `json` + `platform-wasm.born`) is the Born-written
+  runtime compiled for wasm: the mark-sweep garbage collector
+  (512 MiB heap inside linear memory, 64 MiB initial / 576 MiB
+  max), a 16 MiB shadow stack holding locals/temps/GC roots,
+  `try`/`fail` via a checked fail flag, and `return_call` tail
+  calls. JavaScript is host glue only — there is no JavaScript
+  implementation of Born.
+- **Playground.** The website gains
+  [playground.html](https://born-language.vercel.app/playground.html):
+  `born.wasm` (4,513,128 bytes) is the Born compiler itself
+  compiled for the wasm target, downloaded lazily on first Run.
+  It compiles your source in the browser (hello in about 272 ms,
+  browser/Node measurement) and runs the module it produced;
+  nothing is sent to a server. Preset examples, a share link
+  encoding the code in the URL hash, and a standard-input box for
+  `ask` are included.
+- **Unsupported on wasm, plainly:** `net`, `gui`, `thread`, and
+  `server` fail at compile time with the exact error
+  `module 'net' is not supported on the wasm target` (name
+  substituted) in both compilers. `fs`/`os` run on the host's
+  in-memory virtual file system (empty on every playground run;
+  `os.name()` returns `"wasm"`), `ask` reads host stdin, and
+  `time.sleep` is a host busy-wait capped at 5 seconds per sleep
+  in the playground. Recursion depth is limited by the host call
+  stack as well as Born's shadow stack (mapped to the clean
+  stack-overflow error, exit 1), and an infinite loop freezes the
+  playground tab — no Web Worker isolation yet.
+- **Proof:** 192/192 native tests pass under both the C++
+  bootstrap and the Born stage-2 compiler, fuzz 1,200 cases clean
+  (seed 20270101); on wasm,
+  118 of 119 applicable program cases pass under Node with exact
+  expected output, 23 `net`/`gui`/`thread`/`server` cases are
+  skipped, and the one failure is a deep-recursion case exceeding
+  Node's default host stack (129-deep recursion passes with
+  `--stack-size=8192`). Stage 2 == stage 3 byte-identical
+  (3,238,944 bytes, SHA-256
+  `5d077fd46524dee7f2fd115ccd2e3a0cb50b9e34fe9f39cebad35b328aca8b2f`);
+  the compiler compiled to wasm compiles hello and the output
+  runs. Known gap: compiling the compiler itself to wasm differs
+  in 2 bytes between the C++ and Born compilers, from a
+  pre-existing Born-lexer float-literal rounding difference
+  (`9223372036854775808.0`, off by 1 ulp). Compile speed, honestly:
+  fib program median 21.5 ms (Born compiler) vs 8.6 ms (C++
+  bootstrap) vs about 165 ms (C), about 0.13x C — the runtime
+  tables decoded on every build grew with gui/thread/server/wasm;
+  self-compile about 1.93 s. Benchmark spot-check: fib/list/
+  string/startup win, loop/nested/calls/record parity-ish under
+  load; the full native tables in README/LIMITATIONS/RESULTS.md
+  remain the 2.6.0 measurements, not re-measured for this
+  release. Physical Windows PC verification is still to do, as
+  before.
+
 ## 2.6.0 — threads and HTTP server
 
 - **`import thread`** (SPEC section 10.11): true OS threads.

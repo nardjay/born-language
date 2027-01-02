@@ -253,11 +253,40 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   program's responsibility, byte strings, IPv4-only.
 
 
+### Born 2.7.0 — WebAssembly target and playground
+
+- `born build --target wasm` in both compilers, byte-identical
+  `.wasm` + host `.html` output (one known exception: the
+  compiler itself to wasm differs in 2 bytes from a pre-existing
+  Born-lexer float-literal rounding difference). Born-written wasm runtime
+  (`runtime-born/main-wasm.born`: core + fs/os + json +
+  platform-wasm) with the GC, `try`/`fail`, and a shadow stack;
+  JavaScript is host glue only (`env` imports: stdout/stdin,
+  clock, math, in-memory virtual FS, args/env).
+- The compiler itself compiled to wasm (`born.wasm`,
+  4,513,128 bytes) powers the website playground: lazy download,
+  compiles hello in the browser/Node in about 272 ms, presets,
+  share-by-URL-hash, stdin box for `ask`. Hello-world module:
+  54,711 bytes.
+- Console core only on wasm: `net`/`gui`/`thread`/`server` are
+  exact compile errors (`module 'net' is not supported on the
+  wasm target`); `fs`/`os` are a virtual in-memory file system;
+  sleep is a capped host busy-wait in the playground; recursion
+  is host-stack limited; an infinite loop freezes the tab (no
+  worker yet).
+- 192/192 native tests under both compilers, fuzz 1,200 clean
+  (seed 20270101); wasm 118/119 applicable
+  program cases under Node (23 skipped as unsupported, 1
+  deep-recursion case needs a larger Node host stack); stage 2
+  == stage 3 byte-identical (3,238,944 bytes). Fib compile
+  median 21.5 ms (Born) vs 8.6 ms (C++ bootstrap) vs about
+  165 ms (C); self-compile about 1.93 s.
+
 ## Committed direction
 
 - **Speed stays a priority.** Future work must not regress runtime
   speed, compile time, or executable size without an explicit,
-  measured reason. As of 2.6.0 every fair benchmark workload is at
+  measured reason. As of 2.6.0 (the measured native build) every fair benchmark workload is at
   or ahead of C/C++ on the build VM; keep it that way.
 - **Windows and Linux, x86-64 only for now.** No Mac and no Android
   until Xay changes that decision.
@@ -271,7 +300,8 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   loop parity + production pack (2.1.0), runtime in Born (2.2.0),
   fib benchmark win (2.3.0), garbage collection (2.4.0),
   GUI window/widgets (2.5.0),
-  threads + HTTP server (2.6.0).
+  threads + HTTP server (2.6.0),
+  WebAssembly target + playground (2.7.0).
 
 ## Ideas, not committed
 
@@ -300,7 +330,8 @@ that keeps Born clean before they become roadmap commitments:
 ## Not for now (Xay, 2027-01-01)
 
 - No Mac, no Android for now ("wag muna ang mac at android").
-  Born stays Windows + Linux, x86-64.
+  Born stays Windows + Linux, x86-64 natively, plus the
+  WebAssembly target (2.7.0) for the browser console core.
 - Editor tools only if Xay asks later. (GUI shipped in 2.5.0
   after Xay approved it on 2027-01-02.)
 
