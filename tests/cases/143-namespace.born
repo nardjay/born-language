@@ -1,0 +1,17 @@
+import "modules/mathx.born" as mathx
+import "modules/textx.born" as textx
+
+start
+  out mathx.describe(21)
+  out textx.describe(21)
+  out mathx.PI2
+  var v mathx.Vec = mathx.makeVec(3, 4)
+  out v.x + v.y
+  var w = mathx.Vec { x: 1, y: 2 }
+  out w.x + w.y
+  out mathx.calls
+  mathx.calls = 10
+  mathx.calls += 5
+  out mathx.calls
+  out textx.shout("born")
+end

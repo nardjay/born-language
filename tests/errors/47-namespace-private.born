@@ -1,0 +1,5 @@
+import "../cases/modules/mathx.born" as mathx
+
+start
+  out mathx.helper(1)
+end

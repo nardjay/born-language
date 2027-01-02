@@ -1,0 +1,7 @@
+// Entry file: plain-imports an internal file into the same
+// namespace; its pub names are exported through the alias.
+import "pkginner.born"
+
+pub fun total(n int) int
+  ret innerDouble(n) + 1
+end

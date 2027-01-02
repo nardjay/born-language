@@ -419,6 +419,113 @@ def run_tooling_tests(born):
     return results
 
 
+def run_package_tests(born):
+    """Package manager tests: path deps, git deps, lock hashes,
+    offline reuse, manifest errors. Each returns (status, name,
+    detail) like the tooling tests."""
+    results = []
+
+    def run(cmd, cwd, env):
+        return subprocess.run([str(c) for c in cmd], cwd=cwd, env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def write(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    with tempfile.TemporaryDirectory(prefix="born-pkg-test-") as td:
+        root = Path(td)
+        env = dict(os.environ)
+        env["BORN_CACHE"] = str(root / "cache")
+        # Two path packages exporting the same function name.
+        for name, word in (("mathx", "mathx"), ("textx", "textx")):
+            write(root / name / "born.toml",
+                  f'[package]\nname = "{name}"\nversion = "1.0.0"\n'
+                  'main = "main.born"\n')
+            write(root / name / "main.born",
+                  f'pub fun describe(n int) str\n'
+                  f'  ret "{word} {{n}}"\nend\n'
+                  'fun hidden() int\n  ret 1\nend\n')
+        write(root / "app" / "born.toml",
+              '[package]\nname = "app"\nversion = "0.1.0"\n'
+              'main = "main.born"\n\n[dependencies]\n'
+              'mathx = { path = "../mathx" }\n'
+              'textx = { path = "../textx" }\n')
+        write(root / "app" / "main.born",
+              'import "mathx"\nimport "textx"\n\nstart\n'
+              '  out mathx.describe(1)\n  out textx.describe(2)\nend\n')
+        r = run([born, "install"], root / "app", env)
+        lock = root / "app" / "born.lock"
+        ok = r.returncode == 0 and lock.exists() \
+            and "sha256" in lock.read_text()
+        results.append(("PASS" if ok else "FAIL", "packages/path-install",
+                        "" if ok else r.stdout + r.stderr))
+        r = run([born, "build"], root / "app", env)
+        exe = root / "app" / ("app" + EXE_SUFFIX)
+        out = ""
+        if r.returncode == 0 and exe.exists():
+            out = run([exe], root / "app", env).stdout
+        ok = out == "mathx 1\ntextx 2\n"
+        results.append(("PASS" if ok else "FAIL", "packages/path-build",
+                        "" if ok else r.stdout + r.stderr + repr(out)))
+        # Hash mismatch: change a dependency after install.
+        with open(root / "mathx" / "main.born", "a") as f:
+            f.write("// changed\n")
+        r = run([born, "build"], root / "app", env)
+        ok = r.returncode != 0 and "born.lock" in (r.stdout + r.stderr)
+        results.append(("PASS" if ok else "FAIL", "packages/lock-hash",
+                        "" if ok else r.stdout + r.stderr))
+        r = run([born, "install"], root / "app", env)
+        r2 = run([born, "build", "--offline"], root / "app", env)
+        ok = r.returncode == 0 and r2.returncode == 0
+        results.append(("PASS" if ok else "FAIL", "packages/offline",
+                        "" if ok else r.stdout + r.stderr
+                        + r2.stdout + r2.stderr))
+        # Git dependency from a local repository over file://.
+        write(root / "gitx" / "born.toml",
+              '[package]\nname = "gitx"\nversion = "1.0.0"\n'
+              'main = "main.born"\n')
+        write(root / "gitx" / "main.born",
+              'pub fun value() int\n  ret 42\nend\n')
+        git_env = dict(env)
+        git_env.update({"GIT_AUTHOR_NAME": "Born Test",
+                        "GIT_AUTHOR_EMAIL": "test@example.com",
+                        "GIT_COMMITTER_NAME": "Born Test",
+                        "GIT_COMMITTER_EMAIL": "test@example.com"})
+        for cmd in (["git", "init", "--quiet"],
+                    ["git", "add", "-A"],
+                    ["git", "commit", "--quiet", "-m", "gitx 1.0.0"],
+                    ["git", "tag", "v1.0.0"]):
+            run(cmd, root / "gitx", git_env)
+        write(root / "gapp" / "main.born",
+              'import "gitx"\n\nstart\n  out gitx.value()\nend\n')
+        url = (root / "gitx").as_uri()
+        r = run([born, "add", url + "@v1.0.0"], root / "gapp", env)
+        ok = r.returncode == 0 \
+            and (root / "gapp" / "born.toml").exists() \
+            and (root / "gapp" / "born.lock").exists()
+        results.append(("PASS" if ok else "FAIL", "packages/git-add",
+                        "" if ok else r.stdout + r.stderr))
+        r = run([born, "build", "--offline"], root / "gapp", env)
+        exe = root / "gapp" / ("gapp" + EXE_SUFFIX)
+        out = ""
+        if r.returncode == 0 and exe.exists():
+            out = run([exe], root / "gapp", env).stdout
+        ok = out == "42\n"
+        results.append(("PASS" if ok else "FAIL", "packages/git-build",
+                        "" if ok else r.stdout + r.stderr + repr(out)))
+        # Manifest errors are clear, not crashes.
+        write(root / "bad" / "born.toml",
+              '[package]\nname = "Bad Name"\n')
+        write(root / "bad" / "main.born", "start\n  out 1\nend\n")
+        r = run([born, "install"], root / "bad", env)
+        ok = r.returncode != 0 and "born.toml" in (r.stdout + r.stderr)
+        results.append(("PASS" if ok else "FAIL",
+                        "packages/manifest-error",
+                        "" if ok else r.stdout + r.stderr))
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run the Born test suite.")
     parser.add_argument("--born", default=None,
@@ -473,6 +580,15 @@ def main():
             passed += status == "PASS"
             failed += status == "FAIL"
             skipped += status == "SKIP"
+        if not args.filter or "package" in args.filter:
+            for status, name, detail in run_package_tests(born):
+                print(f"{status} {name}")
+                if detail:
+                    for line in detail.splitlines():
+                        print(f"     {line}")
+                passed += status == "PASS"
+                failed += status == "FAIL"
+                skipped += status == "SKIP"
         if not args.filter or "tooling" in args.filter or "fmt" in args.filter \
                 or "json" in args.filter:
             for status, name, detail in run_tooling_tests(born):

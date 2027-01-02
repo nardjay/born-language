@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Born program</title>
+<style>body{background:#121110;color:#e8e2d9;font:16px/1.6 system-ui,sans-serif;margin:24px}pre{background:#1b1917;border:1px solid #33302b;padding:16px;white-space:pre-wrap;word-break:break-word}</style>
+</head><body><pre id="out"></pre>
+<script>
+const out=document.getElementById('out');
+const dec=new TextDecoder(),enc=new TextEncoder();
+let mem=null;const files=new Map(),handles=new Map();let nextH=3;
+let stdin=new Uint8Array(0),stdinPos=0;
+class BornExit extends Error{constructor(c){super('exit');this.code=c}}
+function bytes(){return new Uint8Array(mem.buffer)}
+function readStr(p,l){return dec.decode(bytes().subarray(p,p+l))}
+function writeBytes(p,b,cap){const n=Math.min(b.length,cap);bytes().set(b.subarray(0,n),p);return n}
+const env={
+write(fd,p,l){out.textContent+=readStr(p,l);return l},
+read_stdin(p,cap){if(stdinPos>=stdin.length){const line=prompt('Input:');if(line===null)return 0;stdin=enc.encode(line+'\n');stdinPos=0}const n=Math.min(cap,stdin.length-stdinPos);bytes().set(stdin.subarray(stdinPos,stdinPos+n),p);stdinPos+=n;return n},
+exit(c){throw new BornExit(c)},
+now_ms(){return BigInt(Date.now())},
+sleep_ms(ms){const end=Date.now()+Number(ms);while(Date.now()<end){}},
+sin:Math.sin,cos:Math.cos,pow:Math.pow,
+fs_open_read(p,l){const d=files.get(readStr(p,l));if(!d)return -1;const h=nextH++;handles.set(h,{data:d,pos:0});return h},
+fs_read(h,p,cap){const e=handles.get(h);if(!e||!e.data)return -1;const n=Math.min(cap,e.data.length-e.pos);if(n<=0)return 0;bytes().set(e.data.subarray(e.pos,e.pos+n),p);e.pos+=n;return n},
+fs_open_write(p,l,a){const h=nextH++;handles.set(h,{path:readStr(p,l),chunks:[],append:!!a});return h},
+fs_write(h,p,l){const e=handles.get(h);if(!e||!e.chunks)return 0;e.chunks.push(bytes().slice(p,p+l));return 1},
+fs_close(h){const e=handles.get(h);if(e&&e.chunks){let t=0;for(const c of e.chunks)t+=c.length;const all=new Uint8Array(t);let o=0;for(const c of e.chunks){all.set(c,o);o+=c.length}if(e.append&&files.has(e.path)){const old=files.get(e.path);const m=new Uint8Array(old.length+all.length);m.set(old);m.set(all,old.length);files.set(e.path,m)}else files.set(e.path,all)}handles.delete(h)},
+fs_exists(p,l){return files.has(readStr(p,l))?1:0},
+fs_remove(p,l){return files.delete(readStr(p,l))?1:0},
+fs_size(p,l){const d=files.get(readStr(p,l));return d?BigInt(d.length):-1n},
+fs_is_dir(p,l){const d=readStr(p,l);if(d==='.'||d==='/'||d==='')return 1;const k=d.replace(/\/?$/,'/');if(files.has(k))return 1;for(const key of files.keys())if(key.startsWith(k))return 1;return 0},fs_mkdir(p,l){const k=readStr(p,l).replace(/\/?$/,'/');if(files.has(k))return 0;files.set(k,new Uint8Array(0));return 1},
+fs_list(p,l,buf,cap){return writeBytes(buf,enc.encode([...files.keys()].sort().join('\n')),cap)},
+fs_chmod(p,l){return files.has(readStr(p,l))?1:0},
+arg_count(){return 0},arg_len(){return -1},arg_copy(){return -1},
+env_len(){return -1},env_copy(){return -1},
+cwd_copy(p,cap){return writeBytes(p,enc.encode('/'),cap)}};
+WebAssembly.instantiateStreaming(fetch('born.wasm'),{env}).then(({instance})=>{mem=instance.exports.memory;try{const code=instance.exports.main();if(code!==0)out.textContent+='\n[exit '+code+']'}catch(e){if(e instanceof BornExit){if(e.code!==0)out.textContent+='\n[exit '+e.code+']'}else if(e instanceof RangeError){out.textContent+='runtime error: stack overflow\n[exit 1]'}else{out.textContent+='\n'+e}}}).catch(e=>{out.textContent+='\n'+e});
+</script></body></html>

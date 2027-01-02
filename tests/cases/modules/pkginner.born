@@ -1,0 +1,7 @@
+fun innerDouble(n int) int
+  ret n * 2
+end
+
+pub fun innerName() str
+  ret "inner"
+end

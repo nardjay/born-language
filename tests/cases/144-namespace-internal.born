@@ -1,0 +1,6 @@
+import "modules/pkgentry.born" as pkg
+
+start
+  out pkg.total(20)
+  out pkg.innerName()
+end

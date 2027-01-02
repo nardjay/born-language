@@ -1,0 +1,5 @@
+import "mathx"
+
+start
+  out mathx.describe(1)
+end

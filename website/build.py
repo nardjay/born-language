@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SITE = os.path.join(ROOT, "website")
 DIST = os.path.join(SITE, "dist")
 GITHUB = "https://github.com/nardjay/born-language"
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 
 # ---------------------------------------------------------------- css/js
 
@@ -463,7 +463,7 @@ compiler and the runtime are written in Born itself.</p>
 </div><div>{codebox(HELLO, "hello.born")}</div></div>
 <div class="facts">
 <div class="fact"><b>0.12x</b><span>fib(32) time vs C (gcc -O2)</span></div>
-<div class="fact"><b>192 / 192</b><span>tests pass, both compilers</span></div>
+<div class="fact"><b>206 / 206</b><span>tests pass, both compilers</span></div>
 <div class="fact"><b>21.5 ms</b><span>for the Born compiler to compile the fib program (median)</span></div>
 <div class="fact"><b>~21 KB</b><span>size of a small program</span></div>
 <div class="fact"><b>Zero C</b><span>in shipped compiler and programs</span></div>
@@ -530,6 +530,17 @@ about 8.5 MiB; the old arena died out-of-memory on it.</p>
 </div>
 
 <div class="why"><div class="split"><div>
+<h3>Libraries do not collide</h3>
+<p>Since 2.8.0 a module can be imported as a namespace: only its
+<code>pub</code> names are visible, through the alias. Two packages
+can both export <code>describe</code> and never clash. Packages are
+git URLs or local paths in a <code>born.toml</code>, fetched into a
+cache and pinned by commit and SHA-256 hash in
+<code>born.lock</code>. There is no central registry, and installing
+never runs package code.</p>
+</div><div>{codebox('import "mathx"\nimport "textx"\n\nstart\n  out mathx.describe(21)\n  out textx.describe(21)\nend', "main.born")}</div></div></div>
+
+<div class="why"><div class="split"><div>
 <h3>Written in itself</h3>
 <p>The compiler is Born. The runtime inside every Born program is
 Born. <strong>Stage 2 and stage 3 builds are byte-identical</strong> —
@@ -552,16 +563,17 @@ error); the rest run in the browser playground.</p>
 <div><code>json</code> — parse and build JSON</div>
 <div><code>str</code> — split, join, trim, replace, search</div>
 <div><code>math</code> / <code>time</code> — numbers, clocks, sleep</div>
-<div><code>os</code> — arguments, environment, exit codes</div>
+<div><code>os</code> — arguments, environment, exit codes, run/capture processes</div>
 <div><code>bit</code> — bitwise operations</div>
 <div><code>gc</code> — garbage collector control and heap statistics</div>
 <div><code>gui</code> — dark desktop window: label, button, input, checkbox, list</div>
 <div><code>thread</code> — real OS threads: spawn/join, mutexes, channels</div>
 <div><code>server</code> — HTTP/1.1 server, keep-alive, strict size limits</div>
 <div><code>born fmt</code> / <code>born check</code> — formatter and JSON diagnostics</div>
+<div><code>born add</code> / <code>born install</code> — git/path packages with lockfile hashes</div>
 </div>
 <p class="sub" style="margin:28px 0 0">See it in use:
-<a href="examples.html">examples, a sample API client, a GUI counter app and a concurrent API server</a>, or
+<a href="examples.html">examples, a sample API client, a GUI counter app, a concurrent API server and two packages with an app</a>, or
 start with the <a href="tutorial.html">tutorial</a>.</p>
 <div class="note"><strong>Where Born stands:</strong> Windows output
 is verified under Wine; a run on a physical Windows PC is still to
@@ -667,7 +679,7 @@ build itself (see the self-hosting proof on the home page).</p>
 {codebox(HELLO, "hello.born")}
 {codebox("born build hello.born\n./hello          # Linux\nhello.exe        # Windows", "Shell", "text")}
 <h3>Compiler commands</h3>
-{codebox("born build main.born                 compile main.born\nborn build main.born -o app          name the output executable\nborn build main.born --target windows\nborn build main.born --target linux\nborn build main.born --target wasm     WebAssembly module (playground)\nborn check main.born                 check only, no executable\nborn fmt main.born                   format in the canonical style\nborn check --json main.born          machine-readable diagnostics\nborn --version", "CLI", "text")}
+{codebox("born build main.born                 compile main.born\nborn build main.born -o app          name the output executable\nborn build main.born --target windows\nborn build main.born --target linux\nborn build main.born --target wasm     WebAssembly module (playground)\nborn check main.born                 check only, no executable\nborn fmt main.born                   format in the canonical style\nborn check --json main.born          machine-readable diagnostics\nborn init [name]                     create born.toml and main.born\nborn add <git-url>[@ref]             add a dependency and install it\nborn add --path <dir>                add a local path dependency\nborn install [--offline]             resolve dependencies, write born.lock\nborn build                           build the manifest package\nborn --version", "CLI", "text")}
 <p class="sub">Next: the <a href="tutorial.html">tutorial</a> teaches the
 whole language, and the <a href="docs.html">spec</a> is the complete
 reference. Source, issues and releases live on
@@ -679,8 +691,8 @@ reference. Source, issues and releases live on
 FAQ = """
 <h2 id="faq">FAQ</h2>
 <h3>Is Born production-ready?</h3>
-<p>For your own tools and small apps, yes: self-hosted, 192/192 native tests
-(plus 118/119 applicable cases on the WebAssembly target),
+<p>For your own tools and small apps, yes: self-hosted, 206/206 native tests
+(plus 120/121 applicable cases on the WebAssembly target),
 fuzz-tested, HTTPS with verification, explicit errors, and a garbage
 collector that bounds long-running allocating programs. For large
 systems, read the limits above first: a 512 MiB heap cap with
@@ -708,7 +720,13 @@ system that starts empty on every run.</p>
 <p>Yes, since 2.5.0: <code>import gui</code> opens one dark window
 with label, button, input, checkbox and list widgets and a poll-event
 loop — native Win32 on Windows, X11 on Linux. It is a v1: no layout
-engine, images or menus yet. There is no package manager.</p>
+engine, images or menus yet.</p>
+<h3>Is there a package manager?</h3>
+<p>Yes, since 2.8.0: dependencies are git URLs or local paths in a
+<code>born.toml</code>, imported as namespaces
+(<code>import "mathx"</code>), pinned by commit and SHA-256 hash in
+<code>born.lock</code>. No central registry, and installing never
+runs package code.</p>
 """
 
 # ------------------------------------------------------------- playground

@@ -1,0 +1,22 @@
+// Namespaced module: only pub names are visible through the alias.
+pub fix PI2 = 6.28
+
+pub var calls = 0
+
+pub type Vec
+  x int
+  y int
+end
+
+fun helper(n int) int
+  ret n * 2
+end
+
+pub fun describe(n int) str
+  calls += 1
+  ret "mathx {helper(n)}"
+end
+
+pub fun makeVec(x int, y int) Vec
+  ret Vec { x: x, y: y }
+end

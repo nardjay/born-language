@@ -1,0 +1,18 @@
+import os
+import str
+
+start
+  var version = os.capture(["git", "--version"])
+  out str.contains(version, "git version")
+  out os.run(["git", "check-ref-format", "refs/heads/born"]) == 0
+  try
+    out os.capture(["born-no-such-program-xyz"])
+  else err
+    out "cannot start caught"
+  end
+  try
+    out os.capture(["git", "rev-parse", "--verify", "born-no-such-ref"])
+  else err
+    out "nonzero caught"
+  end
+end

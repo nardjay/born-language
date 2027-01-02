@@ -1,0 +1,12 @@
+// Same function name as mathx.describe: namespaces keep them apart.
+pub fun describe(n int) str
+  ret "textx {n}"
+end
+
+fun helper(n int) int
+  ret n + 100
+end
+
+pub fun shout(s str) str
+  ret s + "!"
+end
