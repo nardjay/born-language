@@ -1,0 +1,5 @@
+import socket
+
+start
+  out socket.fly(1)
+end

@@ -1,0 +1,5 @@
+import "https://github.com/user/123"
+
+start
+  out 1
+end
