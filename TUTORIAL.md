@@ -196,7 +196,8 @@ end
 Lists can nest: `[[1, 2], [3, 4]]` is a `list list int`. Indexing a
 string gives the byte at that position as a 1-character string:
 strings are byte strings, so UTF-8 text passes through unchanged
-but `len` counts bytes.
+but `len` counts bytes. To count characters (Unicode code points)
+instead, use `str.charLen` (section 9).
 
 ## 6. Records
 
@@ -397,8 +398,33 @@ start
 end
 ```
 
-String tools work on bytes; `upper`/`lower`/`trim` handle ASCII.
-UTF-8 text passes through unchanged.
+The byte tools work on bytes and UTF-8 text passes through
+unchanged; `trim` handles ASCII whitespace. Since 2.11.0 the
+`str.char*` tools count Unicode code points, and
+`upper`/`lower` also handle Latin-1 letters:
+
+```text
+import str
+
+start
+  var text = "Kumusta 😀 ñ"
+  out len(text)              // 15 bytes
+  out str.charLen(text)      // 11 characters
+  out str.charAt(text, 8)    // 😀
+  out str.charSlice(text, 0, 7)
+  out str.reverse("ab😀é")
+  out str.upper("café ñandú")  // CAFÉ ÑANDÚ
+  out str.validUtf8(text)
+end
+```
+
+A character is one code point, not a grapheme cluster: a
+combining mark counts separately from its base letter. The
+`char*` tools require valid UTF-8 — invalid bytes are a
+catchable error naming the byte offset, so test untrusted input
+with `str.validUtf8` first. `upper`/`lower` never fail; invalid
+bytes pass through unchanged. SPEC section 10.6 has the exact
+rules.
 
 ### net — HTTP and HTTPS
 
@@ -422,7 +448,9 @@ HTTPS uses real TLS with certificate verification always on
 (WinHTTP on Windows, OpenSSL on Linux). A bad certificate is an
 error in `try`, never silently accepted. On Linux, programs that
 use `net` link the system `libssl.so.3`; programs that do not use
-`net` have no library dependencies.
+`net` have no library dependencies. IPv6 literals use brackets —
+`net.get("https://[::1]:8443/")` — and hostnames resolve IPv6
+(AAAA) first with IPv4 fallback.
 
 ## 10. Maps, args, bits, and bytes
 
@@ -488,7 +516,8 @@ control and statistics (`gc.collect()`, `gc.liveBytes()`,
 ## 11. A desktop window: `gui`
 
 `import gui` opens one dark window with widgets you place by pixel
-position. Born has no callbacks, so the pattern is a poll loop:
+position, or auto-place with `gui.row` / `gui.col` layout
+containers. Born has no callbacks, so the pattern is a poll loop:
 `gui.poll()` waits for the next event, then you ask what happened.
 
 ```text
@@ -526,10 +555,29 @@ activate, arrow keys move in the list, and the mouse wheel scrolls
 it. `gui.text(id)` reads an input, `gui.checked(id)` a checkbox,
 `gui.selected(id)` a list index (-1 for none). On Windows the
 program builds as a GUI executable with no console window; on Linux
-it uses X11. The full sample is `examples/apps/gui-counter/`, and
-the reference is SPEC.md section 10.10.
+it uses X11. The basic sample is `examples/apps/gui-counter/`.
 
-## 12. Threads and an HTTP server
+Since 2.13.0 the same poll loop also covers the pieces a real app
+or a small game needs. Layout containers place widgets for you:
+`var page = gui.col(0, 28, 12, 10)` then `gui.add(page, widget)`;
+containers auto-size and nest, and absolute placement still works.
+`gui.loadImage("logo.png")` decodes a BMP or PNG file (in Born, no
+image library) and `gui.image(img, x, y, w, h)` shows it scaled.
+`gui.menu("File")` plus `gui.menuItem(menu, "Quit")` builds a menu
+bar across the top 28 px; check `gui.menuClicked(item)` after
+`poll()`. `gui.timer(16)` wakes `poll()` about 60 times a second
+(`gui.timerFired(id)`), which is how animation works.
+`gui.canvas(x, y, w, h)` is a pixel buffer you draw into with
+`gui.canvasRect` / `canvasCircle` / `canvasLine` / `canvasText`
+(0xRRGGBB colors), then `gui.redraw()`. For games, `gui.key()`,
+`gui.keyPressed()`, and `gui.keyHeld(code)` report key presses,
+releases, and held keys (letters use ASCII codes, arrows are
+1001–1004), and `gui.mouseX()` / `gui.mouseY()` /
+`gui.mouseDown()` track the mouse, including drags. The sample
+that uses all of it is `examples/apps/gui-paint/` (paint plus a
+bouncing-ball game), and the reference is SPEC.md section 10.10.
+
+## 12. Threads and an HTTP/HTTPS server
 
 `import thread` starts real OS threads. Born has no closures, so
 `thread.spawn(worker, arg)` names a `fun(int) int` function
@@ -615,8 +663,8 @@ even if workers still run, so join what matters; unsynchronized
 shared mutation is a data race (the garbage collector stays safe
 regardless). Full reference: SPEC.md section 10.11.
 
-`import server` is a small HTTP/1.1 server (plain HTTP; no HTTPS
-server yet). One thread per client is the intended shape:
+`import server` is a small HTTP/1.1 server, plain HTTP or HTTPS.
+One thread per client is the intended shape:
 
 ```text
 import server
@@ -648,13 +696,29 @@ connection ends; looping on it gives keep-alive. Inside the loop,
 `server.method`, `server.path` (query string included),
 `server.body`, and `server.header(client, name)` read the
 request, and `server.respond` answers it exactly once. Limits:
-16 KiB headers, 1 MiB body, 10-second timeouts; malformed
-requests are answered 400. The listener binds all interfaces
-(`0.0.0.0`). A complete concurrent JSON API is in
-`examples/apps/api-server/`; the reference is SPEC.md section
-10.12.
+16 KiB headers, 1 MiB body, 10-second timeouts, one complete
+request within 30 seconds; malformed requests are answered 400.
+The listener binds all interfaces, dual-stack IPv6+IPv4
+(`server.listen6` is IPv6 only). A complete concurrent JSON API
+is in `examples/apps/api-server/`; the reference is SPEC.md
+section 10.12.
 
-## 13. Formatting and machine-readable errors
+For HTTPS, change one line — everything else stays the same:
+
+```text
+  var srv = server.listenTls(8443, "cert.pem", "key.pem")
+```
+
+`cert.pem` is a PEM certificate chain (leaf first) and `key.pem`
+an unencrypted PEM private key; bad files fail with a clear,
+catchable error. TLS 1.2 or newer runs on the OS stack (OpenSSL
+on Linux, SChannel on Windows), the handshake happens in the
+handler thread on the first `server.next`, and plain HTTP sent
+to the TLS port is rejected cleanly. `server.listenTls6` is the
+IPv6-only form. A complete sample with self-signed certificate
+instructions is in `examples/apps/https-server/`.
+
+## 13. Formatting, machine-readable errors, and editor support
 
 `born fmt main.born` rewrites a file in the one canonical style
 (two-space indent, spaces around operators). It is idempotent and
@@ -669,7 +733,85 @@ $ born check --json main.born
 {"ok":false,"diagnostics":[{"file":"main.born","line":3,"column":7,"message":"unknown name 'coutn' (did you mean 'count'?)","suggestion":"count","source":"  out coutn"}]}
 ```
 
-## 14. WebAssembly and the playground
+Since 2.9.0 the compiler is also a language server:
+
+```text
+born lsp
+```
+
+It speaks the Language Server Protocol on stdio — diagnostics
+from the real checker as you type (on the unsaved buffer),
+completion, hover, go-to-definition, document symbols, and
+formatting. For VS Code, `editors/vscode/` in the repo/zip has
+highlighting, snippets, and a zero-dependency client; copy that
+folder to `~/.vscode/extensions/born-3.0.0` (Windows:
+`%USERPROFILE%\.vscode\extensions\born-3.0.0`), reload, and set
+`born.serverPath` if `born` is not on your PATH. The full rules
+are SPEC section 13.3.
+
+
+## 14. Debugging: born debug
+
+Since 2.12.0 the compiler has an interactive debugger. Run a
+program under it with `born debug`:
+
+```text
+$ born debug examples/debug.born
+Stopped: entry (type 'help' for commands; set breakpoints, then 'run') at examples/debug.born:21 in start
+=> 21  var total = 0
+(born-debug) break 23
+Breakpoint 1 at examples/debug.born:23
+(born-debug) run
+Stopped: breakpoint 1 at examples/debug.born:23 in start
+=> 23  total = add(total, i)
+(born-debug) print total
+total = 0
+(born-debug) step
+Stopped: step at examples/debug.born:16 in add
+=> 16  var sum = a + b
+(born-debug) locals
+a (int) = 0
+b (int) = 1
+(born-debug) bt
+#0 add at examples/debug.born:16
+#1 start at examples/debug.born:23
+(born-debug) finish
+(born-debug) continue
+```
+
+The session stops at the first statement so you can set
+breakpoints before anything runs. Breakpoints hit **before**
+the line executes, so `print total` shows the value before the
+assignment. `break` takes a line, `file:line`, a function name
+(`break add`), or a condition (`break 23 if i == 3` — stop
+only when the condition is true). `step` goes into calls,
+`next` steps over them, `finish` runs until the current
+function returns, and `continue` (or `run`) goes to the next
+breakpoint. `print` takes any expression over the variables in
+scope — `print total + i`, `print hero.hp`, `print len(items)`
+— but does not call your functions. `locals`, `globals`, `bt`
+(backtrace), and `list` (source around the current line, with
+`*` marking breakpoints) show where you are. `help` lists
+every command; `quit` exits. Program arguments go after `--`:
+`born debug main.born -- arg1`.
+
+If the program hits an uncaught `fail` or a checked runtime
+error such as division by zero, the debugger stops there with
+the failing frame's variables ready to `print`; `continue`
+then prints the error and exits with code 1. Errors your code
+catches with `try` do not stop.
+
+`born build main.born --debug` writes an instrumented
+executable plus `main.bdbg` JSON debug info (every statement
+site with its file, line, function, and variable locations).
+Running that executable directly also stops at the prompt;
+preset breakpoints with `BORN_DEBUG_BREAKS=23` or
+`BORN_DEBUG_BREAKS=main.born:23,add`. Debug builds skip the
+optimizer so stepping matches your source, and they are larger
+and slower than release builds; a plain `born build` is
+unchanged. The full rules are SPEC section 13.4.
+
+## 15. WebAssembly and the playground
 
 Since 2.7.0 Born also compiles to WebAssembly, so a Born program
 can run in a browser. The fastest way to see it is the
@@ -716,7 +858,7 @@ Two things to know:
 The reference is SPEC.md section 13.2; the limits are stated in
 LIMITATIONS.md.
 
-## 15. Namespaces and packages
+## 16. Namespaces and packages
 
 Plain `import "helper.born"` shares one namespace, so two
 libraries that both define `describe` collide. Namespaced imports
@@ -745,18 +887,28 @@ end
 
 `mathx.helper(1)` is a compile error: private names stay private.
 
-A package is a folder with `born.toml`. Depend on packages by git
-URL or local path, then import them by name — the package name is
-the namespace:
+A package is a folder with `born.toml`. Depend on packages by
+registry name, git URL, or local path, then import them by name —
+the package name is the namespace:
 
 ```sh
 born init myapp
+born search math          # list registry packages
+born add mathx            # latest version from the registry
+born add mathx@1.0.0      # exactly this version
 born add https://github.com/user/mathx@v1.0.0
 born add --path ../textx
 born install
 born build
 ./myapp
 ```
+
+The registry is one JSON index file (the default lives in the
+Born repository; `[registry] url` in `born.toml` or
+`$BORN_REGISTRY` picks another, including a local `file://`
+index). Adding by name writes a plain git dependency into
+`born.toml`, so the lock and offline behavior below are the
+same however the package was added.
 
 ```text
 import "mathx"
@@ -770,12 +922,13 @@ end
 
 `born install` fetches git dependencies into a cache and writes
 `born.lock` with a SHA-256 hash of every package; builds verify
-the lock before compiling, and `--offline` builds from the cache
-alone. Installing never runs package code. See
-`examples/packages/` for two packages and an app, and SPEC
-sections 3.2–3.3 for the full rules.
+the lock before compiling, never re-read the registry, and
+`--offline` builds from the cache alone. Installing never runs
+package code. See `examples/packages/` for two packages and an
+app, `registry/README.md` for publishing your own package, and
+SPEC sections 3.2–3.4 for the full rules.
 
-## 16. Where to go next
+## 17. Where to go next
 
 - The [playground](https://born-language.vercel.app/playground.html)
   — run Born in the browser, no install.
@@ -789,6 +942,8 @@ sections 3.2–3.3 for the full rules.
   (weather, exchange rates, JSON over HTTPS), and
   `examples/apps/gui-counter/` for a desktop GUI app, and
   `examples/apps/api-server/` for a concurrent HTTP JSON API.
+- `editors/vscode/` — VS Code highlighting, snippets, and the
+  `born lsp` client (see section 13).
 - [SPEC.md](SPEC.md) — the complete language reference.
 - [LIMITATIONS.md](LIMITATIONS.md) — known limits, stated plainly.
 - [benchmarks/RESULTS.md](benchmarks/RESULTS.md) — measured speed

@@ -11,8 +11,10 @@ itself. To learn the language, start with [TUTORIAL.md](TUTORIAL.md).
   MSVC (Visual Studio 2022) on Windows.
 - Python 3.9+ for the test runner and benchmarks.
 - On Linux, `libssl.so.3` (OpenSSL 3) at run time for Born programs
-  that use `net` (HTTPS), and `libX11.so.6` for programs that use
-  `gui`. Building the compiler does not need either.
+  that use `net` (HTTPS) or `server.listenTls` (HTTPS server), and
+  `libX11.so.6` for programs that use `gui`. Plain HTTP server
+  programs do not link OpenSSL. Building the compiler does not
+  need either.
 
 No other dependencies. Born targets Windows and Linux, x86-64
 natively, plus WebAssembly (`--target wasm`) — please do not add
@@ -34,7 +36,7 @@ build.bat                  :: Windows: MinGW g++ if present, else MSVC cl
 Check:
 
 ```sh
-./born --version           # Born 2.7.0
+./born --version           # Born 3.0.0
 ./born build examples/main.born -o main && ./main
 # hello Xay / 45 / 55
 ```
@@ -86,7 +88,14 @@ is busy with something else, those cases report `SKIP` visibly
 instead of failing. On Windows the trusted-HTTPS case is skipped
 unless the test CA is in the Windows store and
 `BORN_TEST_HTTPS_TRUSTED=1` is set (WinHTTP does not read
-`SSL_CERT_FILE`).
+`SSL_CERT_FILE`). Server integration tests
+(`python3 tests/run_tests.py server`) compile
+`tests/server/server-fixture.born` and drive the Born HTTPS/HTTP
+servers with Python clients: verified TLS over IPv4/IPv6,
+keep-alive and chunked parity, plain HTTP/garbage/slow-loris/
+oversized hostile inputs, dual-stack and IPv6-only listeners, and
+a 200-request concurrent HTTPS load burst. IPv6 cases report SKIP
+when IPv6 loopback is unavailable.
 
 New behavior needs a test: a case in `tests/cases/` (plus `.out`),
 an error case in `tests/errors/` (plus `.err` substring), or a
@@ -154,19 +163,31 @@ python3 tools/check_runtime.py
 It regenerates and compares, restoring the original file either
 way. A stale header is a failing check, not a silent drift.
 
+The debugger prompt (`src-born/debug-runtime.born`, SPEC 13.4)
+is embedded in the compiler the same way: after editing it, run
+`python3 tools/gen_debug_data.py` to regenerate
+`src-born/debug-data.born`, and verify with
+`python3 tools/gen_debug_data.py --check`.
+
 ## Code layout
 
 ```text
 src-born/             the Born compiler, written in Born (lexer,
                       parser, checker, loader, optimizer, asm,
-                      codegen, wasm backend, fmt, main;
-                      DESIGN.md explains it)
+                      codegen, wasm backend, fmt, lsp, debugger
+                      (debug.born + debug-runtime.born prompt,
+                      embedded via generated debug-data.born),
+                      main; DESIGN.md explains it)
+editors/vscode/       VS Code extension (grammar, snippets,
+                      zero-dependency born lsp client)
 src/born.cpp          the C++ bootstrap compiler (same language;
                       builds src-born/ the first time)
 runtime-born/         the Born runtime, written in Born (core,
                       fs-os, json, net, gui, thread, server,
                       platform-linux/windows/wasm)
 src/runtime_blobs.h   generated runtime machine code (do not edit)
+tools/gen_debug_data.py  regenerates src-born/debug-data.born from
+                      src-born/debug-runtime.born (--check verifies)
 tools/gen_runtime.py  regenerates runtime blobs from runtime-born/
 tools/check_runtime.py  verifies runtime_blobs.h is current
 tools/fuzz.py           bounded compiler fuzz harness (see below)
@@ -261,7 +282,7 @@ always be valid JSON. Run it after parser/checker/codegen changes.
    run `examples/main.born` (`hello Xay` / `45` / `55`).
 6. Package `born-X.Y.Z.zip` from a clean tree (source, docs,
    examples, tests, benchmarks, tools, assets, `.github/`,
-   `website/` including `website/born.wasm`, `born.exe`,
+   `editors/`, `website/` including `website/born.wasm`, `born.exe`,
    `main.exe`; no local tool downloads, no old zips, no
    `website/dist/` build output).
    Include `SHA256SUMS.txt` inside the zip with the SHA-256 of

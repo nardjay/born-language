@@ -1,5 +1,6 @@
 // Born runtime net section, written in Born (2.2.0): HTTP/HTTPS
 // get/post with custom headers, redirects and net.status/header.
+// URLs may use bracketed IPv6 literals ("http://[::1]:8080/").
 // Ported faithfully from the retired C runtime (docs/archive/runtime-c-2.1.c net
 // section); only the platform transport (sockets/DNS, Linux OpenSSL,
 // Windows WinHTTP) lives in platform-linux.born /
@@ -83,6 +84,128 @@ fun netCiStrEq(a int, b int) bool
   ret true
 end
 
+// Strict IPv6 literal validation for bracketed URL hosts
+// ("[::1]", "[2001:db8::1]", "[::ffff:127.0.0.1]"). Zone ids
+// ("%eth0", "%25eth0") are rejected: Born URLs do not carry them.
+fun urlIsIpv6(buf int, len int) bool
+  if len < 2 or len > 45
+    ret false
+  end
+  var i int = 0
+  var groups int = 0
+  var doubleColon bool = false
+  if raw.load8(buf) == 58
+    if raw.load8(buf + 1) != 58
+      ret false
+    end
+    doubleColon = true
+    i = 2
+    if i == len
+      ret true
+    end
+  end
+  while i < len
+    // An embedded IPv4 tail counts as two groups and must end
+    // the literal.
+    var hasDot bool = false
+    var j int = i
+    while j < len
+      if raw.load8(buf + j) == 46
+        hasDot = true
+      end
+      j += 1
+    end
+    if hasDot
+      var parts int = 0
+      var val int = 0
+      var digits int = 0
+      var k int = i
+      while k <= len
+        var c int = 46
+        if k < len
+          c = raw.load8(buf + k)
+        end
+        if c >= 48 and c <= 57
+          val = val * 10 + (c - 48)
+          digits += 1
+          if val > 255 or digits > 3
+            ret false
+          end
+        else if c == 46
+          if digits == 0 or parts > 3
+            ret false
+          end
+          parts += 1
+          val = 0
+          digits = 0
+        else
+          ret false
+        end
+        k += 1
+      end
+      if parts != 4
+        ret false
+      end
+      groups += 2
+      i = len
+      break
+    end
+    var hexDigits int = 0
+    while i < len
+      var hc int = raw.load8(buf + i)
+      var isHex bool = (hc >= 48 and hc <= 57) or (hc >= 97 and hc <= 102) or (hc >= 65 and hc <= 70)
+      if not isHex
+        break
+      end
+      hexDigits += 1
+      if hexDigits > 4
+        ret false
+      end
+      i += 1
+    end
+    if hexDigits == 0
+      ret false
+    end
+    groups += 1
+    if i == len
+      break
+    end
+    if raw.load8(buf + i) != 58
+      ret false
+    end
+    if i + 1 < len and raw.load8(buf + i + 1) == 58
+      if doubleColon
+        ret false
+      end
+      doubleColon = true
+      i += 2
+      if i == len
+        break
+      end
+    else
+      i += 1
+      if i == len
+        ret false
+      end
+    end
+  end
+  if doubleColon
+    ret groups < 8
+  end
+  ret groups == 8
+end
+
+fun urlHostHasColon(host int) bool
+  var i int = 0
+  while raw.load8(host + i) != 0
+    if raw.load8(host + i) == 58
+      ret true
+    end
+    i += 1
+  end
+  ret false
+end
+
 fun urlParse(p0 int, len int, outPtr int) bool
   var p int = p0
   var endPtr int = p + len
@@ -105,31 +228,51 @@ fun urlParse(p0 int, len int, outPtr int) bool
   else
     ret false
   end
-  // Host: [A-Za-z0-9.-] only (covers localhost and IPv4 literals).
-  // Anything else (@ userinfo, _ , [IPv6], %, ...) is rejected.
+  // Host: a hostname / IPv4 literal ([A-Za-z0-9.-] only), or a
+  // bracketed IPv6 literal ("[::1]"). The brackets are not stored;
+  // a stored host containing ':' is an IPv6 literal, which is how
+  // the Host header, redirects and TLS SNI know to bracket or skip
+  // it. Anything else (@ userinfo, _, zone ids, ...) is rejected.
   var hstart int = p
-  var scanning bool = true
-  while p < endPtr and scanning
-    var hc int = raw.load8(p)
-    if (hc >= 65 and hc <= 90) or (hc >= 97 and hc <= 122) or (hc >= 48 and hc <= 57) or hc == 46 or hc == 45
-      p += 1
-    else
-      scanning = false
+  var hlen int = 0
+  if p < endPtr and raw.load8(p) == 91
+    var close int = p + 1
+    while close < endPtr and raw.load8(close) != 93
+      close += 1
     end
-  end
-  var hlen int = p - hstart
-  if hlen == 0 or hlen >= 256
-    ret false
-  end
-  if raw.load8(hstart) == 46 or raw.load8(hstart) == 45
-    ret false
-  end
-  var i int = 1
-  while i < hlen
-    if raw.load8(hstart + i) == 46 and raw.load8(hstart + i - 1) == 46
+    if close >= endPtr
       ret false
     end
-    i += 1
+    hstart = p + 1
+    hlen = close - hstart
+    if not urlIsIpv6(hstart, hlen)
+      ret false
+    end
+    p = close + 1
+  else
+    var scanning bool = true
+    while p < endPtr and scanning
+      var hc int = raw.load8(p)
+      if (hc >= 65 and hc <= 90) or (hc >= 97 and hc <= 122) or (hc >= 48 and hc <= 57) or hc == 46 or hc == 45
+        p += 1
+      else
+        scanning = false
+      end
+    end
+    hlen = p - hstart
+    if hlen == 0 or hlen >= 256
+      ret false
+    end
+    if raw.load8(hstart) == 46 or raw.load8(hstart) == 45
+      ret false
+    end
+    var i int = 1
+    while i < hlen
+      if raw.load8(hstart + i) == 46 and raw.load8(hstart + i - 1) == 46
+        ret false
+      end
+      i += 1
+    end
   end
   if p < endPtr and raw.load8(p) != 58 and raw.load8(p) != 47 and raw.load8(p) != 63 and raw.load8(p) != 35
     ret false
@@ -844,7 +987,15 @@ fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
   end
   hn = netAppendCstrRaw(head, hn, path)
   hn = netAppendCstrRaw(head, hn, litBytes(" HTTP/1.0\r\nHost: "))
-  hn = netAppendCstrRaw(head, hn, host)
+  if urlHostHasColon(host)
+    raw.store8(head + hn, 91)
+    hn += 1
+    hn = netAppendCstrRaw(head, hn, host)
+    raw.store8(head + hn, 93)
+    hn += 1
+  else
+    hn = netAppendCstrRaw(head, hn, host)
+  end
   var defPort int = 80
   if isTls
     defPort = 443
@@ -949,8 +1100,11 @@ fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
       var got int = 0
       if isTls
         got = platTlsRecv(handle, buf + len, 32768)
-        if got <= 0
-          // platTlsRecv: -1 only for a WANT_READ/WANT_WRITE timeout,
+        if got == -2 and rt_time_millis() < deadline
+          // Signal-interrupted TLS read: retry within the deadline.
+          got = 0
+        else if got <= 0
+          // platTlsRecv: -1 for a WANT_READ/WANT_WRITE timeout,
           // 0 for close/EOF (many servers close without
           // close_notify); Content-Length / chunked validation
           // catches a truncated body.
@@ -1148,7 +1302,15 @@ fun urlResolveRedirect(cur int, loc int, outPtr int) int
       cn = netAppendRaw(cand, cn, p, len)
     else
       cn = netAppendCstrRaw(cand, cn, litBytes("//"))
-      cn = netAppendCstrRaw(cand, cn, cur)
+      if urlHostHasColon(cur)
+        raw.store8(cand + cn, 91)
+        cn += 1
+        cn = netAppendCstrRaw(cand, cn, cur)
+        raw.store8(cand + cn, 93)
+        cn += 1
+      else
+        cn = netAppendCstrRaw(cand, cn, cur)
+      end
       var curPort int = raw.load64(cur + 2304)
       var defPort int = 80
       if curTls

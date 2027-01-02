@@ -1,8 +1,451 @@
 # Born Changelog
 
 All notable changes to Born. Versions follow semantic versioning
-(see README.md): within a major version, existing programs keep
+(see [STABILITY.md](STABILITY.md), the written promise since
+3.0.0): within a major version, existing programs keep
 compiling with the same meaning.
+
+## 3.0.0 — Stability promise, final production pack
+
+- **Written stability promise** ([STABILITY.md](STABILITY.md)):
+  semantic versioning with no editions; within 3.x a program that
+  compiles keeps compiling with the same meaning. Breaking syntax,
+  semantics, standard-library, CLI, or package-format changes wait
+  for a major version with a migration note; deprecations are
+  announced in a minor release and removed at the next major at
+  the earliest. Supported platforms: Windows x86-64, Linux
+  x86-64, and the WebAssembly console core. Support window stated
+  honestly for one maintainer: only the latest 3.x release
+  receives fixes, no LTS branches, no SLA. 3.0.0 is a major bump
+  so the promise starts clean; there is **no language change**
+  from 2.14.0 — every 2.14.0 program compiles unchanged.
+- **Production pack complete** (built across 2.9.0–2.14.0, now
+  under the stability promise): language server (`born lsp`) +
+  VS Code extension, HTTPS client and server with IPv6, Unicode
+  code-point string tools, interactive debugger (`born debug`),
+  GUI polish (layout, BMP/PNG images, menus, timers, canvas),
+  package registry (`born add`/`born search`), namespaces and
+  packages with lockfile hashes, WebAssembly target and
+  playground, CI on GitHub Actions (Linux + Windows, green since
+  2027-01-02). The registry seed entries now point at the
+  `v3.0.0` tag and become installable from the default registry
+  once this release is pushed and tagged.
+- **Docs truth sweep**: README, LIMITATIONS, ROADMAP, SPEC,
+  TUTORIAL, SECURITY, CONTRIBUTING, and the website were checked
+  against the 3.0.0 build — stale test counts, benchmark tables,
+  binary/wasm sizes, and compile-time figures replaced with
+  measured 3.0.0 numbers; closed gaps (LSP, debugger, HTTPS,
+  Unicode, GUI, registry, CI) no longer listed as missing.
+- **Benchmarks re-run in full** (median of 11 interleaved runs,
+  AMD EPYC Linux VM, outputs verified; benchmarks/RESULTS.md):
+  fib(32) 1.53 vs C 7.66 ms (0.20x), loop 50M 16.05 vs 32.12
+  (0.50x), nested 15.86 vs 15.86 (1.00x), calls 164.70 vs 164.75
+  (1.00x), list 16.22 vs 32.31 (0.50x), string 32.25 vs 164.63
+  (0.20x), record 64.75 vs 64.57 (1.00x, parity), startup 1.39
+  vs 1.45 (0.96x), compile fib 8.07 vs 114.58 (0.07x). The one
+  losing row is the constant-size loop10m (3.54 vs 1.49 ms,
+  2.37x) where gcc folds the known sum at compile time.
+- **Proof**: 249/249 tests under both compilers, fuzz 1,200 clean
+  under both (seed 20270101), wasm 127/127 applicable cases
+  (`node --stack-size=4096`), stage 2 == stage 3 byte-identical
+  (4,801,256 bytes, SHA-256
+  `0c551c9b7f35ab00b8f87a669dd6ee1e5db1c6cab177ae65e207833339255459`),
+  Wine smoke (`born.exe --version` = Born 3.0.0; `main.exe` and a
+  `born.exe`-built sample both print `hello Xay` / `45` / `55`),
+  website dist rebuilt, release zip verified from a clean
+  extract with the full suite.
+- **Remaining gaps, stated plainly**: physical Windows PC run and
+  GitHub Release/tag still pending (maintainer steps); no
+  macOS/Android/ARM64; Unicode is code points, not grapheme
+  clusters; no HTTP/2, no JPEG, no DAP debugger protocol; the
+  registry is a seed index with no ecosystem yet; no independent
+  security audit. See LIMITATIONS.md.
+
+## 2.14.0 — Package registry
+
+- **Registry index**: one JSON file maps package names to
+  versions to `{git, tag/rev, subdir, sha256, description}`
+  (SPEC section 3.4). The default index is `registry/index.json`
+  in this repository, fetched over HTTPS from its raw GitHub
+  URL; `[registry] url` in `born.toml` selects another index and
+  `$BORN_REGISTRY` overrides both. Anyone can host an index (any
+  HTTPS host, a `file://` local index, or loopback HTTP for
+  development; plain HTTP elsewhere is rejected). No registry
+  server, account, or upload API; publishing is a pull request
+  adding an index entry (`registry/README.md`: name/versioning
+  rules and the security model). The seed `mathx`/`textx`
+  entries point at `examples/packages/` through `subdir` at the
+  `v2.14.0` tag with pinned hashes, and become installable from
+  the default registry once this release is pushed and tagged.
+- **`born add <name>[@version]`** resolves through the index
+  (highest semantic version, or the exact `@version`; prerelease
+  precedence included) and writes an ordinary git dependency
+  (`git` + `tag`, plus `subdir` for monorepo packages) into
+  `born.toml`, then installs. `born.lock` source/ref/commit/
+  SHA-256 verification and offline cache builds are unchanged,
+  and later builds never re-read the registry.
+  **`born search [text]`** lists matching packages with versions
+  newest first (`--json` prints a packages array).
+- **Safety**: the index is untrusted input — 4 MiB cap, strict
+  parsing (duplicate/unknown keys, invalid names including
+  stdlib/keyword collisions, invalid versions/URLs/refs/hashes
+  are malformed-index errors), HTTPS fetch through `curl`/`wget`
+  with verified TLS and argument lists only. A registry `sha256`
+  pin is verified at add time; a registry add refuses the root
+  package's own name and an existing dependency from a different
+  source (same git URL at a new version is an upgrade), and any
+  failure restores `born.toml`/`born.lock`. Installing still
+  never runs package code.
+- **Monorepo `subdir`** is also a `born.toml` git-dependency key;
+  the lock source records it as `git <url>#<subdir>` and the lock
+  hash covers the package folder.
+- **Proof**: 249/249 tests under both compilers (10 new registry
+  tests: file:// search/add/build, version select and upgrade,
+  offline cache after index and source removal, unknown
+  package/version, malformed indexes, name collisions, hash
+  mismatch rollback, `[registry]` config with env override,
+  subdir, loopback HTTP and local-TLS HTTPS fetch), fuzz 1,200
+  clean under both plus 300 mutated registry indexes clean under
+  both, stage 2 == stage 3 byte-identical, wasm 127/127
+  applicable, benchmarks spot-checked with no regression
+  (slice-bound rows vary on this VM; record-access minimum is at
+  C parity), Wine smoke (`born.exe --version`, sample program,
+  registry search over `file://`). Remaining gaps: seed index
+  only (no ecosystem yet), no yank/deprecate, no version solver
+  beyond highest/exact, HTTPS index fetch needs `curl` or
+  `wget` on PATH, physical Windows PC run still to do.
+
+## 2.13.0 — GUI polish: layout, images, menus, timers, canvas
+
+- **Layout containers**: `gui.row(x, y, padding, gap)` /
+  `gui.col(...)` + `gui.add(container, widget)` auto-place widgets
+  (padding inside the edge, gap between children, container
+  auto-sizes, containers nest). Absolute placement still works;
+  `gui.x` / `gui.y` / `gui.w` / `gui.h` read geometry back and
+  `gui.setPos` moves a widget or a whole container. Cycles,
+  double-placement, and placing menus/timers are catchable errors.
+- **Images**: `gui.loadImage(path)` decodes BMP and PNG in Born
+  (own DEFLATE inflate; no platform image library), and
+  `gui.image(img, x, y, w, h)` shows it scaled nearest-neighbor
+  with alpha blended over the window background. PNG: color types
+  0/2/3/4/6 at all allowed bit depths (1/2/4/8/16, 16-bit keeps
+  the high byte), `tRNS`, Adam7 interlace; chunk CRCs and the zlib
+  Adler-32 are verified. BMP: info/core headers, uncompressed
+  8bpp palette / 24bpp / 32bpp. Limits 8192x8192, 16,777,216
+  pixels, 64 MiB file, 64 loaded images; corrupt or unsupported
+  files are catchable errors. `gui.imageWidth` / `imageHeight` /
+  `imagePixelAt` / `setImage` complete the API, and `loadImage`
+  works before any window opens.
+- **Menus**: `gui.menu(title)`, `gui.menuItem(menu, title)`,
+  `gui.menuSeparator(menu)`, `gui.menuClicked(item)` — a
+  custom-drawn menu bar across the top 28 px, same look on Win32
+  and X11, with mouse and Up/Down/Left/Right/Enter/Escape keys.
+- **Timers**: `gui.timer(ms)` / `gui.timerFired(id)` /
+  `gui.stopTimer(id)` wake `gui.poll()` for animation and games;
+  missed firings coalesce instead of bursting. The platform poll
+  gained a timeout (X11 `poll()` on the connection fd, Win32
+  `PeekMessage` + short sleeps).
+- **Canvas**: `gui.canvas(x, y, w, h)` pixel buffer with
+  `canvasClear` / `canvasRect` / `canvasCircle` / `canvasLine` /
+  `canvasPixel` / `canvasPixelAt` / `canvasText` (0xRRGGBB,
+  clipped) and `gui.redraw()`; blitted with `XPutImage` /
+  `SetDIBitsToDevice`. Enough for a 2D game with timers and keys.
+- **Keyboard/mouse events**: every key press/release makes
+  `poll()` return `true` with `gui.key()` / `gui.keyPressed()`
+  set; `gui.keyHeld(code)` tracks held keys (letters/digits ASCII,
+  arrows 1001-1004, shift/ctrl/alt 1007-1009, F1-F12 1010-1021).
+  `gui.mouseX` / `mouseY` / `mouseDown` track the mouse, drags
+  return from `poll()`, and image/canvas clicks report through
+  `gui.clicked`. On Windows a typed character still arrives as its
+  own following `poll()` (WM_CHAR); Enter/Backspace are not
+  double-handled.
+- **Sample**: `examples/apps/gui-paint/` — paint app plus a
+  bouncing-ball game using layout, a PNG logo, menus, a 16 ms
+  timer, canvas, mouse drag, and arrow keys, with Linux (Xvfb)
+  and Windows (Wine) screenshots. `gui-counter` still covers the
+  basic widgets; programs that never call the new functions do
+  not link them (split runtime: the counter binary contains no
+  PNG decoder).
+- **Proof**: 239/239 tests under both compilers (new headless
+  layout/image/canvas case with generated PNG/BMP fixtures and
+  exact pixels; identical output with and without a display),
+  `tools/test_gui_xvfb.py` synthetic-event checks 11/11 under
+  both compilers (menu click, key down/up + held, canvas drag,
+  timer firings, layout positions), 400 mutated PNG/BMP files
+  decode or fail cleanly with no crash/hang, fuzz 1,200 clean
+  under both, stage 2 == stage 3 byte-identical, wasm 127/127
+  applicable, benchmarks spot-checked with no regression, Wine
+  GUI smoke (menu -> bounce game, screenshot). Remaining gaps:
+  no dialogs/multiple windows/scrolling containers, one font
+  size, ASCII text input, BMP/PNG only (no JPEG), nearest-neighbor
+  scaling, CPU canvas (no anti-aliasing/GPU), physical Windows PC
+  and real Linux desktop runs still to do.
+
+## 2.12.0 — Debugger
+
+- **`born debug main.born`** (SPEC section 13.4): an interactive
+  debugger written in Born. It builds the program with debug
+  instrumentation into a temporary executable and runs it; the
+  prompt runs inside the program process (the Python `pdb`
+  model), stopping before statements execute. The session stops
+  at the first statement so breakpoints can be set, then `run`.
+  Commands: `break <line>` / `break <file>:<line>` /
+  `break <function>` with optional `if <expr>` condition,
+  `breakpoints`, `delete`, `clear`, `run`/`continue`, `step`
+  (into), `next` (over), `finish`, `print <expr>` (locals,
+  parameters, globals; arithmetic, comparisons, logic with
+  short-circuiting, fields, indexing, list literals,
+  `len`/`str`/`int`/`float`/`has`/`keys`; no program function
+  calls), `locals`, `globals`, `backtrace`, `list`, `frame`,
+  `help`, `quit`. Breakpoints on a loop header hit each
+  iteration; `--break <spec>` presets them and program
+  arguments go after `--`. End of input detaches and runs to
+  completion; an empty line repeats the last stepping command.
+- **Runtime errors stop in the debugger**: an uncaught `fail` or
+  checked runtime error (division by zero, index out of bounds)
+  on the main thread stops with the failing frame's variables
+  inspectable; `continue` prints the error and exits 1 as the
+  program would have. `try`-caught errors and library failures
+  through `lastError()` do not stop, and instrumentation
+  preserves `lastError()` exactly. Stack overflow and
+  out-of-memory do not stop. With threads there is one prompt:
+  other threads pause at their next statement while one is
+  stopped, and a worker error is rethrown by `thread.join`.
+- **`born build main.born --debug`** writes the instrumented
+  executable plus `<output>.bdbg` JSON debug info
+  (`born-debug-info` v1: files, functions, and the site table —
+  every statement site with file/line/function/kind and its
+  variables' name/type/scope/location). The same site table and
+  source text are embedded in the executable, so it is
+  self-contained; running it directly stops at the prompt, with
+  breakpoints presettable via `BORN_DEBUG_BREAKS`. Debug builds
+  skip the optimizer entirely (no inlining, folding, CSE, copy
+  propagation, dead stores, accumulator/induction transforms)
+  and return through a temporary so tail calls cannot hide
+  frames; they are larger and slower (hello 117,816 bytes vs
+  25,400 release). `--debug` is native-only; `--target wasm`
+  with `--debug` is an error. A default release build is
+  unchanged: hello is still 25,400 bytes from both compilers,
+  byte-identical, and benchmarks show no regression.
+- The debugger is part of the Born-built compiler
+  (`src-born/debug.born` transform plus the in-program prompt in
+  `src-born/debug-runtime.born`). The C++ bootstrap delegates
+  `born debug` and `born build --debug` to a Born-built compiler
+  exactly like `born lsp` (`$BORN_COMPILER`, then
+  `$BORN_LSP_COMPILER`, then `born-born2`/`born-born` beside
+  it), so the debug executable and `.bdbg` are byte-identical
+  through either entry point; without one it exits 2 with build
+  instructions. `examples/debug.born` is a walkthrough program.
+- Limits, stated plainly (LIMITATIONS.md): the prompt shares
+  stdin/stdout with the program, variables are by-value
+  snapshots (no assignment from the prompt; strings capped at
+  4096 bytes, lists/maps at 64 entries, nesting depth 8), no
+  restart or attach, `.bdbg` is not DWARF/PDB and there is no
+  DAP server yet, and very large programs can exceed the
+  compiler's 512 MiB heap in a debug build (the compiler itself
+  does today; a generated 2,000-function program debug-builds
+  in about two seconds).
+- 238 tests pass with both compilers (156 program cases, 50
+  compile-error cases, 6 server integration, 7 package, 4
+  tooling, 8 scripted debugger sessions, 7 LSP; was 230). Fuzz
+  1,200 cases clean under both compilers (seed 20270102), stage
+  2 == stage 3 byte-identical, wasm 127/127 applicable cases
+  (with `node --stack-size=4096`), benchmarks re-run for 2.12.0
+  with no release regression (see benchmarks/RESULTS.md).
+
+## 2.11.0 — Unicode strings
+
+- **UTF-8 code-point tools in `str`** (SPEC section 10.6):
+  `str.charLen(s)`, `str.charAt(s, i)`, `str.codePointAt(s, i)`,
+  `str.charSlice(s, start, end)` (clamped like `str.slice`),
+  `str.fromCodePoint(cp)`, `str.validUtf8(s)`, `str.reverse(s)`,
+  `str.chars(s)`, and `str.indexOfChar(s, sub)`. Strings stay
+  byte strings: `len(s)`, `s[i]`, `str.byte`, `str.slice`,
+  `str.split(s, "")`, and `str.indexOf` count and match bytes
+  exactly as before, so existing programs keep their meaning.
+  A character is one Unicode code point, not a grapheme cluster:
+  combining marks count separately from their base letter, flag
+  and ZWJ emoji sequences count as several characters, and
+  `str.reverse` moves combining marks with the reversal. No
+  normalization, locale, or collation; string comparison stays
+  byte order.
+- **Invalid UTF-8 is a clear catchable error**, never silent
+  replacement: overlong forms, surrogate encodings, code points
+  above U+10FFFF, stray continuation bytes, and truncated
+  sequences given to a `char*` tool (or `reverse`/`chars`/
+  `indexOfChar`) raise `str.charLen: invalid UTF-8 at byte 5`
+  style errors — catchable in `try`, `runtime error: ...` and
+  exit 1 outside it, like other checked string errors. The whole
+  string is validated, so the offset is always the first bad
+  sequence. `str.validUtf8` tests without failing, and
+  `str.fromCodePoint` rejects values outside 0..1114111 and the
+  surrogate range 55296..57343.
+- **`str.upper`/`str.lower` extended to Latin-1** — the one
+  intentional behavior change in this release: ASCII letters
+  plus À-Þ (U+00C0..U+00DE, except ×) <-> à-þ (U+00E0..U+00FE,
+  except ÷). ß and ÿ have no one-code-point Latin-1 partner
+  (full mappings `SS` and Ÿ) and stay unchanged, as do Greek,
+  CJK, and emoji. The mapping never changes the byte length and
+  never fails: invalid UTF-8 bytes pass through unchanged,
+  exactly as non-ASCII bytes did before, so
+  `str.upper("café")` changing from `"CAFé"` to `"CAFÉ"` is the
+  only observable difference, and only for valid UTF-8 Latin-1
+  letters.
+- String literals, interpolation, `fs`, and `net` round-trip
+  emoji/Tagalog/CJK text unchanged (verified by new tests);
+  JSON `\u` escapes decode to UTF-8 with surrogate pairs
+  combined and lone surrogates replaced by U+FFFD (existing
+  behavior, now covered by tests). LSP diagnostics on lines
+  with emoji stay exact in UTF-16 and UTF-8 position encodings
+  (existing test, re-verified). The playground gains a
+  "Unicode strings" preset and `examples/strings.born` shows
+  the new tools.
+- 230 tests pass with both compilers (156 program cases, 50
+  compile-error cases, 6 server integration, 7 package, 4
+  tooling, 7 LSP; was 224), including 6 new Unicode cases
+  (code points, Latin-1 case, invalid sequences and boundaries,
+  JSON/fs and HTTP round-trips, uncaught invalid UTF-8). Fuzz
+  1,200 cases clean under both compilers, plus an 800-case
+  UTF-8 fuzz against Python's strict decoder as oracle
+  (validity, character counts, code points, reversal/chars
+  round-trips, and error offsets all matched). Stage 2 == stage
+  3 byte-identical (3,971,160 bytes, SHA-256
+  `2332c6e1e1902784882bde5d4503f6cf28f9e53cd54be56a2d1576a5ecd1581b`),
+  wasm cases 127/127 applicable with `node --stack-size=4096`
+  (126/127 on the default host stack, 29 skipped), benchmarks
+  re-run (string building 0.20x C, no regression; fib 0.18x,
+  loop 0.49x, calls/record parity, startup 0.99x, compile
+  0.07x; constant loop10m 2.44x, slower). `str.charLen` scans
+  mixed UTF-8 at about 240 MB/s and `str.upper` at about
+  155 MB/s on the build VM (800 KB string, 200 iterations).
+  Windows `born.exe` verified under Wine (`--version`,
+  `examples/main.born`, and the Unicode `examples/strings.born`
+  compiled and run under Wine). Physical Windows PC run still
+  pending.
+
+## 2.10.0 — HTTPS server and IPv6
+
+- **`server.listenTls(port, certFile, keyFile)`** (SPEC section
+  10.12): HTTPS serving with the same
+  `accept`/`next`/`method`/`path`/`body`/`header`/`respond` API
+  as plain HTTP. TLS is the operating system stack — OpenSSL
+  (`libssl.so.3`) on Linux, SChannel on Windows — TLS 1.2 or
+  newer, strong ciphers by default, ALPN `http/1.1` only (no
+  HTTP/2). The cert file is a PEM chain (leaf first), the key an
+  unencrypted PEM private key (RSA 2048+ or EC P-256/P-384/P-521);
+  missing/invalid/mismatched files are clear catchable errors
+  naming the file, and encrypted keys are rejected without a
+  prompt. The handshake runs lazily on the first
+  `server.next(client)` in the handler thread with a 10-second
+  deadline: garbage, plain HTTP to a TLS port, and slow-loris
+  handshakes are rejected cleanly (`next` returns `false`, no
+  HTTP response) without blocking the acceptor. Keep-alive,
+  chunked request bodies, `HEAD` suppression, and the size
+  limits (16 KiB headers, 1 MiB body) match plain HTTP, plus a
+  30-second deadline for one complete request. Only programs
+  that call `listenTls` link OpenSSL on Linux; plain HTTP server
+  programs stay dependency-free. Sample:
+  `examples/apps/https-server/` (with self-signed certificate
+  instructions). No mTLS, no SNI multi-certificate hosting, no
+  hot reload yet. On Windows an RSA key is held in a uniquely
+  named, Windows-protected key container in the user profile for
+  the server's lifetime; renegotiation closes the connection.
+  EC certificates work on Linux; under Wine the SChannel EC path
+  is rejected by Wine's secur32 and fails with the clear
+  credentials error (physical Windows unproven, see below).
+- **IPv6 client and server.** `server.listen`/`listenTls` bind
+  dual-stack IPv6+IPv4 (falling back to IPv4 when IPv6 is
+  unavailable); `server.listen6`/`server.listenTls6` bind IPv6
+  only. `net.get`/`net.post` accept bracketed IPv6 literals
+  (`https://[::1]:8443/`), resolve hostnames AAAA-first with
+  IPv4 fallback (`localhost` tries `::1` then `127.0.0.1`;
+  Linux checks `/etc/hosts` then DNS via `/etc/resolv.conf`,
+  Windows uses `getaddrinfo`), bracket the `Host` header, and
+  follow redirects to IPv6 targets. Zone ids are rejected. The
+  Linux HTTPS client requires TLS 1.2+, offers only strong
+  ECDHE/DHE AEAD suites, sends SNI only for DNS names, and
+  verifies IP literals against IP SANs.
+- **Threading fixes found by the HTTPS load test.** Linux worker
+  threads are now real pthreads (they were raw `clone` threads
+  sharing the main thread's libc TLS, which corrupted libc state
+  when workers called OpenSSL/X11); Linux programs using
+  `thread` therefore link `libc.so.6`. GC stop-the-world now
+  waits only for threads it actually signalled and scans only
+  stopped threads, thread setup allocates no GC heap, and
+  signal-interrupted TLS reads/writes retry within their
+  deadline (including sign-extending 32-bit C return values from
+  OpenSSL, whose -1 could arrive as 4294967295).
+- 224 tests pass with both compilers (150 program cases, 50
+  compile-error cases, 6 server integration tests, 7 package,
+  4 tooling, 7 LSP; was 214), including Born HTTPS server
+  integration tests driven by Python clients (verified TLS over
+  IPv4/IPv6, keep-alive/chunked parity, plain HTTP/garbage/
+  slow-loris/oversized hostile inputs, dual-stack and IPv6-only
+  listeners, 200-request concurrent HTTPS load) and new cases
+  for IPv6 client/server, TLS cert/key errors, IPv6 URL parsing,
+  and Born-client-to-Born-server HTTPS. Manual load proof:
+  1,000 HTTPS requests at 50 workers, new connection each, 0
+  errors in 2.88 s; 1,000 keep-alive HTTPS requests in 0.97 s;
+  1,000 plain HTTP requests at 50 workers in 0.47 s (no
+  regression). Fuzz 1,200 cases clean under both compilers,
+  stage 2 == stage 3 byte-identical (3,833,688 bytes, SHA-256
+  `18c57538cac2c90c6e1f7f62a7afdbf0bd1d6312e4bfa38e520673c62390aecb`),
+  wasm cases 122/122 applicable with `node --stack-size=4096`
+  (121/122 on the default host stack, 28 skipped), benchmarks
+  re-run (fib 0.20x C, loop 0.49x, calls/record parity, startup
+  0.95x, compile 0.07x; constant loop10m 2.47x, slower).
+  Windows `born.exe` and the HTTPS server sample verified under
+  Wine (RSA certificate, IPv4 + IPv6, plain HTTP rejected, EC
+  certificate cleanly rejected by Wine's SChannel). Physical
+  Windows PC verification is still to do.
+
+## 2.9.0 — editor support (LSP)
+
+- **`born lsp`** (SPEC section 13.3): a Language Server Protocol
+  server on stdio, implemented in Born (`src-born/lsp.born`) in
+  the Born-built compiler. `initialize`/`initialized`/`shutdown`/
+  `exit` with the spec's error codes (-32002 before initialize,
+  -32600 after shutdown, -32601 unknown method, -32700 malformed
+  JSON, -32603 handler failure without dying);
+  `didOpen`/`didChange` (full sync)/`didSave`/`didClose` with
+  `publishDiagnostics` from the real loader + checker over the
+  unsaved buffer (imports relative to the real file, errors
+  published on the imported file they belong to, package imports
+  resolved offline, a startless file checked as a module);
+  completion (keywords, builtins, standard library modules and
+  members with checker-table signatures, namespace/package `pub`
+  names, record fields, locals in scope), hover, definition
+  across plain/namespace/package imports, document symbols
+  (hierarchical or flat), and formatting via the real `born fmt`.
+  Positions are UTF-16 by default and UTF-8 for utf-8-only
+  clients, converted exactly through multi-byte text. Header,
+  body, JSON depth, and node caps keep malformed input from
+  crashing or hanging the server.
+- **`os.writeStdout(text)` / `os.readStdin(maxBytes)`** (SPEC
+  section 10.7): byte-exact standard-stream IO in both compilers
+  and on wasm. `readStdin` shares its buffer with `ask`, returns
+  `""` at end of input, and may return fewer bytes than asked.
+  This is the surface `born lsp` frames messages with.
+- **VS Code extension** (`editors/vscode/`): TextMate grammar,
+  language configuration, snippets, and a zero-dependency
+  JavaScript LSP client (no npm, no build step). Install by
+  copying the folder into `~/.vscode/extensions/born-2.9.0`;
+  `born.serverPath` points at the compiler when it is not on
+  PATH. Not on the Marketplace yet.
+- The C++ bootstrap delegates `born lsp` to a Born-built
+  compiler (`$BORN_LSP_COMPILER`, else `born-born2`/`born-born`
+  beside it) and otherwise exits 2 with build instructions. The
+  shipped `born.exe` runs the server directly.
+- 214 tests pass with both compilers (146 program cases, 50
+  compile-error cases, 7 package tests, 4 tooling, 7 LSP;
+  was 206),
+  fuzz 1,200 cases clean under both compilers, stage 2 ==
+  stage 3 byte-identical (3,558,968 bytes, SHA-256
+  `29f25685d70d12f22cffc9019dbd525387a091ae6c65128f1788b67316f6444d`), benchmarks
+  spot-checked with no native regression, Windows `born.exe`
+  verified under Wine including `born lsp` initialize and a
+  diagnostics session. Physical Windows PC verification is
+  still to do.
 
 ## 2.8.0 — namespaces and packages
 

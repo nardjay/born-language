@@ -1,0 +1,16 @@
+// Byte-exact standard streams (since 2.9.0): writeStdout adds no
+// newline, readStdin reads raw bytes. This is the surface
+// `born lsp` frames its messages with. ask and readStdin share
+// one buffer, so mixing them never loses bytes.
+// Build and run:
+//   born build stdio.born
+//   printf 'hello\nrest' | ./stdio
+import os
+
+start
+  os.writeStdout("first line: ")
+  var line = ask
+  out "[{line}]"
+  var rest = os.readStdin(1024)
+  os.writeStdout("rest ({len(rest)} bytes): {rest}\n")
+end

@@ -19,6 +19,16 @@ Read the C++ section you port; match behavior, error messages, CLI.
 - codegen.born — generate(prog, target) -> list int bytes
 - runtime-data.born — GENERATED runtime chunks (tools/gen_runtime_born.py)
 - fmt.born     — formatSource(src) -> str
+- package.born — born.toml packages, git/path dependencies, born.lock,
+  JSON registry index (born add <name> / born search, SPEC 3.4)
+- lsp.born     — born lsp language server on stdio (SPEC 13.3)
+- debug.born   — born debug / build --debug transform (SPEC 13.4):
+                 statement hooks with variable snapshots, site
+                 table, .bdbg debug info; optimizer skipped
+- debug-runtime.born — the in-program debugger prompt merged into
+                 debug builds (not imported by the compiler)
+- debug-data.born — GENERATED debug-runtime source lines
+                 (tools/gen_debug_data.py --check verifies)
 - main.born    — CLI build/check/fmt/--json/--version, start block
 
 ## Core records (define in common.born, use everywhere)

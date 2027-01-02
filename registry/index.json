@@ -1,0 +1,27 @@
+{
+  "packages": {
+    "mathx": {
+      "description": "Example package: small math helpers (sample entry, lives in examples/packages/mathx in the Born repository)",
+      "versions": {
+        "1.0.0": {
+          "git": "https://github.com/nardjay/born-language",
+          "sha256": "8f2550b8b178ac2785ba3d867a5082215fa70ffe46d4a96947d631be3b42c084",
+          "subdir": "examples/packages/mathx",
+          "tag": "v3.0.0"
+        }
+      }
+    },
+    "textx": {
+      "description": "Example package: small text helpers (sample entry, lives in examples/packages/textx in the Born repository)",
+      "versions": {
+        "1.0.0": {
+          "git": "https://github.com/nardjay/born-language",
+          "sha256": "94c415f75b363191fa8e5d7cec5b0ff02e326e331b404920020b56e6ee223478",
+          "subdir": "examples/packages/textx",
+          "tag": "v3.0.0"
+        }
+      }
+    }
+  },
+  "version": 1
+}

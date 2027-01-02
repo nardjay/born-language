@@ -304,7 +304,11 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   GUI window/widgets (2.5.0),
   threads + HTTP server (2.6.0),
   WebAssembly target + playground (2.7.0),
-  namespaces + packages (2.8.0).
+  namespaces + packages (2.8.0),
+  editor support / LSP (2.9.0),
+  HTTPS server + IPv6 (2.10.0),
+  Unicode strings (2.11.0),
+  debugger (2.12.0).
 
 ### Born 2.8.0 — namespaces and packages
 
@@ -323,6 +327,155 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   on every push; first green run 2027-01-02. Remaining
   production gaps: physical PC verification and a published
   GitHub Release (maintainer steps).
+
+### Born 2.9.0 — editor support (LSP)
+
+- `born lsp`: Language Server Protocol server on stdio, written
+  in Born (`src-born/lsp.born`): diagnostics from the real
+  checker on unsaved buffers, completion, hover, definition,
+  document symbols, formatting; UTF-16 positions by default,
+  UTF-8 for utf-8-only clients; protocol-fuzz hardened.
+- `os.writeStdout` / `os.readStdin`: byte-exact standard-stream
+  IO (the surface the server is built on), in both compilers
+  and on wasm.
+- VS Code extension in `editors/vscode/`: highlighting,
+  snippets, zero-dependency LSP client; install by copying the
+  folder (not on the Marketplace yet).
+- The C++ bootstrap delegates `born lsp` to a Born-built
+  compiler beside it or `$BORN_LSP_COMPILER`.
+- 214 tests under both compilers, fuzz 1,200 clean under both,
+  stage 2 == stage 3 byte-identical.
+
+### Born 2.10.0 — HTTPS server and IPv6
+
+- `server.listenTls(port, certFile, keyFile)` /
+  `server.listenTls6`: HTTPS with the plain-HTTP handler API,
+  OpenSSL on Linux and SChannel on Windows, TLS 1.2+, strong
+  ciphers, ALPN `http/1.1` only, clear cert/key errors,
+  handshake in the handler thread with a 10-second deadline,
+  hostile-client handling, keep-alive/chunked parity. Sample in
+  `examples/apps/https-server/`.
+- IPv6 everywhere: dual-stack `listen`/`listenTls`, IPv6-only
+  `listen6`/`listenTls6`, bracketed IPv6 URLs in `net`,
+  AAAA-first hostname resolution with IPv4 fallback.
+- Linux workers are real pthreads; GC stop/scan races and
+  signal-interrupted TLS IO fixed under concurrent HTTPS load.
+- 224 tests under both compilers, fuzz 1,200 clean under both,
+  stage 2 == stage 3 byte-identical, HTTPS load 1,000 requests
+  at 50 workers with 0 errors, Wine HTTPS server smoke (RSA,
+  IPv4+IPv6). Remaining gaps: physical Windows PC verification,
+  EC SChannel under Wine, no mTLS/SNI multi-cert/HTTP2/hot
+  reload, no proxy/cookie jar.
+
+### Born 2.11.0 — Unicode strings
+
+- UTF-8 code-point tools in `str`: `charLen`, `charAt`,
+  `codePointAt`, `charSlice`, `fromCodePoint`, `validUtf8`,
+  `reverse`, `chars`, `indexOfChar`. Byte APIs unchanged
+  (`len`/`s[i]`/`str.byte`/`str.slice` count bytes); invalid
+  UTF-8 in a `char*` tool is a catchable error naming the byte
+  offset, never silent replacement.
+- `str.upper`/`str.lower` extended from ASCII to ASCII + Latin-1
+  (À-Þ <-> à-þ except ×/÷; ß/ÿ unchanged), never failing on
+  invalid bytes — the one intentional behavior change.
+- JSON `\u` surrogate pairs, fs/net/interpolation round-trips,
+  and LSP emoji positions verified; playground gains a Unicode
+  preset.
+- 230 tests under both compilers, fuzz 1,200 clean under both
+  plus 800-case UTF-8 oracle fuzz, stage 2 == stage 3
+  byte-identical, wasm 127/127 applicable, Wine Unicode smoke.
+  Remaining gaps: grapheme clusters, normalization, locale/full
+  Unicode case mapping, collation (byte-order comparison).
+
+### Born 2.12.0 — debugger
+
+- `born debug main.born`: interactive debugger written in Born
+  (in-process prompt, like pdb): entry stop, line/`file:line`/
+  function/conditional breakpoints hitting before the line
+  executes, `run`/`continue`, `step`/`next`/`finish`,
+  `print <expr>` over locals/globals, `locals`/`globals`,
+  backtrace, source `list`, `help`/`quit`; uncaught `fail` and
+  checked runtime errors stop with the failing frame
+  inspectable; EOF detaches; program args after `--`.
+- `born build --debug` writes an instrumented executable plus
+  `.bdbg` JSON debug info (site table: file/line/function/kind
+  and variable name/type/scope/location; same table and source
+  embedded in the executable; `BORN_DEBUG_BREAKS` presets).
+  Debug builds skip the optimizer for source-accurate stepping;
+  release builds unchanged (hello still 25,400 bytes). Native
+  only, not wasm.
+- C++ bootstrap delegates `born debug` and `build --debug` to a
+  Born-built compiler like `born lsp`; debug executable and
+  `.bdbg` byte-identical through either entry point.
+- 238 tests under both compilers (8 new scripted debugger
+  sessions), fuzz 1,200 clean under both, stage 2 == stage 3
+  byte-identical, wasm 127/127 applicable, benchmarks re-run
+  with no release regression. Remaining gaps: no variable
+  assignment or program calls in `print`, snapshot caps,
+  main-thread error stops, no restart/attach, `.bdbg` is not
+  DWARF/PDB and there is no DAP server yet, very large programs
+  (including the compiler itself) exceed the 512 MiB heap in a
+  debug build.
+
+### Born 2.13.0 — GUI polish
+
+- Layout row/col containers with padding/gap and nesting,
+  BMP/PNG images decoded in Born (own inflate, CRC/Adler
+  verified), custom-drawn menu bar, repeating timers waking
+  `gui.poll()`, pixel canvas (rect/circle/line/text), key
+  down/up/held + mouse drag events — one poll model on Win32
+  and X11, split runtime preserved.
+- Sample `examples/apps/gui-paint/` (paint + bounce game) with
+  Xvfb and Wine screenshots; synthetic-event harness
+  `tools/test_gui_xvfb.py`.
+- 239 tests under both compilers, synthetic GUI checks 11/11
+  both, image-decoder mutation fuzz clean, fuzz 1,200 clean
+  under both, stage 2 == stage 3 byte-identical, wasm 127/127
+  applicable, benchmarks spot-checked, Wine GUI smoke.
+  Remaining gaps: dialogs, multiple windows, scrolling
+  containers, JPEG, anti-aliased/GPU canvas, physical PC and
+  real desktop runs.
+
+### Born 2.14.0 — package registry
+
+- JSON registry index (`registry/index.json`, name -> versions ->
+  git/tag/rev/subdir/sha256/description): `born add
+  <name>[@version]` and `born search [text]` resolve through it
+  (HTTPS via curl/wget with verified TLS, `file://` local,
+  loopback HTTP for development), then write an ordinary git
+  dependency, so `born.lock` hashes and offline cache builds are
+  unchanged. Index URL from `$BORN_REGISTRY`, else `[registry]
+  url` in `born.toml`, else the default index in this repository.
+- Monorepo `subdir` dependencies, registry `sha256` pin verified
+  at add time with manifest/lock rollback on any failure, name
+  collision refusal (root name, existing different source,
+  stdlib/keyword names), strict malformed-index errors, seed
+  entries for the example packages, publish rules in
+  `registry/README.md`.
+- Proof numbers are in CHANGELOG.md. Remaining gaps: seed index
+  only (no ecosystem yet), no yank/deprecate, no version solver
+  beyond highest/exact, index fetch needs curl or wget.
+
+### Born 3.0.0 — stability promise, final production pack
+
+- Written stability promise (`STABILITY.md`): semver, no
+  editions, breaking-change and deprecation rules for syntax,
+  stdlib, CLI, and package format, supported platforms
+  (Windows/Linux x86-64 + wasm console core), honest solo-
+  maintainer support window (latest 3.x only, no LTS/SLA).
+  Major bump so the promise starts clean; no language change
+  from 2.14.0.
+- Final truthful docs sweep across README/LIMITATIONS/ROADMAP/
+  SPEC/TUTORIAL/SECURITY/CONTRIBUTING/website; full benchmark
+  suite re-run vs C/C++ (median of 11) with honest win/lose
+  numbers in `benchmarks/RESULTS.md` and on the website.
+- Proof: 249/249 tests under both compilers, fuzz 1,200 clean
+  under both, wasm 127/127 applicable, stage 2 == stage 3
+  byte-identical, Wine smoke, website dist rebuilt, zip
+  verified from a clean extract.
+- Remaining gaps: physical Windows PC run, GitHub Release/tag
+  (maintainer steps), no Mac/Android/ARM, grapheme clusters,
+  HTTP/2, JPEG, DAP, registry ecosystem size, independent audit.
 
 ## Ideas, not committed
 
@@ -354,7 +507,8 @@ that keeps Born clean before they become roadmap commitments:
   Born stays Windows + Linux, x86-64 natively, plus the
   WebAssembly target (2.7.0) for the browser console core.
 - Editor tools only if Xay asks later. (GUI shipped in 2.5.0
-  after Xay approved it on 2027-01-02.)
+  after Xay approved it on 2027-01-02; LSP + VS Code extension
+  shipped in 2.9.0 as part of the production pack.)
 
 ## Rules all the way
 

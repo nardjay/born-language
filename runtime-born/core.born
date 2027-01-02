@@ -60,6 +60,11 @@ var gMutexTable int = 0
 var gChanTable int = 0
 var gServerTable int = 0
 var gClientTable int = 0
+// TLS server transport hook (2.10.0): 0 until a program calls
+// server.listenTls, which registers the platform op function
+// here. server.born calls it through this pointer so plain HTTP
+// server programs never link the TLS libraries (split runtime).
+var gTlsServerOp int = 0
 var gThreadsEver int = 0
 var gAllocLockOwner int = 0
 var gAllocLockDepth int = 0
@@ -179,7 +184,8 @@ end
 //   +56  suppressError counter (internal error suppression)
 //   +64  worker result
 //   +72  uncaught worker error string pointer (or 0)
-//   +80  (unused; join waits on the state word)
+//   +80  debug error handler address (main slot only; 0 unless a
+//        --debug build registered one, see rt_debug_set_handler)
 //   +88  GC stop acknowledgement generation (Linux)
 //   +96  generation (user-visible ids encode it, so a stale id
 //        from a previous occupant of the slot is rejected)
@@ -196,6 +202,11 @@ end
 //   +320 start ("go") word        +328 stack allocation base
 //   +336 Linux clear-tid word (kernel zeroes it at thread exit)
 //   +344 stack allocation size    +352 alt-stack allocation size
+//   +360 platform scratch: Linux sigaltstack struct, pthread
+//        attr at +384, stack box at +448; Windows stack limits
+//   +464 GC-stopped flag: set by platStopThreads for exactly
+//        the threads it stopped; only those have valid saved
+//        registers/stack for the collector to scan
 //
 // User-visible thread ids are generation * 256 + slot + 1 (main is
 // 1). Mutex/channel/server/client ids use the same scheme with
@@ -432,6 +443,75 @@ fun rt_clear_error()
   clearError()
 end
 
+// Debugger error trap (Born 2.12.0): a --debug build registers
+// the address of its Born-written error handler here at startup
+// (codegen emits the call only for debug builds, so release
+// programs never register one and this path is one zero check on
+// an already-fatal path). The handler address lives in the main
+// slot's +80 word. When an uncaught fail or checked runtime
+// error reaches rt_fail / rt_error on the main thread, the
+// handler runs with the message as a Born str; it is expected to
+// run the debugger prompt and exit the process itself. If it
+// returns, the usual print-and-exit-1 happens. Library failures
+// (signalError) never trap: outside try they keep their sentinel
+// returns, inside try the user's handler runs. Worker threads
+// never trap (their errors are caught by the trampoline try and
+// rethrown by thread.join), so debugging stays main-thread.
+fun rt_debug_set_handler(addr int)
+  if gThreadSlots != 0
+    raw.store64(gThreadSlots + 80, addr)
+  end
+end
+
+// The debugger hook runs Born code (snapshot encoding, prompt)
+// whose successful library calls would clear lastError() and
+// change what the program observes. Codegen wraps every hook
+// statement in debug builds with save/restore of the calling
+// thread's lastError word, so instrumentation is invisible to
+// the program's error state.
+fun rt_debug_save_error() int
+  var slot int = curSlot()
+  if slot == 0
+    ret 0
+  end
+  ret raw.load64(slot + 48)
+end
+
+fun rt_debug_restore_error(saved int)
+  var slot int = curSlot()
+  if slot != 0
+    raw.store64(slot + 48, saved)
+  end
+end
+
+fun dbgTrapError(msg int) bool
+  if gThreadSlots == 0
+    ret false
+  end
+  var handler int = raw.load64(gThreadSlots + 80)
+  if handler == 0
+    ret false
+  end
+  if curSlot() != gThreadSlots
+    ret false
+  end
+  // Clear before calling so an error inside the handler itself
+  // cannot trap recursively.
+  raw.store64(gThreadSlots + 80, 0)
+  raw.callPtr(handler, msg)
+  ret true
+end
+
+// rt_error variant: msg is a C string. Convert only when a
+// handler will actually run, so the out-of-memory path (which
+// also ends in rt_error) never allocates here.
+fun dbgTrapErrorCstr(msg int) bool
+  if gThreadSlots == 0 or raw.load64(gThreadSlots + 80) == 0
+    ret false
+  end
+  ret dbgTrapError(strFromCstr(msg))
+end
+
 fun rt_fail(msg int)
   var slot int = curSlot()
   if slot != 0
@@ -442,6 +522,10 @@ fun rt_fail(msg int)
       ret
     end
   end
+  // If a debug handler is registered it runs here and exits the
+  // process itself; if it returns, the normal fatal path below
+  // still prints and exits 1.
+  dbgTrapError(msg)
   printRuntimeError(msg)
 end
 
@@ -456,6 +540,7 @@ fun rt_error(msg int)
       ret
     end
   end
+  dbgTrapErrorCstr(msg)
   platWrite(2, litBytes("runtime error: "), 15)
   platWrite(2, msg, cstrLen(msg))
   platWrite(2, litBytes("\n"), 1)
@@ -965,7 +1050,15 @@ fun gcCollectFrom(sp int, rtGlobals int, rtGlobalsCount int)
     while ti < 256
       var slot int = gThreadSlots + ti * 512
       var st int = raw.load64(slot)
-      if (st == 1 or st == 2) and raw.load64(slot + 8) != 0 and raw.load64(slot + 8) != selfTid
+      // Only threads platStopThreads actually stopped have valid
+      // saved registers. A worker still starting (tid unpublished
+      // at the stop snapshot, then published during collection)
+      // is not stopped and must not be scanned: its saved-register
+      // area is stale from the slot's previous occupant. It holds
+      // no GC-heap references yet (setup allocates nothing, and
+      // the trampoline blocks on the registry lock before running
+      // user code), so skipping it is safe.
+      if (st == 1 or st == 2) and raw.load64(slot + 464) != 0 and raw.load64(slot + 8) != selfTid
         gcScanRange(slot + 104, slot + 232, base, bump)
         var rsp int = raw.load64(slot + 160)
         var top int = raw.load64(slot + 32)
@@ -2131,6 +2224,73 @@ fun askInner(prompt int) int
   ret rt_str_new(buf, len)
 end
 
+// os.writeStdout / os.readStdin (2.9.0): raw byte IO on the
+// standard streams, for protocols like LSP that frame messages
+// themselves. writeStdout writes exactly the bytes given, no
+// newline added, straight to the OS (no buffering to flush).
+// readStdin returns at most maxBytes bytes (capped at 1 MiB per
+// call), at least one byte unless end of input, where it returns
+// "". It may return fewer than maxBytes; callers that need an
+// exact count loop. It shares the stdin buffer with ask, so
+// mixing ask and readStdin never loses buffered bytes.
+fun rt_os_write_stdout(s int)
+  outLock()
+  platWrite(1, strBytes(s), strLen(s))
+  outUnlock()
+  clearError()
+end
+
+fun rt_os_read_stdin(maxBytes int) int
+  if maxBytes <= 0
+    signalError(strFromCstr(litBytes("os.readStdin: maxBytes must be positive")))
+    ret emptyStr()
+  end
+  var cap int = maxBytes
+  if cap > 1048576
+    cap = 1048576
+  end
+  if gThreadsEver != 0
+    spinLock(raw.addr(gStdinLock))
+  end
+  var result int = 0
+  try
+    result = readStdinInner(cap)
+  else caughtErr
+    var err int = raw.addr(caughtErr)
+    if gThreadsEver != 0
+      spinUnlock(raw.addr(gStdinLock))
+    end
+    rt_fail(err)
+  end
+  if gThreadsEver != 0
+    spinUnlock(raw.addr(gStdinLock))
+  end
+  clearError()
+  ret result
+end
+
+fun readStdinInner(cap int) int
+  if gInpos < gInlen
+    var avail int = gInlen - gInpos
+    var n int = cap
+    if n > avail
+      n = avail
+    end
+    var buf int = gcAllocCommon(n, 8, 1)
+    for i in 0..n
+      raw.store8(buf + i, raw.load8(gInbuf + gInpos + i))
+    end
+    gInpos += n
+    ret rt_str_new(buf, n)
+  end
+  var buf int = gcAllocCommon(cap, 8, 1)
+  var got int = platReadStdin(buf, cap)
+  if got <= 0
+    ret emptyStr()
+  end
+  ret rt_str_new(buf, got)
+end
+
 // ---------------------------------------------------------------- lists
 
 fun listNew(cap int, noscanElems bool) int
@@ -2186,7 +2346,14 @@ fun rt_list_push(l int, v int)
 end
 
 // ---------------------------------------------------------------- str tools
-// Byte-string semantics: ASCII-only case/trim, UTF-8 passes through.
+// Strings are byte strings: len, s[i], str.byte and str.slice count
+// bytes, and the byte tools (split/join/contains/replace/trim and
+// friends) match byte sequences exactly, so UTF-8 text passes
+// through unchanged. The str.char* tools added in 2.11.0 decode
+// UTF-8 code points (not grapheme clusters) on top of the same
+// bytes; see the UTF-8 section below rt_str_repeat. str.upper and
+// str.lower map ASCII and Latin-1 letters and never fail: bytes
+// that are not valid UTF-8 pass through unchanged.
 
 fun isSpaceByte(c int) bool
   ret c == 32 or c == 9 or c == 10 or c == 13
@@ -2206,21 +2373,45 @@ fun rt_str_trim(s int) int
   ret res
 end
 
+// Case mapping (2.11.0): ASCII plus the Latin-1 letters
+// À-Þ (192..222, except × 215) <-> à-þ (224..254, except ÷ 247).
+// ß (223) and ÿ (255) have no one-code-point Latin-1 partner
+// (their full mappings are "SS" and Ÿ U+0178), so they are left
+// unchanged, as is every other code point. The mapping is
+// one code point to one code point and preserves the byte length
+// (ASCII stays 1 byte, Latin-1 stays 2 bytes). Invalid UTF-8
+// bytes pass through unchanged one at a time, exactly as the
+// pre-2.11 ASCII-only version treated all non-ASCII bytes, so
+// upper/lower never fail. Before 2.11.0 only ASCII letters
+// changed; Latin-1 letters in UTF-8 text now change too.
 fun strCase(s int, upper bool) int
   var len int = strLen(s)
   var res int = gcAllocCommon(8 + len + 1, 8, 0)
   raw.store64(res, len)
   var i int = 0
   while i < len
-    var c int = raw.load8(strBytes(s) + i)
-    if upper and c >= 97 and c <= 122
-      c -= 32
+    var cp int = utf8Decode(strBytes(s), len, i)
+    if cp < 0
+      raw.store8(res + 8 + i, raw.load8(strBytes(s) + i))
+      i += 1
+    else
+      var mapped int = cp
+      if upper and cp >= 97 and cp <= 122
+        mapped = cp - 32
+      end
+      if upper and cp >= 224 and cp <= 254 and cp != 247
+        mapped = cp - 32
+      end
+      if not upper and cp >= 65 and cp <= 90
+        mapped = cp + 32
+      end
+      if not upper and cp >= 192 and cp <= 222 and cp != 215
+        mapped = cp + 32
+      end
+      // A valid sequence re-encodes to its own bytes, and the
+      // mapping above never changes the encoded length.
+      i += utf8Encode(res + 8 + i, mapped)
     end
-    if not upper and c >= 65 and c <= 90
-      c += 32
-    end
-    raw.store8(res + 8 + i, c)
-    i += 1
   end
   raw.store8(res + 8 + len, 0)
   ret res
@@ -2445,6 +2636,385 @@ fun rt_str_repeat(s int, n int) int
   raw.store8(res + 8 + strLen(s) * n, 0)
   clearError()
   ret res
+end
+
+// ---------------------------------------------------------------- UTF-8
+// Code-point tools (2.11.0) over the same byte strings. A
+// "character" here is one Unicode code point: a combining mark
+// counts separately from its base letter, and a flag or family
+// emoji built from several code points counts as several
+// characters. There is no grapheme-cluster or locale handling.
+//
+// Every tool in this section except rt_str_valid_utf8 requires
+// valid UTF-8 in the whole string: overlong forms, surrogate
+// encodings, code points above U+10FFFF, stray continuation
+// bytes, and truncated sequences are a catchable runtime error
+// naming the function and the byte offset of the first bad
+// sequence ("str.charLen: invalid UTF-8 at byte 5"). Outside try
+// that prints "runtime error: ..." and exits 1, like the other
+// checked string errors. Nothing is silently replaced; use
+// str.validUtf8 to test first when the bytes are untrusted.
+// str.upper/str.lower are the deliberate exception (see strCase):
+// they never fail and pass invalid bytes through, preserving the
+// pre-2.11 behavior for non-UTF-8 data.
+
+// Decode the code point at byte offset i of b[0..n). Returns the
+// code point (0..1114111, never a surrogate), or -1 when the
+// bytes at i are not a valid shortest-form UTF-8 sequence.
+fun utf8Decode(b int, n int, i int) int
+  var c int = raw.load8(b + i)
+  if c < 128
+    ret c
+  end
+  if c >= 194 and c <= 223
+    if i + 1 >= n
+      ret -1
+    end
+    var c1 int = raw.load8(b + i + 1)
+    if c1 < 128 or c1 > 191
+      ret -1
+    end
+    ret raw.shl(raw.band(c, 31), 6) + raw.band(c1, 63)
+  end
+  if c >= 224 and c <= 239
+    if i + 2 >= n
+      ret -1
+    end
+    var c1 int = raw.load8(b + i + 1)
+    var c2 int = raw.load8(b + i + 2)
+    if c2 < 128 or c2 > 191
+      ret -1
+    end
+    // E0: second byte A0..BF (else overlong). ED: 80..9F (else a
+    // surrogate D800..DFFF). Others: 80..BF.
+    if c == 224 and (c1 < 160 or c1 > 191)
+      ret -1
+    end
+    if c == 237 and (c1 < 128 or c1 > 159)
+      ret -1
+    end
+    if c != 224 and c != 237 and (c1 < 128 or c1 > 191)
+      ret -1
+    end
+    ret raw.shl(raw.band(c, 15), 12) + raw.shl(raw.band(c1, 63), 6) + raw.band(c2, 63)
+  end
+  if c >= 240 and c <= 244
+    if i + 3 >= n
+      ret -1
+    end
+    var c1 int = raw.load8(b + i + 1)
+    var c2 int = raw.load8(b + i + 2)
+    var c3 int = raw.load8(b + i + 3)
+    if c2 < 128 or c2 > 191 or c3 < 128 or c3 > 191
+      ret -1
+    end
+    // F0: second byte 90..BF (else overlong). F4: 80..8F (else
+    // above U+10FFFF). Others: 80..BF.
+    if c == 240 and (c1 < 144 or c1 > 191)
+      ret -1
+    end
+    if c == 244 and (c1 < 128 or c1 > 143)
+      ret -1
+    end
+    if c != 240 and c != 244 and (c1 < 128 or c1 > 191)
+      ret -1
+    end
+    ret raw.shl(raw.band(c, 7), 18) + raw.shl(raw.band(c1, 63), 12) + raw.shl(raw.band(c2, 63), 6) + raw.band(c3, 63)
+  end
+  ret -1
+end
+
+// Encoded length of a valid code point; also the length of the
+// valid sequence utf8Decode just read, since shortest form is
+// enforced there.
+fun utf8CpLen(cp int) int
+  if cp < 128
+    ret 1
+  end
+  if cp < 2048
+    ret 2
+  end
+  if cp < 65536
+    ret 3
+  end
+  ret 4
+end
+
+// Write cp as UTF-8 at dst; returns the byte count. cp must be a
+// valid code point (callers check).
+fun utf8Encode(dst int, cp int) int
+  if cp < 128
+    raw.store8(dst, cp)
+    ret 1
+  end
+  if cp < 2048
+    raw.store8(dst, raw.bor(192, raw.shr(cp, 6)))
+    raw.store8(dst + 1, raw.bor(128, raw.band(cp, 63)))
+    ret 2
+  end
+  if cp < 65536
+    raw.store8(dst, raw.bor(224, raw.shr(cp, 12)))
+    raw.store8(dst + 1, raw.bor(128, raw.band(raw.shr(cp, 6), 63)))
+    raw.store8(dst + 2, raw.bor(128, raw.band(cp, 63)))
+    ret 3
+  end
+  raw.store8(dst, raw.bor(240, raw.shr(cp, 18)))
+  raw.store8(dst + 1, raw.bor(128, raw.band(raw.shr(cp, 12), 63)))
+  raw.store8(dst + 2, raw.bor(128, raw.band(raw.shr(cp, 6), 63)))
+  raw.store8(dst + 3, raw.bor(128, raw.band(cp, 63)))
+  ret 4
+end
+
+// Byte offset of the first invalid UTF-8 sequence in s, or -1
+// when s is valid UTF-8 (the empty string is valid).
+fun utf8BadOffset(s int) int
+  var b int = strBytes(s)
+  var n int = strLen(s)
+  var i int = 0
+  while i < n
+    var cp int = utf8Decode(b, n, i)
+    if cp < 0
+      ret i
+    end
+    i += utf8CpLen(cp)
+  end
+  ret -1
+end
+
+// Raise the shared invalid-UTF-8 error for a str.* tool. Like
+// rt_error this unwinds inside try and prints + exits 1 outside;
+// callers return a sentinel right after, for the wasm target
+// where the throw only sets the fail flag.
+fun utf8Fail(name str, offset int)
+  var buf int = gcAllocCommon(96, 8, 1)
+  var n int = 0
+  memCopy(buf, litBytes(name), strLen(litStr(name)))
+  n += strLen(litStr(name))
+  var mid str = ": invalid UTF-8 at byte "
+  memCopy(buf + n, litBytes(mid), strLen(litStr(mid)))
+  n += strLen(litStr(mid))
+  n += fmtInt(buf + n, offset)
+  rt_fail(rt_str_new(buf, n))
+end
+
+fun rt_str_valid_utf8(s int) int
+  clearError()
+  if utf8BadOffset(s) < 0
+    ret 1
+  end
+  ret 0
+end
+
+// Number of code points in s, or -1 after raising the
+// invalid-UTF-8 error under the caller's name.
+fun utf8Count(s int, name str) int
+  var b int = strBytes(s)
+  var n int = strLen(s)
+  var i int = 0
+  var count int = 0
+  while i < n
+    var cp int = utf8Decode(b, n, i)
+    if cp < 0
+      utf8Fail(name, i)
+      ret -1
+    end
+    i += utf8CpLen(cp)
+    count += 1
+  end
+  ret count
+end
+
+fun rt_str_char_len(s int) int
+  var count int = utf8Count(s, "str.charLen")
+  if count < 0
+    ret 0
+  end
+  clearError()
+  ret count
+end
+
+// Byte offset where character index i starts, scanning the whole
+// string so invalid UTF-8 anywhere is reported. Returns -2 after
+// raising the invalid-UTF-8 error, -1 when i is outside
+// 0..charLen (i == charLen gives the byte length, for slicing).
+fun utf8CharOffset(s int, idx int, name str) int
+  var b int = strBytes(s)
+  var n int = strLen(s)
+  var i int = 0
+  var count int = 0
+  var found int = -1
+  while i < n
+    if count == idx
+      found = i
+    end
+    var cp int = utf8Decode(b, n, i)
+    if cp < 0
+      utf8Fail(name, i)
+      ret -2
+    end
+    i += utf8CpLen(cp)
+    count += 1
+  end
+  if count == idx
+    found = n
+  end
+  ret found
+end
+
+// The i-th code point of s as a 1-character string. An index
+// outside the character range is the same checked error as
+// s[i]/str.byte.
+fun rt_str_char_at(s int, idx int) int
+  var off int = utf8CharOffset(s, idx, "str.charAt")
+  if off == -2
+    ret emptyStr()
+  end
+  if idx < 0 or off < 0 or off >= strLen(s)
+    rt_error(litBytes("string index out of bounds"))
+    ret emptyStr()
+  end
+  var cp int = utf8Decode(strBytes(s), strLen(s), off)
+  var res int = rt_str_new(strBytes(s) + off, utf8CpLen(cp))
+  clearError()
+  ret res
+end
+
+// The code point at character index i.
+fun rt_str_code_point_at(s int, idx int) int
+  var off int = utf8CharOffset(s, idx, "str.codePointAt")
+  if off == -2
+    ret 0
+  end
+  if idx < 0 or off < 0 or off >= strLen(s)
+    rt_error(litBytes("string index out of bounds"))
+    ret 0
+  end
+  var cp int = utf8Decode(strBytes(s), strLen(s), off)
+  clearError()
+  ret cp
+end
+
+// Characters start up to end, clamped to the string like
+// str.slice; never fails on range (invalid UTF-8 still fails).
+fun rt_str_char_slice(s int, startPos int, endPos int) int
+  var total int = utf8Count(s, "str.charSlice")
+  if total < 0
+    ret emptyStr()
+  end
+  if startPos < 0
+    startPos = 0
+  end
+  if endPos > total
+    endPos = total
+  end
+  if startPos > total
+    startPos = total
+  end
+  if endPos < startPos
+    endPos = startPos
+  end
+  var a int = utf8CharOffset(s, startPos, "str.charSlice")
+  var b int = utf8CharOffset(s, endPos, "str.charSlice")
+  if a < 0 or b < 0
+    ret emptyStr()
+  end
+  var res int = rt_str_new(strBytes(s) + a, b - a)
+  clearError()
+  ret res
+end
+
+// One-character string for a code point: 0..1114111 except the
+// surrogate range 55296..57343, which has no UTF-8 encoding.
+fun rt_str_from_code_point(cp int) int
+  if cp < 0 or cp > 1114111 or (cp >= 55296 and cp <= 57343)
+    rt_error(litBytes("str.fromCodePoint code out of range (must be 0 to 1114111, excluding surrogates 55296 to 57343)"))
+    ret emptyStr()
+  end
+  var buf int = gcAllocCommon(16, 8, 1)
+  var n int = utf8Encode(buf, cp)
+  var res int = rt_str_new(buf, n)
+  clearError()
+  ret res
+end
+
+// s with its code points in reverse order. Combining marks move
+// with the reversal (they end up before their base letter):
+// this is code-point reversal, not grapheme-cluster reversal.
+fun rt_str_reverse(s int) int
+  var bad int = utf8BadOffset(s)
+  if bad >= 0
+    utf8Fail("str.reverse", bad)
+    ret emptyStr()
+  end
+  var len int = strLen(s)
+  var res int = gcAllocCommon(8 + len + 1, 8, 0)
+  raw.store64(res, len)
+  var i int = 0
+  var o int = len
+  while i < len
+    var cp int = utf8Decode(strBytes(s), len, i)
+    var cl int = utf8CpLen(cp)
+    o -= cl
+    memCopy(res + 8 + o, strBytes(s) + i, cl)
+    i += cl
+  end
+  raw.store8(res + 8 + len, 0)
+  clearError()
+  ret res
+end
+
+// s split into its code points, one 1-character string each.
+// chars("") is []. (str.split(s, "") splits into single bytes.)
+fun rt_str_chars(s int) int
+  var bad int = utf8BadOffset(s)
+  if bad >= 0
+    utf8Fail("str.chars", bad)
+    ret listNew(4, false)
+  end
+  var res int = listNew(8, false)
+  var b int = strBytes(s)
+  var n int = strLen(s)
+  var i int = 0
+  while i < n
+    var cp int = utf8Decode(b, n, i)
+    var cl int = utf8CpLen(cp)
+    rt_list_push(res, rt_str_new(b + i, cl))
+    i += cl
+  end
+  clearError()
+  ret res
+end
+
+// Character index of the first occurrence of sub in s, or -1.
+// Empty sub is 0. Both strings must be valid UTF-8; because
+// UTF-8 is self-synchronizing, a byte match between two valid
+// strings is always a character match.
+fun rt_str_index_of_char(s int, sub int) int
+  var bad int = utf8BadOffset(s)
+  if bad >= 0
+    utf8Fail("str.indexOfChar", bad)
+    ret -1
+  end
+  var badSub int = utf8BadOffset(sub)
+  if badSub >= 0
+    utf8Fail("str.indexOfChar", badSub)
+    ret -1
+  end
+  clearError()
+  if strLen(sub) == 0
+    ret 0
+  end
+  var i int = 0
+  var count int = 0
+  while i + strLen(sub) <= strLen(s)
+    if bytesEq(strBytes(s) + i, strBytes(sub), strLen(sub))
+      ret count
+    end
+    var cp int = utf8Decode(strBytes(s), strLen(s), i)
+    i += utf8CpLen(cp)
+    count += 1
+  end
+  ret -1
 end
 
 // ---------------------------------------------------------------- math

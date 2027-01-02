@@ -1,6 +1,6 @@
 // Born runtime thread module, written in Born (2.6.0).
 //
-// True OS threads (Linux raw clone + futex, Windows CreateThread +
+// True OS threads (Linux pthread + futex, Windows CreateThread +
 // WaitOnAddress), mutexes, and bounded int channels. The thread
 // registry, per-thread state, allocator lock, and GC
 // stop-the-world machinery live in core.born and the platform

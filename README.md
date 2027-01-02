@@ -9,8 +9,8 @@ or, since 2.7.0, to a WebAssembly module that runs in a browser.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable or a real `.wasm` module.
 
-**Status:** Born 2.8.0, fully self-hosted (the compiler and the
-runtime are both written in Born; see [Self-hosting](#self-hosting-born-280)) · MIT license ·
+**Status:** Born 3.0.0, fully self-hosted (the compiler and the
+runtime are both written in Born; see [Self-hosting](#self-hosting-born-2130)) · MIT license ·
 Windows, Linux, and WebAssembly · native x86-64 only ·
 [playground](https://born-language.vercel.app/playground.html) ·
 [born-language.vercel.app](https://born-language.vercel.app) · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
@@ -21,9 +21,13 @@ Windows, Linux, and WebAssembly · native x86-64 only ·
 - [A first look](#a-first-look)
 - [Features](#features)
 - [Platform and limitations](#platform-and-limitations)
-- [Namespaces and packages (Born 2.8.0)](#namespaces-and-packages-born-280)
+- [Namespaces, packages, and the registry (Born 2.8.0/2.14.0)](#namespaces-packages-and-the-registry-born-2802140)
+- [HTTPS server and IPv6 (Born 2.10.0)](#https-server-and-ipv6-born-2100)
+- [Unicode strings (Born 2.11.0)](#unicode-strings-born-2110)
+- [Editor support: born lsp (Born 2.9.0)](#editor-support-born-lsp-born-290)
 - [WebAssembly and the playground (Born 2.7.0)](#webassembly-and-the-playground-born-270)
-- [Self-hosting (Born 2.8.0)](#self-hosting-born-280)
+- [Debugger: born debug (Born 2.12.0)](#debugger-born-debug-born-2120)
+- [Self-hosting (Born 2.13.0)](#self-hosting-born-2130)
 - [Tests and benchmarks](#tests-and-benchmarks)
 - [Documentation](#documentation)
 - [Contributing and bug reports](#contributing-and-bug-reports)
@@ -37,9 +41,10 @@ Prerequisites: the Born compiler binary (`born.exe` on Windows,
 build the compiler from source in one command (below). No
 official binary download is published yet. No other installs are
 needed to write Born
-programs. On Linux, programs that use the `net` module also use the
-system OpenSSL (`libssl.so.3`, present on most systems);
-programs that use the `gui` module use `libX11.so.6`.
+programs. On Linux, programs that use the `net` module or
+`server.listenTls` also use the system OpenSSL (`libssl.so.3`,
+present on most systems); programs that use the `gui` module use
+`libX11.so.6`. Plain HTTP server programs do not link OpenSSL.
 
 Create `hello.born`:
 
@@ -76,7 +81,7 @@ cl /O2 /std:c++17 src\born.cpp /Fe:born.exe    # Windows, MSVC
 
 `build.sh` / `build.bat` do the same. That builds the C++
 bootstrap compiler; the Born compiler itself is in `src-born/`
-(see [Self-hosting](#self-hosting-born-280)). The full
+(see [Self-hosting](#self-hosting-born-2130)). The full
 walkthrough is [TUTORIAL.md](TUTORIAL.md). No install handy? The
 [playground](https://born-language.vercel.app/playground.html) runs
 the real Born compiler, compiled to WebAssembly, in your browser.
@@ -138,29 +143,42 @@ Implemented (nothing here is planned-only):
   types, and constants across files, with clear errors for missing,
   circular, or duplicate definitions. Namespaced imports
   (`import "mathx.born" as mathx`, `pub` exports) and git/path
-  packages (`born.toml`, `born add/install`, `born.lock` hashes)
+  packages (`born.toml`, `born add/install/search`, a JSON
+  registry index, `born.lock` hashes)
   keep libraries from colliding — see below.
 - Explicit error handling: `try/else`, `fail`, `lastError()`.
 - Standard library by import: `fs` (files, byte-exact IO, paths,
   `fs.chmod`),
-  `net` (HTTP and HTTPS with certificate verification), `json`,
+  `net` (HTTP and HTTPS with certificate verification, IPv6
+  literals and AAAA/A fallback), `json`,
   `math`, `time`, `str` (split/join/trim/contains/replace/case/
-  byte/char/slice/indexOf/repeat), `os` (args, env, exit, stderr,
+  byte/char/slice/indexOf/repeat, plus UTF-8 code-point tools:
+  charLen/charAt/codePointAt/charSlice/fromCodePoint/validUtf8/
+  reverse/chars/indexOfChar), `os` (args, env, exit, stderr,
   cwd, `os.run`/`os.capture` direct process execution, no shell), `bit` (and/or/xor/not/shifts), `gc` (collector control and
   heap statistics; never required), `gui` (dark desktop window with
-  label/button/input/checkbox/list widgets and a poll-event loop;
-  native Win32 on Windows, X11 on Linux — see
-  `examples/apps/gui-counter/`), `thread` (real OS threads:
+  label/button/input/checkbox/list widgets, row/col layout, BMP/PNG
+  images, menus, timers, and a pixel canvas for 2D games, all in a
+  poll-event loop; native Win32 on Windows, X11 on Linux — see
+  `examples/apps/gui-counter/` and `examples/apps/gui-paint/`), `thread` (real OS threads:
   spawn/join, mutexes, bounded int channels; per-thread errors,
   stop-the-world GC scans every thread's stack and registers),
-  `server` (HTTP/1.1 server with keep-alive and strict size
-  limits; one thread per client — see
-  `examples/apps/api-server/`). `sort(list)` is built in.
+  `server` (HTTP/1.1 and HTTPS server with keep-alive and strict
+  size limits; dual-stack IPv6+IPv4 listeners, one thread per
+  client — see `examples/apps/api-server/` and
+  `examples/apps/https-server/`). `sort(list)` is built in.
   Together these are the tools a compiler written in Born needs;
   see `examples/selfhost-ready.born`.
 - One-binary tooling: `born build`, `born check`, `born fmt`
-  (canonical formatter, idempotent), and `--json` machine-readable
-  diagnostics for editors, CI, and AI.
+  (canonical formatter, idempotent), `--json` machine-readable
+  diagnostics for editors, CI, and AI, `born lsp`, a
+  Language Server Protocol server (diagnostics, completion,
+  hover, definition, symbols, formatting) written in Born, with
+  a zero-dependency VS Code extension in `editors/vscode/`, and
+  `born debug`, an interactive debugger (breakpoints including
+  conditional and function breakpoints, step/next/finish,
+  print/locals/globals, backtrace, source listing, runtime-error
+  stops) plus `born build --debug` with `.bdbg` debug info.
 - Garbage-collected memory: conservative non-moving mark-sweep
   collector in the runtime; cycles are collected, long-running
   allocating programs run in bounded memory, and record allocation
@@ -185,10 +203,15 @@ born fmt main.born                   format in the canonical style
 born fmt --check main.born           report only
 born check --json main.born          machine-readable diagnostics
 born init [name]                     create born.toml and main.born
-born add <git-url>[@ref]             add a dependency and install it
+born add <name>[@version]            add a registry package and install it
+born add <git-url>[@ref]             add a git dependency and install it
 born add --path <dir>                add a local path dependency
+born search [text]                   list registry packages matching text
 born install [--offline]             resolve dependencies, write born.lock
 born build                           build the manifest package
+born build main.born --debug         debug build + main.bdbg debug info
+born debug main.born                 interactive debugger
+born lsp                             language server on stdio (LSP)
 born --version
 ```
 
@@ -199,18 +222,19 @@ born --version
 | Targets | Windows x86-64 (`.exe`), Linux x86-64 (ELF), WebAssembly (`.wasm` + host `.html`) |
 | Not supported | macOS, Android, ARM64, 32-bit (for now, by decision); on wasm also `net`/`gui`/`thread`/`server` (compile error) |
 | Memory | Garbage-collected 512 MiB heap (conservative mark-sweep, `import gc` for stats) |
-| Strings | Byte strings; `len` counts bytes, UTF-8 passes through |
-| HTTPS | WinHTTP on Windows; system OpenSSL (`libssl.so.3`) on Linux; verification always on |
-| Non-goals | Central package registry (git/path deps only), classes/OOP, English-sentence syntax |
-| GUI | `import gui`: one dark window, label/button/input/checkbox/list, poll events, main thread only; no images/menus/layout engine in v1 |
-| Threads | `import thread`: OS threads (Linux clone+futex, static; Windows CreateThread), mutexes, channels; shared-data races are the program's responsibility |
-| Server | `import server`: HTTP/1.1 only (no HTTPS server yet), binds `0.0.0.0`, 16 KiB headers / 1 MiB body / 10 s timeouts |
+| Strings | Byte strings; `len` counts bytes, UTF-8 passes through; `str.char*` counts Unicode code points (2.11.0) |
+| HTTPS client | WinHTTP on Windows; system OpenSSL (`libssl.so.3`) on Linux; TLS 1.2+, verification always on, IPv6 literals + AAAA/A fallback |
+| HTTPS server | `server.listenTls(port, certFile, keyFile)`: SChannel on Windows, OpenSSL on Linux; TLS 1.2+, strong ciphers, ALPN `http/1.1` only |
+| Non-goals | Classes/OOP, English-sentence syntax; no registry server (the registry is one JSON index file, git stays the distribution mechanism) |
+| GUI | `import gui`: one dark window, label/button/input/checkbox/list, row/col layout, BMP/PNG images, menu bar, timers, pixel canvas, key/mouse events, poll model, main thread only; no dialogs or multiple windows yet |
+| Threads | `import thread`: OS threads (Linux pthreads, links `libc.so.6`; Windows CreateThread), mutexes, channels; shared-data races are the program's responsibility |
+| Server | `import server`: HTTP/1.1 + HTTPS, dual-stack IPv6+IPv4 (or IPv6-only `listen6`/`listenTls6`), 16 KiB headers / 1 MiB body / 10 s timeouts / 30 s request deadline |
 
 Full list, stated plainly: [LIMITATIONS.md](LIMITATIONS.md).
 Windows output is verified under Wine; a run on a physical Windows
 PC is still to do.
 
-## Namespaces and packages (Born 2.8.0)
+## Namespaces, packages, and the registry (Born 2.8.0/2.14.0)
 
 Libraries no longer collide. A namespaced import exports only its
 `pub` declarations, through an alias:
@@ -244,12 +268,16 @@ module is its entry file plus the files it plain-imports; their
 `pub` names are exported too. Plain `import "helper.born"` is
 unchanged.
 
-Packages are folders with a `born.toml`, depended on by git URL
-(tag/branch/rev) or local path, and imported by name — the
-package name is the namespace:
+Packages are folders with a `born.toml`, depended on by registry
+name, git URL (tag/branch/rev, optional `subdir` for a monorepo
+folder), or local path, and imported by name — the package name
+is the namespace:
 
 ```sh
 born init myapp
+born search math
+born add mathx            # latest version, from the registry
+born add mathx@1.0.0      # exactly this version
 born add https://github.com/user/mathx@v1.0.0
 born add --path ../textx
 born install
@@ -257,17 +285,34 @@ born build
 ./myapp
 ```
 
+The registry (2.14.0) is one JSON index file mapping names to
+versions to git URLs/tags — no server, no account. The default
+index is [`registry/index.json`](registry/index.json) in this
+repository, fetched over HTTPS; `[registry] url` in `born.toml`
+or `$BORN_REGISTRY` selects another index (any HTTPS host, a
+`file://` local index, or loopback HTTP for development).
+`born add <name>` resolves through the index and then writes an
+ordinary git dependency into `born.toml`, so everything below
+is unchanged; publishing is a pull request adding an index
+entry (rules in [`registry/README.md`](registry/README.md)).
+The seed `mathx`/`textx` entries point at the example packages
+in `examples/packages/` and become installable from the default
+registry once this release is pushed and tagged `v3.0.0`.
+
 `born install` fetches git dependencies into a cache
 (`$BORN_CACHE`, else `~/.born/cache`) with the system `git` and
 writes `born.lock` with each package's commit and a SHA-256 hash
-of its files. Builds verify the lock before compiling;
-`--offline` builds from the cache alone. Installing never runs
-package code, and there is no central registry to trust or to go
-down. Transitive dependencies resolve flat, with a conflict error
-when two packages want different sources for one name. See
-`examples/packages/` (two packages, one app) and SPEC.md sections
-3.2–3.3. Namespaces work on the wasm target too; package imports
-need a file system, so they do not resolve in the playground.
+of its files. Builds verify the lock before compiling and never
+re-read the registry; `--offline` builds from the cache alone.
+Installing never runs package code. A registry entry may pin a
+`sha256`, verified at add time with rollback on mismatch, and a
+registry add cannot silently replace an existing dependency
+from a different source. Transitive dependencies resolve flat,
+with a conflict error when two packages want different sources
+for one name. See `examples/packages/` (two packages, one app)
+and SPEC.md sections 3.2–3.4. Namespaces work on the wasm target
+too; package imports need a file system, so they do not resolve
+in the playground.
 
 ## WebAssembly and the playground (Born 2.7.0)
 
@@ -279,7 +324,7 @@ compiled to WebAssembly — the same Born-written runtime core
 (garbage collector, strings/lists/maps, `try`/`fail`, JSON) linked
 in, with JavaScript as host glue only (stdout/stdin, clock, math,
 and an in-memory virtual file system through `env` imports; SPEC.md
-section 13.2). A hello-world module is 54,711 bytes. Both compilers
+section 13.2). A hello-world module is 55,885 bytes. Both compilers
 (the Born compiler and the C++ bootstrap) emit byte-identical
 `.wasm` and host-page output for the same source, with one known
 exception: compiling the compiler itself to wasm differs in 2
@@ -288,7 +333,7 @@ rounding difference for `9223372036854775808.0`, off by 1 ulp; see
 LIMITATIONS.md).
 
 The [playground](https://born-language.vercel.app/playground.html)
-is the proof at full size: `born.wasm` (4,844,785 bytes) is the
+is the proof at full size: `born.wasm` (6,615,903 bytes) is the
 Born compiler itself compiled for the wasm target. It downloads
 lazily on the first Run, compiles your source in the browser (a
 hello program in about 272 ms, measured in browser/Node), and runs
@@ -311,17 +356,175 @@ is no worker isolation yet, so an infinite loop freezes the
 playground tab until the browser stops it. Native Windows/Linux
 builds keep the full language.
 
-## Self-hosting (Born 2.8.0)
+## HTTPS server and IPv6 (Born 2.10.0)
+
+`import server` now serves HTTPS with the same API as plain HTTP:
+
+```text
+import server
+import thread
+
+fun handle(client int) int
+  while server.next(client)
+    server.respond(client, 200, "text/plain", "hello over TLS")
+  end
+  server.closeClient(client)
+  ret 0
+end
+
+start
+  var srv = server.listenTls(8443, "cert.pem", "key.pem")
+  while true
+    var client = server.accept(srv)
+    thread.detach(thread.spawn(handle, client))
+  end
+end
+```
+
+`server.listenTls(port, certFile, keyFile)` loads a PEM certificate
+chain (leaf first) and an unencrypted PEM private key; bad paths,
+invalid PEM, and cert/key mismatch are clear catchable errors.
+TLS is the OS stack — OpenSSL on Linux, SChannel on Windows —
+TLS 1.2 or newer, strong ciphers by default, ALPN `http/1.1`
+only. The handshake runs in the handler thread on the first
+`server.next` with a 10-second deadline, so garbage, plain HTTP
+to a TLS port, and slow-loris clients are rejected without
+blocking the acceptor; keep-alive and chunked bodies then behave
+exactly as on HTTP. A complete sample with self-signed
+certificate instructions is in `examples/apps/https-server/`.
+
+IPv6 works on both sides: `server.listen`/`listenTls` bind
+dual-stack IPv6+IPv4, `server.listen6`/`listenTls6` bind IPv6
+only, and `net.get`/`net.post` accept bracketed literals
+(`https://[::1]:8443/`) and resolve hostnames AAAA-first with
+IPv4 fallback.
+
+## Unicode strings (Born 2.11.0)
+
+Strings stay byte strings — `len(s)`, `s[i]`, `str.byte`, and
+`str.slice` count bytes, and the byte tools match byte sequences
+exactly — and 2.11.0 adds UTF-8 code-point tools on top:
+
+```text
+import str
+
+start
+  var text = "Kumusta 😀 ñ"
+  out len(text)              // 15 bytes
+  out str.charLen(text)      // 11 characters
+  out str.charAt(text, 8)    // 😀
+  out str.charSlice(text, 0, 7)
+  out str.reverse("ab😀é")
+  out str.upper("café ñandú")  // CAFÉ ÑANDÚ
+  out str.validUtf8(text)
+end
+```
+
+`str.charLen`, `str.charAt`, `str.codePointAt`, `str.charSlice`,
+`str.fromCodePoint`, `str.validUtf8`, `str.reverse`, `str.chars`,
+and `str.indexOfChar` decode UTF-8 code points. A character is
+one code point, not a grapheme cluster: combining marks count
+separately, and there is no normalization or locale handling.
+The `char*` tools require valid UTF-8 — invalid bytes are a
+catchable runtime error naming the function and byte offset
+(`str.charLen: invalid UTF-8 at byte 5`), never silently
+replaced; `str.validUtf8` tests first. `str.upper`/`str.lower`
+now map ASCII and Latin-1 letters (À-Þ <-> à-þ, except ×/÷; ß
+and ÿ unchanged) and never fail: invalid bytes pass through, as
+before. That Latin-1 mapping is the one intentional behavior
+change: `str.upper("café")` was `"CAFé"`, now `"CAFÉ"`. JSON
+`\u` escapes including surrogate pairs, files, HTTP bodies, and
+interpolation round-trip emoji, Tagalog, and CJK text unchanged.
+Exact rules: SPEC section 10.6.
+
+## Editor support: born lsp (Born 2.9.0)
+
+`born lsp` runs a Language Server Protocol server on stdio,
+implemented in Born as part of the compiler: diagnostics from
+the real checker as you type (unsaved buffer, imports resolved
+relative to the real file, package imports offline from
+`born.toml`/`born.lock`), completion (keywords, standard
+library members, namespace/package `pub` names, record fields,
+locals), hover, go-to-definition across plain/namespace/package
+imports, document symbols, and `born fmt` formatting. Positions
+are UTF-16 by default (UTF-8 for clients that offer only that),
+converted exactly through multi-byte text. The C++ bootstrap
+delegates `born lsp` to a Born-built compiler beside it or
+`$BORN_LSP_COMPILER`, and otherwise says how to build one; the
+shipped `born.exe` runs it directly.
+
+For VS Code, [`editors/vscode/`](editors/vscode/) has syntax
+highlighting, snippets, and a zero-dependency client (no npm, no
+build step): copy the folder to `~/.vscode/extensions/born-3.0.0`
+and reload. Any other LSP client can run `born lsp` the same
+way. Rules and limits: SPEC section 13.3.
+
+## Debugger: born debug (Born 2.12.0)
+
+`born debug main.born` runs your program under an interactive
+debugger. It stops at the first statement so you can set
+breakpoints, then `run`:
+
+```text
+$ born debug examples/debug.born
+Stopped: entry (type 'help' for commands; set breakpoints, then 'run') at examples/debug.born:21 in start
+=> 21  var total = 0
+(born-debug) break 23
+Breakpoint 1 at examples/debug.born:23
+(born-debug) run
+Stopped: breakpoint 1 at examples/debug.born:23 in start
+=> 23  total = add(total, i)
+(born-debug) print total
+total = 0
+(born-debug) step
+Stopped: step at examples/debug.born:16 in add
+=> 16  var sum = a + b
+(born-debug) locals
+a (int) = 0
+b (int) = 1
+(born-debug) bt
+#0 add at examples/debug.born:16
+#1 start at examples/debug.born:23
+(born-debug) continue
+```
+
+Breakpoints hit before the line executes and can be a line,
+`file:line`, a function name, or conditional
+(`break 23 if i == 3`; preset with `--break` or the
+`BORN_DEBUG_BREAKS` environment variable). Commands: `break`,
+`breakpoints`, `delete`, `clear`, `run`/`continue`, `step`
+(into), `next` (over), `finish`, `print <expr>` (variables,
+arithmetic, fields, indexing, `len`/`str`/`int`/`float`/`has`/
+`keys`; no program function calls), `locals`, `globals`,
+`backtrace`, `list`, `frame`, `help`, `quit`. An uncaught
+`fail` or checked runtime error stops in the debugger with the
+failing frame inspectable. The prompt runs inside the program
+process (like Python's `pdb`) and shares stdin/stdout with the
+program; end of input detaches and runs to completion.
+
+`born build main.born --debug` writes an instrumented
+executable plus `main.bdbg` JSON debug info (site table with
+file/line/function/kind and each variable's name, type, scope,
+and location; the same table and the source are embedded in
+the executable). Debug builds skip the optimizer so stepping
+matches the source; release builds are unchanged in size and
+speed. The debugger is written in Born; the C++ bootstrap
+delegates `born debug` and `build --debug` to a Born-built
+compiler exactly like `born lsp`, so both entry points produce
+byte-identical debug executables and `.bdbg` files. Rules and
+limits: SPEC section 13.4 and LIMITATIONS.md.
+
+## Self-hosting (Born 2.13.0)
 
 The Born compiler and the Born runtime are both written in Born.
 `src-born/` holds the whole compiler — lexer, parser, checker,
 loader, optimizer, assembler, code generator, WebAssembly backend
 (`src-born/wasm.born`), package manager (`src-born/package.born`),
-formatter, and CLI
-(about 22,400 lines of Born, plus generated runtime data) — and
-`runtime-born/` holds the whole runtime (about 10,900 lines:
+formatter, language server (`src-born/lsp.born`), and CLI
+(about 25,500 lines of Born, plus generated runtime data) — and
+`runtime-born/` holds the whole runtime (about 16,800 lines:
 garbage collector, strings/lists/maps, fs, net including HTTPS via
-the OS TLS stack, json, math/time, os, gui widgets (Win32/X11), threads and the HTTP server,
+the OS TLS stack, json, math/time, os, gui widgets/layout/images/menus/timers/canvas (Win32/X11), threads and the HTTP/HTTPS server,
 the WebAssembly platform layer (`platform-wasm.born`, entered via
 `main-wasm.born`: core + fs/os + json only),
 try unwinding,
@@ -367,11 +570,11 @@ cmp born-born2 born-born3                         # identical
 
 | Stage | Size (bytes) | SHA-256 |
 |---|---:|---|
-| stage 1 `born-born` (built by C++) | 3,435,784 | `fb7efc6e1b4261a0aa3d178052a40726da9daeb75277eec4f8837844ce08e0ec` |
-| stage 2 `born-born2` (built by stage 1) | 3,426,040 | `0a6d5ffb8bd5aebfc61f65e1ab60df9b5b5225c3957a6640dea0f6373c494cf9` |
-| stage 3 `born-born3` (built by stage 2) | 3,426,040 | `0a6d5ffb8bd5aebfc61f65e1ab60df9b5b5225c3957a6640dea0f6373c494cf9` |
-| Windows `born.exe` (built by stage 2) | 3,638,784 | `28396a1d1e7b56ae6aef3407c7b8f7e5080c530366bddc1604dd8f78eeba06f4` |
-| WebAssembly `born.wasm` (compiler, built by stage 2) | 4,844,785 | `e47fd964a65f9d6c723a61b2ec4de4082b2a66a8dc8a452bbd719b1900cb889f` |
+| stage 1 `born-born` (built by C++) | 4,811,608 | `fa3e6a2e158cfeba912d9d45dbe1c47cb26217a951bcbc31340aa3c482d86d01` |
+| stage 2 `born-born2` (built by stage 1) | 4,801,256 | `0c551c9b7f35ab00b8f87a669dd6ee1e5db1c6cab177ae65e207833339255459` |
+| stage 3 `born-born3` (built by stage 2) | 4,801,256 | `0c551c9b7f35ab00b8f87a669dd6ee1e5db1c6cab177ae65e207833339255459` |
+| Windows `born.exe` (built by stage 2) | 5,099,008 | `927fa0793ec43aa8f260cb9d33416d1742da008166d9e65fe9fb550a565ac543` |
+| WebAssembly `born.wasm` (compiler, built by stage 2) | 6,615,903 | `ac062203da8953226e328c84c6e8f9881c7d756c6c0543433f13f563d4fc519a` |
 
 Stage 1 and stage 2 are nearly the same size since 2.6.0: the
 generated runtime data is hex-encoded string chunks decoded by
@@ -382,30 +585,32 @@ it now also carries the WebAssembly backend and the wasm runtime
 chunks. The Windows compiler was verified under Wine in earlier
 releases (`--version`, compiling and running
 `examples/main.born`, and compiling the whole Born compiler under
-Wine to a byte-identical `born-born.exe`); the 2.8.0 `born.exe`
+Wine to a byte-identical `born-born.exe`); the 3.0.0 `born.exe`
 above is built the same way by stage 2 and was verified under
-Wine (`--version`, `examples/main.born`, and a namespace +
-`os.capture` program). A run on a physical
+Wine (`--version`, running `examples/main.born`, and the
+`gui-paint` sample driven through its menus into the bounce game
+with synthetic mouse events, screenshot in
+`examples/apps/gui-paint/`). A run on a physical
 Windows PC is still to do. The wasm compiler above is the
 playground's `born.wasm`: it compiles a hello program in the
 browser/Node in about 272 ms and the output runs.
 
-Compile speed, C++ bootstrap vs self-hosted stage 2 (median for
-the fib program, AMD EPYC Linux VM, 2.7.0). The Born compiler is
+Compile speed, C++ bootstrap vs self-hosted stage 2 (median of
+11 for the fib program, AMD EPYC Linux VM, 3.0.0). The Born compiler is
 slower to compile than the C++ bootstrap — it hex-decodes the
 embedded runtime tables on every build, and those tables grew
 with the gui/thread/server/wasm runtime data — but small programs
 still compile in tens of milliseconds, and compiling the fib
-program is still about 0.13x the time of `gcc -O2` (about
-165 ms):
+program is still about 0.20x the time of `gcc -O2` (114.58 ms
+in the 3.0.0 benchmark run):
 
 | Compile | C++ bootstrap | Born (stage 2) | Born/C++ |
 |---|---:|---:|---:|
-| `benchmarks/fib.born` | 8.6 ms | 21.5 ms | 2.5x |
-| whole compiler (`src-born/main.born`) | — | 1.93 s | — |
+| `benchmarks/fib.born` | 7.43 ms | 22.37 ms | 3.0x |
+| whole compiler (`src-born/main.born`) | — | 2.34 s | — |
 
 Both compilers implement the same recursion optimizations and
-pass all 206 tests. For `benchmarks/fib-input.born` they emit a
+pass all 249 tests. For `benchmarks/fib-input.born` they emit a
 byte-identical executable.
 
 ## Tests and benchmarks
@@ -416,56 +621,61 @@ node tools/run_wasm_tests.mjs       # program cases on the wasm target
 python3 benchmarks/run_benchmarks.py
 ```
 
-206 tests pass with both the C++ bootstrap compiler and the
-self-hosted Born compiler (145 program cases with exact expected
+249 tests pass with both the C++ bootstrap compiler and the
+self-hosted Born compiler (157 program cases with exact expected
 output, including multi-file and namespace cases, 50 compile-error
-cases, 7 package-manager tests, and 4 formatter/JSON tooling
-tests; 145 + 50 + 7 + 4 = 206), including multi-file, namespace,
-package install/lock/offline, error-handling, string-tool, and
-local HTTPS cases (trusted and untrusted certificates). On the
-WebAssembly target, 120 of the 121 applicable program cases pass
-under Node with the exact expected output; 24 cases importing
+cases, 6 server integration tests, 17 package-manager tests, 4
+formatter/JSON tooling tests, 8 scripted debugger sessions,
+and 7 LSP protocol tests; 157 + 50 + 6 + 17 + 4 + 8 + 7 = 249), including
+multi-file, namespace,
+package install/lock/offline and registry search/add, error-handling, string-tool,
+local HTTPS cases (trusted and untrusted certificates), and
+Born HTTPS/HTTP server integration tests (verified TLS over
+IPv4/IPv6, keep-alive/chunked parity, hostile inputs, dual-stack
+and IPv6-only listeners, concurrent load). On the
+WebAssembly target, 126 of the 127 applicable program cases pass
+under Node with the default host stack and all 127 pass with
+`node --stack-size=4096`; 30 cases importing
 `net`/`gui`/`thread`/`server` or using `os.run` are skipped
-(unsupported on wasm),
-and the one failure is a deep-recursion case that exceeds Node's
-default host stack (129-deep recursion passes with
-`--stack-size=8192`; see LIMITATIONS.md). The compiler is also
+(unsupported on wasm), and the one default-stack failure is a
+deep-recursion case that exceeds Node's default host stack (see
+LIMITATIONS.md). The compiler is also
 fuzz-tested with `python3 tools/fuzz.py` (1,200 cases clean, seed
-20270101, for 2.8.0). CI runs on GitHub Actions
+20270101, for 3.0.0, under both compilers), plus an 800-case
+UTF-8 fuzz against Python's strict decoder as oracle (validity,
+character counts, code points, and error offsets all matched). CI runs on GitHub Actions
 (`.github/workflows/ci.yml`) on Linux and Windows on every push
 to the GitHub repository; the first green run was 2027-01-02.
 
-Native benchmarks measured for 2.6.0 on an AMD EPYC Linux VM,
+Native benchmarks measured for 3.0.0 on an AMD EPYC Linux VM,
 median of 11 interleaved whole-process runs, fair workloads (size
 from stdin so nothing is pre-computed, outputs verified); method
-and full tables in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
-2.7.0 added the WebAssembly target and 2.8.0 namespaces/packages;
-spot-checks for 2.8.0 showed no native regression (fib, loop,
-list, string, startup at or ahead of C; nested/calls/record at
-parity), and the table was not re-measured in full. The VM quantizes short runs, so treat the last
-digits as noise:
+and full tables (including C++ and the constant-size rows) in
+[benchmarks/RESULTS.md](benchmarks/RESULTS.md). The VM quantizes
+short runs into roughly 16 ms slices, so treat the last digits as
+noise:
 
-| Workload | Born 2.6.0 (measured) | C (`gcc -O2`) | Born/C |
+| Workload | Born 3.0.0 (measured) | C (`gcc -O2`) | Born/C |
 |---|---:|---:|---:|
-| fib(32), n from stdin | 1.91 ms | 16.12 ms | 0.12x |
-| loop sum 50M, n from stdin | 16.20 ms | 32.37 ms | 0.50x |
-| nested loops 3000x3000 | 32.47 ms | 32.60 ms | 1.00x |
-| call-heavy 20M calls | 165.15 ms | 165.20 ms | 1.00x |
-| list push/sum 2M | 32.46 ms | 64.65 ms | 0.50x |
-| string building | 64.73 ms | 265.56 ms | 0.24x |
-| record access 1M | 114.90 ms | 114.99 ms | 1.00x |
-| empty program startup | 1.63 ms | 1.87 ms | 0.87x |
-| compile the fib program | 8.28 ms | 165.02 ms | 0.05x |
+| fib(32), n from stdin | 1.53 ms | 7.66 ms | 0.20x |
+| loop sum 50M, n from stdin | 16.05 ms | 32.12 ms | 0.50x |
+| nested loops 3000x3000 | 15.86 ms | 15.86 ms | 1.00x |
+| call-heavy 20M calls | 164.70 ms | 164.75 ms | 1.00x |
+| list push/sum 2M | 16.22 ms | 32.31 ms | 0.50x |
+| string building | 32.25 ms | 164.63 ms | 0.20x |
+| record access 1M | 64.75 ms | 64.57 ms | 1.00x |
+| empty program startup | 1.39 ms | 1.45 ms | 0.96x |
+| compile the fib program | 8.07 ms | 114.58 ms | 0.07x |
 
-The VM quantizes runs into roughly 16 ms slices, so the nested
-and record rows are slice-bound for both languages. Dedicated
-interleaved runs (median of 11-15, outputs verified) measured
-fib(32) at 0.45 ms for Born vs 5.78 ms for C and 5.90 ms for C++,
-fib(34) at 0.70 ms vs 13.71/14.07 ms, record access 1M at about
-48 ms vs C about 49 ms, and list push/sum 2M at about 15 ms vs
-C about 26 ms.
+The one losing row is the constant-size loop10m kept for
+continuity: 3.54 ms vs C 1.49 ms (2.37x), because gcc evaluates
+the known-at-compile-time sum during compilation and emits the
+constant, while Born executes the loop. It is a
+compiler-optimization comparison, not loop throughput; the fair
+loop-input row above is the throughput comparison. Record access
+is parity (64.75 vs 64.57 ms is inside VM slice noise).
 
-Stated plainly: Born 2.6.0 (the measured native build) is at or ahead of C/C++ on every fair
+Stated plainly: Born 3.0.0 is at or ahead of C/C++ on every fair
 workload above, including recursive fib, the last remaining loss.
 The fib win comes from two general optimizations, not from
 recognizing the benchmark: small pure self-recursive functions are
@@ -480,12 +690,11 @@ grows exponentially; the constant is much smaller because repeated
 subcalls exposed by expansion are shared. The garbage collector
 costs honestly against the old never-freed arena: record access
 is about 1.6x the arena time while staying ahead of C, list
-growth is back at arena speed, string building is much faster
-(reuse beats fresh pages), and self-compile is about 1.3 s vs
-about 0.9 s. In exchange, a 42M-allocation stress program with
+growth is back at arena speed, and string building is much
+faster (reuse beats fresh pages). In exchange, a 42M-allocation stress program with
 about 82 KB live holds its heap flat at about 8.5 MiB (8.1 MiB
 RSS) where the arena died out-of-memory at 512 MiB RSS. Small
-programs are about 21-25 KB; programs using `net` on Linux also
+programs are about 25-34 KB (empty 25,688 bytes; fib 29,784); programs using `net` on Linux also
 link `libssl.so.3`, and programs using `gui` link `libX11.so.6`
 (the sample GUI counter is about 41 KB on Linux, 37 KB as a
 Windows GUI-subsystem `.exe`). Console programs carry no GUI
@@ -499,6 +708,7 @@ runtime code: the split runtime only links what a program uses.
 | [TUTORIAL.md](TUTORIAL.md) | Learn Born end to end (humans and AI) |
 | [SPEC.md](SPEC.md) | Complete language reference (authoritative) |
 | [LIMITATIONS.md](LIMITATIONS.md) | Known limits and boundaries |
+| [STABILITY.md](STABILITY.md) | The 3.x stability promise: semver, breaking changes, deprecation, support window |
 | [SECURITY.md](SECURITY.md) | What Born protects, and what it does not |
 | [ROADMAP.md](ROADMAP.md) | What is done, what is next, with status |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
@@ -522,17 +732,20 @@ output. `born check --json yourfile.born` output helps too.
 
 ## Versioning
 
-Born uses semantic versioning. Within a major version, programs
-that compile keep compiling with the same meaning; new features
-arrive in minor releases, fixes in patch releases. A breaking
-change requires a major version bump and a migration note in
-[CHANGELOG.md](CHANGELOG.md). 2.0.0 is a major bump because the
-compiler is now self-hosted and per-file module imports are
-enforced in both compilers: a file must `import fs` itself to use
-`fs`, even if another file in the program imports it (add the
-missing `import` line; the error message says which). Everything
-else from 1.5.0 keeps compiling with the same meaning, and
-`fs.chmod` is purely additive.
+Born 3.0.0 carries a written stability promise:
+[STABILITY.md](STABILITY.md). In short: semantic versioning, no
+editions; within 3.x a program that compiles keeps compiling
+with the same meaning; breaking syntax, standard-library, CLI, or
+package-format changes wait for a major version with a migration
+note in [CHANGELOG.md](CHANGELOG.md); deprecations are announced
+in a minor release and removed at the next major at the earliest.
+Supported platforms are Windows x86-64, Linux x86-64, and the
+WebAssembly console core; only the latest 3.x release receives
+fixes (one maintainer — see STABILITY.md for the honest support
+window). 2.0.0 was a major bump because the compiler became
+self-hosted and per-file module imports were enforced in both
+compilers; 3.0.0 is a major bump so the stability promise starts
+clean, with no language change from 2.14.0.
 
 ## License
 

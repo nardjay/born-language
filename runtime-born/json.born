@@ -153,25 +153,8 @@ fun jsonString(j int, outBuf int, cap int, outlenPtr int) int
         if cp >= 55296 and cp <= 57343
           cp = 65533
         end
-        if cp < 128
-          raw.store8(emit, cp)
-          en = 1
-        else if cp < 2048
-          raw.store8(emit, raw.bor(192, raw.shr(cp, 6)))
-          raw.store8(emit + 1, raw.bor(128, raw.band(cp, 63)))
-          en = 2
-        else if cp < 65536
-          raw.store8(emit, raw.bor(224, raw.shr(cp, 12)))
-          raw.store8(emit + 1, raw.bor(128, raw.band(raw.shr(cp, 6), 63)))
-          raw.store8(emit + 2, raw.bor(128, raw.band(cp, 63)))
-          en = 3
-        else
-          raw.store8(emit, raw.bor(240, raw.shr(cp, 18)))
-          raw.store8(emit + 1, raw.bor(128, raw.band(raw.shr(cp, 12), 63)))
-          raw.store8(emit + 2, raw.bor(128, raw.band(raw.shr(cp, 6), 63)))
-          raw.store8(emit + 3, raw.bor(128, raw.band(cp, 63)))
-          en = 4
-        end
+        // Shared UTF-8 encoder from core.born (2.11.0).
+        en = utf8Encode(emit, cp)
       else
         jsonSetP(j, p)
         ret 0

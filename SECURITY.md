@@ -42,9 +42,12 @@ not claim otherwise.
   every successful library call clears it.
 - **TLS verification is always on.** HTTPS (`net.get`/`net.post`
   with an `https://` URL) verifies the certificate chain and the
-  hostname — WinHTTP on Windows, system OpenSSL on Linux. There is
+  hostname — WinHTTP on Windows, system OpenSSL on Linux, TLS 1.2
+  or newer with strong cipher suites on Linux. There is
   no option to disable verification, and an untrusted or
   wrong-host certificate is a failure, never silently accepted.
+  IPv6 literal hosts are verified against IP subject alternative
+  names; SNI is sent only for DNS names.
 - **Untrusted input is bounded.** Malformed source code produces a
   clean compile error (the compiler is fuzz-tested; see
   `tools/fuzz.py`): nesting depth, expression depth, import depth,
@@ -62,7 +65,8 @@ not claim otherwise.
   https-to-http downgrades are refused, credentials
   (Authorization/Cookie) are dropped when the origin changes,
   and certificates are verified on every hop.
-- **The HTTP server bounds its input.** `import server` (2.6.0)
+- **The HTTP/HTTPS server bounds its input.** `import server`
+  (2.6.0; HTTPS and IPv6 since 2.10.0)
   caps the header block at 16 KiB and 128 headers (answered 431),
   the body at 1 MiB (413), and answers malformed request lines,
   headers, or body framing with 400 and a closed connection:
@@ -70,8 +74,21 @@ not claim otherwise.
   together with chunked encoding, and non-chunked
   `Transfer-Encoding` are all rejected rather than guessed at, so
   request-smuggling ambiguity fails closed. Receive/send timeouts
-  are 10 seconds. Response status and content type are validated
+  are 10 seconds and one complete request must arrive within 30
+  seconds. Response status and content type are validated
   so a program cannot inject response headers through them.
+- **The HTTPS server fails closed.** `server.listenTls` requires
+  TLS 1.2 or newer with strong ciphers (OpenSSL on Linux,
+  SChannel on Windows; ALPN `http/1.1` only). Certificate/key
+  load errors are clear and catchable; encrypted keys are
+  rejected, never prompted for. The handshake runs in the
+  handler thread with a 10-second deadline, so garbage, plain
+  HTTP to a TLS port, and slow-loris handshakes are rejected
+  without blocking the acceptor or sending an HTTP response.
+  Protect the key file with filesystem permissions; on Windows an
+  RSA key lives in a uniquely named, Windows-protected key
+  container in the user profile for the server's lifetime and is
+  deleted when the credentials are released.
 - **Threads do not weaken memory safety.** The collector is
   stop-the-world and scans every thread's stack and registers;
   allocation is serialized once threads exist. What threads do
@@ -116,13 +133,14 @@ not claim otherwise.
   infinite loop freezes the tab (no worker isolation yet) and a
   program can allocate up to the 512 MiB heap cap; the browser's
   own limits are the backstop.
-- **The server is plain HTTP on all interfaces.** `server.listen`
-  binds `0.0.0.0` and there is no TLS server yet: traffic is
-  readable and modifiable on the network path, and the port is
-  reachable from other machines, not just localhost. Do not put a
-  Born server directly on the public internet for anything
-  sensitive; terminate TLS in a proxy in front of it, and treat
-  request data as untrusted input like any other.
+- **Plain HTTP is plain, and listeners bind all interfaces.**
+  `server.listen`/`listenTls` bind dual-stack IPv6+IPv4 on all
+  interfaces, so the port is reachable from other machines, not
+  just localhost, and plain-HTTP traffic is readable and
+  modifiable on the network path. Use `server.listenTls` with a
+  real CA certificate for anything sensitive, treat request data
+  as untrusted input like any other, and remember there is no
+  mTLS, no SNI multi-certificate hosting, and no HTTP/2 yet.
 - **Integer overflow wraps.** Arithmetic wraps modulo 2^64, as in
   C, and is not checked. Overflow cannot corrupt memory (indexes
   are still bounds-checked), but it can silently produce wrong
@@ -152,6 +170,35 @@ not claim otherwise.
   or NaN `x` yields `-9223372036854775808`; `int("...")` of an
   out-of-range number wraps. These are documented semantics, not
   errors.
+
+## Language server (`born lsp`, since 2.9.0)
+
+The server speaks LSP on stdio to the editor that launched it;
+it opens no network listener and never fetches anything (package
+imports resolve offline from `born.toml`/`born.lock`). Checking
+a document reads the files it imports, with the same loader as
+`born check`, and never executes program code. Message size,
+header size, and JSON nesting/node caps bound hostile input
+from a broken or malicious client; malformed messages get
+protocol errors, not crashes. The VS Code extension spawns only
+the configured `born` executable with the `lsp` argument.
+
+## Package registry (`born add <name>`, since 2.14.0)
+
+The registry is a single JSON index fetched over HTTPS with the
+system `curl`/`wget` (TLS always verified; `file://` for a local
+index, plain `http://` only to loopback). The index is untrusted
+input: size-capped and strictly parsed, it can only name a git
+URL, a ref, an optional monorepo subfolder, and an optional
+SHA-256 — never a local path or a command. Adding by name writes
+an ordinary git dependency into `born.toml`; `born.lock` then
+pins the commit and file hash, builds verify the lock and never
+re-read the index, and a registry `sha256` pin is verified at add
+time with rollback on mismatch. A registry add also refuses to
+replace an existing dependency from a different source.
+Installing never runs package code (only `git` and the index
+fetch run, always as argument lists). A package is still source
+code compiled into your program: review it before adding.
 
 ## Safe-use guidance
 

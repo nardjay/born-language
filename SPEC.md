@@ -13,6 +13,10 @@ executable or a real `.wasm` module.
 - Source files use the `.born` extension.
 - Born is open source under the MIT license (see `LICENSE`).
 
+This specification describes Born 3.0.0. Compatibility across
+releases is governed by [STABILITY.md](STABILITY.md): within
+3.x, programs that compile keep compiling with the same meaning.
+
 This document is the complete reference for the language: grammar,
 semantics, the standard library, error behavior, and the compiler CLI.
 A reader who follows this specification can write correct Born programs.
@@ -33,9 +37,9 @@ A reader who follows this specification can write correct Born programs.
   explicit: `try ... else err ... end` handles them, `fail` raises
   them, and library failures are never silent (section 11).
 
-Non-goals: Born has no package manager, no classes or OOP, and no
+Non-goals: Born has no classes or OOP and no
 English-sentence syntax. The GUI (section 10.10) is deliberately
-small: one window, five widgets, poll events. Memory is garbage-collected
+small: one window, widgets with layout/images/menus/timers/canvas, poll events. Memory is garbage-collected
 (section 12); there is no manual free.
 
 ## 2. Lexical structure
@@ -83,7 +87,10 @@ do not start with a digit.
 | `str`  | `"hello"`                         |
 | list   | `[1, 2, 3]`, `["sword", "shield"]`|
 
-String literals are written in double quotes. The escape sequences are:
+String literals are written in double quotes. Source files are
+UTF-8, and a literal holds the UTF-8 bytes as written, so
+`"Kumusta 😀 ñ"` is a 15-byte, 11-character string (section 10.6
+for byte versus character counting). The escape sequences are:
 
 | Escape | Meaning        |
 |--------|----------------|
@@ -302,6 +309,9 @@ name = "app"
 version = "0.1.0"
 main = "main.born"
 
+[registry]
+url = "https://example.com/born/index.json"
+
 [dependencies]
 mathx = { git = "https://github.com/user/mathx", tag = "v1.0.0" }
 textx = { git = "https://github.com/user/textx", branch = "main" }
@@ -311,9 +321,13 @@ localx = { path = "../localx" }
 - Package names are lowercase letters, digits, and underscores,
   starting with a letter, so a name is always a valid alias.
 - A dependency is a git URL with at most one of `tag`, `branch`,
-  or `rev`, or a local `path`. A plain string dependency is a git
-  URL with no ref. There is no central registry in this version;
-  git is the distribution mechanism.
+  or `rev` (plus an optional `subdir` naming the package folder
+  inside a monorepo, since 2.14.0), or a local `path`. A plain
+  string dependency is a git URL with no ref. Git is the
+  distribution mechanism; since 2.14.0 a registry index
+  (section 3.4) can name packages, and resolves to exactly
+  these git dependencies. The optional `[registry] url` key
+  selects that index.
 - The entry file is `[package] main`, else `main.born`, else
   `<name>.born`, else `src/main.born`. It must stay inside the
   package folder. A dependency's manifest name must match the
@@ -333,7 +347,8 @@ localx = { path = "../localx" }
   `--offline` nothing is fetched: the cache and path dependencies
   must already satisfy the lock.
 - `born init [name]` creates `born.toml` and a hello `main.born`.
-  `born add <git-url>[@ref]` and `born add --path <dir>` add a
+  `born add <name>[@version]` (registry, section 3.4),
+  `born add <git-url>[@ref]`, and `born add --path <dir>` add a
   dependency, install it, and update the lock.
 - `born build` with no file builds the manifest's `main` and
   names the executable after the package.
@@ -342,6 +357,86 @@ localx = { path = "../localx" }
   `unknown package 'mathx' (add it to born.toml dependencies and run: born install)`.
 - Package imports need the file system, so they do not resolve in
   the browser playground; namespaced file imports do.
+
+
+### 3.4 Package registry (since 2.14.0)
+
+A registry is a single JSON index file that maps package names
+to git repositories, so a package can be added by name instead
+of by URL. There is no registry server or account: the default
+index is `registry/index.json` in the Born repository, fetched
+over HTTPS from
+`https://raw.githubusercontent.com/nardjay/born-language/main/registry/index.json`,
+and anyone can host their own index file.
+
+```json
+{
+  "version": 1,
+  "packages": {
+    "mathx": {
+      "description": "Small math helpers",
+      "versions": {
+        "1.0.0": { "git": "https://github.com/user/mathx",
+                   "tag": "v1.0.0",
+                   "sha256": "<64 hex digits>" },
+        "1.1.0": { "git": "https://github.com/user/mathx",
+                   "tag": "v1.1.0" }
+      }
+    }
+  }
+}
+```
+
+- `born add <name>` adds the highest version by
+  semantic-version precedence (a prerelease ranks below its
+  release); `born add <name>@<version>` adds exactly that
+  version. Versions are `MAJOR.MINOR.PATCH` with optional
+  `-prerelease` and `+build`. `born search [text]` lists
+  packages whose name or description contains the text
+  (case-insensitive; no text lists all), newest version first;
+  with `--json` it prints
+  `{"ok":true,"packages":[{"name":...,"versions":[...],"description":...}]}`.
+- A version entry requires `git` and takes at most one of
+  `tag` or `rev` (default: the tag `v<version>`), an optional
+  `subdir` (the package folder inside a monorepo; also a
+  `born.toml` dependency key for git dependencies), an
+  optional `sha256` pinning the `born.lock` hash of the
+  package files, and an optional `description` (also allowed
+  once per package). The index is strictly parsed: unknown or
+  duplicate keys, invalid package names (including names
+  colliding with a standard library module or keyword),
+  invalid versions, URLs, refs, or hashes, and an index over
+  4 MiB are all `registry index at <url> is malformed: ...`
+  errors.
+- The registry URL comes from `$BORN_REGISTRY` if set, else
+  `[registry] url` in the project's `born.toml`, else the
+  default index above. A registry URL is `https://...`
+  (fetched with the system `curl` or `wget`, TLS always
+  verified, argument lists only, never a shell), `file://...`
+  for a local index, or `http://127.0.0.1/...` /
+  `http://localhost/...` for local development; plain
+  `http://` to any other host is rejected. With `--offline`,
+  `add`/`search` through an HTTPS registry fail before
+  fetching; a `file://` registry still works offline.
+- Adding by name writes an ordinary git dependency
+  (`name = { git = "...", tag = "..." }`, plus `subdir` when
+  the entry has one) into `born.toml` and installs it, so
+  `born.lock` source/ref/commit/SHA-256 verification and
+  offline cache builds are exactly as in section 3.3. Later
+  builds never re-read the registry.
+- A registry add refuses a name that collides with the root
+  package's own name, or with an existing dependency from a
+  different source (the same git URL at a new version is an
+  upgrade and is allowed), so an index entry cannot silently
+  replace a project's package. When the entry lists a
+  `sha256`, the installed files are verified against it. On
+  any failure during a registry add, `born.toml` and
+  `born.lock` are restored to their previous contents.
+- Publishing is a pull request adding an entry to the index
+  (or hosting your own index): the code stays in the author's
+  git repository. Name, versioning, and security rules are in
+  `registry/README.md`. Installing still never runs package
+  code.
 
 
 ## 4. Types
@@ -784,7 +879,7 @@ These functions are always available; no import is needed.
 | `int(x)`          | Convert `x` to `int`: parses a `str`, truncates a `float`.    |
 | `float(x)`        | Convert `x` to `float`: parses a `str`, widens an `int`.      |
 | `str(x)`          | Convert a value to its text form.                              |
-| `len(x)`          | Length of a `str` (bytes), a list (elements), or a map (entries), as `int`. |
+| `len(x)`          | Length of a `str` (bytes, not characters; see `str.charLen` in section 10.6), a list (elements), or a map (entries), as `int`. |
 | `push(xs, value)` | Append `value` to the end of list `xs`.                        |
 | `map()`           | New empty map; needs a `map str T` annotation.                |
 | `has(m, key)`     | Whether map `m` has `key`.                                     |
@@ -959,7 +1054,10 @@ JSON) is a failure: inside `try` it raises; outside `try` it returns
 `lastError()`. For non-string values, `json.get`
 returns the value's JSON text. Literal braces inside a Born string
 must be escaped as `\{` and `\}` so they are not read as
-interpolation.
+interpolation. JSON strings are UTF-8: `\u` escapes decode to
+UTF-8 bytes, a surrogate pair combines into one code point, and
+a lone surrogate becomes the replacement character U+FFFD.
+`json.escape`/`json.quote` pass UTF-8 bytes through unchanged.
 
 ### 10.5 `net` — HTTP and HTTPS
 
@@ -993,16 +1091,34 @@ end
   WinHTTP (the Windows operating system TLS stack) on Windows, and
   the system OpenSSL (`libssl.so.3`, dynamically linked) on Linux.
   A certificate that does not verify — wrong host, expired, or
-  untrusted issuer — is a failure, never silently accepted.
+  untrusted issuer — is a failure, never silently accepted. On
+  Linux the client requires TLS 1.2 or newer and offers only
+  strong ECDHE/DHE AEAD cipher suites (plus the TLS 1.3 AEAD
+  suites); SNI is sent for DNS names, not IP literals, and IP
+  literal hosts are verified against IP subject alternative
+  names.
+- IPv6 works for both HTTP and HTTPS (since 2.10.0). IPv6 literal
+  hosts use URL brackets — `http://[::1]:8080/`,
+  `https://[2001:db8::1]/` — and the `Host` header is bracketed
+  the same way. Zone ids (`%eth0`, `%25eth0`) are rejected.
+  Hostnames resolve IPv6 (AAAA) and IPv4 (A) addresses and try
+  IPv6 first with fallback to IPv4; `localhost` tries `::1` then
+  `127.0.0.1`. On Linux, resolution checks `/etc/hosts` (both
+  families) and then DNS AAAA/A records via `/etc/resolv.conf`
+  nameservers (IPv4 or IPv6, falling back to `8.8.8.8`); on
+  Windows it uses `getaddrinfo`. Redirects to bracketed IPv6
+  targets work the same way.
 - A failure (invalid URL, invalid header, cannot connect, TLS or
   certificate failure, bad response, too many redirects) raises
   inside `try`; outside `try` it returns `""` and `lastError()`
   holds the message. A whole request, redirect chain included, has
   a 30 second deadline.
 - On Linux, a program that uses `net` dynamically links
-  `libssl.so.3` (present on most Linux systems). Programs that do
-  not use `net` have no library dependencies at all. On Windows,
-  `net` uses the operating system's `ws2_32.dll` and `winhttp.dll`.
+  `libssl.so.3` (present on most Linux systems) and `libc.so.6`.
+  Programs that do not use `net`, `gui`, `thread`, or
+  `server.listenTls` have no library dependencies at all. On
+  Windows, `net` uses the operating system's `ws2_32.dll` and
+  `winhttp.dll`.
 - POST sends the body as `Content-Type: text/plain` unless a custom
   `Content-Type` header overrides it.
 
@@ -1063,11 +1179,34 @@ with `net.header("Set-Cookie")` if a program needs cookies.
 
 ### 10.6 `str` — string tools
 
-Strings are byte strings. These tools work on bytes: `upper`/`lower`
-change ASCII letters only, `trim` removes ASCII whitespace (space,
-tab, newline, carriage return), and the others match byte sequences
-exactly, so UTF-8 text passes through unchanged and can be matched
-as bytes.
+Strings are byte strings. `len(s)`, `s[i]`, `str.byte`, and
+`str.slice` count bytes, and the byte tools below match byte
+sequences exactly, so UTF-8 text passes through unchanged and can
+be matched as bytes. `trim` removes ASCII whitespace (space, tab,
+newline, carriage return). Since 2.11.0 the `str.char*` tools
+decode UTF-8 on top of the same bytes, and `upper`/`lower` also
+map Latin-1 letters. Nothing about the byte tools changed.
+
+A "character" in the `char*` tools is one Unicode code point, not
+a grapheme cluster: a combining mark counts separately from its
+base letter (the letter `e` followed by combining acute
+U+0301 is 2 characters), and a flag or family emoji built from several code
+points counts as several characters. There is no grapheme,
+normalization, or locale handling.
+
+Every `char*` tool (and `reverse`, `chars`, `indexOfChar`)
+requires the whole string to be valid UTF-8: overlong forms,
+surrogate encodings, code points above U+10FFFF, stray
+continuation bytes, and truncated sequences are a catchable
+runtime error naming the function and the byte offset of the
+first bad sequence, for example
+`str.charLen: invalid UTF-8 at byte 5`. Outside `try` it prints
+`runtime error: ...` and exits 1, like the other checked string
+errors (section 11.2). Nothing is silently replaced; test with
+`str.validUtf8` first when the bytes are untrusted.
+`str.upper`/`str.lower` are the deliberate exception: they never
+fail, and bytes that are not valid UTF-8 pass through unchanged,
+preserving the pre-2.11 behavior for non-UTF-8 data.
 
 | Function                    | Returns     | Meaning                                          |
 |-----------------------------|-------------|--------------------------------------------------|
@@ -1076,14 +1215,35 @@ as bytes.
 | `str.byte(s, i)`            | `int`       | Byte at position `i` (0..255). Out of range is a runtime error. |
 | `str.char(code)`            | `str`       | 1-byte string for `code` 0..255; outside is a runtime error. |
 | `str.slice(s, start, end)`  | `str`       | Bytes `start` up to `end`, clamped to the string; never fails on range. |
-| `str.indexOf(s, sub)`       | `int`       | First position of `sub` in `s`, or `-1`. Empty `sub` is `0`. |
+| `str.indexOf(s, sub)`       | `int`       | First byte position of `sub` in `s`, or `-1`. Empty `sub` is `0`. |
 | `str.repeat(s, n)`          | `str`       | `s` repeated `n` times; negative `n` is a runtime error. |
 | `str.trim(s)`               | `str`       | `s` without leading/trailing ASCII whitespace.   |
 | `str.contains(s, sub)`      | `bool`      | Whether `sub` occurs in `s`. Empty `sub` is `true`. |
 | `str.replace(s, from, to)`  | `str`       | `s` with every `from` replaced by `to`. Empty `from` returns `s` unchanged. |
-| `str.upper(s)` / `str.lower(s)` | `str`   | ASCII upper/lower case.                          |
+| `str.upper(s)` / `str.lower(s)` | `str`   | ASCII and Latin-1 upper/lower case (below). Never fails. |
 | `str.startsWith(s, pre)`    | `bool`      | Whether `s` starts with `pre`. Empty `pre` is `true`. |
 | `str.endsWith(s, suf)`      | `bool`      | Whether `s` ends with `suf`. Empty `suf` is `true`. |
+| `str.charLen(s)`            | `int`       | Number of Unicode code points in `s`. Since 2.11.0. |
+| `str.charAt(s, i)`          | `str`       | The `i`-th code point as a 1-character string. Out of range is a runtime error. Since 2.11.0. |
+| `str.codePointAt(s, i)`     | `int`       | The code point at character index `i`. Out of range is a runtime error. Since 2.11.0. |
+| `str.charSlice(s, start, end)` | `str`    | Characters `start` up to `end`, clamped like `str.slice`; never fails on range. Since 2.11.0. |
+| `str.fromCodePoint(cp)`     | `str`       | 1-character string for code point `cp`, 0..1114111 excluding surrogates 55296..57343; outside is a runtime error. Since 2.11.0. |
+| `str.validUtf8(s)`          | `bool`      | Whether `s` is valid UTF-8. Never fails. Since 2.11.0. |
+| `str.reverse(s)`            | `str`       | `s` with its code points in reverse order (combining marks move too). Since 2.11.0. |
+| `str.chars(s)`              | `list str`  | `s` split into its code points, one 1-character string each. `chars("")` is `[]`. Since 2.11.0. |
+| `str.indexOfChar(s, sub)`   | `int`       | First character position of `sub` in `s`, or `-1`. Empty `sub` is `0`. Both must be valid UTF-8. Since 2.11.0. |
+
+`str.upper`/`str.lower` map ASCII letters and the Latin-1
+letters À-Þ (U+00C0..U+00DE, except × U+00D7) to à-þ
+(U+00E0..U+00FE, except ÷ U+00F7) and back. ß (U+00DF) and ÿ
+(U+00FF) have no one-code-point Latin-1 partner — their full
+mappings are `SS` and Ÿ (U+0178) — so they are left unchanged,
+as is every other code point (Greek, CJK, emoji, ...). The
+mapping is one code point to one code point and never changes
+the byte length. Before 2.11.0 only ASCII letters changed, so
+`str.upper("café")` was `"CAFé"`; it is now `"CAFÉ"`. That is
+the one intentional behavior change in 2.11.0, and it only
+affects valid UTF-8 Latin-1 letters.
 
 ```text
 import str
@@ -1094,8 +1254,19 @@ start
   out str.trim("  hi  ")            // hi
   out str.replace("hello world", "world", "Born")
   out str.upper("born")             // BORN
+  var text = "Kumusta 😀 ñ"
+  out len(text)                     // 15 (bytes)
+  out str.charLen(text)             // 11 (code points)
+  out str.charAt(text, 8)           // 😀
+  out str.upper("café ñandú")       // CAFÉ ÑANDÚ
 end
 ```
+
+String literals in source are UTF-8 bytes as written, and
+interpolation, `fs`, `net`, and `json` pass UTF-8 through
+unchanged; JSON `\u` escapes decode to UTF-8, surrogate pairs
+combine into one code point, and a lone surrogate becomes the
+replacement character U+FFFD (section 10.4).
 
 To build a large string, push parts into a `list str` and
 `str.join` once at the end: that is linear. Repeated `s += part`
@@ -1113,6 +1284,16 @@ copies the whole string each time and is quadratic for many parts.
 | `os.cwd()`      | `str`       | Current working directory. Failure raises in `try`, else `""`. |
 | `os.run(cmd)`   | `int`       | Run a program directly, no shell: `cmd` is a `list str`, program first (searched on `PATH`), then arguments. Inherits stdout/stderr; returns the exit code (128 + signal when killed on Linux). Cannot-start is a catchable failure. |
 | `os.capture(cmd)` | `str`     | Like `os.run`, but stdout is captured and returned; stderr is inherited. A nonzero exit or cannot-start is a catchable failure. |
+| `os.writeStdout(text)` | —    | Write exactly `text` to standard output, no newline added, straight to the OS (since 2.9.0). For protocols that frame messages themselves. |
+| `os.readStdin(maxBytes)` | `str` | Read at most `maxBytes` raw bytes from standard input, capped at 1 MiB per call (since 2.9.0). Returns `""` at end of input and may return fewer bytes than asked; loop for an exact count. `maxBytes` must be positive. |
+
+`os.readStdin` shares its buffer with `ask`, so mixing the two
+never loses buffered bytes: `ask` reads a line, `os.readStdin`
+reads the raw bytes after it, and the other way round. Together
+with `os.writeStdout` this is the byte-exact standard-stream
+surface a protocol program needs; the language server
+(section 13.3) is built on it. On the wasm target both use the
+host stdin/stdout.
 
 `os.run` and `os.capture` run real programs with the caller's
 permissions; never build the command list from untrusted input
@@ -1164,17 +1345,19 @@ collection at a quiet moment or observe the heap.
 | `gc.collections()`  | `int`   | Collections run so far.                       |
 | `gc.allocations()`  | `int`   | Heap allocations so far (including list/map growth extensions). |
 
-### 10.10 `gui` — desktop window and widgets (since 2.5.0)
+### 10.10 `gui` — desktop window and widgets (since 2.5.0; layout, images, menus, timers, canvas since 2.13.0)
 
 One dark-themed window with custom-drawn widgets, the same API and
 look on Windows (native Win32: `user32`/`gdi32`, no toolkit) and
 Linux (X11 via `libX11.so.6`). Born has no closures, so events use a
 poll model: `gui.poll()` waits for the next event, then your code
-checks which widget was clicked or changed. Widgets are positioned
-in pixels (`x`, `y`, `w`, `h` from the window's top-left); there is
-no layout engine in v1 — after a resize `gui.poll()` returns `true`
-and `gui.width()` / `gui.height()` give the new size, so your code
-can reposition by recreating or simply leave widgets where they are.
+checks what happened (`gui.clicked`, `gui.changed`,
+`gui.menuClicked`, `gui.timerFired`, `gui.key`). Widgets are
+positioned in pixels (`x`, `y`, `w`, `h` from the window's
+top-left), or auto-placed by `gui.row` / `gui.col` layout
+containers. After a resize `gui.poll()` returns `true` and
+`gui.width()` / `gui.height()` give the new size; root containers
+re-layout in place, and `gui.setPos` can move them.
 
 ```text
 import gui
@@ -1212,32 +1395,105 @@ end
 | `gui.text(id)` | `str` | A widget's current text (for input: what the user typed). |
 | `gui.setChecked(id, checked)` | — | Set a checkbox state. |
 | `gui.checked(id)` | `bool` | A checkbox state. |
-| `gui.poll()` | `bool` | Wait for the next event; `true` when something happened (click, change, resize), `false` when the window closed. |
-| `gui.clicked(id)` | `bool` | Whether the last `poll()` was a click on this button or checkbox. |
+| `gui.poll()` | `bool` | Wait for the next event; `true` when something happened (click, change, resize, menu, timer, key, mouse drag), `false` when the window closed. |
+| `gui.clicked(id)` | `bool` | Whether the last `poll()` clicked this button, image, or canvas. |
 | `gui.changed(id)` | `bool` | Whether the last `poll()` changed this input (typing/Enter), checkbox, or list selection. |
 | `gui.close()` | — | Close the window; the next `poll()` returns `false`. |
 | `gui.width()` / `gui.height()` | `int` | Current window client size. |
+| `gui.redraw()` | — | Redraw the whole window now (after canvas drawing). |
+| `gui.x(id)` / `gui.y(id)` / `gui.w(id)` / `gui.h(id)` | `int` | A widget's current position and size. |
+| `gui.setPos(id, x, y)` | — | Move a widget; a container's children follow. |
+| `gui.row(x, y, padding, gap)` | `int` | Row layout container: children placed left to right, auto-sized. |
+| `gui.col(x, y, padding, gap)` | `int` | Column layout container: children placed top to bottom, auto-sized. |
+| `gui.add(container, widget)` | — | Place a widget in a container; its `x`/`y` are overwritten, `w`/`h` kept. Containers nest. A widget belongs to at most one container; menus, menu items, and timers cannot be placed. |
+| `gui.loadImage(path)` | `int` | Decode a BMP or PNG file; returns an image id (separate from widget ids). Works before `gui.window`. At most 64 loaded images. |
+| `gui.image(img, x, y, w, h)` | `int` | Show a loaded image scaled (nearest-neighbor) to `w`×`h`. |
+| `gui.imageWidth(img)` / `gui.imageHeight(img)` | `int` | A loaded image's pixel size. |
+| `gui.imagePixelAt(img, x, y)` | `int` | Pixel as `A<<24\|R<<16\|G<<8\|B`, or -1 outside. |
+| `gui.setImage(id, img)` | — | Swap the image shown by an image widget. |
+| `gui.menu(title)` | `int` | Add a menu to the menu bar across the top 28 px of the window; returns the menu id. Leave that strip free when menus are used. |
+| `gui.menuItem(menu, title)` | `int` | Add an item to a menu; returns the item id. |
+| `gui.menuSeparator(menu)` | `int` | Add a separator line to a menu. |
+| `gui.menuClicked(item)` | `bool` | Whether the last `poll()` chose this menu item. |
+| `gui.timer(ms)` | `int` | Repeating timer (1 to 3600000 ms) that wakes `poll()`; returns the timer id. Missed firings coalesce into one. |
+| `gui.stopTimer(id)` | — | Stop a timer. |
+| `gui.timerFired(id)` | `bool` | Whether this timer fired in the last `poll()`. |
+| `gui.canvas(x, y, w, h)` | `int` | Pixel canvas widget for 2D drawing. |
+| `gui.canvasClear(id, color)` | — | Fill with a `0xRRGGBB` color; drops stored text. |
+| `gui.canvasRect(id, x, y, w, h, color)` | — | Filled rectangle, clipped to the canvas. |
+| `gui.canvasCircle(id, cx, cy, r, color)` | — | Filled circle, clipped. |
+| `gui.canvasLine(id, x1, y1, x2, y2, color)` | — | 1 px line (Bresenham), clipped. |
+| `gui.canvasPixel(id, x, y, color)` | — | One pixel. |
+| `gui.canvasPixelAt(id, x, y)` | `int` | Pixel color `0xRRGGBB`, or -1 outside. |
+| `gui.canvasText(id, x, y, text, color)` | — | Text drawn over the canvas; stored (max 256) and replayed on every redraw until `canvasClear`. |
+| `gui.mouseX()` / `gui.mouseY()` | `int` | Last known mouse position in the window. |
+| `gui.mouseDown()` | `bool` | Whether the left mouse button is held. Mouse motion while held makes `poll()` return `true` (dragging). |
+| `gui.key()` | `int` | Key code of the last `poll()`'s key event, or 0. |
+| `gui.keyPressed()` | `bool` | Whether that key event was a press (not a release). |
+| `gui.keyHeld(code)` | `bool` | Whether a key is currently held down (for games). |
+
+Layout: a row places children left to right and a column top to
+bottom, with `padding` inside the container edge and `gap` between
+children; the container auto-sizes to fit, so containers nest and a
+parent sees the child's final size. Absolute placement still works
+for widgets never added to a container.
+
+Images are decoded in Born (no platform image library). Supported,
+stated plainly: BMP with a BITMAPINFOHEADER or BITMAPCOREHEADER,
+uncompressed (BI_RGB; 32bpp BI_BITFIELDS with the standard BGRA
+masks), 8bpp palette / 24bpp / 32bpp, bottom-up or top-down; PNG
+color types 0 (gray), 2 (RGB), 3 (palette), 4 (gray + alpha), 6
+(RGBA) at every bit depth PNG allows for them (1/2/4/8/16; 16-bit
+samples keep the high byte), `tRNS`, interlaced (Adam7) and
+non-interlaced. Chunk CRCs and the zlib Adler-32 are verified, so a
+corrupt or unsupported file is a catchable library failure, never
+garbage pixels. Limits: 8192×8192 and 16,777,216 pixels per image,
+64 MiB per file. Image alpha is blended against the window
+background when scaled. A 32bpp BMP whose alpha bytes are all zero
+is treated as opaque.
+
+Menus are custom-drawn (same look on both platforms): click a title
+to open, click an item to choose it, click elsewhere or press
+Escape to close; Up/Down + Enter and Left/Right work while a menu
+is open. Opening or closing a menu also makes `poll()` return
+`true`.
 
 Keyboard: Tab cycles focus between widgets; Space activates a
 focused button or checkbox; Enter activates a focused button and
-reports `changed` for a focused input; Escape does nothing (close
-with the window's close button). At most 256 widgets. Widget ids
-are small integers; using an id that does not exist, calling widget
-functions before `gui.window`, or `gui.listAdd` on a non-list is a
-library failure (catchable in `try`, sentinel outside). Widget text
-and list items are GC-rooted by the runtime, so collections between
-events cannot free them.
+reports `changed` for a focused input. Every key press and release
+also makes `poll()` return `true` with `gui.key()` /
+`gui.keyPressed()` set, whether or not a widget used the key, so
+games can read arrows/WASD directly; on Windows a typed character
+arrives as its own following `poll()` (WM_CHAR), on Linux the
+character is handled in the same event. Key codes: letters and
+digits use their ASCII codes (letters always uppercase, so W is
+87), space 32, enter 13, escape 27, tab 9, backspace 8, delete
+127, punctuation its ASCII code, arrows 1001 (left) / 1002 (right)
+/ 1003 (up) / 1004 (down), home 1005, end 1006, shift 1007, ctrl
+1008, alt 1009, F1–F12 are 1010–1021. Key auto-repeat reports as
+repeated presses. At most 256 widgets (containers, menus, items,
+and timers count). Widget ids are small integers; using an id that
+does not exist, calling widget functions before `gui.window`,
+`gui.listAdd` on a non-list, `gui.add` cycles, or a bad image file
+is a library failure (catchable in `try`, sentinel outside).
+Widget text, list items, canvas text, and loaded images are
+GC-rooted by the runtime, so collections between events cannot
+free them.
 
 Platform notes: a Windows program that imports `gui` is built as a
 GUI-subsystem executable (no console window; `out` output has
 nowhere to go — use `os.err` only while debugging under a console).
 A Linux program that imports `gui` links `libX11.so.6`; programs
-that do not import it stay fully static. Text is drawn with one
+that do not import it stay fully static, and runtime chunks for
+unused gui features (for example the PNG decoder) are not linked
+into programs that never call them. Text is drawn with one
 built-in font size; strings are bytes (section 12), and text input
-accepts printable ASCII in v1 — multi-byte UTF-8 typing is not yet
+accepts printable ASCII — multi-byte UTF-8 typing is not yet
 supported, though UTF-8 text passed to labels/buttons renders as
-the platform font allows. No images, menus, dialogs, or layout
-engine in v1.
+the platform font allows. No dialogs, multiple windows, or
+scrolling containers yet. The full sample is
+`examples/apps/gui-paint/` (layout, image, menus, timer, canvas);
+`examples/apps/gui-counter/` covers the basic widgets.
 
 ### 10.11 `thread` — OS threads, mutexes, channels (since 2.6.0)
 
@@ -1324,13 +1580,15 @@ Semantics that matter:
 - Ids are opaque ints with a generation encoded, so a stale id
   is rejected instead of acting on a recycled thread/channel.
 
-### 10.12 `server` — HTTP server (since 2.6.0)
+### 10.12 `server` — HTTP and HTTPS server (since 2.6.0; HTTPS and IPv6 since 2.10.0)
 
-A small HTTP/1.1 server. Plain HTTP only — there is no HTTPS
-server yet (the `net` client does TLS); put a TLS-terminating
-proxy in front for public use. The listener binds `0.0.0.0` (all
-interfaces). The intended shape is one thread per client; see
-`examples/apps/api-server/` for a complete concurrent JSON API.
+A small HTTP/1.1 server, plain HTTP or HTTPS. Since 2.10.0 the
+listeners bind dual-stack IPv6+IPv4 on all interfaces (`[::]`
+with IPv4-mapped clients accepted, falling back to `0.0.0.0` when
+IPv6 is unavailable); `listen6`/`listenTls6` bind IPv6 only.
+The intended shape is one thread per client; see
+`examples/apps/api-server/` for a complete concurrent JSON API
+and `examples/apps/https-server/` for the same API over TLS.
 
 ```text
 import server
@@ -1359,7 +1617,10 @@ end
 
 | Function | Returns | Meaning |
 |----------|---------|---------|
-| `server.listen(port)` | `int` | Listen on `0.0.0.0:port` (1..65535); returns the server id. A port already in use is a library failure. At most 64 servers at once. |
+| `server.listen(port)` | `int` | Listen for plain HTTP on dual-stack IPv6+IPv4 `port` (1..65535); returns the server id. A port already in use is a library failure. At most 64 servers at once. |
+| `server.listen6(port)` | `int` | Like `listen`, but IPv6 only (`[::]:port`); no IPv4 fallback. Since 2.10.0. |
+| `server.listenTls(port, certFile, keyFile)` | `int` | Listen for HTTPS on dual-stack IPv6+IPv4 `port`, serving the PEM certificate chain in `certFile` (leaf first, then intermediates) with the unencrypted PEM private key in `keyFile`. Cert/key load problems are library failures naming the file (see below). Since 2.10.0. |
+| `server.listenTls6(port, certFile, keyFile)` | `int` | Like `listenTls`, but IPv6 only. Since 2.10.0. |
 | `server.accept(srv)` | `int` | Block until a client connects; returns the client id. At most 256 clients at once. |
 | `server.next(client)` | `bool` | Read and parse one HTTP request. `true` when a request is ready for `method`/`path`/`body`/`header`/`respond`; `false` when the connection is closed (client went away, timed out, malformed request answered 400, oversize answered 413/431, or `Connection: close` after the last response). Calling `next` before responding to the current request is a library failure. |
 | `server.method(client)` | `str` | Request method as sent (`"GET"`, `"POST"`, ...), or `""` with no current request. |
@@ -1375,8 +1636,41 @@ Rules and limits:
 - Header block at most 16 KiB and at most 128 headers (answered
   `431`, connection closed); body at most 1 MiB (answered `413`);
   malformed request line/headers/framing answered `400`.
-  Receive and send timeouts are 10 seconds; a timeout or client
-  close makes `next` return `false` with no response.
+  Receive and send timeouts are 10 seconds, and one complete
+  request (headers + body) must arrive within 30 seconds, so a
+  slow-loris client dripping bytes cannot hold a handler past
+  that deadline; a timeout or client close makes `next` return
+  `false` with no response.
+- HTTPS (`listenTls`/`listenTls6`) uses the operating system TLS
+  stack: OpenSSL (`libssl.so.3`) on Linux, SChannel on Windows.
+  TLS 1.2 or newer with strong ciphers by default; ALPN offers
+  only `http/1.1` (no HTTP/2). The TLS handshake runs lazily on
+  the first `server.next(client)` in the handler thread, with a
+  10-second deadline, so garbage bytes, plain HTTP sent to a TLS
+  port, and slow-loris handshakes fail there — `next` returns
+  `false`, no HTTP response is sent, and the acceptor is never
+  blocked by a hostile client. After the handshake, keep-alive,
+  chunked bodies, `HEAD` suppression, and every size limit behave
+  exactly as on plain HTTP, through the same
+  `method`/`path`/`body`/`header`/`respond` API.
+- Certificate and key files are PEM paths. Load failures are
+  catchable library failures with clear messages: cannot read
+  certificate/key file (naming the path), invalid certificate
+  file (expected a PEM certificate, leaf first), invalid key file
+  (expected an unencrypted PEM private key), certificate and key
+  do not match, or credentials rejected by the operating system
+  (expired certificate, weak key, or unsupported key type).
+  Encrypted private keys are not supported and never prompt.
+  RSA keys must be at least 2048 bits; EC keys P-256, P-384, or
+  P-521. There is one certificate per listener: no SNI-based
+  multi-certificate hosting and no client certificates (mTLS).
+  Restart the server to reload a renewed certificate. On Linux,
+  only programs that call `listenTls`/`listenTls6` link
+  `libssl.so.3`; plain HTTP server programs do not. On Windows,
+  an RSA key is imported into a uniquely named, Windows-protected
+  key container in the user profile for the server's lifetime and
+  deleted when the listener's credentials are released; TLS
+  renegotiation requests close the connection.
 - Keep-alive is supported by looping on `next`: HTTP/1.1 keeps
   the connection unless `Connection: close`; HTTP/1.0 closes
   unless `Connection: keep-alive`. Pipelined requests already in
@@ -1419,8 +1713,10 @@ Checked runtime conditions:
 
 - division by zero (int and float),
 - a list or string index outside the valid range, a missing map
-  key, a shift count outside 0..63, or a byte/char code outside
-  0..255,
+  key, a shift count outside 0..63, a byte/char code outside
+  0..255, a code point outside 0..1114111 (or a surrogate) given
+  to `str.fromCodePoint`, or invalid UTF-8 given to a `str.char*`
+  tool (section 10.6),
 - a `fail` statement,
 - a library failure (`fs`/`net`/`json`/`thread`/`server`/`gui`, section 7.8).
 
@@ -1488,21 +1784,22 @@ born build main.born -o app          name the output executable "app"
 born build main.born --target windows
 born build main.born --target linux
 born build main.born --target wasm      WebAssembly module + host .html
-born build main.born --target wasm      WebAssembly module + host .html
-born build main.born --target wasm      WebAssembly module + host .html
+born build main.born --debug            debug build + main.bdbg debug info
+born debug main.born                    interactive debugger (section 13.4)
 born check main.born                 check the program, produce no executable
 born fmt main.born                   rewrite main.born in the canonical style
 born fmt --check main.born           report whether main.born is formatted
 born check --json main.born          machine-readable diagnostics
 born init [name]                     create born.toml and main.born
+born add <name>[@version]            add a registry package and install it
 born add <git-url>[@ref]             add a git dependency and install it
 born add --path <dir>                add a local path dependency
+born search [text]                   list registry packages matching text
 born install [--offline]             resolve dependencies, write born.lock
 born build                           build the manifest package
+born lsp                             language server on stdio (LSP, section 13.3)
 born --version                       print the compiler version
 born emit-runtime runtime-born/main-linux.born --target linux
-born emit-runtime runtime-born/main-wasm.born --target wasm
-born emit-runtime runtime-born/main-wasm.born --target wasm
 born emit-runtime runtime-born/main-wasm.born --target wasm
                                      compile the Born runtime to chunks (maintainers)
 ```
@@ -1534,9 +1831,17 @@ born emit-runtime runtime-born/main-wasm.born --target wasm
   on failure, where `suggestion` is the did-you-mean name or `null`.
   Exit codes are unchanged. This is the interface for editors, CI,
   and AI fix loops.
-- Package commands (`init`, `add`, `install`, and manifest-aware
-  `build`/`check`) are specified in section 3.3. `born install`
-  prints `ok: N package(s) installed` on success.
+- Package commands (`init`, `add`, `search`, `install`, and
+  manifest-aware `build`/`check`) are specified in sections
+  3.3-3.4. `born install` prints `ok: N package(s) installed`
+  on success; `born add` prints `added <name>` (or
+  `added <name>@<version> from registry`) and the same ok line.
+- `born lsp` runs the language server on stdio (section 13.3).
+  It takes no options; anything after `lsp` is a usage error.
+- `born debug [file.born] [--break <spec>] [-- <args>]` runs the
+  program under the interactive debugger, and
+  `born build <file.born> --debug` writes a debug executable
+  plus a `.bdbg` debug-info file (section 13.4).
 - `born --version` prints the compiler version.
 
 ### 13.1 `import raw` — runtime-only intrinsics (not for programs)
@@ -1609,7 +1914,7 @@ WebAssembly module with the Born runtime core linked in
 JavaScript implementation of Born. The same backend compiles the
 Born compiler itself to the playground's `born.wasm`
 (4,513,128 bytes in 2.7.0), which compiles a hello program in the
-browser/Node in about 272 ms. A hello-world module is 54,711
+browser/Node in about 272 ms. A hello-world module is 55,885
 bytes; like native builds, only the runtime parts a program uses
 are linked.
 
@@ -1678,6 +1983,205 @@ Semantics and limits, stated plainly:
   yet). The same is true of a native program, but there the OS
   can kill the process; in a tab, only the browser can.
 
+
+### 13.3 `born lsp` — language server (since 2.9.0)
+
+`born lsp` is a Language Server Protocol server on stdio,
+implemented in Born (`src-born/lsp.born`) as part of the
+Born-built compiler. Messages use the standard
+`Content-Length` framing. Methods:
+
+- `initialize` / `initialized` / `shutdown` / `exit`, with the
+  spec's state rules: requests before `initialize` get error
+  `-32002`, requests after `shutdown` get `-32600`, an unknown
+  request method gets `-32601`, malformed JSON gets `-32700`
+  (id `null`), and a handler failure gets `-32603` without
+  killing the server. `exit` ends the process with code 0 after
+  `shutdown`, else 1; EOF on stdin does the same.
+- `textDocument/didOpen` / `didChange` (full sync) / `didSave` /
+  `didClose`, each followed by `publishDiagnostics` from the
+  same loader + checker as `born check`, run over the unsaved
+  editor buffer: imports resolve relative to the real file, and
+  an error in an imported file is published on that file. The
+  checker stops at the first error, so one diagnostic is
+  published per check. A file with no top-level `start` block is
+  checked as a module (no missing-start error). Package imports
+  resolve offline from `born.toml` / `born.lock`; the server
+  never fetches from the network.
+- `textDocument/completion`: keywords, builtins, built-in types,
+  standard library modules and members (`fs.`), namespace and
+  package `pub` names (`mathx.`), record fields (`player.`), and
+  locals/params/globals/functions/types in scope, including
+  plain-imported names. Standard library signatures come from
+  the checker's own table.
+- `textDocument/hover`: signature and documentation for standard
+  library members, functions, variables, record types and
+  fields, and keywords.
+- `textDocument/definition`: locals, functions, types, fields,
+  and names from plain, namespace, and package imports; a cursor
+  in an import path jumps to that file.
+- `textDocument/documentSymbol`: top-level declarations (record
+  fields nested, or flat `SymbolInformation` when the client
+  does not support hierarchy).
+- `textDocument/formatting`: the canonical `born fmt` style as
+  one full-document edit; a file that does not parse returns no
+  edits instead of an error.
+
+Completion, hover, definition, and symbols are lexical scans, so
+they keep working while the code does not parse yet; an inferred
+local type comes from the declaration text, not full type
+inference. There is no rename, references, signature help, or
+semantic tokens yet.
+
+Positions: Born columns are byte columns. The server negotiates
+`positionEncoding` per the spec — UTF-16 by default, UTF-8 only
+when the client offers UTF-8 without UTF-16 — and converts
+through the line text decoding UTF-8, so positions after
+multi-byte characters are exact in both encodings. Robustness
+caps: 64 KiB header blocks, 64 MiB message bodies, JSON nesting
+128, JSON nodes 2,000,000; a header block without a valid
+`Content-Length` gets a parse error and the server tries the
+next block, giving up after 100 bad blocks in a row.
+
+The C++ bootstrap compiler does not contain the server. Its
+`born lsp` delegates to a Born-built compiler — `$BORN_LSP_COMPILER`
+first, then `born-born2` / `born-born` beside the bootstrap
+executable — and otherwise exits with code 2 and a message
+saying how to build one. The shipped `born.exe` is Born-built
+and runs the server directly. A VS Code extension (highlighting,
+snippets, and a zero-dependency client for this server) is in
+`editors/vscode/`; any LSP client can use the same server.
+
+### 13.4 `born debug` and `build --debug` — debugger (since 2.12.0)
+
+`born debug main.born` builds the program with debug
+instrumentation into a temporary executable and runs it. The
+debugger prompt runs **inside** the program process (the same
+model as Python's `pdb`): before every statement, generated
+code calls a debug hook with a snapshot of the variables in
+scope, and the hook stops at the prompt when a breakpoint or a
+stepping command says so. Breakpoints therefore hit **before**
+the line executes, and `print` shows values as they are at
+that point. The temporary executable is deleted when the
+session ends, and `born debug` exits with the program's exit
+code. Program arguments go after `--`:
+`born debug main.born -- arg1 arg2`. With no file, the
+manifest package is debugged, like `born build`.
+
+The session stops at the first statement ("entry") so
+breakpoints can be set before running; `run` and `continue`
+then run to the next breakpoint (`run` does not restart the
+program). Commands at the `(born-debug)` prompt:
+
+```text
+break <line> | break <file>:<line> | break <function> [if <expr>]
+breakpoints            list breakpoints (also: info breakpoints)
+delete <id>            remove a breakpoint
+clear <line> | clear <file>:<line>
+run, continue (c)      run until the next breakpoint
+step (s)               step into the next statement
+next (n)               step over calls to the next statement
+finish (fin)           run until this function returns
+print <expr> (p)       print a variable or expression
+locals                 show parameters and local variables
+globals                show global variables
+backtrace (bt, where)  show the call stack
+list [line | file:line]  show source around a line
+frame                  show the current location
+help (h)               command list
+quit (q)               exit the program now
+```
+
+- `break` accepts a line in the current file, `file:line`
+  (exact path, unique file name, or unique path suffix), or a
+  function name (stops at its first statement). A breakpoint
+  on a loop header hits on entry and at each iteration
+  boundary. `break 9 if i == 3` is a conditional breakpoint:
+  the condition is evaluated at each hit in the stopped
+  frame's scope, and the program stops only when it is true
+  (a condition that errors or is not a `bool` stops with a
+  message). The same specs can be preset with
+  `born debug --break <spec>` (repeatable) or, when running a
+  `--debug` executable directly, with the `BORN_DEBUG_BREAKS`
+  environment variable (comma-separated specs; invalid
+  entries warn and are ignored).
+- `print` evaluates literals, variables (locals, parameters,
+  globals), arithmetic with `int`/`float` promotion, string
+  `+`, comparisons, `and`/`or`/`not` with short-circuiting,
+  record fields, list/map indexing, list literals, and
+  `len`/`str`/`int`/`float`/`has`/`keys`. It does not call
+  program functions. Values print as Born values: strings
+  quoted, lists `[3, 1, 4]`, maps `{"gold": 7}`, records
+  `Player { name: "Xay", hp: 50 }`. Snapshots cap long
+  strings at 4096 bytes, lists/maps at 64 entries, and nesting
+  at depth 8, with a note when a value was cut. Variables
+  cannot be assigned from the prompt (snapshots are by value).
+- An uncaught `fail` or checked runtime error on the main
+  thread (division by zero, index out of bounds, and the
+  like) stops in the debugger with the failing frame's
+  variables inspectable; `continue` then prints the error and
+  exits with code 1, as the program would have. Errors caught
+  by `try` and library failures reported through the
+  empty-value-plus-`lastError()` convention do not stop, and
+  instrumentation preserves `lastError()` exactly. Stack
+  overflow and out-of-memory do not stop (the process is not
+  in a state where a prompt can run).
+- The prompt reads stdin and writes stdout, the same streams
+  as the program: a program using `ask` shares input with the
+  prompt, and prompt output interleaves with program output.
+  End of input at the prompt detaches: the program runs to
+  completion with no further stops. An empty line repeats the
+  last `step`/`next`/`finish`/`continue`.
+- Threads: breakpoints and stepping work in worker threads
+  too, but there is one prompt. While one thread is stopped,
+  other threads pause at their next statement; the backtrace
+  shows the stopped thread. Stepping mode is global, so
+  stepping with several active threads can stop in a
+  different thread than the one that was stepped from. A
+  runtime error in a worker thread does not stop in the
+  debugger; it is rethrown by `thread.join` as usual.
+- `born build main.born --debug` writes the instrumented
+  executable plus `<output>.bdbg`, a JSON debug-info file:
+  format `born-debug-info` version 1, with the Born version,
+  target, program name, source files with line counts,
+  functions with parameters, and the site table — every
+  statement site with `id`, `file`, `line`, `function`, `kind`
+  (`stmt`, `entry`, or `loop-end`), and its variables with
+  `name`, `type`, `scope`, and `location` (`frame snapshot N`
+  for parameters/locals, `global N` for globals). The same
+  site table and the source text are embedded in the
+  executable, so a debug executable is self-contained. The
+  `.bdbg` format is Born's own; it is not DWARF or PDB, and
+  `gdb`/`lldb` do not read it.
+- Debug builds skip the optimizer entirely (no inlining or
+  recursive expansion, constant folding, common-subexpression
+  elimination, copy propagation, dead-store elimination, or
+  accumulator/induction transforms) and return through a
+  temporary so tail calls cannot hide frames, so stepping
+  matches the source statement by statement. Codegen register
+  allocation and peepholes still run; they do not move
+  statements. A debug executable is larger and slower than a
+  release build (a snapshot is built before every statement).
+  `--debug` is native-only: `--target wasm` with `--debug` is
+  an error. A default release build is unchanged by the
+  debugger's existence: same size and speed as before.
+- Very large programs can exceed the compiler's 512 MiB heap
+  in a debug build (the instrumented AST is much bigger); the
+  Born compiler itself is past that limit today, while a
+  generated 2,000-function program debug-builds in about two
+  seconds. Release builds are unaffected.
+
+The debugger is implemented in Born as part of the Born-built
+compiler (`src-born/debug.born` plus the in-program prompt in
+`src-born/debug-runtime.born`). The C++ bootstrap delegates
+`born debug` and `born build --debug` to a Born-built compiler
+exactly like `born lsp` (`$BORN_COMPILER` first, then the
+legacy `$BORN_LSP_COMPILER`, then `born-born2` / `born-born`
+beside the bootstrap executable), so the debug executable and
+`.bdbg` produced through either entry point are byte-identical.
+Without a Born-built compiler to delegate to, the bootstrap
+exits with code 2 and a message saying how to build one. The
+shipped `born.exe` is Born-built and debugs directly.
 
 ## 14. Complete example
 

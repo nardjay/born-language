@@ -30,3 +30,16 @@ mathx = { git = "https://github.com/user/mathx", tag = "v1.0.0" }
 ```
 
 or from the command line: `born add https://github.com/user/mathx@v1.0.0`.
+
+These two packages are also the seed entries of the Born package
+registry (`registry/index.json` in the repository root), pointing
+back at this folder through the `subdir` field, so once the
+release is pushed and tagged they can be added by name:
+
+```sh
+born search math
+born add mathx
+```
+
+See `registry/README.md` for the index format and publishing
+rules.

@@ -1,0 +1,81 @@
+{
+  "for range": {
+    "body": [
+      "for ${1:i} in ${2:1..10}",
+      "  $0",
+      "end"
+    ],
+    "description": "For loop over a range",
+    "prefix": "for"
+  },
+  "function": {
+    "body": [
+      "fun ${1:name}(${2:params}) ${3:int}",
+      "  $0",
+      "end"
+    ],
+    "description": "Function declaration",
+    "prefix": "fun"
+  },
+  "if": {
+    "body": [
+      "if ${1:cond}",
+      "  $0",
+      "end"
+    ],
+    "description": "If block",
+    "prefix": "if"
+  },
+  "import file": {
+    "body": [
+      "import \"${1:helper}.born\""
+    ],
+    "description": "Import another Born file",
+    "prefix": "importfile"
+  },
+  "namespace import": {
+    "body": [
+      "import \"${1:mathx}.born\" as ${1:mathx}"
+    ],
+    "description": "Import a file as a namespace (pub declarations only)",
+    "prefix": "importas"
+  },
+  "record type": {
+    "body": [
+      "type ${1:Name}",
+      "  ${2:field} ${3:int}",
+      "end"
+    ],
+    "description": "Record type declaration",
+    "prefix": "type"
+  },
+  "start block": {
+    "body": [
+      "start",
+      "  $0",
+      "end"
+    ],
+    "description": "Program entry block",
+    "prefix": "start"
+  },
+  "try": {
+    "body": [
+      "try",
+      "  $0",
+      "else err",
+      "  out err",
+      "end"
+    ],
+    "description": "Try / else error handling",
+    "prefix": "try"
+  },
+  "while": {
+    "body": [
+      "while ${1:cond}",
+      "  $0",
+      "end"
+    ],
+    "description": "While loop",
+    "prefix": "while"
+  }
+}

@@ -1,0 +1,2029 @@
+// Born debugger runtime (2.12.0). This file is not imported by
+// the compiler and is not a user program: src-born/debug.born
+// embeds its text (via the generated src-born/debug-data.born),
+// renames the bornDbg prefix to a collision-free one, fills in the
+// site/source/breakpoint data globals below, parses it, and
+// merges the declarations into the program being built with
+// --debug. Statement hooks inserted by the transform call
+// bornDbgHook before every user statement with a snapshot of the
+// visible variables encoded as text; the prompt below runs in
+// the debuggee process itself (in-process trap, like pdb), so it
+// works the same on Linux and Windows with no pipe protocol.
+// Uncaught fail / checked runtime errors reach bornDbgErrorTrap
+// through the runtime handler registered at startup
+// (rt_debug_set_handler in runtime-born/core.born).
+//
+// Snapshot encoding (built by generated code at each hook):
+// one entry per visible variable,
+//   name \t type \t scope \t value \n
+// where value is self-delimiting:
+//   i<text>;  f<text>;  b0;  b1;
+//   s<shown>,<total>:<bytes>          (str, capped at 4096)
+//   l<shown>,<total>:<value>*         (list, capped at 64)
+//   m<shown>,<total>:(<key><value>)*  (map, capped at 64)
+//   r<type>,<count>:(<field><value>)* (record; count -1 = depth cap)
+// Nesting deeper than 8 levels is truncated the same way.
+
+import str
+import os
+
+type BornDbgVal
+  kind str
+  i int
+  f float
+  b bool
+  s str
+  kids list BornDbgVal
+  keys list str
+  typ str
+  shown int
+  total int
+end
+
+type BornDbgVar
+  name str
+  typ str
+  scope str
+  val BornDbgVal
+end
+
+type BornDbgExpr
+  kind str
+  name str
+  i int
+  f float
+  s str
+  kids list BornDbgExpr
+end
+
+// Data filled in by the compiler transform (empty in this file).
+var bornDbgSiteData = ""
+var bornDbgSourceData = ""
+var bornDbgInitialBreaks = ""
+
+// Site table, parsed from bornDbgSiteData at first use.
+var bornDbgSiteFile list str = []
+var bornDbgSiteLine list int = []
+var bornDbgSiteFunc list str = []
+var bornDbgSiteKind list str = []
+var bornDbgSources map str str = map()
+
+// Breakpoints.
+var bornDbgBreakId list int = []
+var bornDbgBreakFile list str = []
+var bornDbgBreakLine list int = []
+var bornDbgBreakCond list str = []
+var bornDbgNextBreakId = 1
+
+// Execution state. Mode: 0 run, 1 step, 2 next, 3 finish.
+var bornDbgMode = 0
+var bornDbgTargetDepth = 0
+var bornDbgStarted = false
+var bornDbgDetached = false
+var bornDbgInited = false
+var bornDbgErrorMsg = ""
+var bornDbgLastCmd = ""
+var bornDbgPrevSite = -1
+var bornDbgPrevDepth = -1
+var bornDbgMutexId = 0
+// False until start is entered: global initializers run before
+// that, and a hook inside a function called from an initializer
+// must not snapshot globals that are not initialized yet.
+var bornDbgGlobalsReady = false
+
+// Call stack (innermost last). Locals is the latest snapshot
+// text for that frame.
+var bornDbgFrameId list int = []
+var bornDbgFrameFunc list str = []
+var bornDbgFrameSite list int = []
+var bornDbgFrameLocals list str = []
+var bornDbgNextFrameId = 1
+
+// Threaded programs: the transform rewrites these two bodies to
+// take a real mutex (and bornDbgMutexId to create one), so only
+// one thread is ever in the prompt and other threads pause at
+// their next statement while one is stopped. In single-threaded
+// programs they stay empty and no thread runtime is pulled in.
+fun bornDbgLock()
+end
+
+fun bornDbgUnlock()
+end
+
+// ---------------------------------------------------------- encoding helpers
+// Called from generated snapshot code.
+
+fun bornDbgEncBool(v bool) str
+  if v
+    ret "b1;"
+  end
+  ret "b0;"
+end
+
+fun bornDbgEncStr(v str) str
+  var shown = len(v)
+  if shown > 4096
+    shown = 4096
+  end
+  ret "s" + str(shown) + "," + str(len(v)) + ":" + str.slice(v, 0, shown)
+end
+
+// Site/source/breakpoint data fields escape %, tab, and newline
+// as %25, %09, %0A so paths containing them survive the
+// tab-separated tables.
+fun bornDbgUnescapeField(text str) str
+  if not str.contains(text, "%")
+    ret text
+  end
+  var parts list str = []
+  var i = 0
+  while i < len(text)
+    if str.byte(text, i) == 37 and i + 2 < len(text)
+      var code = str.slice(text, i + 1, i + 3)
+      if code == "25"
+        push(parts, "%")
+        i += 3
+        continue
+      end
+      if code == "09"
+        push(parts, "\t")
+        i += 3
+        continue
+      end
+      if code == "0A"
+        push(parts, "\n")
+        i += 3
+        continue
+      end
+    end
+    push(parts, str.slice(text, i, i + 1))
+    i += 1
+  end
+  ret str.join(parts, "")
+end
+
+// ---------------------------------------------------------- small utilities
+
+fun bornDbgOut(text str)
+  os.writeStdout(text + "\n")
+end
+
+fun bornDbgIsDigit(c int) bool
+  ret c >= 48 and c <= 57
+end
+
+fun bornDbgIsAlpha(c int) bool
+  if c >= 65 and c <= 90
+    ret true
+  end
+  if c >= 97 and c <= 122
+    ret true
+  end
+  ret c == 95 or c >= 128
+end
+
+fun bornDbgParseUint(text str) int
+  // Non-negative decimal integer, or -1 when text is not one.
+  if len(text) == 0
+    ret -1
+  end
+  var value = 0
+  for i in 0..len(text)
+    var c = str.byte(text, i)
+    if not bornDbgIsDigit(c)
+      ret -1
+    end
+    value = value * 10 + (c - 48)
+    if value > 1000000000
+      ret -1
+    end
+  end
+  ret value
+end
+
+fun bornDbgBaseName(path str) str
+  var idx = -1
+  for i in 0..len(path)
+    var c = str.byte(path, i)
+    if c == 47 or c == 92
+      idx = i
+    end
+  end
+  if idx < 0
+    ret path
+  end
+  ret str.slice(path, idx + 1, len(path))
+end
+
+fun bornDbgPadLeft(text str, width int) str
+  var result = text
+  while len(result) < width
+    result = " " + result
+  end
+  ret result
+end
+
+// Read one debugger command line from stdin, byte by byte so we
+// never consume input the program itself will ask for. Returns
+// the line without its newline, or the sentinel "\x00eof" at end
+// of input. A final line with no newline still counts.
+fun bornDbgReadLine() str
+  var parts list str = []
+  while true
+    var chunk = os.readStdin(1)
+    if chunk == ""
+      if len(parts) == 0
+        ret str.char(0) + "eof"
+      end
+      ret str.join(parts, "")
+    end
+    if chunk == "\n"
+      ret str.join(parts, "")
+    end
+    if chunk != "\r"
+      push(parts, chunk)
+    end
+  end
+  ret ""
+end
+
+// ---------------------------------------------------------- init
+
+fun bornDbgAddBreak(file str, line int, cond str) int
+  var id = bornDbgNextBreakId
+  bornDbgNextBreakId += 1
+  push(bornDbgBreakId, id)
+  push(bornDbgBreakFile, file)
+  push(bornDbgBreakLine, line)
+  push(bornDbgBreakCond, cond)
+  ret id
+end
+
+fun bornDbgSiteAt(file str, line int) int
+  for i in 0..len(bornDbgSiteFile)
+    if bornDbgSiteFile[i] == file and bornDbgSiteLine[i] == line
+      ret i
+    end
+  end
+  ret -1
+end
+
+// Resolve a user-typed file name to a site file: exact match,
+// then unique basename match, then unique suffix match. Returns
+// "" when nothing or more than one file matches.
+fun bornDbgResolveFile(name str) str
+  var exact = ""
+  var byBase list str = []
+  var bySuffix list str = []
+  for i in 0..len(bornDbgSiteFile)
+    var f = bornDbgSiteFile[i]
+    if f == name
+      exact = f
+    end
+    if bornDbgBaseName(f) == name and not bornDbgContains(byBase, f)
+      push(byBase, f)
+    end
+    if str.endsWith(f, "/" + name) and not bornDbgContains(bySuffix, f)
+      push(bySuffix, f)
+    end
+  end
+  if exact != ""
+    ret exact
+  end
+  if len(byBase) == 1
+    ret byBase[0]
+  end
+  if len(bySuffix) == 1
+    ret bySuffix[0]
+  end
+  ret ""
+end
+
+fun bornDbgContains(xs list str, s str) bool
+  for x in xs
+    if x == s
+      ret true
+    end
+  end
+  ret false
+end
+
+fun bornDbgInit()
+  if bornDbgInited
+    ret
+  end
+  bornDbgInited = true
+  for entry in str.split(bornDbgSiteData, "\n")
+    if entry == ""
+      continue
+    end
+    var fields = str.split(entry, "\t")
+    if len(fields) == 4
+      push(bornDbgSiteFile, bornDbgUnescapeField(fields[0]))
+      push(bornDbgSiteLine, int(fields[1]))
+      push(bornDbgSiteFunc, bornDbgUnescapeField(fields[2]))
+      push(bornDbgSiteKind, fields[3])
+    end
+  end
+  // Sources: repeated "file\t<byteLen>\n<raw bytes>\n".
+  var pos = 0
+  while pos < len(bornDbgSourceData)
+    var nl = str.indexOf(str.slice(bornDbgSourceData, pos, len(bornDbgSourceData)), "\n")
+    if nl < 0
+      break
+    end
+    var header = str.slice(bornDbgSourceData, pos, pos + nl)
+    var tab = str.indexOf(header, "\t")
+    if tab < 0
+      break
+    end
+    var file = bornDbgUnescapeField(str.slice(header, 0, tab))
+    var size = int(str.slice(header, tab + 1, len(header)))
+    var startPos = pos + nl + 1
+    bornDbgSources[file] = str.slice(bornDbgSourceData, startPos, startPos + size)
+    pos = startPos + size + 1
+  end
+  for entry in str.split(bornDbgInitialBreaks, "\n")
+    if entry == ""
+      continue
+    end
+    var fields = str.split(entry, "\t")
+    if len(fields) >= 2
+      var cond = ""
+      if len(fields) >= 3
+        cond = fields[2]
+      end
+      bornDbgAddBreak(bornDbgUnescapeField(fields[0]), int(fields[1]), cond)
+    end
+  end
+  // BORN_DEBUG_BREAKS=file:line,line,... for running a --debug
+  // build directly with breakpoints preset.
+  var envBreaks = os.env("BORN_DEBUG_BREAKS")
+  if envBreaks != ""
+    for item in str.split(envBreaks, ",")
+      var spec = str.trim(item)
+      if spec != ""
+        var resolved = bornDbgParseLocation(spec, "")
+        if resolved == ""
+          bornDbgOut("born-debug: ignoring BORN_DEBUG_BREAKS entry '" + spec + "' (no statement there)")
+        end
+      end
+    end
+  end
+end
+
+// Parse "line", "file:line", or "funcName" and add a breakpoint.
+// Returns a message to show the user ("" only for the env path
+// above when it wants its own wording: success returns the
+// usual "Breakpoint N at ..." text, failure returns "").
+fun bornDbgParseLocation(spec str, cond str) str
+  var file = ""
+  var line = -1
+  var asLine = bornDbgParseUint(spec)
+  if asLine > 0
+    // Bare line: the current frame's file, else the first file.
+    if len(bornDbgFrameSite) > 0
+      file = bornDbgSiteFile[bornDbgFrameSite[len(bornDbgFrameSite) - 1]]
+    else if len(bornDbgSiteFile) > 0
+      file = bornDbgSiteFile[0]
+    end
+    line = asLine
+  else
+    var colon = -1
+    for i in 0..len(spec)
+      if str.byte(spec, i) == 58
+        colon = i
+      end
+    end
+    var tail = ""
+    if colon > 0
+      tail = str.slice(spec, colon + 1, len(spec))
+    end
+    var tailLine = bornDbgParseUint(tail)
+    if colon > 0 and tailLine > 0
+      file = bornDbgResolveFile(str.slice(spec, 0, colon))
+      line = tailLine
+      if file == ""
+        ret ""
+      end
+    else
+      // Function name: first site of that function.
+      for i in 0..len(bornDbgSiteFunc)
+        if bornDbgSiteFunc[i] == spec and bornDbgSiteKind[i] != "loop-end"
+          file = bornDbgSiteFile[i]
+          line = bornDbgSiteLine[i]
+          break
+        end
+      end
+      if file == ""
+        ret ""
+      end
+    end
+  end
+  var siteIdx = bornDbgSiteAt(file, line)
+  if siteIdx < 0
+    ret ""
+  end
+  if bornDbgSiteKind[siteIdx] == "entry"
+    // A breakpoint on a fun line (or by function name) lands on
+    // the first statement of the body, like gdb.
+    for i in siteIdx + 1..len(bornDbgSiteFile)
+      if bornDbgSiteFunc[i] == bornDbgSiteFunc[siteIdx] and bornDbgSiteKind[i] == "stmt"
+        file = bornDbgSiteFile[i]
+        line = bornDbgSiteLine[i]
+        break
+      end
+    end
+  end
+  var id = bornDbgAddBreak(file, line, cond)
+  var msg = "Breakpoint " + str(id) + " at " + file + ":" + str(line)
+  if cond != ""
+    msg += " if " + cond
+  end
+  ret msg
+end
+
+fun bornDbgNearestLine(file str, line int) int
+  var best = -1
+  var bestDist = 1000000000
+  for i in 0..len(bornDbgSiteFile)
+    if bornDbgSiteFile[i] == file
+      var dist = bornDbgSiteLine[i] - line
+      if dist < 0
+        dist = 0 - dist
+      end
+      if dist < bestDist
+        bestDist = dist
+        best = bornDbgSiteLine[i]
+      end
+    end
+  end
+  ret best
+end
+
+// ---------------------------------------------------------- snapshot values
+
+fun bornDbgNewVal(kind str) BornDbgVal
+  var kids list BornDbgVal = []
+  var keys list str = []
+  ret BornDbgVal { kind: kind, i: 0, f: 0.0, b: false, s: "", kids: kids, keys: keys, typ: "", shown: 0, total: 0 }
+end
+
+var bornDbgParseText = ""
+var bornDbgParsePos = 0
+var bornDbgParseErr = ""
+
+fun bornDbgParseFail(msg str)
+  if bornDbgParseErr == ""
+    bornDbgParseErr = msg
+  end
+end
+
+fun bornDbgParseUntil(delim str) str
+  var startPos = bornDbgParsePos
+  while bornDbgParsePos < len(bornDbgParseText)
+    if str.slice(bornDbgParseText, bornDbgParsePos, bornDbgParsePos + 1) == delim
+      var text = str.slice(bornDbgParseText, startPos, bornDbgParsePos)
+      bornDbgParsePos += 1
+      ret text
+    end
+    bornDbgParsePos += 1
+  end
+  bornDbgParseFail("bad snapshot")
+  ret str.slice(bornDbgParseText, startPos, len(bornDbgParseText))
+end
+
+fun bornDbgParseValue() BornDbgVal
+  if bornDbgParsePos >= len(bornDbgParseText)
+    bornDbgParseFail("bad snapshot")
+    ret bornDbgNewVal("int")
+  end
+  var tag = str.slice(bornDbgParseText, bornDbgParsePos, bornDbgParsePos + 1)
+  bornDbgParsePos += 1
+  if tag == "i"
+    var v = bornDbgNewVal("int")
+    v.i = int(bornDbgParseUntil(";"))
+    v.typ = "int"
+    ret v
+  end
+  if tag == "f"
+    var v = bornDbgNewVal("float")
+    v.f = float(bornDbgParseUntil(";"))
+    v.typ = "float"
+    ret v
+  end
+  if tag == "b"
+    var v = bornDbgNewVal("bool")
+    v.b = bornDbgParseUntil(";") == "1"
+    v.typ = "bool"
+    ret v
+  end
+  if tag == "s" or tag == "l" or tag == "m"
+    var shown = int(bornDbgParseUntil(","))
+    var total = int(bornDbgParseUntil(":"))
+    if tag == "s"
+      var v = bornDbgNewVal("str")
+      v.s = str.slice(bornDbgParseText, bornDbgParsePos, bornDbgParsePos + shown)
+      bornDbgParsePos += shown
+      v.shown = shown
+      v.total = total
+      v.typ = "str"
+      ret v
+    end
+    var kind = "list"
+    if tag == "m"
+      kind = "map"
+    end
+    var v = bornDbgNewVal(kind)
+    v.shown = shown
+    v.total = total
+    for n in 0..shown
+      if tag == "m"
+        var keyVal = bornDbgParseValue()
+        push(v.keys, keyVal.s)
+      end
+      push(v.kids, bornDbgParseValue())
+    end
+    ret v
+  end
+  if tag == "r"
+    var v = bornDbgNewVal("record")
+    v.typ = bornDbgParseUntil(",")
+    var count = int(bornDbgParseUntil(":"))
+    if count < 0
+      v.shown = 0
+      v.total = -1
+      ret v
+    end
+    v.shown = count
+    v.total = count
+    for n in 0..count
+      var fieldVal = bornDbgParseValue()
+      push(v.keys, fieldVal.s)
+      push(v.kids, bornDbgParseValue())
+    end
+    ret v
+  end
+  bornDbgParseFail("bad snapshot")
+  ret bornDbgNewVal("int")
+end
+
+fun bornDbgParseLocals(text str) list BornDbgVar
+  var vars list BornDbgVar = []
+  bornDbgParseText = text
+  bornDbgParsePos = 0
+  bornDbgParseErr = ""
+  while bornDbgParsePos < len(text)
+    var name = bornDbgParseUntil("\t")
+    var typ = bornDbgParseUntil("\t")
+    var scope = bornDbgParseUntil("\t")
+    var val = bornDbgParseValue()
+    if val.typ == ""
+      val.typ = typ
+    end
+    // Entry terminator.
+    if bornDbgParsePos < len(text) and str.slice(text, bornDbgParsePos, bornDbgParsePos + 1) == "\n"
+      bornDbgParsePos += 1
+    end
+    push(vars, BornDbgVar { name: name, typ: typ, scope: scope, val: val })
+    if bornDbgParseErr != ""
+      break
+    end
+  end
+  ret vars
+end
+
+fun bornDbgQuote(text str) str
+  var parts list str = []
+  push(parts, "\"")
+  for i in 0..len(text)
+    var c = str.byte(text, i)
+    if c == 34
+      push(parts, "\\\"")
+    else if c == 92
+      push(parts, "\\\\")
+    else if c == 10
+      push(parts, "\\n")
+    else if c == 13
+      push(parts, "\\r")
+    else if c == 9
+      push(parts, "\\t")
+    else if c < 32
+      push(parts, "\\x" + str.slice("0123456789abcdef", c / 16, c / 16 + 1) + str.slice("0123456789abcdef", c % 16, c % 16 + 1))
+    else
+      push(parts, str.slice(text, i, i + 1))
+    end
+  end
+  push(parts, "\"")
+  ret str.join(parts, "")
+end
+
+fun bornDbgFormatVal(v BornDbgVal, depth int) str
+  if v.kind == "int"
+    ret str(v.i)
+  end
+  if v.kind == "float"
+    ret str(v.f)
+  end
+  if v.kind == "bool"
+    ret str(v.b)
+  end
+  if v.kind == "str"
+    var text = bornDbgQuote(v.s)
+    if v.total > v.shown
+      text += " ... (" + str(v.total) + " bytes total)"
+    end
+    ret text
+  end
+  if depth > 6
+    ret "..."
+  end
+  if v.kind == "list"
+    var parts list str = []
+    for kid in v.kids
+      push(parts, bornDbgFormatVal(kid, depth + 1))
+    end
+    var text = "[" + str.join(parts, ", ")
+    if v.total > v.shown
+      if v.shown > 0
+        text += ", "
+      end
+      text += "... (" + str(v.total) + " items total)"
+    end
+    ret text + "]"
+  end
+  if v.kind == "map"
+    var parts list str = []
+    for i in 0..len(v.kids)
+      push(parts, bornDbgQuote(v.keys[i]) + ": " + bornDbgFormatVal(v.kids[i], depth + 1))
+    end
+    var text = "\{" + str.join(parts, ", ")
+    if v.total > v.shown
+      if v.shown > 0
+        text += ", "
+      end
+      text += "... (" + str(v.total) + " entries total)"
+    end
+    ret text + "\}"
+  end
+  if v.kind == "record"
+    if v.total < 0
+      ret v.typ + " \{... (depth cap)\}"
+    end
+    var parts list str = []
+    for i in 0..len(v.kids)
+      push(parts, v.keys[i] + ": " + bornDbgFormatVal(v.kids[i], depth + 1))
+    end
+    ret v.typ + " \{ " + str.join(parts, ", ") + " \}"
+  end
+  ret "?"
+end
+
+// ---------------------------------------------------------- print expressions
+// A small evaluator for `print <expr>` and breakpoint
+// conditions, over the snapshot values. It mirrors Born
+// semantics for the supported shapes: literals, variables,
+// arithmetic (+ - * / % with int/float promotion, str + str),
+// comparisons, and/or/not, field and index access, len(),
+// str(), int(), float(), has(), keys(). User function calls are
+// not evaluated (they would run program code from the prompt).
+
+var bornDbgTokText list str = []
+var bornDbgTokKind list str = []
+var bornDbgTokPos = 0
+var bornDbgExprErr = ""
+
+fun bornDbgExprFail(msg str)
+  if bornDbgExprErr == ""
+    bornDbgExprErr = msg
+  end
+end
+
+fun bornDbgNewExpr(kind str) BornDbgExpr
+  var kids list BornDbgExpr = []
+  ret BornDbgExpr { kind: kind, name: "", i: 0, f: 0.0, s: "", kids: kids }
+end
+
+fun bornDbgTokenize(text str)
+  bornDbgTokText = []
+  bornDbgTokKind = []
+  bornDbgTokPos = 0
+  var i = 0
+  while i < len(text)
+    var c = str.byte(text, i)
+    if c == 32 or c == 9
+      i += 1
+      continue
+    end
+    if bornDbgIsDigit(c)
+      var startPos = i
+      var isFloat = false
+      while i < len(text) and bornDbgIsDigit(str.byte(text, i))
+        i += 1
+      end
+      if i + 1 < len(text) and str.byte(text, i) == 46 and bornDbgIsDigit(str.byte(text, i + 1))
+        isFloat = true
+        i += 1
+        while i < len(text) and bornDbgIsDigit(str.byte(text, i))
+          i += 1
+        end
+      end
+      if i < len(text) and (str.byte(text, i) == 101 or str.byte(text, i) == 69)
+        var j = i + 1
+        if j < len(text) and (str.byte(text, j) == 43 or str.byte(text, j) == 45)
+          j += 1
+        end
+        if j < len(text) and bornDbgIsDigit(str.byte(text, j))
+          isFloat = true
+          i = j
+          while i < len(text) and bornDbgIsDigit(str.byte(text, i))
+            i += 1
+          end
+        end
+      end
+      push(bornDbgTokText, str.slice(text, startPos, i))
+      if isFloat
+        push(bornDbgTokKind, "float")
+      else
+        push(bornDbgTokKind, "int")
+      end
+      continue
+    end
+    if c == 34
+      var parts list str = []
+      i += 1
+      var closed = false
+      while i < len(text)
+        var d = str.byte(text, i)
+        if d == 34
+          closed = true
+          i += 1
+          break
+        end
+        if d == 92 and i + 1 < len(text)
+          var e = str.byte(text, i + 1)
+          if e == 110
+            push(parts, "\n")
+          else if e == 116
+            push(parts, "\t")
+          else if e == 114
+            push(parts, "\r")
+          else
+            push(parts, str.slice(text, i + 1, i + 2))
+          end
+          i += 2
+          continue
+        end
+        push(parts, str.slice(text, i, i + 1))
+        i += 1
+      end
+      if not closed
+        bornDbgExprFail("unterminated string in expression")
+      end
+      push(bornDbgTokText, str.join(parts, ""))
+      push(bornDbgTokKind, "str")
+      continue
+    end
+    if bornDbgIsAlpha(c)
+      var startPos = i
+      while i < len(text) and (bornDbgIsAlpha(str.byte(text, i)) or bornDbgIsDigit(str.byte(text, i)))
+        i += 1
+      end
+      push(bornDbgTokText, str.slice(text, startPos, i))
+      push(bornDbgTokKind, "name")
+      continue
+    end
+    var two = ""
+    if i + 1 < len(text)
+      two = str.slice(text, i, i + 2)
+    end
+    if two == "==" or two == "!=" or two == "<=" or two == ">="
+      push(bornDbgTokText, two)
+      push(bornDbgTokKind, "op")
+      i += 2
+      continue
+    end
+    if str.contains("+-*/%<>()[].,", str.slice(text, i, i + 1))
+      push(bornDbgTokText, str.slice(text, i, i + 1))
+      push(bornDbgTokKind, "op")
+      i += 1
+      continue
+    end
+    bornDbgExprFail("unexpected character '" + str.slice(text, i, i + 1) + "' in expression")
+    i += 1
+  end
+  push(bornDbgTokText, "")
+  push(bornDbgTokKind, "eof")
+end
+
+fun bornDbgTokPeek() str
+  ret bornDbgTokText[bornDbgTokPos]
+end
+
+fun bornDbgTokKindPeek() str
+  ret bornDbgTokKind[bornDbgTokPos]
+end
+
+fun bornDbgTokNext() str
+  var text = bornDbgTokText[bornDbgTokPos]
+  if bornDbgTokPos < len(bornDbgTokText) - 1
+    bornDbgTokPos += 1
+  end
+  ret text
+end
+
+fun bornDbgParseExpr() BornDbgExpr
+  ret bornDbgParseOr()
+end
+
+fun bornDbgParseOr() BornDbgExpr
+  var left = bornDbgParseAnd()
+  while bornDbgTokKindPeek() == "name" and bornDbgTokPeek() == "or"
+    bornDbgTokNext()
+    var node = bornDbgNewExpr("binary")
+    node.name = "or"
+    push(node.kids, left)
+    push(node.kids, bornDbgParseAnd())
+    left = node
+  end
+  ret left
+end
+
+fun bornDbgParseAnd() BornDbgExpr
+  var left = bornDbgParseCompare()
+  while bornDbgTokKindPeek() == "name" and bornDbgTokPeek() == "and"
+    bornDbgTokNext()
+    var node = bornDbgNewExpr("binary")
+    node.name = "and"
+    push(node.kids, left)
+    push(node.kids, bornDbgParseCompare())
+    left = node
+  end
+  ret left
+end
+
+fun bornDbgParseCompare() BornDbgExpr
+  var left = bornDbgParseAdd()
+  while bornDbgTokKindPeek() == "op" and (bornDbgTokPeek() == "==" or bornDbgTokPeek() == "!=" or bornDbgTokPeek() == "<" or bornDbgTokPeek() == ">" or bornDbgTokPeek() == "<=" or bornDbgTokPeek() == ">=")
+    var op = bornDbgTokNext()
+    var node = bornDbgNewExpr("binary")
+    node.name = op
+    push(node.kids, left)
+    push(node.kids, bornDbgParseAdd())
+    left = node
+  end
+  ret left
+end
+
+fun bornDbgParseAdd() BornDbgExpr
+  var left = bornDbgParseMul()
+  while bornDbgTokKindPeek() == "op" and (bornDbgTokPeek() == "+" or bornDbgTokPeek() == "-")
+    var op = bornDbgTokNext()
+    var node = bornDbgNewExpr("binary")
+    node.name = op
+    push(node.kids, left)
+    push(node.kids, bornDbgParseMul())
+    left = node
+  end
+  ret left
+end
+
+fun bornDbgParseMul() BornDbgExpr
+  var left = bornDbgParseUnary()
+  while bornDbgTokKindPeek() == "op" and (bornDbgTokPeek() == "*" or bornDbgTokPeek() == "/" or bornDbgTokPeek() == "%")
+    var op = bornDbgTokNext()
+    var node = bornDbgNewExpr("binary")
+    node.name = op
+    push(node.kids, left)
+    push(node.kids, bornDbgParseUnary())
+    left = node
+  end
+  ret left
+end
+
+fun bornDbgParseUnary() BornDbgExpr
+  if bornDbgTokKindPeek() == "op" and bornDbgTokPeek() == "-"
+    bornDbgTokNext()
+    var node = bornDbgNewExpr("unary")
+    node.name = "-"
+    push(node.kids, bornDbgParseUnary())
+    ret node
+  end
+  if bornDbgTokKindPeek() == "name" and bornDbgTokPeek() == "not"
+    bornDbgTokNext()
+    var node = bornDbgNewExpr("unary")
+    node.name = "not"
+    push(node.kids, bornDbgParseUnary())
+    ret node
+  end
+  ret bornDbgParsePostfix()
+end
+
+fun bornDbgParsePostfix() BornDbgExpr
+  var node = bornDbgParsePrimary()
+  while true
+    if bornDbgTokKindPeek() == "op" and bornDbgTokPeek() == "."
+      bornDbgTokNext()
+      if bornDbgTokKindPeek() != "name"
+        bornDbgExprFail("expected a field name after '.'")
+        ret node
+      end
+      var field = bornDbgNewExpr("field")
+      field.name = bornDbgTokNext()
+      push(field.kids, node)
+      node = field
+      continue
+    end
+    if bornDbgTokKindPeek() == "op" and bornDbgTokPeek() == "["
+      bornDbgTokNext()
+      var index = bornDbgNewExpr("index")
+      push(index.kids, node)
+      push(index.kids, bornDbgParseExpr())
+      if bornDbgTokPeek() != "]"
+        bornDbgExprFail("expected ']' in expression")
+      else
+        bornDbgTokNext()
+      end
+      node = index
+      continue
+    end
+    break
+  end
+  ret node
+end
+
+fun bornDbgParsePrimary() BornDbgExpr
+  var kind = bornDbgTokKindPeek()
+  var text = bornDbgTokPeek()
+  if kind == "int"
+    bornDbgTokNext()
+    var node = bornDbgNewExpr("int")
+    node.i = int(text)
+    ret node
+  end
+  if kind == "float"
+    bornDbgTokNext()
+    var node = bornDbgNewExpr("float")
+    node.f = float(text)
+    ret node
+  end
+  if kind == "str"
+    bornDbgTokNext()
+    var node = bornDbgNewExpr("str")
+    node.s = text
+    ret node
+  end
+  if kind == "op" and text == "("
+    bornDbgTokNext()
+    var node = bornDbgParseExpr()
+    if bornDbgTokPeek() != ")"
+      bornDbgExprFail("expected ')' in expression")
+    else
+      bornDbgTokNext()
+    end
+    ret node
+  end
+  if kind == "op" and text == "["
+    bornDbgTokNext()
+    var node = bornDbgNewExpr("list")
+    if bornDbgTokPeek() != "]"
+      while true
+        push(node.kids, bornDbgParseExpr())
+        if bornDbgTokPeek() == ","
+          bornDbgTokNext()
+          continue
+        end
+        break
+      end
+    end
+    if bornDbgTokPeek() != "]"
+      bornDbgExprFail("expected ']' in expression")
+    else
+      bornDbgTokNext()
+    end
+    ret node
+  end
+  if kind == "name"
+    bornDbgTokNext()
+    if text == "true" or text == "false"
+      var node = bornDbgNewExpr("bool")
+      node.i = 0
+      if text == "true"
+        node.i = 1
+      end
+      ret node
+    end
+    if bornDbgTokKindPeek() == "op" and bornDbgTokPeek() == "("
+      bornDbgTokNext()
+      var node = bornDbgNewExpr("call")
+      node.name = text
+      if bornDbgTokPeek() != ")"
+        while true
+          push(node.kids, bornDbgParseExpr())
+          if bornDbgTokPeek() == ","
+            bornDbgTokNext()
+            continue
+          end
+          break
+        end
+      end
+      if bornDbgTokPeek() != ")"
+        bornDbgExprFail("expected ')' in expression")
+      else
+        bornDbgTokNext()
+      end
+      ret node
+    end
+    var node = bornDbgNewExpr("ident")
+    node.name = text
+    ret node
+  end
+  bornDbgExprFail("expected a value in expression")
+  bornDbgTokNext()
+  ret bornDbgNewExpr("int")
+end
+
+fun bornDbgFindVar(vars list BornDbgVar, name str) BornDbgVal
+  // Locals/params shadow globals in the snapshot order the
+  // transform emits (visible locals first, then globals), so
+  // the first match wins.
+  for v in vars
+    if v.name == name
+      ret v.val
+    end
+  end
+  bornDbgExprFail("no variable named '" + name + "' in scope here")
+  ret bornDbgNewVal("int")
+end
+
+fun bornDbgIsNum(v BornDbgVal) bool
+  ret v.kind == "int" or v.kind == "float"
+end
+
+fun bornDbgAsFloat(v BornDbgVal) float
+  if v.kind == "float"
+    ret v.f
+  end
+  ret float(v.i)
+end
+
+fun bornDbgEval(node BornDbgExpr, vars list BornDbgVar) BornDbgVal
+  if node.kind == "int"
+    var v = bornDbgNewVal("int")
+    v.i = node.i
+    v.typ = "int"
+    ret v
+  end
+  if node.kind == "float"
+    var v = bornDbgNewVal("float")
+    v.f = node.f
+    v.typ = "float"
+    ret v
+  end
+  if node.kind == "bool"
+    var v = bornDbgNewVal("bool")
+    v.b = node.i == 1
+    v.typ = "bool"
+    ret v
+  end
+  if node.kind == "str"
+    var v = bornDbgNewVal("str")
+    v.s = node.s
+    v.shown = len(node.s)
+    v.total = len(node.s)
+    v.typ = "str"
+    ret v
+  end
+  if node.kind == "list"
+    var v = bornDbgNewVal("list")
+    for kid in node.kids
+      push(v.kids, bornDbgEval(kid, vars))
+    end
+    v.shown = len(v.kids)
+    v.total = len(v.kids)
+    ret v
+  end
+  if node.kind == "ident"
+    ret bornDbgFindVar(vars, node.name)
+  end
+  if node.kind == "field"
+    var obj = bornDbgEval(node.kids[0], vars)
+    if obj.kind != "record"
+      bornDbgExprFail("cannot read field '" + node.name + "' of a " + obj.kind + " value")
+      ret bornDbgNewVal("int")
+    end
+    for i in 0..len(obj.kids)
+      if obj.keys[i] == node.name
+        ret obj.kids[i]
+      end
+    end
+    if obj.total < 0
+      bornDbgExprFail("record value was truncated by the snapshot depth cap")
+    else
+      bornDbgExprFail("type " + obj.typ + " has no field '" + node.name + "'")
+    end
+    ret bornDbgNewVal("int")
+  end
+  if node.kind == "index"
+    var obj = bornDbgEval(node.kids[0], vars)
+    var idx = bornDbgEval(node.kids[1], vars)
+    if obj.kind == "list" or obj.kind == "str"
+      if idx.kind != "int"
+        bornDbgExprFail("index must be int")
+        ret bornDbgNewVal("int")
+      end
+      if obj.kind == "str"
+        if idx.i < 0 or idx.i >= obj.total
+          bornDbgExprFail("string index out of bounds")
+          ret bornDbgNewVal("int")
+        end
+        if idx.i >= obj.shown
+          bornDbgExprFail("string was truncated in the snapshot at 4096 bytes")
+          ret bornDbgNewVal("int")
+        end
+        var v = bornDbgNewVal("str")
+        v.s = str.slice(obj.s, idx.i, idx.i + 1)
+        v.shown = 1
+        v.total = 1
+        v.typ = "str"
+        ret v
+      end
+      if idx.i < 0 or idx.i >= obj.total
+        bornDbgExprFail("list index out of bounds")
+        ret bornDbgNewVal("int")
+      end
+      if idx.i >= obj.shown
+        bornDbgExprFail("list was truncated in the snapshot at 64 items")
+        ret bornDbgNewVal("int")
+      end
+      ret obj.kids[idx.i]
+    end
+    if obj.kind == "map"
+      if idx.kind != "str"
+        bornDbgExprFail("map key must be str")
+        ret bornDbgNewVal("int")
+      end
+      for i in 0..len(obj.kids)
+        if obj.keys[i] == idx.s
+          ret obj.kids[i]
+        end
+      end
+      if obj.total > obj.shown
+        bornDbgExprFail("key not in the first 64 snapshot entries of the map")
+      else
+        bornDbgExprFail("map has no key " + bornDbgQuote(idx.s))
+      end
+      ret bornDbgNewVal("int")
+    end
+    bornDbgExprFail("cannot index a " + obj.kind + " value")
+    ret bornDbgNewVal("int")
+  end
+  if node.kind == "unary"
+    var v = bornDbgEval(node.kids[0], vars)
+    if node.name == "not"
+      if v.kind != "bool"
+        bornDbgExprFail("not needs a bool value")
+        ret bornDbgNewVal("bool")
+      end
+      var r = bornDbgNewVal("bool")
+      r.b = not v.b
+      r.typ = "bool"
+      ret r
+    end
+    if v.kind == "int"
+      var r = bornDbgNewVal("int")
+      r.i = 0 - v.i
+      r.typ = "int"
+      ret r
+    end
+    if v.kind == "float"
+      var r = bornDbgNewVal("float")
+      r.f = 0.0 - v.f
+      r.typ = "float"
+      ret r
+    end
+    bornDbgExprFail("cannot negate a " + v.kind + " value")
+    ret bornDbgNewVal("int")
+  end
+  if node.kind == "call"
+    ret bornDbgEvalCall(node, vars)
+  end
+  if node.kind == "binary"
+    ret bornDbgEvalBinary(node, vars)
+  end
+  bornDbgExprFail("bad expression")
+  ret bornDbgNewVal("int")
+end
+
+fun bornDbgEvalCall(node BornDbgExpr, vars list BornDbgVar) BornDbgVal
+  var name = node.name
+  if name != "len" and name != "str" and name != "int" and name != "float" and name != "has" and name != "keys"
+    bornDbgExprFail("calling '" + name + "' from the debugger is not supported (only len, str, int, float, has, keys)")
+    ret bornDbgNewVal("int")
+  end
+  var want = 1
+  if name == "has"
+    want = 2
+  end
+  if len(node.kids) != want
+    bornDbgExprFail(name + " takes " + str(want) + " argument(s) here")
+    ret bornDbgNewVal("int")
+  end
+  var arg = bornDbgEval(node.kids[0], vars)
+  if name == "len"
+    var r = bornDbgNewVal("int")
+    r.typ = "int"
+    if arg.kind == "str" or arg.kind == "list" or arg.kind == "map"
+      r.i = arg.total
+      if r.i < 0
+        r.i = arg.shown
+      end
+      ret r
+    end
+    bornDbgExprFail("len needs a str, list, or map value")
+    ret r
+  end
+  if name == "str"
+    var r = bornDbgNewVal("str")
+    r.typ = "str"
+    if arg.kind == "str"
+      r.s = arg.s
+    else if arg.kind == "int"
+      r.s = str(arg.i)
+    else if arg.kind == "float"
+      r.s = str(arg.f)
+    else if arg.kind == "bool"
+      r.s = str(arg.b)
+    else
+      bornDbgExprFail("str() cannot convert a " + arg.kind + " value here")
+      ret r
+    end
+    r.shown = len(r.s)
+    r.total = len(r.s)
+    ret r
+  end
+  if name == "int"
+    var r = bornDbgNewVal("int")
+    r.typ = "int"
+    if arg.kind == "int"
+      r.i = arg.i
+    else if arg.kind == "float"
+      r.i = int(arg.f)
+    else if arg.kind == "str"
+      r.i = int(arg.s)
+    else
+      bornDbgExprFail("int() cannot convert a " + arg.kind + " value here")
+    end
+    ret r
+  end
+  if name == "float"
+    var r = bornDbgNewVal("float")
+    r.typ = "float"
+    if arg.kind == "float"
+      r.f = arg.f
+    else if arg.kind == "int"
+      r.f = float(arg.i)
+    else if arg.kind == "str"
+      r.f = float(arg.s)
+    else
+      bornDbgExprFail("float() cannot convert a " + arg.kind + " value here")
+    end
+    ret r
+  end
+  if name == "keys"
+    var r = bornDbgNewVal("list")
+    if arg.kind != "map"
+      bornDbgExprFail("keys needs a map value")
+      ret r
+    end
+    for k in arg.keys
+      var kv = bornDbgNewVal("str")
+      kv.s = k
+      kv.shown = len(k)
+      kv.total = len(k)
+      kv.typ = "str"
+      push(r.kids, kv)
+    end
+    r.shown = len(r.kids)
+    r.total = arg.total
+    ret r
+  end
+  // has(map, key)
+  var key = bornDbgEval(node.kids[1], vars)
+  var r = bornDbgNewVal("bool")
+  r.typ = "bool"
+  if arg.kind != "map" or key.kind != "str"
+    bornDbgExprFail("has needs a map and a str key")
+    ret r
+  end
+  for k in arg.keys
+    if k == key.s
+      r.b = true
+      ret r
+    end
+  end
+  if arg.total > arg.shown
+    bornDbgExprFail("map was truncated in the snapshot at 64 entries; has() cannot be sure")
+  end
+  ret r
+end
+
+fun bornDbgEvalBinary(node BornDbgExpr, vars list BornDbgVar) BornDbgVal
+  var op = node.name
+  if op == "and" or op == "or"
+    var left = bornDbgEval(node.kids[0], vars)
+    if left.kind != "bool"
+      bornDbgExprFail(op + " needs bool values")
+      ret bornDbgNewVal("bool")
+    end
+    if op == "and" and not left.b
+      ret left
+    end
+    if op == "or" and left.b
+      ret left
+    end
+    var right = bornDbgEval(node.kids[1], vars)
+    if right.kind != "bool"
+      bornDbgExprFail(op + " needs bool values")
+      ret bornDbgNewVal("bool")
+    end
+    ret right
+  end
+  var a = bornDbgEval(node.kids[0], vars)
+  var b = bornDbgEval(node.kids[1], vars)
+  if op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">="
+    var r = bornDbgNewVal("bool")
+    r.typ = "bool"
+    var cmp = 0
+    var comparable = true
+    if bornDbgIsNum(a) and bornDbgIsNum(b)
+      var fa = bornDbgAsFloat(a)
+      var fb = bornDbgAsFloat(b)
+      if a.kind == "int" and b.kind == "int"
+        if a.i < b.i
+          cmp = -1
+        else if a.i > b.i
+          cmp = 1
+        end
+      else if fa < fb
+        cmp = -1
+      else if fa > fb
+        cmp = 1
+      end
+    else if a.kind == "str" and b.kind == "str"
+      if a.s < b.s
+        cmp = -1
+      else if a.s > b.s
+        cmp = 1
+      end
+    else if a.kind == "bool" and b.kind == "bool" and (op == "==" or op == "!=")
+      if a.b != b.b
+        cmp = 1
+      end
+    else
+      comparable = false
+    end
+    if not comparable
+      bornDbgExprFail("cannot compare " + a.kind + " and " + b.kind + " with " + op)
+      ret r
+    end
+    if op == "=="
+      r.b = cmp == 0
+    else if op == "!="
+      r.b = cmp != 0
+    else if op == "<"
+      r.b = cmp < 0
+    else if op == ">"
+      r.b = cmp > 0
+    else if op == "<="
+      r.b = cmp <= 0
+    else
+      r.b = cmp >= 0
+    end
+    ret r
+  end
+  if op == "+" and a.kind == "str" and b.kind == "str"
+    var r = bornDbgNewVal("str")
+    r.s = a.s + b.s
+    r.shown = len(r.s)
+    r.total = len(r.s)
+    r.typ = "str"
+    ret r
+  end
+  if not bornDbgIsNum(a) or not bornDbgIsNum(b)
+    bornDbgExprFail("cannot use '" + op + "' on " + a.kind + " and " + b.kind)
+    ret bornDbgNewVal("int")
+  end
+  if op == "%"
+    if a.kind != "int" or b.kind != "int"
+      bornDbgExprFail("% works on int values")
+      ret bornDbgNewVal("int")
+    end
+    if b.i == 0
+      bornDbgExprFail("division by zero")
+      ret bornDbgNewVal("int")
+    end
+    var r = bornDbgNewVal("int")
+    r.i = a.i % b.i
+    r.typ = "int"
+    ret r
+  end
+  if a.kind == "float" or b.kind == "float"
+    var fa = bornDbgAsFloat(a)
+    var fb = bornDbgAsFloat(b)
+    var r = bornDbgNewVal("float")
+    r.typ = "float"
+    if op == "+"
+      r.f = fa + fb
+    else if op == "-"
+      r.f = fa - fb
+    else if op == "*"
+      r.f = fa * fb
+    else if op == "/"
+      if fb == 0.0
+        bornDbgExprFail("division by zero")
+        ret r
+      end
+      r.f = fa / fb
+    end
+    ret r
+  end
+  var r = bornDbgNewVal("int")
+  r.typ = "int"
+  if op == "+"
+    r.i = a.i + b.i
+  else if op == "-"
+    r.i = a.i - b.i
+  else if op == "*"
+    r.i = a.i * b.i
+  else if op == "/"
+    if b.i == 0
+      bornDbgExprFail("division by zero")
+      ret r
+    end
+    r.i = a.i / b.i
+  end
+  ret r
+end
+
+// Evaluate text against vars. On failure bornDbgExprErr holds the
+// message and the result is a dummy int.
+fun bornDbgEvalText(text str, vars list BornDbgVar) BornDbgVal
+  bornDbgExprErr = ""
+  bornDbgTokenize(text)
+  if bornDbgExprErr != ""
+    ret bornDbgNewVal("int")
+  end
+  var node = bornDbgParseExpr()
+  if bornDbgExprErr == "" and bornDbgTokKindPeek() != "eof"
+    bornDbgExprFail("unexpected '" + bornDbgTokPeek() + "' after expression")
+  end
+  if bornDbgExprErr != ""
+    ret bornDbgNewVal("int")
+  end
+  ret bornDbgEval(node, vars)
+end
+
+// ---------------------------------------------------------- prompt
+
+fun bornDbgSourceLines(file str) list str
+  var empty list str = []
+  if not has(bornDbgSources, file)
+    ret empty
+  end
+  ret str.split(bornDbgSources[file], "\n")
+end
+
+fun bornDbgShowLine(file str, line int)
+  var lines = bornDbgSourceLines(file)
+  if line >= 1 and line <= len(lines)
+    bornDbgOut("=> " + str(line) + "  " + str.trim(lines[line - 1]))
+  end
+end
+
+fun bornDbgCurrentVars() list BornDbgVar
+  var empty list BornDbgVar = []
+  if len(bornDbgFrameLocals) == 0
+    ret empty
+  end
+  ret bornDbgParseLocals(bornDbgFrameLocals[len(bornDbgFrameLocals) - 1])
+end
+
+fun bornDbgShowBacktrace()
+  if len(bornDbgFrameId) == 0
+    bornDbgOut("(no frames; the error happened before start ran)")
+    ret
+  end
+  var depth = len(bornDbgFrameId) - 1
+  var n = 0
+  while depth >= 0
+    var site = bornDbgFrameSite[depth]
+    var where = ""
+    if site >= 0 and site < len(bornDbgSiteFile)
+      where = " at " + bornDbgSiteFile[site] + ":" + str(bornDbgSiteLine[site])
+    end
+    bornDbgOut("#" + str(n) + " " + bornDbgFrameFunc[depth] + where)
+    depth -= 1
+    n += 1
+  end
+end
+
+fun bornDbgShowList(file str, center int)
+  var lines = bornDbgSourceLines(file)
+  if len(lines) == 0
+    bornDbgOut("no source available for " + file)
+    ret
+  end
+  var first = center - 5
+  if first < 1
+    first = 1
+  end
+  var last = center + 5
+  if last > len(lines)
+    last = len(lines)
+  end
+  var currentLine = -1
+  var currentFile = ""
+  if len(bornDbgFrameSite) > 0
+    var site = bornDbgFrameSite[len(bornDbgFrameSite) - 1]
+    if site >= 0 and site < len(bornDbgSiteFile)
+      currentFile = bornDbgSiteFile[site]
+      currentLine = bornDbgSiteLine[site]
+    end
+  end
+  for n in first..=last
+    var mark = "  "
+    if file == currentFile and n == currentLine
+      mark = "=>"
+    end
+    var bp = " "
+    for i in 0..len(bornDbgBreakId)
+      if bornDbgBreakFile[i] == file and bornDbgBreakLine[i] == n
+        bp = "*"
+      end
+    end
+    bornDbgOut(mark + bp + bornDbgPadLeft(str(n), 5) + "  " + lines[n - 1])
+  end
+end
+
+fun bornDbgShowBreakpoints()
+  if len(bornDbgBreakId) == 0
+    bornDbgOut("no breakpoints")
+    ret
+  end
+  for i in 0..len(bornDbgBreakId)
+    var text = "Breakpoint " + str(bornDbgBreakId[i]) + " at " + bornDbgBreakFile[i] + ":" + str(bornDbgBreakLine[i])
+    if bornDbgBreakCond[i] != ""
+      text += " if " + bornDbgBreakCond[i]
+    end
+    bornDbgOut(text)
+  end
+end
+
+fun bornDbgShowHelp()
+  bornDbgOut("Commands:")
+  bornDbgOut("  break <line> | break <file>:<line> | break <function> [if <expr>]")
+  bornDbgOut("  breakpoints            list breakpoints (also: info breakpoints)")
+  bornDbgOut("  delete <id>            remove a breakpoint")
+  bornDbgOut("  clear <line> | clear <file>:<line>")
+  bornDbgOut("  run, continue (c)      run until the next breakpoint")
+  bornDbgOut("  step (s)               step into the next statement")
+  bornDbgOut("  next (n)               step over calls to the next statement")
+  bornDbgOut("  finish (fin)           run until this function returns")
+  bornDbgOut("  print <expr> (p)       print a variable or expression")
+  bornDbgOut("  locals                 show parameters and local variables")
+  bornDbgOut("  globals                show global variables")
+  bornDbgOut("  backtrace (bt, where)  show the call stack")
+  bornDbgOut("  list [line | file:line]  show source around a line")
+  bornDbgOut("  frame                  show the current location")
+  bornDbgOut("  help (h)               this text")
+  bornDbgOut("  quit (q)               exit the program now")
+  bornDbgOut("An empty line repeats step/next/finish/continue.")
+end
+
+fun bornDbgSplitCommand(line str) list str
+  // Returns [command, rest].
+  var text = str.trim(line)
+  var idx = str.indexOf(text, " ")
+  var tab = str.indexOf(text, "\t")
+  if tab >= 0 and (idx < 0 or tab < idx)
+    idx = tab
+  end
+  var result list str = []
+  if idx < 0
+    push(result, text)
+    push(result, "")
+    ret result
+  end
+  push(result, str.slice(text, 0, idx))
+  push(result, str.trim(str.slice(text, idx + 1, len(text))))
+  ret result
+end
+
+// The prompt loop. Returns when the user picks a resume action
+// (mode/target depth are set); quit and end-of-input exit or
+// detach directly. In the error state any resume action exits
+// with code 1, because the program cannot continue past an
+// uncaught error.
+fun bornDbgRepl()
+  while true
+    os.writeStdout("(born-debug) ")
+    var line = bornDbgReadLine()
+    if line == str.char(0) + "eof"
+      bornDbgOut("")
+      if bornDbgErrorMsg != ""
+        os.exit(1)
+      end
+      bornDbgOut("born-debug: end of input, running to completion")
+      bornDbgDetached = true
+      bornDbgMode = 0
+      ret
+    end
+    var parts = bornDbgSplitCommand(line)
+    var cmd = parts[0]
+    var arg = parts[1]
+    if cmd == ""
+      cmd = bornDbgLastCmd
+      if cmd == ""
+        continue
+      end
+    end
+    if cmd == "help" or cmd == "h"
+      bornDbgShowHelp()
+      continue
+    end
+    if cmd == "quit" or cmd == "q"
+      if bornDbgErrorMsg != ""
+        os.exit(1)
+      end
+      os.exit(0)
+    end
+    if cmd == "break" or cmd == "b"
+      if arg == ""
+        bornDbgShowBreakpoints()
+        continue
+      end
+      var spec = arg
+      var cond = ""
+      var ifIdx = str.indexOf(arg, " if ")
+      if ifIdx > 0
+        spec = str.trim(str.slice(arg, 0, ifIdx))
+        cond = str.trim(str.slice(arg, ifIdx + 4, len(arg)))
+      end
+      var msg = bornDbgParseLocation(spec, cond)
+      if msg == ""
+        bornDbgOut("no statement at '" + spec + "' (breakpoints need a line with a statement; try 'list')")
+      else
+        bornDbgOut(msg)
+      end
+      continue
+    end
+    if cmd == "breakpoints" or (cmd == "info" and arg == "breakpoints")
+      bornDbgShowBreakpoints()
+      continue
+    end
+    if cmd == "delete" or cmd == "d"
+      var id = bornDbgParseUint(arg)
+      var found = false
+      var keepId list int = []
+      var keepFile list str = []
+      var keepLine list int = []
+      var keepCond list str = []
+      for i in 0..len(bornDbgBreakId)
+        if bornDbgBreakId[i] == id
+          found = true
+        else
+          push(keepId, bornDbgBreakId[i])
+          push(keepFile, bornDbgBreakFile[i])
+          push(keepLine, bornDbgBreakLine[i])
+          push(keepCond, bornDbgBreakCond[i])
+        end
+      end
+      bornDbgBreakId = keepId
+      bornDbgBreakFile = keepFile
+      bornDbgBreakLine = keepLine
+      bornDbgBreakCond = keepCond
+      if found
+        bornDbgOut("Deleted breakpoint " + str(id))
+      else
+        bornDbgOut("no breakpoint " + arg)
+      end
+      continue
+    end
+    if cmd == "clear"
+      // Resolve like break, then remove matches there.
+      var before = len(bornDbgBreakId)
+      var probe = bornDbgParseLocation(arg, "")
+      if probe == ""
+        bornDbgOut("no statement at '" + arg + "'")
+        continue
+      end
+      var addedId = bornDbgBreakId[len(bornDbgBreakId) - 1]
+      var file = bornDbgBreakFile[len(bornDbgBreakFile) - 1]
+      var lineNo = bornDbgBreakLine[len(bornDbgBreakLine) - 1]
+      var keepId list int = []
+      var keepFile list str = []
+      var keepLine list int = []
+      var keepCond list str = []
+      for i in 0..len(bornDbgBreakId)
+        if bornDbgBreakId[i] != addedId and not (bornDbgBreakFile[i] == file and bornDbgBreakLine[i] == lineNo)
+          push(keepId, bornDbgBreakId[i])
+          push(keepFile, bornDbgBreakFile[i])
+          push(keepLine, bornDbgBreakLine[i])
+          push(keepCond, bornDbgBreakCond[i])
+        end
+      end
+      bornDbgBreakId = keepId
+      bornDbgBreakFile = keepFile
+      bornDbgBreakLine = keepLine
+      bornDbgBreakCond = keepCond
+      bornDbgOut("Cleared " + str(before - len(bornDbgBreakId)) + " breakpoint(s) at " + file + ":" + str(lineNo))
+      continue
+    end
+    if cmd == "print" or cmd == "p"
+      if arg == ""
+        bornDbgOut("print needs a variable or expression, like: print total")
+        continue
+      end
+      var vars = bornDbgCurrentVars()
+      var value = bornDbgEvalText(arg, vars)
+      if bornDbgExprErr != ""
+        bornDbgOut("error: " + bornDbgExprErr)
+      else
+        bornDbgOut(arg + " = " + bornDbgFormatVal(value, 0))
+      end
+      continue
+    end
+    if cmd == "locals" or cmd == "globals"
+      var vars = bornDbgCurrentVars()
+      var shown = 0
+      for v in vars
+        var isGlobal = v.scope == "global"
+        if (cmd == "globals") == isGlobal
+          bornDbgOut(v.name + " (" + v.typ + ") = " + bornDbgFormatVal(v.val, 0))
+          shown += 1
+        end
+      end
+      if shown == 0
+        bornDbgOut("(none)")
+      end
+      continue
+    end
+    if cmd == "backtrace" or cmd == "bt" or cmd == "where"
+      bornDbgShowBacktrace()
+      continue
+    end
+    if cmd == "frame"
+      if len(bornDbgFrameSite) > 0
+        var site = bornDbgFrameSite[len(bornDbgFrameSite) - 1]
+        bornDbgOut(bornDbgFrameFunc[len(bornDbgFrameFunc) - 1] + " at " + bornDbgSiteFile[site] + ":" + str(bornDbgSiteLine[site]))
+        bornDbgShowLine(bornDbgSiteFile[site], bornDbgSiteLine[site])
+      else
+        bornDbgOut("(no frame)")
+      end
+      continue
+    end
+    if cmd == "list" or cmd == "l"
+      var file = ""
+      var center = -1
+      if len(bornDbgFrameSite) > 0
+        var site = bornDbgFrameSite[len(bornDbgFrameSite) - 1]
+        file = bornDbgSiteFile[site]
+        center = bornDbgSiteLine[site]
+      end
+      if arg != ""
+        var asLine = bornDbgParseUint(arg)
+        if asLine > 0
+          center = asLine
+        else
+          var colon = -1
+          for i in 0..len(arg)
+            if str.byte(arg, i) == 58
+              colon = i
+            end
+          end
+          var tailLine = -1
+          if colon > 0
+            tailLine = bornDbgParseUint(str.slice(arg, colon + 1, len(arg)))
+          end
+          if colon > 0 and tailLine > 0
+            var resolved = bornDbgResolveFile(str.slice(arg, 0, colon))
+            if resolved != ""
+              file = resolved
+              center = tailLine
+            end
+          end
+        end
+      end
+      if file == "" or center < 0
+        bornDbgOut("list needs a line, like: list 12")
+      else
+        bornDbgShowList(file, center)
+      end
+      continue
+    end
+    if cmd == "continue" or cmd == "c" or cmd == "run" or cmd == "r" or cmd == "step" or cmd == "s" or cmd == "next" or cmd == "n" or cmd == "finish" or cmd == "fin"
+      if bornDbgErrorMsg != ""
+        bornDbgOut("the program cannot continue past an uncaught error; exiting")
+        os.exit(1)
+      end
+      var depth = len(bornDbgFrameId)
+      if cmd == "step" or cmd == "s"
+        bornDbgMode = 1
+        bornDbgLastCmd = "step"
+      else if cmd == "next" or cmd == "n"
+        bornDbgMode = 2
+        bornDbgTargetDepth = depth
+        bornDbgLastCmd = "next"
+      else if cmd == "finish" or cmd == "fin"
+        bornDbgMode = 3
+        bornDbgTargetDepth = depth
+        bornDbgLastCmd = "finish"
+      else
+        bornDbgMode = 0
+        bornDbgLastCmd = "continue"
+      end
+      ret
+    end
+    bornDbgOut("unknown command '" + cmd + "' (type 'help')")
+  end
+end
+
+fun bornDbgAnnounce(reason str, site int)
+  var where = ""
+  if site >= 0 and site < len(bornDbgSiteFile)
+    where = " at " + bornDbgSiteFile[site] + ":" + str(bornDbgSiteLine[site])
+    if len(bornDbgFrameFunc) > 0
+      where += " in " + bornDbgFrameFunc[len(bornDbgFrameFunc) - 1]
+    end
+  end
+  bornDbgOut("Stopped: " + reason + where)
+  if site >= 0 and site < len(bornDbgSiteFile)
+    bornDbgShowLine(bornDbgSiteFile[site], bornDbgSiteLine[site])
+  end
+end
+
+// ---------------------------------------------------------- hooks
+
+fun bornDbgEnter(funcName str, site int) int
+  bornDbgLock()
+  bornDbgInit()
+  if funcName == "start"
+    bornDbgGlobalsReady = true
+  end
+  var id = bornDbgNextFrameId
+  bornDbgNextFrameId += 1
+  push(bornDbgFrameId, id)
+  push(bornDbgFrameFunc, funcName)
+  push(bornDbgFrameSite, site)
+  push(bornDbgFrameLocals, "")
+  bornDbgUnlock()
+  ret id
+end
+
+fun bornDbgPopTo(frameId int, inclusive bool)
+  var idx = -1
+  for i in 0..len(bornDbgFrameId)
+    if bornDbgFrameId[i] == frameId
+      idx = i
+    end
+  end
+  if idx < 0
+    ret
+  end
+  var keep = idx + 1
+  if inclusive
+    keep = idx
+  end
+  while len(bornDbgFrameId) > keep
+    var last = len(bornDbgFrameId) - 1
+    var ids list int = []
+    var funcs list str = []
+    var sites list int = []
+    var locals list str = []
+    for i in 0..last
+      push(ids, bornDbgFrameId[i])
+      push(funcs, bornDbgFrameFunc[i])
+      push(sites, bornDbgFrameSite[i])
+      push(locals, bornDbgFrameLocals[i])
+    end
+    bornDbgFrameId = ids
+    bornDbgFrameFunc = funcs
+    bornDbgFrameSite = sites
+    bornDbgFrameLocals = locals
+  end
+end
+
+fun bornDbgExit(frameId int)
+  bornDbgLock()
+  bornDbgPopTo(frameId, true)
+  bornDbgUnlock()
+end
+
+fun bornDbgHook(site int, frameId int, locals str)
+  bornDbgLock()
+  bornDbgInit()
+  if bornDbgDetached
+    bornDbgUnlock()
+    ret
+  end
+  // Make this frame the top: frames above it have returned or
+  // unwound through a caught error. A missing frame (worker
+  // thread interleaving) is pushed back.
+  var found = false
+  for id in bornDbgFrameId
+    if id == frameId
+      found = true
+    end
+  end
+  if found
+    bornDbgPopTo(frameId, false)
+  else
+    push(bornDbgFrameId, frameId)
+    push(bornDbgFrameFunc, bornDbgSiteFunc[site])
+    push(bornDbgFrameSite, site)
+    push(bornDbgFrameLocals, locals)
+  end
+  var top = len(bornDbgFrameId) - 1
+  bornDbgFrameSite[top] = site
+  bornDbgFrameLocals[top] = locals
+  var depth = len(bornDbgFrameId)
+  var duplicate = site == bornDbgPrevSite and depth == bornDbgPrevDepth
+  var loopEndAfterHead = false
+  if bornDbgSiteKind[site] == "loop-end" and bornDbgPrevSite >= 0 and bornDbgPrevDepth == depth
+    if bornDbgSiteKind[bornDbgPrevSite] == "stmt" and bornDbgSiteFile[bornDbgPrevSite] == bornDbgSiteFile[site] and bornDbgSiteLine[bornDbgPrevSite] == bornDbgSiteLine[site]
+      loopEndAfterHead = true
+    end
+  end
+  bornDbgPrevSite = site
+  bornDbgPrevDepth = depth
+  if duplicate or loopEndAfterHead
+    bornDbgUnlock()
+    ret
+  end
+  var reason = ""
+  if not bornDbgStarted
+    bornDbgStarted = true
+    reason = "entry (type 'help' for commands; set breakpoints, then 'run')"
+  end
+  if reason == ""
+    for i in 0..len(bornDbgBreakId)
+      if bornDbgBreakFile[i] == bornDbgSiteFile[site] and bornDbgBreakLine[i] == bornDbgSiteLine[site]
+        if bornDbgBreakCond[i] == ""
+          reason = "breakpoint " + str(bornDbgBreakId[i])
+          break
+        end
+        var vars = bornDbgParseLocals(locals)
+        var value = bornDbgEvalText(bornDbgBreakCond[i], vars)
+        if bornDbgExprErr != ""
+          reason = "breakpoint " + str(bornDbgBreakId[i]) + " condition error: " + bornDbgExprErr
+          break
+        end
+        if value.kind == "bool" and value.b
+          reason = "breakpoint " + str(bornDbgBreakId[i])
+          break
+        end
+        if value.kind != "bool"
+          reason = "breakpoint " + str(bornDbgBreakId[i]) + " condition is not bool"
+          break
+        end
+      end
+    end
+  end
+  if reason == ""
+    if bornDbgMode == 1
+      reason = "step"
+    else if bornDbgMode == 2 and depth <= bornDbgTargetDepth
+      reason = "next"
+    else if bornDbgMode == 3 and depth < bornDbgTargetDepth
+      reason = "finish"
+    end
+  end
+  if reason == ""
+    bornDbgUnlock()
+    ret
+  end
+  bornDbgMode = 0
+  bornDbgAnnounce(reason, site)
+  bornDbgRepl()
+  bornDbgUnlock()
+end
+
+// Registered with the runtime at startup in debug builds.
+// Runs on the main thread when an uncaught fail or checked
+// runtime error would otherwise print "runtime error: ..." and
+// exit 1. The prompt can inspect the last snapshot of every
+// frame; resuming exits with code 1.
+fun bornDbgErrorTrap(msg str)
+  bornDbgLock()
+  bornDbgInit()
+  bornDbgErrorMsg = msg
+  var site = -1
+  if len(bornDbgFrameSite) > 0
+    site = bornDbgFrameSite[len(bornDbgFrameSite) - 1]
+  end
+  bornDbgAnnounce("runtime error: " + msg, site)
+  bornDbgOut("The program cannot continue past this error. Inspect with print/locals/backtrace, then continue or quit to exit with code 1.")
+  bornDbgRepl()
+  os.exit(1)
+end

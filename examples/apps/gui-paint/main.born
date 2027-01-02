@@ -1,0 +1,163 @@
+// Born GUI Paint + Bounce: layout containers, a PNG image, menus,
+// a timer, and a pixel canvas in one poll loop (Born 2.13.0).
+// Paint mode: drag on the canvas. Bounce mode (Game menu): move
+// the paddle with the mouse or Left/Right arrow keys, keep the
+// ball up. Run from this folder so logo.png is found.
+// Build: born build main.born -o gui-paint
+// Windows: born build main.born --target windows -o gui-paint.exe
+import gui
+
+start
+  gui.window("Born Paint", 640, 520)
+  var fileMenu = gui.menu("File")
+  var clearItem = gui.menuItem(fileMenu, "Clear canvas")
+  gui.menuSeparator(fileMenu)
+  var quitItem = gui.menuItem(fileMenu, "Quit")
+  var colorMenu = gui.menu("Color")
+  var redItem = gui.menuItem(colorMenu, "Red")
+  var greenItem = gui.menuItem(colorMenu, "Green")
+  var blueItem = gui.menuItem(colorMenu, "Blue")
+  var yellowItem = gui.menuItem(colorMenu, "Yellow")
+  var gameMenu = gui.menu("Game")
+  var bounceItem = gui.menuItem(gameMenu, "Bounce mode")
+  var paintItem = gui.menuItem(gameMenu, "Paint mode")
+
+  var page = gui.col(0, 28, 12, 10)
+  var toolbar = gui.row(0, 0, 0, 8)
+  gui.add(page, toolbar)
+  try
+    var logo = gui.loadImage("logo.png")
+    var logoView = gui.image(logo, 0, 0, 38, 38)
+    gui.add(toolbar, logoView)
+  else err
+    var noLogo = gui.label("(no logo.png)", 0, 0, 110, 38)
+    gui.add(toolbar, noLogo)
+  end
+  var redBtn = gui.button("Red", 0, 0, 70, 38)
+  var greenBtn = gui.button("Green", 0, 0, 80, 38)
+  var blueBtn = gui.button("Blue", 0, 0, 70, 38)
+  var clearBtn = gui.button("Clear", 0, 0, 70, 38)
+  gui.add(toolbar, redBtn)
+  gui.add(toolbar, greenBtn)
+  gui.add(toolbar, blueBtn)
+  gui.add(toolbar, clearBtn)
+  var canvas = gui.canvas(0, 0, 616, 380)
+  gui.add(page, canvas)
+  var status = gui.label("Drag to paint. Game menu starts Bounce.", 0, 0, 616, 24)
+  gui.add(page, status)
+  gui.canvasClear(canvas, 1053726)
+  gui.canvasText(canvas, 16, 16, "Born canvas", 15461375)
+  gui.redraw()
+
+  var color = 15680580
+  var lastX = -1
+  var lastY = -1
+  var bouncing = false
+  var ballX = 300
+  var ballY = 80
+  var ballVX = 4
+  var ballVY = 3
+  var paddleX = 258
+  var score = 0
+  var tick = gui.timer(16)
+  var running = true
+  while running and gui.poll()
+    if gui.menuClicked(quitItem)
+      running = false
+    end
+    if gui.menuClicked(clearItem) or gui.clicked(clearBtn)
+      gui.canvasClear(canvas, 1053726)
+      gui.redraw()
+    end
+    if gui.menuClicked(redItem) or gui.clicked(redBtn)
+      color = 15680580
+      gui.setText(status, "Color: red")
+    end
+    if gui.menuClicked(greenItem) or gui.clicked(greenBtn)
+      color = 5355163
+      gui.setText(status, "Color: green")
+    end
+    if gui.menuClicked(blueItem) or gui.clicked(blueBtn)
+      color = 4286945
+      gui.setText(status, "Color: blue")
+    end
+    if gui.menuClicked(yellowItem)
+      color = 16314059
+      gui.setText(status, "Color: yellow")
+    end
+    if gui.menuClicked(bounceItem)
+      bouncing = true
+      score = 0
+      ballX = 300
+      ballY = 80
+      gui.setText(status, "Bounce: mouse or arrow keys move the paddle")
+    end
+    if gui.menuClicked(paintItem)
+      bouncing = false
+      gui.canvasClear(canvas, 1053726)
+      gui.redraw()
+      gui.setText(status, "Drag to paint. Game menu starts Bounce.")
+    end
+    if not bouncing and gui.mouseDown()
+      var mx = gui.mouseX() - gui.x(canvas)
+      var my = gui.mouseY() - gui.y(canvas)
+      if mx >= 0 and my >= 0 and mx < gui.w(canvas) and my < gui.h(canvas)
+        if lastX >= 0
+          gui.canvasLine(canvas, lastX, lastY, mx, my, color)
+          gui.canvasCircle(canvas, mx, my, 4, color)
+        end
+        lastX = mx
+        lastY = my
+        gui.redraw()
+      end
+    end
+    if not gui.mouseDown()
+      lastX = -1
+      lastY = -1
+    end
+    if bouncing and gui.timerFired(tick)
+      if gui.keyHeld(1001)
+        paddleX -= 8
+      end
+      if gui.keyHeld(1002)
+        paddleX += 8
+      end
+      if gui.mouseX() > gui.x(canvas) and gui.mouseX() < gui.x(canvas) + gui.w(canvas)
+        paddleX = gui.mouseX() - gui.x(canvas) - 50
+      end
+      if paddleX < 0
+        paddleX = 0
+      end
+      if paddleX > gui.w(canvas) - 100
+        paddleX = gui.w(canvas) - 100
+      end
+      ballX += ballVX
+      ballY += ballVY
+      if ballX < 12 or ballX > gui.w(canvas) - 12
+        ballVX = 0 - ballVX
+        ballX += ballVX
+      end
+      if ballY < 12
+        ballVY = 0 - ballVY
+        ballY += ballVY
+      end
+      if ballY > gui.h(canvas) - 36 and ballX > paddleX and ballX < paddleX + 100 and ballVY > 0
+        ballVY = 0 - ballVY
+        score += 1
+        gui.setText(status, "Score: {score}")
+      end
+      if ballY > gui.h(canvas) - 12
+        ballY = 80
+        ballVY = 3
+        score = 0
+        gui.setText(status, "Missed. Score reset.")
+      end
+      gui.canvasClear(canvas, 1053726)
+      gui.canvasCircle(canvas, ballX, ballY, 12, 16314059)
+      gui.canvasRect(canvas, paddleX, gui.h(canvas) - 24, 100, 12, 5355163)
+      gui.canvasText(canvas, 16, 16, "Score {score}", 15461375)
+      gui.redraw()
+    end
+  end
+  gui.close()
+end

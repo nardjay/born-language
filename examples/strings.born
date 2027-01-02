@@ -1,5 +1,7 @@
-// String tools with the str module. Strings are bytes: upper/lower
-// and trim handle ASCII; UTF-8 text passes through unchanged.
+// String tools with the str module. Strings are bytes: len counts
+// bytes and the byte tools match byte sequences, so UTF-8 text
+// passes through unchanged. The str.char* tools (2.11.0) count
+// Unicode code points, and upper/lower handle ASCII and Latin-1.
 // Build and run:
 //   born build strings.born
 //   ./strings
@@ -17,4 +19,12 @@ start
   out str.startsWith("hello", "he")
   out str.endsWith("hello", "lo")
   out str.lower("BORN")
+  var text = "Kumusta 😀 ñ"
+  out len(text)
+  out str.charLen(text)
+  out str.charAt(text, 8)
+  out str.charSlice(text, 0, 7)
+  out str.reverse("ab😀é")
+  out str.upper("café ñandú")
+  out str.validUtf8(text)
 end

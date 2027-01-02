@@ -545,56 +545,256 @@ fun ciEqCstr(s int, lit str) bool
   ret true
 end
 
-fun dnsResolve(host int, ip int) bool
-  if parseIpv4(host, ip)
-    ret true
+// Parse an IPv6 literal (no brackets, no zone id) into 16 bytes.
+fun parseIpv6(s int, ip int) bool
+  var groups int = gcAllocCommon(64, 8, 1)
+  var n int = 0
+  var dc int = -1
+  var p int = s
+  memSet(ip, 0, 16)
+  if raw.load8(p) == 58
+    if raw.load8(p + 1) != 58
+      ret false
+    end
+    dc = 0
+    p += 2
+    if raw.load8(p) == 0
+      ret true
+    end
   end
-  if ciEqCstr(host, "localhost") or ciEqCstr(host, "localhost.")
-    raw.store8(ip, 127)
-    raw.store8(ip + 1, 0)
-    raw.store8(ip + 2, 0)
-    raw.store8(ip + 3, 1)
-    ret true
+  while raw.load8(p) != 0
+    // Embedded IPv4 tail: the rest must be a dotted quad.
+    var hasDot bool = false
+    var q int = p
+    while raw.load8(q) != 0 and raw.load8(q) != 58
+      if raw.load8(q) == 46
+        hasDot = true
+      end
+      q += 1
+    end
+    if hasDot
+      var v4 int = gcAllocCommon(16, 8, 1)
+      if not parseIpv4(p, v4) or n > 6
+        ret false
+      end
+      raw.store64(groups + n * 8, raw.shl(raw.load8(v4), 8) + raw.load8(v4 + 1))
+      raw.store64(groups + (n + 1) * 8, raw.shl(raw.load8(v4 + 2), 8) + raw.load8(v4 + 3))
+      n += 2
+      p += cstrLen(p)
+      break
+    end
+    var val int = 0
+    var digits int = 0
+    while true
+      var c int = raw.load8(p)
+      var hv int = -1
+      if c >= 48 and c <= 57
+        hv = c - 48
+      else if c >= 97 and c <= 102
+        hv = c - 87
+      else if c >= 65 and c <= 70
+        hv = c - 55
+      end
+      if hv < 0
+        break
+      end
+      val = val * 16 + hv
+      digits += 1
+      if digits > 4
+        ret false
+      end
+      p += 1
+    end
+    if digits == 0 or n >= 8
+      ret false
+    end
+    raw.store64(groups + n * 8, val)
+    n += 1
+    if raw.load8(p) == 0
+      break
+    end
+    if raw.load8(p) != 58
+      ret false
+    end
+    if raw.load8(p + 1) == 58
+      if dc >= 0
+        ret false
+      end
+      dc = n
+      p += 2
+      if raw.load8(p) == 0
+        break
+      end
+    else
+      p += 1
+      if raw.load8(p) == 0
+        ret false
+      end
+    end
   end
-  var ns int = gcAllocCommon(16, 8, 1)
-  raw.store8(ns, 8)
-  raw.store8(ns + 1, 8)
-  raw.store8(ns + 2, 8)
-  raw.store8(ns + 3, 8)
-  var path int = strFromCstr(litBytes("/etc/resolv.conf"))
+  if dc < 0 and n != 8
+    ret false
+  end
+  if dc >= 0 and n >= 8
+    ret false
+  end
+  var outIdx int = 0
+  var i int = 0
+  while i < n
+    if dc >= 0 and i == dc
+      outIdx += 8 - n
+    end
+    var g int = raw.load64(groups + i * 8)
+    raw.store8(ip + outIdx * 2, raw.ushr(g, 8))
+    raw.store8(ip + outIdx * 2 + 1, raw.band(g, 255))
+    outIdx += 1
+    i += 1
+  end
+  ret true
+end
+
+fun hostIsIpLiteral(host int) bool
+  var buf int = gcAllocCommon(16, 8, 1)
+  ret parseIpv4(host, buf) or parseIpv6(host, buf)
+end
+
+// Candidate address list: 24-byte entries, family +0 (2 or 10),
+// address bytes +8 (4 or 16 used). At most 16 candidates.
+fun candAdd(outPtr int, count int, family int, addr int) int
+  if count >= 16
+    ret count
+  end
+  var i int = 0
+  while i < count
+    if raw.load64(outPtr + i * 24) == family and bytesEq(outPtr + i * 24 + 8, addr, 16)
+      ret count
+    end
+    i += 1
+  end
+  raw.store64(outPtr + count * 24, family)
+  memSet(outPtr + count * 24 + 8, 0, 16)
+  if family == 2
+    memCopy(outPtr + count * 24 + 8, addr, 4)
+  else
+    memCopy(outPtr + count * 24 + 8, addr, 16)
+  end
+  ret count + 1
+end
+
+// /etc/hosts lookup (both families, IPv6 first). Returns the
+// candidate count, 0 when the name is not in the file.
+fun hostsResolve(host int, outPtr int) int
   slotSuppressAdd(1)
-  var conf int = rt_fs_read(path)
+  var conf int = rt_fs_read(strFromCstr(litBytes("/etc/hosts")))
   slotSuppressAdd(0 - 1)
+  if strLen(conf) == 0
+    ret 0
+  end
+  var hostLen int = cstrLen(host)
+  if hostLen > 0 and raw.load8(host + hostLen - 1) == 46
+    hostLen -= 1
+  end
+  var found int = gcAllocCommon(16 * 24, 8, 1)
+  var foundCount int = 0
   var p int = strBytes(conf)
   var endPos int = p + strLen(conf)
-  var foundNs bool = false
-  while p < endPos and not foundNs
-    if endPos - p >= 10 and bytesEq(p, litBytes("nameserver"), 10)
-      p += 10
-      while p < endPos and (raw.load8(p) == 32 or raw.load8(p) == 9)
-        p += 1
+  while p < endPos
+    var lineEnd int = p
+    while lineEnd < endPos and raw.load8(lineEnd) != 10
+      lineEnd += 1
+    end
+    var q int = p
+    while q < lineEnd and (raw.load8(q) == 32 or raw.load8(q) == 9)
+      q += 1
+    end
+    if q < lineEnd and raw.load8(q) != 35
+      var tokEnd int = q
+      while tokEnd < lineEnd and raw.load8(tokEnd) != 32 and raw.load8(tokEnd) != 9
+        tokEnd += 1
       end
-      var buf int = gcAllocCommon(64, 8, 1)
-      var n int = 0
-      while p < endPos and raw.load8(p) != 10 and raw.load8(p) != 32 and raw.load8(p) != 9 and n < 63
-        raw.store8(buf + n, raw.load8(p))
-        n += 1
-        p += 1
-      end
-      raw.store8(buf + n, 0)
-      var parsed int = gcAllocCommon(16, 8, 1)
-      if parseIpv4(buf, parsed)
-        memCopy(ns, parsed, 4)
-        foundNs = true
+      var addrBuf int = gcAllocCommon(64, 8, 1)
+      var addrLen int = tokEnd - q
+      if addrLen > 0 and addrLen < 64
+        memCopy(addrBuf, q, addrLen)
+        raw.store8(addrBuf + addrLen, 0)
+        var ip int = gcAllocCommon(16, 8, 1)
+        var family int = 0
+        if parseIpv6(addrBuf, ip)
+          family = 10
+        else if parseIpv4(addrBuf, ip)
+          family = 2
+        end
+        if family != 0
+          var r int = tokEnd
+          var matched bool = false
+          while r < lineEnd and not matched
+            while r < lineEnd and (raw.load8(r) == 32 or raw.load8(r) == 9)
+              r += 1
+            end
+            if r >= lineEnd or raw.load8(r) == 35
+              break
+            end
+            var nameEnd int = r
+            while nameEnd < lineEnd and raw.load8(nameEnd) != 32 and raw.load8(nameEnd) != 9 and raw.load8(nameEnd) != 35
+              nameEnd += 1
+            end
+            if nameEnd - r == hostLen
+              var same bool = true
+              var k int = 0
+              while k < hostLen
+                var a int = raw.load8(r + k)
+                var b int = raw.load8(host + k)
+                if a >= 65 and a <= 90
+                  a += 32
+                end
+                if b >= 65 and b <= 90
+                  b += 32
+                end
+                if a != b
+                  same = false
+                end
+                k += 1
+              end
+              if same
+                matched = true
+              end
+            end
+            r = nameEnd
+          end
+          if matched
+            foundCount = candAdd(found, foundCount, family, ip)
+          end
+        end
       end
     end
-    while p < endPos and raw.load8(p) != 10
-      p += 1
-    end
-    if p < endPos
-      p += 1
-    end
+    p = lineEnd + 1
   end
+  // IPv6 candidates first, then IPv4 (connect falls back).
+  var count int = 0
+  var pass int = 0
+  while pass < 2
+    var want int = 10
+    if pass == 1
+      want = 2
+    end
+    var i int = 0
+    while i < foundCount
+      if raw.load64(found + i * 24) == want
+        count = candAdd(outPtr, count, want, found + i * 24 + 8)
+      end
+      i += 1
+    end
+    pass += 1
+  end
+  ret count
+end
+
+// One DNS query (A or AAAA) to one nameserver. Appends answers to
+// the candidate list. Returns the new count, -1 on timeout/error,
+// or -2 on NXDOMAIN. The response source, id, and question are
+// validated; CNAMEs are skipped (the resolver's answer section
+// normally carries the target's A/AAAA records too).
+fun dnsQuery(host int, qtype int, nsFamily int, nsAddr int, outPtr int, count int) int
   var dnsCount int = raw.atomicAdd(raw.addr(gDnsCounter), 1) + 1
   var mix int = rt_time_millis() * 2654435761
   mix = raw.bxor(mix, sys6(39, 0, 0, 0, 0, 0, 0) * 40503)
@@ -632,7 +832,7 @@ fun dnsResolve(host int, ip int) bool
     end
     var lab int = dot - hp
     if lab == 0 or lab > 63 or qn + lab + 6 > 512
-      ret false
+      ret -1
     end
     raw.store8(query + qn, lab)
     qn += 1
@@ -646,38 +846,47 @@ fun dnsResolve(host int, ip int) bool
   end
   raw.store8(query + qn, 0)
   qn += 1
+  raw.store8(query + qn, raw.ushr(qtype, 8))
+  qn += 1
+  raw.store8(query + qn, raw.band(qtype, 255))
+  qn += 1
   raw.store8(query + qn, 0)
   qn += 1
   raw.store8(query + qn, 1)
   qn += 1
-  raw.store8(query + qn, 0)
-  qn += 1
-  raw.store8(query + qn, 1)
-  qn += 1
-  var s int = sys6(41, 2, 2, 17, 0, 0, 0)
+  var s int = sys6(41, nsFamily, 2, 17, 0, 0, 0)
   if s < 0
-    ret false
+    ret -1
   end
-  var tv int = gcAllocCommon(16, 8, 1)
-  raw.store64(tv, 5)
-  raw.store64(tv + 8, 0)
-  sys6(54, s, 1, 20, tv, 16, 0)
-  var addr int = gcAllocCommon(16, 8, 1)
-  memSet(addr, 0, 16)
-  raw.store8(addr, 2)
+  var addr int = gcAllocCommon(32, 8, 1)
+  memSet(addr, 0, 32)
+  var addrLen int = 16
+  raw.store8(addr, nsFamily)
   raw.store8(addr + 3, 53)
-  memCopy(addr + 4, ns, 4)
-  var sent int = sys6(44, s, query, qn, 0, addr, 16)
+  if nsFamily == 2
+    memCopy(addr + 4, nsAddr, 4)
+  else
+    memCopy(addr + 8, nsAddr, 16)
+    addrLen = 28
+  end
+  // Connect the UDP socket so the kernel filters replies to this
+  // nameserver and port; the checks below are belt and braces.
+  if sys6(42, s, addr, addrLen, 0, 0, 0) != 0
+    sys6(3, s, 0, 0, 0, 0, 0)
+    ret -1
+  end
+  var sent int = sys6(44, s, query, qn, 0, 0, 0)
   while sent == -4
-    sent = sys6(44, s, query, qn, 0, addr, 16)
+    sent = sys6(44, s, query, qn, 0, 0, 0)
   end
   if sent < 0
     sys6(3, s, 0, 0, 0, 0, 0)
-    ret false
+    ret -1
   end
-  var resp int = gcAllocCommon(2048, 8, 1)
+  var resp int = gcAllocCommon(4096, 8, 1)
   var rn int = -1
-  var deadline int = rt_time_millis() + 5000
+  var deadline int = rt_time_millis() + 2500
+  var tv int = gcAllocCommon(16, 8, 1)
   while true
     var remain int = deadline - rt_time_millis()
     if remain <= 0
@@ -686,11 +895,7 @@ fun dnsResolve(host int, ip int) bool
     raw.store64(tv, remain / 1000)
     raw.store64(tv + 8, (remain % 1000) * 1000)
     sys6(54, s, 1, 20, tv, 16, 0)
-    var src int = gcAllocCommon(16, 8, 1)
-    memSet(src, 0, 16)
-    var srcLen int = gcAllocCommon(16, 8, 1)
-    raw.store32(srcLen, 16)
-    rn = sys6(45, s, resp, 2048, 0, src, srcLen)
+    rn = sys6(45, s, resp, 4096, 0, 0, 0)
     if rn == -4
       continue
     end
@@ -701,27 +906,25 @@ fun dnsResolve(host int, ip int) bool
     if rn < 12
       continue
     end
-    if raw.load8(src) != 2 or raw.load8(src + 2) != 0 or raw.load8(src + 3) != 53
-      continue
-    end
-    if not bytesEq(src + 4, ns, 4)
-      continue
-    end
     if raw.load8(resp) != raw.ushr(dnsId, 8) or raw.load8(resp + 1) != raw.band(dnsId, 255)
       continue
     end
     if raw.band(raw.load8(resp + 2), 128) == 0
       continue
     end
-    if raw.band(raw.load8(resp + 3), 15) != 0
+    var rcode int = raw.band(raw.load8(resp + 3), 15)
+    if rcode == 3
+      sys6(3, s, 0, 0, 0, 0, 0)
+      ret -2
+    end
+    if rcode != 0
       rn = -1
-      break
     end
     break
   end
   sys6(3, s, 0, 0, 0, 0, 0)
   if rn < 12
-    ret false
+    ret -1
   end
   var qd int = raw.shl(raw.load8(resp + 4), 8) + raw.load8(resp + 5)
   var an int = raw.shl(raw.load8(resp + 6), 8) + raw.load8(resp + 7)
@@ -742,48 +945,149 @@ fun dnsResolve(host int, ip int) bool
     end
     off += 4
     if off > rn
-      ret false
+      ret -1
     end
     i += 1
   end
   i = 0
   while i < an
     if off + 12 > rn
-      ret false
+      ret -1
     end
     if raw.band(raw.load8(resp + off), 192) == 192
       off += 2
     else
       while off < rn and raw.load8(resp + off) != 0
+        if raw.band(raw.load8(resp + off), 192) == 192
+          off += 1
+          break
+        end
         off += raw.load8(resp + off) + 1
       end
       off += 1
     end
     if off + 10 > rn
-      ret false
+      ret -1
     end
     var typ int = raw.shl(raw.load8(resp + off), 8) + raw.load8(resp + off + 1)
     var rdlen int = raw.shl(raw.load8(resp + off + 8), 8) + raw.load8(resp + off + 9)
     off += 10
     if off + rdlen > rn
-      ret false
+      ret -1
     end
     if typ == 1 and rdlen == 4
-      memCopy(ip, resp + off, 4)
-      ret true
+      count = candAdd(outPtr, count, 2, resp + off)
+    else if typ == 28 and rdlen == 16
+      count = candAdd(outPtr, count, 10, resp + off)
     end
     off += rdlen
     i += 1
   end
-  ret false
+  ret count
 end
 
-fun netConnect(host int, port int) int
+// Resolve a host to candidate addresses, IPv6 first. Literals and
+// localhost never touch the network; /etc/hosts wins over DNS;
+// DNS asks AAAA and A (in that order) of up to two nameservers
+// from /etc/resolv.conf (IPv4 or IPv6), falling back to public
+// resolvers when the file has none. Returns the candidate count.
+fun dnsCandidates(host int, outPtr int) int
   var ip int = gcAllocCommon(16, 8, 1)
-  if not dnsResolve(host, ip)
-    ret -1
+  if parseIpv6(host, ip)
+    ret candAdd(outPtr, 0, 10, ip)
   end
-  var s int = sys6(41, 2, 1, 6, 0, 0, 0)
+  if parseIpv4(host, ip)
+    ret candAdd(outPtr, 0, 2, ip)
+  end
+  if ciEqCstr(host, "localhost") or ciEqCstr(host, "localhost.")
+    memSet(ip, 0, 16)
+    raw.store8(ip + 15, 1)
+    var count int = candAdd(outPtr, 0, 10, ip)
+    memSet(ip, 0, 16)
+    raw.store8(ip, 127)
+    raw.store8(ip + 3, 1)
+    ret candAdd(outPtr, count, 2, ip)
+  end
+  var hosted int = hostsResolve(host, outPtr)
+  if hosted > 0
+    ret hosted
+  end
+  // Nameservers: up to two, from resolv.conf when present.
+  var nsList int = gcAllocCommon(2 * 24, 8, 1)
+  var nsCount int = 0
+  slotSuppressAdd(1)
+  var conf int = rt_fs_read(strFromCstr(litBytes("/etc/resolv.conf")))
+  slotSuppressAdd(0 - 1)
+  var p int = strBytes(conf)
+  var endPos int = p + strLen(conf)
+  while p < endPos and nsCount < 2
+    if endPos - p >= 10 and bytesEq(p, litBytes("nameserver"), 10)
+      var q int = p + 10
+      while q < endPos and (raw.load8(q) == 32 or raw.load8(q) == 9)
+        q += 1
+      end
+      var buf int = gcAllocCommon(64, 8, 1)
+      var n int = 0
+      while q < endPos and raw.load8(q) != 10 and raw.load8(q) != 32 and raw.load8(q) != 9 and n < 63
+        raw.store8(buf + n, raw.load8(q))
+        n += 1
+        q += 1
+      end
+      raw.store8(buf + n, 0)
+      var parsed int = gcAllocCommon(16, 8, 1)
+      if parseIpv6(buf, parsed)
+        nsCount = candAdd(nsList, nsCount, 10, parsed)
+      else if parseIpv4(buf, parsed)
+        nsCount = candAdd(nsList, nsCount, 2, parsed)
+      end
+    end
+    while p < endPos and raw.load8(p) != 10
+      p += 1
+    end
+    if p < endPos
+      p += 1
+    end
+  end
+  if nsCount == 0
+    var fallback int = gcAllocCommon(16, 8, 1)
+    raw.store8(fallback, 8)
+    raw.store8(fallback + 1, 8)
+    raw.store8(fallback + 2, 8)
+    raw.store8(fallback + 3, 8)
+    nsCount = candAdd(nsList, nsCount, 2, fallback)
+  end
+  var count2 int = 0
+  var nsIdx int = 0
+  while nsIdx < nsCount
+    var nsFamily int = raw.load64(nsList + nsIdx * 24)
+    var nsAddr int = nsList + nsIdx * 24 + 8
+    var after6 int = dnsQuery(host, 28, nsFamily, nsAddr, outPtr, count2)
+    if after6 == -2
+      ret 0
+    end
+    if after6 > count2
+      count2 = after6
+    end
+    var after4 int = dnsQuery(host, 1, nsFamily, nsAddr, outPtr, count2)
+    if after4 == -2 and count2 == 0
+      ret 0
+    end
+    if after4 > count2
+      count2 = after4
+    end
+    if count2 > 0
+      ret count2
+    end
+    nsIdx += 1
+  end
+  ret count2
+end
+
+// Connect to one candidate with a bounded wait (non-blocking
+// connect + poll), so an unreachable IPv6 address falls back to
+// IPv4 in seconds instead of hanging on SYN retries.
+fun connectOne(family int, addr int, port int, timeoutMs int) int
+  var s int = sys6(41, family, 1, 6, 0, 0, 0)
   if s < 0
     ret -1
   end
@@ -792,27 +1096,51 @@ fun netConnect(host int, port int) int
   raw.store64(tv + 8, 0)
   sys6(54, s, 1, 20, tv, 16, 0)
   sys6(54, s, 1, 21, tv, 16, 0)
-  var addr int = gcAllocCommon(16, 8, 1)
-  memSet(addr, 0, 16)
-  raw.store8(addr, 2)
-  raw.store8(addr + 2, raw.ushr(port, 8))
-  raw.store8(addr + 3, raw.band(port, 255))
-  memCopy(addr + 4, ip, 4)
-  var conn int = sys6(42, s, addr, 16, 0, 0, 0)
-  if conn == -4
-    // connect is not restarted after a signal (the GC stop signal
-    // included): the connection attempt continues in the kernel,
-    // so wait for writability and read the pending error.
-    var pfd int = gcAllocCommon(16, 8, 1)
-    raw.store32(pfd, s)
-    raw.store16(pfd + 4, 4)
-    var pr int = sys6(7, pfd, 1, 15000, 0, 0, 0)
-    while pr == -4
-      pr = sys6(7, pfd, 1, 15000, 0, 0, 0)
+  var flags int = sys6(72, s, 3, 0, 0, 0, 0)
+  if flags >= 0
+    sys6(72, s, 4, raw.bor(flags, 2048), 0, 0, 0)
+  end
+  var sa int = gcAllocCommon(32, 8, 1)
+  memSet(sa, 0, 32)
+  raw.store8(sa, family)
+  raw.store8(sa + 2, raw.ushr(port, 8))
+  raw.store8(sa + 3, raw.band(port, 255))
+  var saLen int = 16
+  if family == 2
+    memCopy(sa + 4, addr, 4)
+  else
+    memCopy(sa + 8, addr, 16)
+    saLen = 28
+  end
+  var conn int = sys6(42, s, sa, saLen, 0, 0, 0)
+  if conn == -115
+    var deadline int = rt_time_millis() + timeoutMs
+    var ready bool = false
+    while not ready
+      var remain int = deadline - rt_time_millis()
+      if remain <= 0
+        break
+      end
+      var pfd int = gcAllocCommon(16, 8, 1)
+      raw.store32(pfd, s)
+      raw.store16(pfd + 4, 4)
+      raw.store16(pfd + 6, 0)
+      var pr int = sys6(7, pfd, 1, remain, 0, 0, 0)
+      if pr == -4
+        continue
+      end
+      if pr > 0
+        ready = true
+      end
+      break
+    end
+    if not ready
+      sys6(3, s, 0, 0, 0, 0, 0)
+      ret -1
     end
     var errBuf int = gcAllocCommon(16, 8, 1)
     raw.store32(errBuf + 8, 4)
-    if pr <= 0 or sys6(55, s, 1, 4, errBuf, errBuf + 8, 0) != 0 or raw.load32(errBuf) != 0
+    if sys6(55, s, 1, 4, errBuf, errBuf + 8, 0) != 0 or raw.load32(errBuf) != 0
       sys6(3, s, 0, 0, 0, 0, 0)
       ret -1
     end
@@ -822,7 +1150,39 @@ fun netConnect(host int, port int) int
     sys6(3, s, 0, 0, 0, 0, 0)
     ret -1
   end
+  if flags >= 0
+    sys6(72, s, 4, flags, 0, 0, 0)
+  end
   ret s
+end
+
+fun netConnect(host int, port int) int
+  var cands int = gcAllocCommon(16 * 24, 8, 1)
+  var count int = dnsCandidates(host, cands)
+  if count == 0
+    ret -1
+  end
+  var deadline int = rt_time_millis() + 15000
+  var i int = 0
+  while i < count
+    var remain int = deadline - rt_time_millis()
+    if remain <= 0
+      ret -1
+    end
+    var perTry int = 4000
+    if count == 1
+      perTry = 10000
+    end
+    if perTry > remain
+      perTry = remain
+    end
+    var s int = connectOne(raw.load64(cands + i * 24), cands + i * 24 + 8, port, perTry)
+    if s >= 0
+      ret s
+    end
+    i += 1
+  end
+  ret -1
 end
 
 fun netSendAll(sock int, buf int, len int) bool
@@ -877,7 +1237,66 @@ fun netSetRecvTimeout(sock int, ms int)
   sys6(54, sock, 1, 20, tv, 16, 0)
 end
 
-// HTTPS via system OpenSSL. Handle block: ssl+0, ctx+8, sock+16.
+// HTTPS via system OpenSSL (libssl.so.3). Client handle block:
+// ssl+0, ctx+8, sock+16. TLS 1.2+ with strong ciphers only, on
+// both the client and the server side; certificate verification
+// is always on for the client and cannot be disabled.
+
+// Shared context hardening: minimum TLS 1.2 (SSL_CTX_ctrl cmd
+// 123 = SSL_CTRL_SET_MIN_PROTO_VERSION, 0x0303 = TLS1.2), no
+// compression, no renegotiation, server cipher preference, and
+// an ECDHE/DHE AEAD cipher list for TLS 1.2 (TLS 1.3 suites are
+// AEAD by construction).
+// raw.call returns the full rax register, but C functions that
+// return a 32-bit int only define eax: a -1 return can arrive as
+// 4294967295. Sign-extend those results before comparing them.
+// (Pointer returns must not go through this.)
+fun cInt(v int) int
+  if v > 2147483647 and v < 4294967296
+    ret v - 4294967296
+  end
+  ret v
+end
+
+fun tlsHardenCtx(ctx int)
+  raw.call("libssl.so.3", "SSL_CTX_ctrl", ctx, 123, 771, 0)
+  raw.call("libssl.so.3", "SSL_CTX_ctrl", ctx, 32, 1078067200, 0)
+  raw.call("libssl.so.3", "SSL_CTX_set_cipher_list", ctx, litBytes("ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384"))
+  raw.call("libssl.so.3", "SSL_CTX_set_ciphersuites", ctx, litBytes("TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"))
+end
+
+// Drive a blocking SSL_connect/SSL_accept to completion under an
+// overall deadline, so a peer that drips handshake bytes (slow
+// loris) or sends plain HTTP to a TLS port is cut off cleanly
+// instead of holding the thread on per-recv timeouts forever.
+fun tlsHandshake(ssl int, sock int, isServer bool, timeoutMs int) bool
+  var deadline int = rt_time_millis() + timeoutMs
+  while true
+    var remain int = deadline - rt_time_millis()
+    if remain <= 0
+      ret false
+    end
+    netSetRecvTimeout(sock, remain)
+    netSetSendTimeout(sock, remain)
+    var rc int = 0
+    if isServer
+      rc = cInt(raw.call("libssl.so.3", "SSL_accept", ssl))
+    else
+      rc = cInt(raw.call("libssl.so.3", "SSL_connect", ssl))
+    end
+    if rc == 1
+      ret true
+    end
+    var e int = cInt(raw.call("libssl.so.3", "SSL_get_error", ssl, rc))
+    if e != 2 and e != 3
+      ret false
+    end
+    // WANT_READ / WANT_WRITE: the socket timed out or would
+    // block; loop until the overall deadline.
+  end
+  ret false
+end
+
 fun platTlsConnect(host int, port int) int
   var sock int = netConnect(host, port)
   if sock < 0
@@ -890,6 +1309,7 @@ fun platTlsConnect(host int, port int) int
     raw.store64(curSlot() + 264, 2)
     ret 0
   end
+  tlsHardenCtx(ctx)
   raw.call("libssl.so.3", "SSL_CTX_set_verify", ctx, 1, 0)
   if raw.call("libssl.so.3", "SSL_CTX_set_default_verify_paths", ctx) == 0
     raw.call("libssl.so.3", "SSL_CTX_free", ctx)
@@ -905,20 +1325,35 @@ fun platTlsConnect(host int, port int) int
     ret 0
   end
   raw.call("libssl.so.3", "SSL_set_fd", ssl, sock)
-  raw.call("libssl.so.3", "SSL_ctrl", ssl, 55, 0, host)
+  // SNI only for DNS names; IP literals are verified against IP
+  // SANs by SSL_set1_host and must not be sent as SNI.
+  if not hostIsIpLiteral(host)
+    raw.call("libssl.so.3", "SSL_ctrl", ssl, 55, 0, host)
+  end
   raw.call("libssl.so.3", "SSL_set1_host", ssl, host)
-  if raw.call("libssl.so.3", "SSL_connect", ssl) != 1 or raw.call("libssl.so.3", "SSL_get_verify_result", ssl) != 0
+  if not tlsHandshake(ssl, sock, false, 15000) or raw.call("libssl.so.3", "SSL_get_verify_result", ssl) != 0
     raw.call("libssl.so.3", "SSL_free", ssl)
     raw.call("libssl.so.3", "SSL_CTX_free", ctx)
     netClose(sock)
     raw.store64(curSlot() + 264, 2)
     ret 0
   end
+  netSetRecvTimeout(sock, 15000)
+  netSetSendTimeout(sock, 15000)
   var h int = gcAllocCommon(24, 8, 1)
   raw.store64(h, ssl)
   raw.store64(h + 8, ctx)
   raw.store64(h + 16, sock)
   ret h
+end
+
+// errno of the last libc/OpenSSL socket call on this thread.
+fun platErrno() int
+  var p int = raw.call("libc.so.6", "__errno_location")
+  if p == 0
+    ret 0
+  end
+  ret raw.load32(p)
 end
 
 fun platTlsSend(handle int, buf int, len int) bool
@@ -930,8 +1365,14 @@ fun platTlsSend(handle int, buf int, len int) bool
     if chunk > 1048576
       chunk = 1048576
     end
-    var w int = raw.call("libssl.so.3", "SSL_write", ssl, p, chunk)
+    var w int = cInt(raw.call("libssl.so.3", "SSL_write", ssl, p, chunk))
     if w <= 0
+      var e int = cInt(raw.call("libssl.so.3", "SSL_get_error", ssl, w))
+      // A GC stop signal interrupts the socket send even with
+      // SA_RESTART (the socket has a timeout); retry the write.
+      if (e == 2 or e == 3) and platErrno() == 4
+        continue
+      end
       ret false
     end
     p += w
@@ -940,12 +1381,18 @@ fun platTlsSend(handle int, buf int, len int) bool
   ret true
 end
 
+// Returns bytes read, 0 on close/EOF, -1 on timeout or error,
+// and -2 when a signal interrupted the read (caller retries
+// within its deadline).
 fun platTlsRecv(handle int, buf int, cap int) int
   var ssl int = raw.load64(handle)
-  var got int = raw.call("libssl.so.3", "SSL_read", ssl, buf, cap)
+  var got int = cInt(raw.call("libssl.so.3", "SSL_read", ssl, buf, cap))
   if got <= 0
-    var e int = raw.call("libssl.so.3", "SSL_get_error", ssl, got)
+    var e int = cInt(raw.call("libssl.so.3", "SSL_get_error", ssl, got))
     if e == 2 or e == 3
+      if platErrno() == 4
+        ret -2
+      end
       ret -1
     end
     ret 0
@@ -955,6 +1402,8 @@ end
 
 fun platTlsClose(handle int)
   var ssl int = raw.load64(handle)
+  netSetRecvTimeout(raw.load64(handle + 16), 250)
+  netSetSendTimeout(raw.load64(handle + 16), 250)
   raw.call("libssl.so.3", "SSL_shutdown", ssl)
   raw.call("libssl.so.3", "SSL_free", ssl)
   raw.call("libssl.so.3", "SSL_CTX_free", raw.load64(handle + 8))
@@ -969,6 +1418,132 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   ret -1
 end
 
+// ---------------------------------------------------------------- HTTPS server
+// Reached only through platTlsServerOp, which server.listenTls
+// registers in gTlsServerOp; plain HTTP server programs never
+// reference these functions, so they never link libssl.
+// Op block: op +0, a +8, b +16, c +24, result +32.
+//   1 new(certStr, keyStr) -> ctx, or negative error code
+//   2 retain(ctx)   3 free(ctx)
+//   4 accept(ctx, sock) -> handle, or 0 (handshake failed)
+//   5 send(handle, buf, len) -> 1/0
+//   6 recv(handle, buf, cap) -> bytes, 0 close, -1 timeout/error
+//   7 close(handle) (also closes the socket)
+//   8 setTimeout(handle, ms)
+
+// ALPN: offer http/1.1 only (Born serves HTTP/1.1). Returning
+// SSL_TLSEXT_ERR_NOACK (3) when the client does not offer it
+// lets the handshake continue without ALPN.
+fun tlsAlpnSelect(ssl int, outPtr int, outLen int, inp int, inLen int, arg int) int
+  var i int = 0
+  while i < inLen
+    var n int = raw.load8(inp + i)
+    if n == 8 and i + 1 + n <= inLen and bytesEq(inp + i + 1, litBytes("http/1.1"), 8)
+      raw.store64(outPtr, inp + i + 1)
+      raw.store8(outLen, 8)
+      ret 0
+    end
+    i += n + 1
+  end
+  ret 3
+end
+
+// Never prompt for a key passphrase on the terminal: an
+// encrypted key file is a clean load error instead.
+fun tlsNoPassword(buf int, size int, rwFlag int, userData int) int
+  ret 0
+end
+
+fun tlsServerNew(cert int, key int) int
+  if not platExists(strBytes(cert))
+    ret -1
+  end
+  if not platExists(strBytes(key))
+    ret -3
+  end
+  var ctx int = raw.call("libssl.so.3", "SSL_CTX_new", raw.call("libssl.so.3", "TLS_server_method"))
+  if ctx == 0
+    ret -6
+  end
+  tlsHardenCtx(ctx)
+  raw.call("libssl.so.3", "SSL_CTX_set_default_passwd_cb", ctx, raw.funcAddr("tlsNoPassword"))
+  raw.call("libssl.so.3", "SSL_CTX_set_alpn_select_cb", ctx, raw.funcAddr("tlsAlpnSelect"), 0)
+  // PEM certificate chain (leaf first, intermediates after).
+  if raw.call("libssl.so.3", "SSL_CTX_use_certificate_chain_file", ctx, strBytes(cert)) != 1
+    raw.call("libssl.so.3", "SSL_CTX_free", ctx)
+    ret -2
+  end
+  if raw.call("libssl.so.3", "SSL_CTX_use_PrivateKey_file", ctx, strBytes(key), 1) != 1
+    raw.call("libssl.so.3", "SSL_CTX_free", ctx)
+    ret -4
+  end
+  if raw.call("libssl.so.3", "SSL_CTX_check_private_key", ctx) != 1
+    raw.call("libssl.so.3", "SSL_CTX_free", ctx)
+    ret -5
+  end
+  ret ctx
+end
+
+fun tlsServerAccept(ctx int, sock int) int
+  var ssl int = raw.call("libssl.so.3", "SSL_new", ctx)
+  if ssl == 0
+    ret 0
+  end
+  raw.call("libssl.so.3", "SSL_set_fd", ssl, sock)
+  // 10 second overall handshake deadline: garbage, plain HTTP,
+  // and slow-loris clients are rejected here, in the handler
+  // thread, without blocking the acceptor.
+  if not tlsHandshake(ssl, sock, true, 10000)
+    raw.call("libssl.so.3", "SSL_free", ssl)
+    ret 0
+  end
+  netSetRecvTimeout(sock, 10000)
+  netSetSendTimeout(sock, 10000)
+  var h int = gcAllocCommon(24, 8, 1)
+  raw.store64(h, ssl)
+  raw.store64(h + 8, ctx)
+  raw.store64(h + 16, sock)
+  ret h
+end
+
+fun platTlsServerOp(block int) int
+  var op int = raw.load64(block)
+  var a int = raw.load64(block + 8)
+  var b int = raw.load64(block + 16)
+  var c int = raw.load64(block + 24)
+  var result int = 0
+  if op == 1
+    result = tlsServerNew(a, b)
+  else if op == 2
+    raw.call("libssl.so.3", "SSL_CTX_up_ref", a)
+  else if op == 3
+    raw.call("libssl.so.3", "SSL_CTX_free", a)
+  else if op == 4
+    result = tlsServerAccept(a, b)
+  else if op == 5
+    if platTlsSend(a, b, c)
+      result = 1
+    end
+  else if op == 6
+    result = platTlsRecv(a, b, c)
+  else if op == 7
+    // Close without freeing the ctx: the client entry releases
+    // its own ctx reference separately (op 3).
+    var ssl int = raw.load64(a)
+    netSetRecvTimeout(raw.load64(a + 16), 250)
+    netSetSendTimeout(raw.load64(a + 16), 250)
+    raw.call("libssl.so.3", "SSL_shutdown", ssl)
+    raw.call("libssl.so.3", "SSL_free", ssl)
+    netClose(raw.load64(a + 16))
+  else if op == 8
+    netSetRecvTimeout(raw.load64(a + 16), b)
+    netSetSendTimeout(raw.load64(a + 16), b)
+  end
+  raw.store64(block + 32, result)
+  ret result
+end
+
+
 // ---------------------------------------------------------------- gui (X11)
 // libX11 via raw.call; only linked into programs that use gui
 // (split runtime). TrueColor pixel layout (r<<16|g<<8|b) is assumed,
@@ -981,6 +1556,8 @@ var gPlatGuiFont int = 0
 var gPlatGuiDeleteAtom int = 0
 var gPlatGuiEventBuf int = 0
 var gPlatGuiKeyBuf int = 0
+var gPlatGuiImageBuf int = 0
+var gPlatGuiPollBuf int = 0
 
 fun platGuiOpen(title int, w int, h int) int
   var dpy int = raw.call("libX11.so.6", "XOpenDisplay", 0)
@@ -1015,6 +1592,8 @@ fun platGuiOpen(title int, w int, h int) int
   if gPlatGuiEventBuf == 0
     gPlatGuiEventBuf = gcAllocCommon(256, 8, 1)
     gPlatGuiKeyBuf = gcAllocCommon(64, 8, 1)
+    gPlatGuiImageBuf = gcAllocCommon(256, 8, 1)
+    gPlatGuiPollBuf = gcAllocCommon(16, 8, 1)
   end
   raw.call("libX11.so.6", "XMapWindow", dpy, win)
   raw.call("libX11.so.6", "XFlush", dpy)
@@ -1075,6 +1654,35 @@ fun platGuiTextWidth(bytes int, len int) int
   ret len * 8
 end
 
+// Blit a w*h buffer of 0xAARRGGBB dwords (alpha ignored by the
+// TrueColor visual) with XPutImage. The XImage struct is reused
+// and never handed to XDestroyImage, which would free GC memory.
+fun platGuiPixels(x int, y int, w int, h int, buf int)
+  if w <= 0 or h <= 0 or gPlatGuiDisplay == 0
+    ret
+  end
+  var img int = gPlatGuiImageBuf
+  var screen int = raw.call("libX11.so.6", "XDefaultScreen", gPlatGuiDisplay)
+  var depth int = raw.call("libX11.so.6", "XDefaultDepth", gPlatGuiDisplay, screen)
+  raw.store32(img, w)
+  raw.store32(img + 4, h)
+  raw.store32(img + 8, 0)
+  raw.store32(img + 12, 2)
+  raw.store64(img + 16, buf)
+  raw.store32(img + 24, 0)
+  raw.store32(img + 28, 32)
+  raw.store32(img + 32, 0)
+  raw.store32(img + 36, 32)
+  raw.store32(img + 40, depth)
+  raw.store32(img + 44, w * 4)
+  raw.store32(img + 48, 32)
+  raw.store64(img + 56, 16711680)
+  raw.store64(img + 64, 65280)
+  raw.store64(img + 72, 255)
+  raw.store64(img + 80, 0)
+  raw.call("libX11.so.6", "XPutImage", gPlatGuiDisplay, gPlatGuiWindow, gPlatGuiGc, img, 0, 0, x, y, w, h)
+end
+
 fun platGuiSetEvent(evOut int, evType int, x int, y int, code int, w int, h int)
   raw.store64(evOut, evType)
   raw.store64(evOut + 8, x)
@@ -1084,102 +1692,225 @@ fun platGuiSetEvent(evOut int, evType int, x int, y int, code int, w int, h int)
   raw.store64(evOut + 40, h)
 end
 
-fun platGuiPollEvent(evOut int)
-  while true
-    raw.call("libX11.so.6", "XNextEvent", gPlatGuiDisplay, gPlatGuiEventBuf)
-    var evType int = raw.load32(gPlatGuiEventBuf)
-    var ex int = raw.load32(gPlatGuiEventBuf + 64)
-    var ey int = raw.load32(gPlatGuiEventBuf + 68)
-    if evType == 12
-      platGuiSetEvent(evOut, 8, 0, 0, 0, 0, 0)
-      ret
-    end
-    if evType == 22
-      platGuiSetEvent(evOut, 6, 0, 0, 0, raw.load32(gPlatGuiEventBuf + 56), raw.load32(gPlatGuiEventBuf + 60))
-      ret
-    end
-    if evType == 33
-      if raw.load64(gPlatGuiEventBuf + 56) == gPlatGuiDeleteAtom
-        platGuiSetEvent(evOut, 7, 0, 0, 0, 0, 0)
-        ret
-      end
-    end
-    if evType == 17
+// Public key code for an X keysym (see gui.born mouse/key):
+// letters/digits/punctuation keep ASCII (letters uppercase),
+// arrows 1001..1004, home/end 1005/1006, shift/ctrl/alt
+// 1007/1008/1009, F1..F12 1010..1021, 0 when unmapped.
+fun platGuiKeyCode(keysym int) int
+  if keysym >= 97 and keysym <= 122
+    ret keysym - 32
+  end
+  if keysym >= 32 and keysym <= 126
+    ret keysym
+  end
+  if keysym == 65288
+    ret 8
+  end
+  if keysym == 65293 or keysym == 65421
+    ret 13
+  end
+  if keysym == 65289
+    ret 9
+  end
+  if keysym == 65307
+    ret 27
+  end
+  if keysym == 65535
+    ret 127
+  end
+  if keysym == 65361
+    ret 1001
+  end
+  if keysym == 65363
+    ret 1002
+  end
+  if keysym == 65362
+    ret 1003
+  end
+  if keysym == 65364
+    ret 1004
+  end
+  if keysym == 65360
+    ret 1005
+  end
+  if keysym == 65367
+    ret 1006
+  end
+  if keysym == 65505 or keysym == 65506
+    ret 1007
+  end
+  if keysym == 65507 or keysym == 65508
+    ret 1008
+  end
+  if keysym == 65513 or keysym == 65514 or keysym == 65027
+    ret 1009
+  end
+  if keysym >= 65470 and keysym <= 65481
+    ret 1010 + keysym - 65470
+  end
+  ret 0
+end
+
+fun platGuiKeySpecial(keysym int) int
+  if keysym == 65288
+    ret 1
+  end
+  if keysym == 65293 or keysym == 65421
+    ret 2
+  end
+  if keysym == 65289
+    ret 3
+  end
+  if keysym == 65307
+    ret 4
+  end
+  if keysym == 65361
+    ret 5
+  end
+  if keysym == 65363
+    ret 6
+  end
+  if keysym == 65535
+    ret 7
+  end
+  if keysym == 65362
+    ret 8
+  end
+  if keysym == 65364
+    ret 9
+  end
+  if keysym == 65360
+    ret 10
+  end
+  if keysym == 65367
+    ret 11
+  end
+  ret 0
+end
+
+// Read one X event; returns 1 when it filled evOut with a
+// meaningful event, 0 for an event gui.born does not care about.
+fun platGuiNextEvent(evOut int) int
+  raw.call("libX11.so.6", "XNextEvent", gPlatGuiDisplay, gPlatGuiEventBuf)
+  var evType int = raw.load32(gPlatGuiEventBuf)
+  var ex int = raw.load32(gPlatGuiEventBuf + 64)
+  var ey int = raw.load32(gPlatGuiEventBuf + 68)
+  if evType == 12
+    platGuiSetEvent(evOut, 8, 0, 0, 0, 0, 0)
+    ret 1
+  end
+  if evType == 22
+    platGuiSetEvent(evOut, 6, 0, 0, 0, raw.load32(gPlatGuiEventBuf + 56), raw.load32(gPlatGuiEventBuf + 60))
+    ret 1
+  end
+  if evType == 33
+    if raw.load64(gPlatGuiEventBuf + 56) == gPlatGuiDeleteAtom
       platGuiSetEvent(evOut, 7, 0, 0, 0, 0, 0)
-      ret
+      ret 1
     end
-    if evType == 6
-      platGuiSetEvent(evOut, 3, ex, ey, 0, 0, 0)
-      ret
+    ret 0
+  end
+  if evType == 17
+    platGuiSetEvent(evOut, 7, 0, 0, 0, 0, 0)
+    ret 1
+  end
+  if evType == 6
+    platGuiSetEvent(evOut, 3, ex, ey, 0, 0, 0)
+    ret 1
+  end
+  if evType == 4 or evType == 5
+    var button int = raw.load32(gPlatGuiEventBuf + 84)
+    if button == 4 or button == 5
+      if evType == 4
+        var delta int = -1
+        if button == 4
+          delta = 1
+        end
+        platGuiSetEvent(evOut, 9, ex, ey, delta, 0, 0)
+        ret 1
+      end
+      ret 0
     end
-    if evType == 4 or evType == 5
-      var button int = raw.load32(gPlatGuiEventBuf + 84)
-      if button == 4 or button == 5
-        if evType == 4
-          var delta int = -1
-          if button == 4
-            delta = 1
-          end
-          platGuiSetEvent(evOut, 9, ex, ey, delta, 0, 0)
-          ret
-        end
-      else if button == 1
-        if evType == 4
-          platGuiSetEvent(evOut, 1, ex, ey, 0, 0, 0)
-        else
-          platGuiSetEvent(evOut, 2, ex, ey, 0, 0, 0)
-        end
-        ret
+    if button == 1
+      if evType == 4
+        platGuiSetEvent(evOut, 1, ex, ey, 0, 0, 0)
+      else
+        platGuiSetEvent(evOut, 2, ex, ey, 0, 0, 0)
+      end
+      ret 1
+    end
+    ret 0
+  end
+  if evType == 2 or evType == 3
+    var keysymBuf int = gPlatGuiKeyBuf + 32
+    raw.store64(keysymBuf, 0)
+    var n int = raw.call("libX11.so.6", "XLookupString", gPlatGuiEventBuf, gPlatGuiKeyBuf, 31, keysymBuf, 0)
+    var keysym int = raw.load64(keysymBuf)
+    var code int = platGuiKeyCode(keysym)
+    if code == 0
+      ret 0
+    end
+    if evType == 3
+      platGuiSetEvent(evOut, 11, 0, 0, code, 0, 0)
+      ret 1
+    end
+    var ch int = 0
+    if n > 0
+      var b int = raw.load8(gPlatGuiKeyBuf)
+      if b >= 32 and b != 127
+        ch = b
       end
     end
-    if evType == 2
-      var keysymBuf int = gPlatGuiKeyBuf + 32
-      raw.store64(keysymBuf, 0)
-      var n int = raw.call("libX11.so.6", "XLookupString", gPlatGuiEventBuf, gPlatGuiKeyBuf, 31, keysymBuf, 0)
-      var keysym int = raw.load64(keysymBuf)
-      var special int = 0
-      if keysym == 65288
-        special = 1
-      else if keysym == 65293 or keysym == 65421
-        special = 2
-      else if keysym == 65289
-        special = 3
-      else if keysym == 65307
-        special = 4
-      else if keysym == 65361
-        special = 5
-      else if keysym == 65363
-        special = 6
-      else if keysym == 65535
-        special = 7
-      else if keysym == 65362
-        special = 8
-      else if keysym == 65364
-        special = 9
-      else if keysym == 65360
-        special = 10
-      else if keysym == 65367
-        special = 11
-      end
-      if special != 0
-        platGuiSetEvent(evOut, 5, 0, 0, special, 0, 0)
-        ret
-      end
-      if n > 0
-        var b int = raw.load8(gPlatGuiKeyBuf)
-        if b >= 32
-          platGuiSetEvent(evOut, 4, 0, 0, b, 0, 0)
-          ret
-        end
+    platGuiSetEvent(evOut, 10, 0, 0, code, 0, 0)
+    raw.store64(evOut + 48, ch)
+    raw.store64(evOut + 56, platGuiKeySpecial(keysym))
+    ret 1
+  end
+  ret 0
+end
+
+// Wait for one meaningful event. timeoutMs < 0 blocks forever;
+// otherwise returns 0 when the timeout expires first (timers in
+// gui.born rely on this). Xlib buffers events, so XPending is
+// checked before poll()ing the connection fd.
+fun platGuiPollEventTimeout(evOut int, timeoutMs int) int
+  if timeoutMs < 0
+    while true
+      if platGuiNextEvent(evOut) != 0
+        ret 1
       end
     end
   end
+  var deadline int = platMillis() + timeoutMs
+  while true
+    if raw.call("libX11.so.6", "XPending", gPlatGuiDisplay) > 0
+      if platGuiNextEvent(evOut) != 0
+        ret 1
+      end
+      continue
+    end
+    var remaining int = deadline - platMillis()
+    if remaining <= 0
+      ret 0
+    end
+    var fd int = raw.call("libX11.so.6", "XConnectionNumber", gPlatGuiDisplay)
+    raw.store32(gPlatGuiPollBuf, fd)
+    raw.store32(gPlatGuiPollBuf + 4, 1)
+    var ready int = sys6(7, gPlatGuiPollBuf, 1, remaining, 0, 0, 0)
+    if ready == 0
+      ret 0
+    end
+    // ready > 0: loop back to XPending/XNextEvent. ready < 0 is
+    // EINTR (GC stop signal) or an error; the deadline check at
+    // the top bounds the loop either way.
+  end
+  ret 0
 end
 
 
 // ---------------------------------------------------------------- threads
-// True OS threads via raw clone (no pthread, stays static), futex
-// waits, and a SIGUSR1 stop-the-world handshake for the GC.
+// True OS threads via pthread (see platThreadCreate for why),
+// futex waits, and a SIGUSR1 stop-the-world handshake for the GC.
 
 fun platYield()
   sys6(24, 0, 0, 0, 0, 0, 0)
@@ -1255,8 +1986,20 @@ fun rt_gc_stop_handler(sig int, info int, uctx int) int
 end
 
 var gGcSignalInstalled int = 0
+// Tids signalled by the current platStopThreads call, one word
+// per slot, outside the GC heap. The wait loop must only wait
+// for threads it actually signalled: a worker still in
+// platThreadSetup has no published tid, and if it publishes one
+// between the signal pass and the wait pass, waiting for its
+// acknowledgement would deadlock (it was never signalled, and
+// the trampoline blocks on the registry lock the collector
+// holds before it can run user code).
+var gStopTids int = 0
 
 fun platInstallGcSignal()
+  if gStopTids == 0
+    gStopTids = platArena(2048)
+  end
   if gGcSignalInstalled != 0
     ret
   end
@@ -1290,19 +2033,32 @@ fun platStopThreads()
     var slot int = gThreadSlots + i * 512
     var st int = raw.load64(slot)
     var tid int = raw.load64(slot + 8)
+    raw.store64(slot + 464, 0)
+    if gStopTids != 0
+      raw.store64(gStopTids + i * 8, 0)
+    end
     if (st == 1 or st == 2) and tid != 0 and tid != selfTid
+      raw.store64(slot + 464, 1)
+      if gStopTids != 0
+        raw.store64(gStopTids + i * 8, tid)
+      end
       sys6(234, gPid, tid, 10, 0, 0, 0)
     end
     i += 1
   end
   // Wait for every signalled thread to park. The handler runs even
-  // when the thread is blocked in a syscall or a futex wait.
+  // when the thread is blocked in a syscall or a futex wait. Only
+  // the snapshot tids are waited on (see gStopTids).
   i = 0
   while i < 256
     var slot2 int = gThreadSlots + i * 512
     var st2 int = raw.load64(slot2)
     var tid2 int = raw.load64(slot2 + 8)
-    if (st2 == 1 or st2 == 2) and tid2 != 0 and tid2 != selfTid
+    var signalled int = tid2
+    if gStopTids != 0
+      signalled = raw.load64(gStopTids + i * 8)
+    end
+    if (st2 == 1 or st2 == 2) and tid2 != 0 and tid2 == signalled and tid2 != selfTid
       var spins int = 0
       while raw.load64(slot2 + 88) != gen
         raw.pause()
@@ -1321,110 +2077,161 @@ fun platResumeThreads()
   if gThreadsEver == 0
     ret
   end
+  var i int = 0
+  while i < 256
+    raw.store64(gThreadSlots + i * 512 + 464, 0)
+    i += 1
+  end
   gResumeGen = gStopGen
   raw.fence()
   platWakeWord(raw.addr(gResumeGen), true)
 end
 
-// Per-thread setup in the trampoline: alternate signal stack (the
-// stack-overflow guard and the GC stop handler both run on it).
+// Per-thread setup in the trampoline: record the OS tid and the
+// pthread stack bounds (the GC scans rsp..top), and install the
+// alternate signal stack (the stack-overflow guard and the GC
+// stop handler both run on it).
 fun platThreadSetup(slot int)
-  var alt int = platArena(65536)
-  if alt == 0
-    ret
+  raw.store64(slot + 16, raw.call("libc.so.6", "pthread_self"))
+  // No GC-heap allocation here: until the tid is published the
+  // collector cannot stop this thread, so anything it held on
+  // the GC heap could be swept under it. The pthread attr and
+  // stack box live in the slot scratch area (+384/+448; the
+  // sigaltstack struct is at +360).
+  var attr int = slot + 384
+  if raw.call("libc.so.6", "pthread_getattr_np", raw.load64(slot + 16), attr) == 0
+    var stackBox int = slot + 448
+    if raw.call("libc.so.6", "pthread_attr_getstack", attr, stackBox, stackBox + 8) == 0
+      raw.store64(slot + 24, raw.load64(stackBox))
+      raw.store64(slot + 32, raw.load64(stackBox) + raw.load64(stackBox + 8))
+    end
+    raw.call("libc.so.6", "pthread_attr_destroy", attr)
   end
-  raw.store64(slot + 288, alt)
-  raw.store64(slot + 352, 65536)
-  // The sigaltstack struct lives in the slot scratch area: the
-  // trampoline must not allocate before its tid is registered.
-  var ss int = slot + 360
-  raw.store64(ss, alt)
-  raw.store32(ss + 8, 0)
-  raw.store64(ss + 16, 65536)
-  sys6(131, ss, 0, 0, 0, 0, 0)
+  var alt int = platArena(65536)
+  if alt != 0
+    raw.store64(slot + 288, alt)
+    raw.store64(slot + 352, 65536)
+    var ss int = slot + 360
+    raw.store64(ss, alt)
+    raw.store32(ss + 8, 0)
+    raw.store64(ss + 16, 65536)
+    sys6(131, ss, 0, 0, 0, 0, 0)
+  end
+  // Publish the tid last: the creator waits for it, and the GC
+  // stop signal targets it.
+  raw.fence()
+  raw.store64(slot + 8, raw.tid())
 end
 
 // Create a worker thread for the claimed slot idx. The caller
 // (thread.born) holds no locks; the slot is already claimed with
-// worker/arg/stack filled in. Stores the OS tid in the slot and
-// returns 1, or 0 on failure. The worker waits for the go word.
+// worker/arg filled in. Returns 1, or 0 on failure. The worker
+// waits for the go word.
+//
+// Workers are real pthreads, not raw clone threads: a clone
+// thread shares the main thread's libc TLS, so any libc-using
+// library called from a worker (OpenSSL in an HTTPS handler,
+// X11) corrupts malloc/thread-local state when another thread
+// also uses it. Programs that use the thread module therefore
+// link libc.so.6 on Linux; programs that do not stay static.
 fun platThreadCreate(idx int, slot int) int
   platInstallGcSignal()
-  var stackTop int = raw.load64(slot + 32)
-  raw.store64(stackTop - 16, idx)
-  raw.store64(slot + 336, 0)
-  var tid int = raw.cloneCall(raw.funcAddr("threadTrampoline"), stackTop, slot + 336)
-  if tid <= 0
+  var attr int = gcAllocCommon(64, 8, 1)
+  if raw.call("libc.so.6", "pthread_attr_init", attr) != 0
     ret 0
   end
-  raw.store64(slot + 8, tid)
+  raw.call("libc.so.6", "pthread_attr_setstacksize", attr, 8388608)
+  var rc int = raw.call("libc.so.6", "pthread_create", slot + 16, attr, raw.funcAddr("threadTrampoline"), idx)
+  raw.call("libc.so.6", "pthread_attr_destroy", attr)
+  if rc != 0
+    ret 0
+  end
+  // Wait until the worker has registered its tid and stack, so
+  // a GC stop signal can always reach it once spawn returns.
+  var spins int = 0
+  while raw.load64(slot + 8) == 0
+    raw.pause()
+    spins += 1
+    if spins >= 1000
+      platYield()
+      spins = 0
+    end
+  end
   ret 1
 end
 
 fun platThreadResume(slot int)
 end
 
-// Wait until the worker has fully exited (the kernel zeroes the
-// clear-tid word and wakes the futex), so its stack can be freed.
+// Wait until the worker has fully exited, so its slot and
+// alternate stack can be freed. Born-detached threads are still
+// joinable at the pthread level; reaping is lazy (thread.born).
 fun platThreadReap(slot int)
-  // No spin cap: returning early would free a stack the worker
-  // may still be executing on. The futex wakes when the kernel
-  // clears the word at thread exit (CLONE_CHILD_CLEARTID, with
-  // CLONE_CHILD_SETTID setting it at creation).
-  var ctid int = raw.load32(slot + 336)
-  while ctid != 0
-    // Capture the value once: re-reading it for the futex
-    // expected argument races with the kernel clearing it, and
-    // waiting with expected 0 on a word that is already 0 sleeps
-    // forever (the wake already happened).
-    // FUTEX_WAIT (shared), not FUTEX_WAIT_PRIVATE: the kernel's
-    // clear-child-tid wake uses the shared futex key, so a
-    // private wait here can sleep through the wake.
-    sys6(202, slot + 336, 0, ctid, 0, 0, 0)
-    ctid = raw.load32(slot + 336)
+  var handle int = raw.load64(slot + 16)
+  if handle != 0
+    raw.call("libc.so.6", "pthread_join", handle, 0)
   end
 end
 
 fun platThreadStackAlloc(slot int) bool
-  // 8 MiB stack plus a guard page below it.
-  var size int = 8388608 + 4096
-  var base int = sys6(9, 0, size, 3, 16418, -1, 0)
-  if base < 0 and base > -4096
-    ret false
-  end
-  sys6(10, base, 4096, 0, 0, 0, 0)
-  raw.store64(slot + 328, base)
-  raw.store64(slot + 344, size)
-  raw.store64(slot + 24, base + 4096)
-  raw.store64(slot + 32, base + size)
+  // pthread allocates the stack (8 MiB, set in platThreadCreate);
+  // the worker records its bounds in platThreadSetup.
   ret true
 end
 
 // ---------------------------------------------------------------- server transport
 
-fun platListen(port int) int
-  var s int = sys6(41, 2, 1, 6, 0, 0, 0)
-  if s < 0
+// Listen on a port. v6Only=0 is dual-stack: one IPv6 socket with
+// IPV6_V6ONLY off accepts both IPv6 and IPv4 (as v4-mapped)
+// clients, falling back to an IPv4 socket when IPv6 is
+// unavailable on the machine. v6Only=1 binds [::] IPv6 only.
+fun platListen(port int, v6Only int) int
+  var s int = sys6(41, 10, 1, 6, 0, 0, 0)
+  if s >= 0
+    var opt int = gcAllocCommon(16, 8, 1)
+    raw.store32(opt, v6Only)
+    sys6(54, s, 41, 26, opt, 4, 0)
+    raw.store32(opt, 1)
+    sys6(54, s, 1, 2, opt, 4, 0)
+    var addr int = gcAllocCommon(32, 8, 1)
+    memSet(addr, 0, 32)
+    raw.store8(addr, 10)
+    raw.store8(addr + 2, raw.ushr(port, 8))
+    raw.store8(addr + 3, raw.band(port, 255))
+    // [::]: all interfaces, both families when dual-stack.
+    if sys6(49, s, addr, 28, 0, 0, 0) == 0 and sys6(50, s, 512, 0, 0, 0, 0) == 0
+      ret s
+    end
+    sys6(3, s, 0, 0, 0, 0, 0)
+    if v6Only != 0
+      ret -1
+    end
+  else if v6Only != 0
+    ret -1
+  end
+  // IPv4 fallback (no IPv6 on this machine).
+  var s4 int = sys6(41, 2, 1, 6, 0, 0, 0)
+  if s4 < 0
     ret -1
   end
   var one int = gcAllocCommon(16, 8, 1)
   raw.store32(one, 1)
-  sys6(54, s, 1, 2, one, 4, 0)
-  var addr int = gcAllocCommon(16, 8, 1)
-  memSet(addr, 0, 16)
-  raw.store8(addr, 2)
-  raw.store8(addr + 2, raw.ushr(port, 8))
-  raw.store8(addr + 3, raw.band(port, 255))
-  // 0.0.0.0: all interfaces (documented in SPEC.md).
-  if sys6(49, s, addr, 16, 0, 0, 0) != 0
-    sys6(3, s, 0, 0, 0, 0, 0)
+  sys6(54, s4, 1, 2, one, 4, 0)
+  var addr4 int = gcAllocCommon(16, 8, 1)
+  memSet(addr4, 0, 16)
+  raw.store8(addr4, 2)
+  raw.store8(addr4 + 2, raw.ushr(port, 8))
+  raw.store8(addr4 + 3, raw.band(port, 255))
+  // 0.0.0.0: all IPv4 interfaces.
+  if sys6(49, s4, addr4, 16, 0, 0, 0) != 0
+    sys6(3, s4, 0, 0, 0, 0, 0)
     ret -1
   end
-  if sys6(50, s, 128, 0, 0, 0, 0) != 0
-    sys6(3, s, 0, 0, 0, 0, 0)
+  if sys6(50, s4, 512, 0, 0, 0, 0) != 0
+    sys6(3, s4, 0, 0, 0, 0, 0)
     ret -1
   end
-  ret s
+  ret s4
 end
 
 fun platAccept(srv int) int

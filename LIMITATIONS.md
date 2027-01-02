@@ -44,7 +44,8 @@ exactly what Born does and does not do.
   compiled the whole Born compiler to a byte-identical binary.
 - **Linux execution testing:** the full test suite runs on Linux
   under both compilers (C++ bootstrap and self-hosted Born):
-  206 tests passed, 0 failed with each, 2027-01-02, including
+  249 tests passed, 0 failed with each, 2027-01-02, including
+  LSP protocol sessions under both compilers,
 a GUI case run both headless and against an Xvfb display, thread
 mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   compiler is also fuzz-tested (`tools/fuzz.py`, 1,200 cases
@@ -76,9 +77,9 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   harness, not a sandbox. `os.args()` is the host-provided list
   (no program name), `os.cwd()` is host-provided (`"/"` in the
   playground), `os.name()` returns `"wasm"`.
-- **Sizes.** A hello-world module is 54,711 bytes (the split
+- **Sizes.** A hello-world module is 55,885 bytes (the split
   runtime still links only what a program uses, but a wasm module
-  carries more runtime than a 21-25 KB native program). The
+  carries more runtime than a 25-34 KB native program). The
   compiler itself as `born.wasm` is 4,513,128 bytes; the
   playground downloads it lazily on first Run and compiles a hello
   program in about 272 ms (browser/Node measurement).
@@ -121,20 +122,25 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   verification always on: WinHTTP (the Windows OS TLS stack) on
   Windows, and the system OpenSSL on Linux. A certificate that does
   not verify is a failure, never silently accepted.
-- **Linux dependency:** a Linux program that uses `net` dynamically
-  links `libssl.so.3` (present on most Linux systems). If it is
-  missing, the program does not start (loader error). Programs that
-  do not use `net` have no library dependencies. Windows programs
-  use only operating-system DLLs (`kernel32.dll`, `ws2_32.dll`,
-  `winhttp.dll`).
+- **Linux dependency:** a Linux program that uses `net` or
+  `server.listenTls` dynamically links `libssl.so.3` (present on
+  most Linux systems) and `libc.so.6`; programs that use `thread`
+  link `libc.so.6` (real pthreads). If a needed library is
+  missing, the program does not start (loader error). Plain HTTP
+  server programs do not link OpenSSL, and programs that use none
+  of `net`/`gui`/`thread`/`listenTls` have no library
+  dependencies. Windows programs use only operating-system DLLs
+  (`kernel32.dll`, `ws2_32.dll`, `winhttp.dll`, and SChannel for
+  the HTTPS server).
 - `net` was verified against local HTTP and HTTPS servers on both
   targets (Linux directly, Windows under Wine), including POST echo,
   connection failure, and untrusted-certificate rejection. External
   internet fetches were not tested from the build VM because that VM
   blocks direct outbound TCP/UDP, so a real public HTTPS endpoint
   has not been proven from this environment; the TLS code path is
-  the same one the local tests use. IPv4 only; no proxy support
-  (direct connections); no proxy support and no cookie jar
+  the same one the local tests use. IPv6 literals and AAAA/A
+  fallback shipped in 2.10.0 (zone ids are rejected); no proxy
+  support (direct connections) and no cookie jar
   (send `Cookie` with `net.getH`/`net.postH` and read
   `Set-Cookie` with `net.header` manually). Custom headers,
   bounded redirect following (max 5, https-to-http downgrade
@@ -170,10 +176,21 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
 ## Language boundaries
 
 - **At most 8 parameters** per function.
-- **Strings are byte strings.** `len(s)` counts bytes and `s[i]`
-  returns the byte at position `i` as a 1-character string. Text
-  outside ASCII (for example UTF-8) passes through output and files
-  unchanged, but indexing counts bytes, not characters.
+- **Strings are byte strings, with UTF-8 code-point tools.**
+  `len(s)` counts bytes and `s[i]` returns the byte at position
+  `i` as a 1-character string. Since 2.11.0 `str.charLen`,
+  `str.charAt`, `str.codePointAt`, `str.charSlice`, `str.chars`,
+  `str.reverse`, and `str.indexOfChar` count Unicode code points
+  in UTF-8 text, `str.validUtf8` tests validity, and
+  `str.upper`/`str.lower` map ASCII and Latin-1 letters. The
+  limits that remain: a character is a code point, not a grapheme
+  cluster (combining marks, flags, and ZWJ emoji sequences count
+  as several characters, and `str.reverse` moves combining marks
+  away from their base letter); there is no normalization, no
+  locale or full Unicode case mapping (ß stays ß, Greek and
+  other scripts do not change case), and no collation — string
+  comparison is byte order. The `char*` tools reject invalid
+  UTF-8 with a catchable error instead of replacing it.
 - **No list, map, or record comparison.** `==` and ordering
   operators work on numbers, strings, and bools, not on lists,
   maps, or records.
@@ -194,30 +211,56 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   plain and namespaced (or inside two namespaces) is two separate
   instances with separate globals. The standard library modules
   are built in; a file must import a module itself to use it.
-- **Packages are git/path only.** `born add/install` resolves
-  dependencies from git URLs (tag/branch/rev) or local paths into
-  a cache, with a `born.lock` of commits and SHA-256 file hashes
-  verified on build. There is no central registry, no version
-  solver beyond flat resolution (conflicting sources for one name
-  are an error), and fetching needs the system `git`. Installing
-  never runs package code. Package imports do not resolve in the
-  browser playground (no file system); namespaces do.
+- **Packages are git/path, named by a registry index.**
+  `born add/install` resolves dependencies from git URLs
+  (tag/branch/rev, optional monorepo `subdir`) or local paths
+  into a cache, with a `born.lock` of commits and SHA-256 file
+  hashes verified on build. Since 2.14.0 `born add <name>` and
+  `born search` resolve through a single JSON registry index
+  (default: `registry/index.json` in the Born repository over
+  HTTPS; `[registry] url` or `$BORN_REGISTRY` selects another),
+  then write an ordinary git dependency — there is no registry
+  server, account, or upload API, publishing is a pull request
+  to the index, and the seed index lists only the two example
+  packages until real entries land. There is no version solver
+  beyond picking the highest listed version (or an exact
+  `@version`) and flat resolution (conflicting sources for one
+  name are an error), no yank/deprecate mechanism, and fetching
+  needs the system `git` plus `curl` or `wget` for an HTTPS
+  index. Installing never runs package code. Package imports do
+  not resolve in the browser playground (no file system);
+  namespaces do.
 - **No classes or OOP, no English-sentence syntax.** These are
   stated non-goals. Structured data is expressed with `type`
   records and functions.
 
 ## GUI (since 2.5.0), stated plainly
 
-- **One window, five widgets.** `import gui` opens one dark window
-  with label, button, text input, checkbox, and list widgets
-  (SPEC section 10.10), positioned in absolute pixels. There is
-  no layout engine, no images, no menus or dialogs, no multiple
-  windows, and one built-in font size in v1. At most 256 widgets.
+- **One window.** `import gui` opens one dark window with label,
+  button, text input, checkbox, list, image, and canvas widgets
+  (SPEC section 10.10), positioned in absolute pixels or auto-placed
+  by row/col layout containers (2.13.0), plus a custom-drawn menu
+  bar. There are no dialogs, no multiple windows, no scrolling
+  containers, and one built-in font size. At most 256 widgets
+  (containers, menus, items, and timers count) and 64 loaded
+  images. Layout is one-dimensional (row or column, padding + gap,
+  auto-size, nesting); there is no grid, flex grow/shrink, or
+  alignment beyond top-left.
 - **Poll events, no callbacks.** Born has no closures, so
-  `gui.poll()` blocks for the next event and the program checks
-  `gui.clicked(id)` / `gui.changed(id)`. There are no timers or
-  background redraws: nothing repaints while `poll()` waits, so
-  animation is not possible in v1.
+  `gui.poll()` waits for the next event and the program checks
+  `gui.clicked(id)` / `gui.changed(id)` / `gui.menuClicked(id)` /
+  `gui.timerFired(id)` / `gui.key()`. Timers (2.13.0) wake `poll()`
+  for animation; missed firings coalesce into one, so a slow frame
+  does not cause a catch-up burst. Nothing repaints except when
+  the program calls `gui.redraw()` or an event redraws.
+- **Images are BMP/PNG only, decoded in Born.** The supported
+  subsets and limits are stated in SPEC section 10.10 (no JPEG/GIF/
+  WebP, no PNG color-profile or gamma handling — pixels are taken
+  as-is, 16-bit samples keep the high byte). Scaling is
+  nearest-neighbor, and alpha blends against the window background,
+  not against widgets underneath. Canvas drawing is CPU pixels
+  (rect/circle/line/text, 1 px lines, no anti-aliasing); it is
+  enough for a 2D game, not a GPU renderer.
 - **Platform rendering.** Windows draws with native Win32
   (`user32`/`gdi32`, Segoe UI) and GUI programs are GUI-subsystem
   executables with no console, so `out` has nowhere to go. Linux
@@ -252,14 +295,22 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   thread, exits the process even with workers running. Worker
   stack overflow is the same clean process exit as on the main
   thread, not catchable. `gui` is main-thread only.
-- **The server is plain HTTP.** No HTTPS server yet (the `net`
-  client does TLS); use a TLS-terminating proxy for public
-  exposure. The listener binds `0.0.0.0` — all interfaces — so a
-  Born server is reachable from the network, not just localhost.
-  Limits: 16 KiB header block, 128 headers, 1 MiB body, 10-second
-  receive/send timeouts. One client must be used from one thread
-  at a time, and closing a listener from another thread does not
-  reliably wake a blocked `server.accept`.
+- **The server is HTTP/1.1, plain or TLS.** `server.listenTls`
+  (2.10.0) serves HTTPS with one PEM certificate chain per
+  listener: no HTTP/2 (ALPN `http/1.1` only), no SNI-based
+  multi-certificate hosting, no client certificates (mTLS), no
+  encrypted private keys, and no hot reload — restart to pick up
+  a renewed certificate. Listeners bind all interfaces,
+  dual-stack IPv6+IPv4 (`listen6`/`listenTls6` are IPv6 only),
+  so a Born server is reachable from the network, not just
+  localhost. Limits: 16 KiB header block, 128 headers, 1 MiB
+  body, 10-second receive/send timeouts, 30-second request
+  deadline, 10-second TLS handshake deadline. One client must be
+  used from one thread at a time, and closing a listener from
+  another thread does not reliably wake a blocked
+  `server.accept`. On Windows, TLS renegotiation closes the
+  connection, and an RSA key is held in a Windows-protected key
+  container in the user profile for the server's lifetime.
 - **Verification:** Linux thread/GC/server tests plus repeated
   race-stress and 50-client load runs on the build VM; Windows
   thread, GC-stress, and API-server programs under Wine. A
@@ -294,35 +345,29 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
 ## Performance, stated plainly
 
 Measured on the build VM (AMD EPYC, Linux, median of 11
-interleaved whole-process runs, 2027-01-02, for the 2.6.0 native
-build; full method and tables in `benchmarks/RESULTS.md`. 2.7.0
-adds the WebAssembly target and these native numbers were not
-re-measured for it; wasm performance is not benchmarked against
-C/C++ — the playground compile time above is the stated figure). Fair workloads read their size from
+interleaved whole-process runs, 2027-01-02, for the 3.0.0 native
+build; full method and tables in `benchmarks/RESULTS.md`. Wasm
+performance is not benchmarked against C/C++ — the playground
+compile time above is the stated figure). Fair workloads read their size from
 stdin, so no compiler can pre-compute the answer, and outputs are
 verified before timing:
 
-| Workload | Born 2.6.0 (measured) | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+| Workload | Born 3.0.0 (measured) | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
 |---|---:|---:|---:|---:|
-| fib(32), n from stdin | 1.91 ms | 16.12 ms | 16.37 ms | 0.12x |
-| loop sum 50M, n from stdin | 16.20 ms | 32.37 ms | 32.48 ms | 0.50x |
-| nested loops 3000x3000 | 32.47 ms | 32.60 ms | 32.60 ms | 1.00x |
-| call-heavy 20M calls | 165.15 ms | 165.20 ms | 165.04 ms | 1.00x |
-| list push/sum 2M | 32.46 ms | 64.65 ms | 64.81 ms | 0.50x |
-| string building 8000 concats | 64.73 ms | 265.56 ms | 265.56 ms | 0.24x |
-| record access 1M | 114.90 ms | 114.99 ms | 114.94 ms | 1.00x |
-| empty program startup | 1.63 ms | 1.87 ms | 1.80 ms | 0.87x |
-| compile the fib program | 8.28 ms | 165.02 ms | 165.44 ms | 0.05x |
+| fib(32), n from stdin | 1.53 ms | 7.66 ms | 7.75 ms | 0.20x |
+| loop sum 50M, n from stdin | 16.05 ms | 32.12 ms | 32.24 ms | 0.50x |
+| nested loops 3000x3000 | 15.86 ms | 15.86 ms | 15.99 ms | 1.00x |
+| call-heavy 20M calls | 164.70 ms | 164.75 ms | 164.83 ms | 1.00x |
+| list push/sum 2M | 16.22 ms | 32.31 ms | 32.40 ms | 0.50x |
+| string building 8000 concats | 32.25 ms | 164.63 ms | 164.97 ms | 0.20x |
+| record access 1M | 64.75 ms | 64.57 ms | 64.59 ms | 1.00x |
+| empty program startup | 1.39 ms | 1.45 ms | 1.49 ms | 0.96x |
+| compile the fib program | 8.07 ms | 114.58 ms | 164.82 ms | 0.07x |
 
 - The build VM quantizes short runs into roughly 16 ms slices, so
   medians cluster and the last digits are noise; the nested-loop
   and record rows above are slice-bound for both languages.
-  Dedicated interleaved runs (median of 11-15, outputs verified)
-  measured fib(32) at 0.45 ms for Born vs 5.78 ms for C and
-  5.90 ms for C++, fib(34) at 0.70 ms vs 13.71/14.07 ms, record
-  access 1M at about 48 ms vs C about 49 ms, and list push/sum 2M
-  at about 15 ms vs C about 26 ms. Whole-process startup is
-  included in every number.
+  Whole-process startup is included in every number.
 - The garbage collector's measured cost, honestly: against the
   2.3.0 never-freed arena on the same VM, record access 1M is
   about 1.6x the arena time (about 48 ms vs about 30 ms) while
@@ -356,40 +401,40 @@ verified before timing:
   Lazy evaluation preserves side-effect order and short-circuit
   behavior, pure functions cannot `fail`, and deep recursion still
   ends in the clean stack-overflow error.
-- Call-heavy is at parity with C/C++ in this suite (1.00x), not
-  ahead; record access is parity in the slice-quantized suite and
-  slightly ahead in dedicated medians. The constant-size loop10m row in
-  `benchmarks/RESULTS.md` still favors C/C++ because gcc/g++
-  constant-fold the sum at compile time; that row is not a fair
-  loop-throughput comparison.
-- Compiling the fib program was about 14x faster than gcc/g++ in
-  the 2.6.0 suite above. For 2.7.0, median compile of the fib
-  program is 21.5 ms with the Born compiler vs 8.6 ms with the
-  C++ bootstrap vs about 165 ms for C — still about 0.13x C, but
-  slower than the old figure because the embedded runtime tables
-  the Born compiler hex-decodes on every build grew with the
+- Call-heavy and record access are at parity with C/C++ in this
+  suite (1.00x), not ahead. The constant-size loop10m row in
+  `benchmarks/RESULTS.md` favors C/C++ (Born 3.54 ms vs C
+  1.49 ms, 2.37x) because gcc/g++ constant-fold the sum at
+  compile time; that row is not a fair loop-throughput
+  comparison.
+- Compiling the fib program is about 14x faster than gcc in the
+  3.0.0 suite above (8.07 vs 114.58 ms, C++ bootstrap). Median
+  compile of the fib program is 22.37 ms with the Born compiler
+  vs 7.43 ms with the C++ bootstrap — about 0.20x gcc — slower
+  than the bootstrap because the embedded runtime tables the
+  Born compiler hex-decodes on every build grew with the
   gui/thread/server/wasm data. The self-hosted compiler compiles
-  the whole compiler in about 1.93 s.
+  the whole compiler in about 2.34 s.
 - Born executables include only the runtime parts they use: about
-  21 KB for an empty program and about 25 KB for the fib/loop/list
-  benchmark programs (29 KB for record, which carries the inline
-  allocation fast path), against about 16 KB for the C/C++
-  benchmark programs. The collector is most of that growth over
-  2.3.0's roughly 9-13 KB.
+  25.7 KB for an empty program and about 29.8 KB for the
+  fib/loop/list benchmark programs (33.9 KB for record, which
+  carries the inline allocation fast path), against about 16 KB
+  for the C/C++ benchmark programs. The collector is most of that
+  growth over 2.3.0's roughly 9-13 KB.
 
 ## Self-hosted compiler, stated plainly
 
 - The Born compiler (`src-born/`), the Born runtime
   (`runtime-born/`, since 2.2.0), and the C++ bootstrap compiler
-  accept the same language and pass the same 206 tests, and the
+  accept the same language and pass the same 249 tests, and the
   Born compiler compiles itself to a byte-identical fixed point
   (stage 2 == stage 3). Their generated code matches within
   measurement noise on the benchmarks, and for
   `benchmarks/fib-input.born` the two compilers emit a
   byte-identical executable. The Born compiler compiles more
-  slowly than the C++ bootstrap (whole compiler about 1.93 s in
-  2.7.0; fib program median 21.5 ms vs 8.6 ms, still about
-  0.13x `gcc -O2`). One known cross-compiler difference: the
+  slowly than the C++ bootstrap (whole compiler about 2.34 s in
+  3.0.0; fib program median 22.37 ms vs 7.43 ms, still about
+  0.20x `gcc -O2`). One known cross-compiler difference: the
   Born lexer's float-literal parsing rounds
   `9223372036854775808.0` off by 1 ulp vs the C++ compiler, so
   compiling the compiler itself to wasm differs in 2 bytes
@@ -413,13 +458,77 @@ verified before timing:
   `src-born/codegen.born` are not `fmt --check` clean. Both
   compilers format identically; this is a cosmetic quirk.
 
-## Production readiness (2.8.0), stated plainly
+## Editor support (born lsp, since 2.9.0), stated plainly
+
+- Diagnostics are the checker's first error only (the checker
+  stops there), published on the file the error belongs to. A
+  file with no `start` block is checked as a module, so a main
+  file missing its `start` is not flagged in the editor, though
+  `born check` on it as a program still reports the missing
+  start block.
+- Completion, hover, definition, and symbols are lexical scans,
+  not full type inference: an inferred local type comes from the
+  declaration text, and a name shadowed in a nested block may
+  resolve to the outer declaration. No rename, references,
+  signature help, or semantic tokens yet.
+- Package imports resolve offline; run `born install` first or
+  the diagnostic says the package is unknown. The server never
+  uses the network.
+- The C++ bootstrap has no server of its own: it delegates to a
+  Born-built compiler (`$BORN_LSP_COMPILER`, else `born-born2` /
+  `born-born` beside it) or exits 2 with build instructions.
+- The VS Code extension is not on the Marketplace yet; install
+  by copying `editors/vscode/` into the extensions folder.
+
+
+## Debugger (born debug, since 2.12.0), stated plainly
+
+- The prompt runs inside the program process and shares its
+  stdin/stdout: a program using `ask` shares input with the
+  prompt, and prompt output interleaves with program output.
+  There is no separate debugger process, no attaching to a
+  running program, and no restart (`run` is continue). End of
+  input at the prompt detaches and runs to completion.
+- Variables are snapshots by value, taken before every
+  statement: you cannot assign to a variable from the prompt,
+  and `print` does not call program functions. Snapshots cap
+  strings at 4096 bytes, lists/maps at 64 entries, and nesting
+  at depth 8 (with a note when a value was cut).
+- An uncaught `fail` or checked runtime error on the main
+  thread stops in the debugger; stack overflow and
+  out-of-memory do not (no prompt can run then), and a worker
+  thread's error is rethrown by `thread.join` as usual instead
+  of stopping. With threads there is one prompt: other threads
+  pause at their next statement while one is stopped, and
+  stepping mode is global, so a step can stop in another
+  thread.
+- Debug builds skip the optimizer and build a snapshot before
+  every statement, so they are larger and slower than release
+  builds (hello: 117,816 bytes debug vs 25,400 release).
+  `--debug` is native-only, not wasm. The `.bdbg` debug info
+  is Born's own JSON format, not DWARF/PDB; `gdb`/`lldb` do
+  not read it, and there is no DAP server for editors yet.
+- Very large programs can exceed the compiler's 512 MiB heap
+  in a debug build: the Born compiler itself (about 35,000
+  lines including generated data tables) does not debug-build
+  today, while a generated 2,000-function program does in
+  about two seconds. Release builds are unaffected.
+- The C++ bootstrap has no debugger of its own: it delegates
+  `born debug` and `build --debug` to a Born-built compiler
+  (`$BORN_COMPILER`, else `$BORN_LSP_COMPILER`, else
+  `born-born2` / `born-born` beside it) or exits 2 with build
+  instructions. Through either entry point the debug
+  executable and `.bdbg` are byte-identical.
+
+## Production readiness (3.0.0), stated plainly
 
 Born is ready for its author's own tools and small production
 programs: self-hosted compiler and runtime (zero C in the shipped
-build path), 206 native tests under both compilers plus 120/121
-applicable program cases on the WebAssembly target,
-fuzz-clean, explicit error handling, HTTPS with verification,
+build path), 249 native tests under both compilers (including 8 scripted debugger sessions and synthetic GUI event checks under Xvfb) plus 127/127
+applicable program cases on the WebAssembly target (with
+`node --stack-size=4096`; 126/127 on the default host stack),
+fuzz-clean, explicit error handling, HTTPS client and server
+with verification, IPv6,
 custom headers and bounded redirects, a garbage collector that
 bounds long-running allocating programs, and generated code that
 is at or ahead of C/C++ on every fair benchmark workload measured,
@@ -428,10 +537,12 @@ no physical Windows PC verification yet and no published
 GitHub Release yet (maintainer steps; CI does run on GitHub
 Actions, Linux and Windows on every push, first green
 2027-01-02), a 512 MiB heap cap with
-stop-the-world pauses proportional to live data, byte strings,
-IPv4-only networking with no proxy or cookie jar, a v1 GUI
-(one window, five widgets, no layout/images), a git/path-only
-package system with no registry or ecosystem yet, one maintainer,
+stop-the-world pauses proportional to live data, byte strings
+with code-point (not grapheme-cluster) Unicode tools,
+networking with no proxy or cookie jar, a small GUI
+(one window, no dialogs or multiple windows), a young package
+registry (one JSON index, seed entries only, no ecosystem yet),
+one maintainer (support window in STABILITY.md),
 and no independent security audit. The wasm target (2.7.0) is the
 console core only: virtual file system, host-limited recursion,
 and no worker isolation in the playground yet.

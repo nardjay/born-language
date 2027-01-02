@@ -1,6 +1,7 @@
 // Born runtime, Windows platform layer, written in Born.
-// Win32 / Winsock / WinHTTP calls via raw.call; HTTPS uses WinHTTP
-// (the OS TLS stack) with certificate verification always on, and
+// Win32 / Winsock / WinHTTP calls via raw.call; the HTTPS
+// client uses WinHTTP and the HTTPS server uses SChannel (both
+// the OS TLS stack) with certificate verification always on, and
 // WinHTTP's own redirect/cookie/auth handling disabled so Born's
 // shared redirect logic decides everything, exactly as on Linux.
 
@@ -507,6 +508,55 @@ fun wsaStart() bool
   ret ok
 end
 
+// Connect to one addrinfo with a bounded wait (non-blocking
+// connect + select), so an unreachable IPv6 address falls back
+// to the next candidate instead of hanging on SYN retries.
+fun winConnectOne(ai int, timeoutMs int) int
+  var family int = raw.load32(ai + 4)
+  var s int = raw.call("ws2_32.dll", "socket", family, 1, 6)
+  if s == -1
+    ret -1
+  end
+  var tmo int = gcAllocCommon(16, 8, 1)
+  raw.store32(tmo, 15000)
+  raw.call("ws2_32.dll", "setsockopt", s, 65535, 4102, tmo, 4)
+  raw.call("ws2_32.dll", "setsockopt", s, 65535, 4101, tmo, 4)
+  var one int = gcAllocCommon(16, 8, 1)
+  raw.store32(one, 1)
+  // FIONBIO: switch to non-blocking for the connect wait.
+  raw.call("ws2_32.dll", "ioctlsocket", s, 2147772038, one)
+  var rc int = raw.call("ws2_32.dll", "connect", s, raw.load64(ai + 32), raw.load64(ai + 16))
+  if rc != 0
+    var err int = raw.call("ws2_32.dll", "WSAGetLastError")
+    if err != 10035
+      raw.call("ws2_32.dll", "closesocket", s)
+      ret -1
+    end
+    // fd_set: count +0, socket array +8. timeval: sec/usec i32.
+    var writeFds int = gcAllocCommon(520, 8, 1)
+    raw.store32(writeFds, 1)
+    raw.store64(writeFds + 8, s)
+    var tv int = gcAllocCommon(16, 8, 1)
+    raw.store32(tv, timeoutMs / 1000)
+    raw.store32(tv + 4, (timeoutMs % 1000) * 1000)
+    var ready int = raw.call("ws2_32.dll", "select", 0, 0, writeFds, 0, tv)
+    if ready <= 0
+      raw.call("ws2_32.dll", "closesocket", s)
+      ret -1
+    end
+    var errBuf int = gcAllocCommon(16, 8, 1)
+    raw.store32(errBuf + 8, 4)
+    // SO_ERROR (0x1007) holds the pending connect result.
+    if raw.call("ws2_32.dll", "getsockopt", s, 65535, 4103, errBuf, errBuf + 8) != 0 or raw.load32(errBuf) != 0
+      raw.call("ws2_32.dll", "closesocket", s)
+      ret -1
+    end
+  end
+  raw.store32(one, 0)
+  raw.call("ws2_32.dll", "ioctlsocket", s, 2147772038, one)
+  ret s
+end
+
 fun netConnect(host int, port int) int
   if not wsaStart()
     ret -1
@@ -515,30 +565,44 @@ fun netConnect(host int, port int) int
   fmtInt(portbuf, port)
   var hints int = gcAllocCommon(48, 8, 1)
   memSet(hints, 0, 48)
-  raw.store32(hints + 4, 2)
+  // AF_UNSPEC: getaddrinfo returns IPv6 and IPv4 candidates
+  // (AAAA + A, /etc/hosts equivalent, literals). Try each in
+  // resolver order until one connects.
+  raw.store32(hints + 4, 0)
   raw.store32(hints + 8, 1)
+  raw.store32(hints + 12, 6)
   var res int = gcAllocCommon(16, 8, 1)
   raw.store64(res, 0)
   if raw.call("ws2_32.dll", "getaddrinfo", host, portbuf, hints, res) != 0 or raw.load64(res) == 0
     ret -1
   end
-  var s int = raw.call("ws2_32.dll", "socket", 2, 1, 6)
-  if s == -1
-    raw.call("ws2_32.dll", "freeaddrinfo", raw.load64(res))
-    ret -1
+  var first int = raw.load64(res)
+  var count int = 0
+  var scan int = first
+  while scan != 0
+    count += 1
+    scan = raw.load64(scan + 40)
   end
-  var tmo int = gcAllocCommon(16, 8, 1)
-  raw.store32(tmo, 15000)
-  raw.call("ws2_32.dll", "setsockopt", s, 65535, 4102, tmo, 4)
-  raw.call("ws2_32.dll", "setsockopt", s, 65535, 4101, tmo, 4)
-  var ai int = raw.load64(res)
-  var rc int = raw.call("ws2_32.dll", "connect", s, raw.load64(ai + 32), raw.load64(ai + 16))
-  raw.call("ws2_32.dll", "freeaddrinfo", ai)
-  if rc != 0
-    raw.call("ws2_32.dll", "closesocket", s)
-    ret -1
+  var deadline int = rt_time_millis() + 15000
+  var ai int = first
+  var sock int = -1
+  while ai != 0 and sock < 0
+    var remain int = deadline - rt_time_millis()
+    if remain <= 0
+      break
+    end
+    var perTry int = 4000
+    if count == 1
+      perTry = 10000
+    end
+    if perTry > remain
+      perTry = remain
+    end
+    sock = winConnectOne(ai, perTry)
+    ai = raw.load64(ai + 40)
   end
-  ret s
+  raw.call("ws2_32.dll", "freeaddrinfo", first)
+  ret sock
 end
 
 fun netSendAll(sock int, buf int, len int) bool
@@ -667,7 +731,18 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   var host int = url
   var path int = url + 256
   var port int = raw.load64(url + 2304)
-  var conn int = raw.call("winhttp.dll", "WinHttpConnect", session, toWide(host), port, 0)
+  // IPv6 literals go to WinHttpConnect bracketed, so WinHTTP
+  // treats them as IP literals (no SNI, IP SAN verification).
+  var connectHost int = host
+  if urlHostHasColon(host)
+    var bracketed int = gcAllocCommon(cstrLen(host) + 3, 8, 1)
+    raw.store8(bracketed, 91)
+    memCopy(bracketed + 1, host, cstrLen(host))
+    raw.store8(bracketed + 1 + cstrLen(host), 93)
+    raw.store8(bracketed + 2 + cstrLen(host), 0)
+    connectHost = bracketed
+  end
+  var conn int = raw.call("winhttp.dll", "WinHttpConnect", session, toWide(connectHost), port, 0)
   if conn == 0
     winClose3(session, 0, 0)
     raw.store64(curSlot() + 264, 2)
@@ -881,6 +956,1146 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   ret hop
 end
 
+// ---------------------------------------------------------------- HTTPS server (SChannel)
+// Reached only through platTlsServerOp, which server.listenTls
+// registers in gTlsServerOp; plain HTTP server programs never
+// reference these functions, so they never import secur32,
+// crypt32, ncrypt, or advapi32. Op block: op +0, a +8, b +16,
+// c +24, result +32 (same ops as the Linux OpenSSL transport).
+//
+// Windows has no PEM file API for SChannel, so the certificate
+// chain and key are parsed here (PEM + DER, in Born) and handed
+// to the OS: RSA keys go into a uniquely named CAPI key
+// container (deleted when the last server/client reference
+// closes; the container lives in the user profile, protected by
+// Windows, for that lifetime), EC keys go through NCrypt. The
+// certificate chain goes into an in-memory store so SChannel
+// can build the chain. TLS 1.2+ only, strong crypto required.
+
+var gTlsContainerCounter int = 0
+
+fun winStatus32(status int) int
+  ret raw.band(status, 4294967295)
+end
+
+// Base64 value of one byte, or -1 (whitespace handled by caller).
+fun b64Val(c int) int
+  if c >= 65 and c <= 90
+    ret c - 65
+  end
+  if c >= 97 and c <= 122
+    ret c - 71
+  end
+  if c >= 48 and c <= 57
+    ret c + 4
+  end
+  if c == 43
+    ret 62
+  end
+  if c == 47
+    ret 63
+  end
+  ret -1
+end
+
+// Find PEM blocks with the given label in text and decode them.
+// Decoded blocks land in outPtr as (ptr, len) pairs, at most
+// maxBlocks. Returns the block count, or -1 on malformed PEM.
+fun pemBlocks(text int, label str, outPtr int, maxBlocks int) int
+  var bytes int = strBytes(text)
+  var len int = strLen(text)
+  var beginMark int = rt_str_concat(litStr("-----BEGIN "), litStr(label))
+  beginMark = rt_str_concat(beginMark, litStr("-----"))
+  var endMark int = rt_str_concat(litStr("-----END "), litStr(label))
+  endMark = rt_str_concat(endMark, litStr("-----"))
+  var count int = 0
+  var pos int = 0
+  while pos < len and count < maxBlocks
+    var found int = -1
+    var i int = pos
+    while i + strLen(beginMark) <= len
+      if bytesEq(bytes + i, strBytes(beginMark), strLen(beginMark))
+        found = i
+        break
+      end
+      i += 1
+    end
+    if found < 0
+      break
+    end
+    var bodyStart int = found + strLen(beginMark)
+    var bodyEnd int = -1
+    i = bodyStart
+    while i + strLen(endMark) <= len
+      if bytesEq(bytes + i, strBytes(endMark), strLen(endMark))
+        bodyEnd = i
+        break
+      end
+      i += 1
+    end
+    if bodyEnd < 0
+      ret -1
+    end
+    // PEM headers (for example "Proc-Type:") before the blank
+    // line are not base64; a key with them is encrypted/legacy
+    // and rejected by the label check before we get here, but
+    // skip header lines defensively.
+    var p int = bodyStart
+    var der int = gcAllocCommon(bodyEnd - bodyStart + 3, 8, 1)
+    var derLen int = 0
+    var acc int = 0
+    var accBits int = 0
+    var sawPad bool = false
+    while p < bodyEnd
+      var c int = raw.load8(bytes + p)
+      p += 1
+      if c == 32 or c == 9 or c == 10 or c == 13
+        continue
+      end
+      if c == 61
+        sawPad = true
+        continue
+      end
+      if sawPad
+        ret -1
+      end
+      var v int = b64Val(c)
+      if v < 0
+        ret -1
+      end
+      acc = raw.bor(raw.shl(acc, 6), v)
+      accBits += 6
+      if accBits >= 8
+        accBits -= 8
+        raw.store8(der + derLen, raw.band(raw.ushr(acc, accBits), 255))
+        derLen += 1
+      end
+    end
+    if derLen == 0
+      ret -1
+    end
+    raw.store64(outPtr + count * 16, der)
+    raw.store64(outPtr + count * 16 + 8, derLen)
+    count += 1
+    pos = bodyEnd + strLen(endMark)
+  end
+  ret count
+end
+
+// Read one DER TLV at pos. out: tag +0, value start +8, value
+// length +16, next position +24. False on malformed input
+// (multi-byte tags and indefinite lengths are rejected).
+fun derTlv(buf int, len int, pos int, outPtr int) bool
+  if pos < 0 or pos + 2 > len
+    ret false
+  end
+  var tag int = raw.load8(buf + pos)
+  if raw.band(tag, 31) == 31
+    ret false
+  end
+  var p int = pos + 1
+  var firstLen int = raw.load8(buf + p)
+  p += 1
+  var vlen int = 0
+  if firstLen < 128
+    vlen = firstLen
+  else
+    var nBytes int = raw.band(firstLen, 127)
+    if nBytes == 0 or nBytes > 4 or p + nBytes > len
+      ret false
+    end
+    var i int = 0
+    while i < nBytes
+      vlen = vlen * 256 + raw.load8(buf + p + i)
+      i += 1
+    end
+    p += nBytes
+  end
+  if vlen < 0 or p + vlen > len
+    ret false
+  end
+  raw.store64(outPtr, tag)
+  raw.store64(outPtr + 8, p)
+  raw.store64(outPtr + 16, vlen)
+  raw.store64(outPtr + 24, p + vlen)
+  ret true
+end
+
+// Compare OID value bytes with a hex string, for example the
+// RSA encryption OID "2a864886f70d010101".
+fun derOidIs(buf int, len int, hex str) bool
+  if len * 2 != strLen(litStr(hex))
+    ret false
+  end
+  var digits int = litBytes("0123456789abcdef")
+  var i int = 0
+  while i < len
+    var b int = raw.load8(buf + i)
+    if raw.load8(digits + raw.ushr(b, 4)) != raw.load8(litBytes(hex) + i * 2)
+      ret false
+    end
+    if raw.load8(digits + raw.band(b, 15)) != raw.load8(litBytes(hex) + i * 2 + 1)
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+// Strip leading zero bytes from a DER integer value; returns the
+// new start and stores the new length in outLen.
+fun derIntStrip(buf int, len int, outLen int) int
+  var p int = buf
+  var n int = len
+  while n > 1 and raw.load8(p) == 0
+    p += 1
+    n -= 1
+  end
+  raw.store64(outLen, n)
+  ret p
+end
+
+// Parse the leaf certificate's subject public key. info block:
+// kind +0 (1 RSA, 2 EC), RSA modulus +8/len +16, exponent
+// +24/len +32, EC point +40/len +48, EC curve kind +56
+// (256/384/521, 0 unknown). False when the certificate or its
+// key type is not understood.
+fun certPublicKey(der int, derLen int, info int) bool
+  var tlv int = gcAllocCommon(32, 8, 1)
+  if not derTlv(der, derLen, 0, tlv) or raw.load64(tlv) != 48
+    ret false
+  end
+  var certEnd int = raw.load64(tlv + 24)
+  if certEnd != derLen
+    ret false
+  end
+  // Certificate ::= SEQUENCE { tbs, signatureAlgorithm, signature }
+  if not derTlv(der, derLen, raw.load64(tlv + 8), tlv) or raw.load64(tlv) != 48
+    ret false
+  end
+  var p int = raw.load64(tlv + 8)
+  var tbsEnd int = raw.load64(tlv + 24)
+  // tbs children: [0] version (optional), serial, signature,
+  // issuer, validity, subject, subjectPublicKeyInfo, ...
+  var child int = 0
+  var spkiStart int = 0
+  var spkiLen int = 0
+  while p < tbsEnd
+    if not derTlv(der, derLen, p, tlv)
+      ret false
+    end
+    var tag int = raw.load64(tlv)
+    if child == 0 and tag == 160
+      p = raw.load64(tlv + 24)
+      continue
+    end
+    child += 1
+    if child == 6
+      if tag != 48
+        ret false
+      end
+      spkiStart = raw.load64(tlv + 8)
+      spkiLen = raw.load64(tlv + 16)
+      break
+    end
+    p = raw.load64(tlv + 24)
+  end
+  if spkiStart == 0
+    ret false
+  end
+  // SPKI ::= SEQUENCE { algorithm SEQUENCE { OID, params },
+  // subjectPublicKey BIT STRING }
+  if not derTlv(der, derLen, spkiStart, tlv) or raw.load64(tlv) != 48
+    ret false
+  end
+  var algStart int = raw.load64(tlv + 8)
+  var algEnd int = raw.load64(tlv + 24)
+  if not derTlv(der, derLen, algStart, tlv) or raw.load64(tlv) != 6
+    ret false
+  end
+  var oidStart int = raw.load64(tlv + 8)
+  var oidLen int = raw.load64(tlv + 16)
+  var paramsStart int = raw.load64(tlv + 24)
+  var isRsa bool = derOidIs(der + oidStart, oidLen, "2a864886f70d010101")
+  var isEc bool = derOidIs(der + oidStart, oidLen, "2a8648ce3d0201")
+  if not isRsa and not isEc
+    ret false
+  end
+  if isEc
+    raw.store64(info + 56, 0)
+    if paramsStart < algEnd and derTlv(der, derLen, paramsStart, tlv) and raw.load64(tlv) == 6
+      var curveOid int = raw.load64(tlv + 8)
+      var curveLen int = raw.load64(tlv + 16)
+      if derOidIs(der + curveOid, curveLen, "2a8648ce3d030107")
+        raw.store64(info + 56, 256)
+      else if derOidIs(der + curveOid, curveLen, "2b81040022")
+        raw.store64(info + 56, 384)
+      else if derOidIs(der + curveOid, curveLen, "2b81040023")
+        raw.store64(info + 56, 521)
+      end
+    end
+  end
+  if not derTlv(der, derLen, algEnd, tlv) or raw.load64(tlv) != 3
+    ret false
+  end
+  var bitsStart int = raw.load64(tlv + 8)
+  var bitsLen int = raw.load64(tlv + 16)
+  if bitsLen < 2 or raw.load8(der + bitsStart) != 0
+    ret false
+  end
+  bitsStart += 1
+  bitsLen -= 1
+  if isEc
+    raw.store64(info, 2)
+    raw.store64(info + 40, der + bitsStart)
+    raw.store64(info + 48, bitsLen)
+    ret true
+  end
+  // RSA public key ::= SEQUENCE { modulus, exponent }
+  if not derTlv(der, derLen, bitsStart, tlv) or raw.load64(tlv) != 48
+    ret false
+  end
+  var q int = raw.load64(tlv + 8)
+  if not derTlv(der, derLen, q, tlv) or raw.load64(tlv) != 2
+    ret false
+  end
+  var lenBox int = gcAllocCommon(16, 8, 1)
+  var modStart int = derIntStrip(der + raw.load64(tlv + 8), raw.load64(tlv + 16), lenBox)
+  raw.store64(info + 8, modStart)
+  raw.store64(info + 16, raw.load64(lenBox))
+  q = raw.load64(tlv + 24)
+  if not derTlv(der, derLen, q, tlv) or raw.load64(tlv) != 2
+    ret false
+  end
+  var expStart int = derIntStrip(der + raw.load64(tlv + 8), raw.load64(tlv + 16), lenBox)
+  raw.store64(info, 1)
+  raw.store64(info + 24, expStart)
+  raw.store64(info + 32, raw.load64(lenBox))
+  ret true
+end
+
+fun curveKind(oidBuf int, oidLen int) int
+  if derOidIs(oidBuf, oidLen, "2a8648ce3d030107")
+    ret 256
+  end
+  if derOidIs(oidBuf, oidLen, "2b81040022")
+    ret 384
+  end
+  if derOidIs(oidBuf, oidLen, "2b81040023")
+    ret 521
+  end
+  ret 0
+end
+
+fun curveKeyLen(curve int) int
+  if curve == 256
+    ret 32
+  end
+  if curve == 384
+    ret 48
+  end
+  if curve == 521
+    ret 66
+  end
+  ret 0
+end
+
+// RSAPrivateKey ::= SEQUENCE of 9 integers (version 0 only;
+// multi-prime version 1 is rejected). Stores stripped
+// (ptr, len) pairs for n, e, d, p, q, dp, dq, qinv.
+fun parseRsaKey(der int, derLen int, info int) bool
+  var tlv int = gcAllocCommon(32, 8, 1)
+  if not derTlv(der, derLen, 0, tlv) or raw.load64(tlv) != 48 or raw.load64(tlv + 24) != derLen
+    ret false
+  end
+  var ints int = gcAllocCommon(8 * 16, 0, 1)
+  var p int = raw.load64(tlv + 8)
+  var endPos int = raw.load64(tlv + 24)
+  var idx int = 0
+  var lenBox int = gcAllocCommon(16, 8, 1)
+  while p < endPos and idx < 9
+    if not derTlv(der, derLen, p, tlv) or raw.load64(tlv) != 2
+      ret false
+    end
+    if idx == 0
+      // version must be 0
+      var vStart int = derIntStrip(der + raw.load64(tlv + 8), raw.load64(tlv + 16), lenBox)
+      if raw.load64(lenBox) != 1 or raw.load8(vStart) != 0
+        ret false
+      end
+    else
+      var intStart int = derIntStrip(der + raw.load64(tlv + 8), raw.load64(tlv + 16), lenBox)
+      raw.store64(ints + (idx - 1) * 16, intStart)
+      raw.store64(ints + (idx - 1) * 16 + 8, raw.load64(lenBox))
+    end
+    p = raw.load64(tlv + 24)
+    idx += 1
+  end
+  if idx != 9 or p != endPos
+    ret false
+  end
+  raw.store64(info, 1)
+  raw.store64(info + 8, ints)
+  ret true
+end
+
+// ECPrivateKey (SEC 1) ::= SEQUENCE { 1, privateKey OCTET
+// STRING, [0] parameters OID (optional), [1] publicKey BIT
+// STRING (optional) }. curveHint comes from the PKCS#8 wrapper
+// when present.
+fun parseEcKey(der int, derLen int, curveHint int, info int) bool
+  var tlv int = gcAllocCommon(32, 8, 1)
+  if not derTlv(der, derLen, 0, tlv) or raw.load64(tlv) != 48 or raw.load64(tlv + 24) != derLen
+    ret false
+  end
+  var p int = raw.load64(tlv + 8)
+  var endPos int = raw.load64(tlv + 24)
+  if not derTlv(der, derLen, p, tlv) or raw.load64(tlv) != 2
+    ret false
+  end
+  p = raw.load64(tlv + 24)
+  if not derTlv(der, derLen, p, tlv) or raw.load64(tlv) != 4
+    ret false
+  end
+  var lenBox int = gcAllocCommon(16, 8, 1)
+  var dStart int = derIntStrip(der + raw.load64(tlv + 8), raw.load64(tlv + 16), lenBox)
+  raw.store64(info + 16, dStart)
+  raw.store64(info + 24, raw.load64(lenBox))
+  p = raw.load64(tlv + 24)
+  var curve int = curveHint
+  while p < endPos
+    if not derTlv(der, derLen, p, tlv)
+      ret false
+    end
+    var tag int = raw.load64(tlv)
+    var vStart int = raw.load64(tlv + 8)
+    var vLen int = raw.load64(tlv + 16)
+    if tag == 160
+      // [0] parameters: a curve OID
+      var inner int = gcAllocCommon(32, 8, 1)
+      if derTlv(der, derLen, vStart, inner) and raw.load64(inner) == 6
+        curve = curveKind(der + raw.load64(inner + 8), raw.load64(inner + 16))
+      end
+    else if tag == 161
+      // [1] public key: a BIT STRING
+      var inner2 int = gcAllocCommon(32, 8, 1)
+      if derTlv(der, derLen, vStart, inner2) and raw.load64(inner2) == 3 and raw.load64(inner2 + 16) > 1 and raw.load8(der + raw.load64(inner2 + 8)) == 0
+        raw.store64(info + 32, der + raw.load64(inner2 + 8) + 1)
+        raw.store64(info + 40, raw.load64(inner2 + 16) - 1)
+      end
+    end
+    p = raw.load64(tlv + 24)
+  end
+  if curve == 0
+    // Infer from the private scalar length.
+    var dLen int = raw.load64(info + 24)
+    if dLen <= 32
+      curve = 256
+    else if dLen <= 48
+      curve = 384
+    else if dLen <= 66
+      curve = 521
+    end
+  end
+  if curveKeyLen(curve) == 0 or raw.load64(info + 24) > curveKeyLen(curve)
+    ret false
+  end
+  raw.store64(info, 2)
+  raw.store64(info + 48, curve)
+  ret true
+end
+
+// labelKind: 1 = "PRIVATE KEY" (PKCS#8), 2 = "RSA PRIVATE
+// KEY", 3 = "EC PRIVATE KEY".
+fun parsePrivateKey(der int, derLen int, labelKind int, info int) bool
+  if labelKind == 2
+    ret parseRsaKey(der, derLen, info)
+  end
+  if labelKind == 3
+    ret parseEcKey(der, derLen, 0, info)
+  end
+  // PKCS#8 ::= SEQUENCE { version, algorithm, privateKey OCTET }
+  var tlv int = gcAllocCommon(32, 8, 1)
+  if not derTlv(der, derLen, 0, tlv) or raw.load64(tlv) != 48 or raw.load64(tlv + 24) != derLen
+    ret false
+  end
+  var p int = raw.load64(tlv + 8)
+  if not derTlv(der, derLen, p, tlv) or raw.load64(tlv) != 2
+    ret false
+  end
+  p = raw.load64(tlv + 24)
+  if not derTlv(der, derLen, p, tlv) or raw.load64(tlv) != 48
+    ret false
+  end
+  var algStart int = raw.load64(tlv + 8)
+  var algEnd int = raw.load64(tlv + 24)
+  if not derTlv(der, derLen, algStart, tlv) or raw.load64(tlv) != 6
+    ret false
+  end
+  var oidStart int = raw.load64(tlv + 8)
+  var oidLen int = raw.load64(tlv + 16)
+  var paramsStart int = raw.load64(tlv + 24)
+  var isRsa bool = derOidIs(der + oidStart, oidLen, "2a864886f70d010101")
+  var isEc bool = derOidIs(der + oidStart, oidLen, "2a8648ce3d0201")
+  if not isRsa and not isEc
+    ret false
+  end
+  var curve int = 0
+  if isEc and paramsStart < algEnd and derTlv(der, derLen, paramsStart, tlv) and raw.load64(tlv) == 6
+    curve = curveKind(der + raw.load64(tlv + 8), raw.load64(tlv + 16))
+    if curve == 0
+      ret false
+    end
+  end
+  if not derTlv(der, derLen, algEnd, tlv) or raw.load64(tlv) != 4
+    ret false
+  end
+  var innerStart int = der + raw.load64(tlv + 8)
+  var innerLen int = raw.load64(tlv + 16)
+  if isRsa
+    ret parseRsaKey(innerStart, innerLen, info)
+  end
+  ret parseEcKey(innerStart, innerLen, curve, info)
+end
+
+fun bytesEqLen(a int, aLen int, b int, bLen int) bool
+  if aLen != bLen
+    ret false
+  end
+  ret bytesEq(a, b, aLen)
+end
+
+// Copy src big-endian into dst as a fixed-size little-endian
+// field (CAPI private key blob layout).
+fun storeLe(dst int, size int, src int, srcLen int)
+  memSet(dst, 0, size)
+  var i int = 0
+  while i < srcLen and i < size
+    raw.store8(dst + i, raw.load8(src + srcLen - 1 - i))
+    i += 1
+  end
+end
+
+// TLS server context block (256 bytes, GC-scanned):
+// refcount +0, credential handle +8 (16 bytes), leaf cert
+// context +24, cert store +32, key kind +40 (1 CAPI RSA,
+// 2 NCrypt EC), provider/key handle +48, NCrypt provider +56,
+// container name string +64, paCred array +80, credential
+// acquired flag +96.
+fun tlsCtxDestroy(block int)
+  if raw.load64(block + 96) != 0
+    raw.call("secur32.dll", "FreeCredentialsHandle", block + 8)
+    raw.store64(block + 96, 0)
+  end
+  if raw.load64(block + 24) != 0
+    raw.call("crypt32.dll", "CertFreeCertificateContext", raw.load64(block + 24))
+    raw.store64(block + 24, 0)
+  end
+  if raw.load64(block + 32) != 0
+    raw.call("crypt32.dll", "CertCloseStore", raw.load64(block + 32), 0)
+    raw.store64(block + 32, 0)
+  end
+  if raw.load64(block + 40) == 1 and raw.load64(block + 48) != 0
+    raw.call("advapi32.dll", "CryptReleaseContext", raw.load64(block + 48), 0)
+    raw.store64(block + 48, 0)
+    // Delete the named key container from the user profile.
+    if raw.load64(block + 64) != 0
+      var scratch int = gcAllocCommon(16, 8, 1)
+      raw.store64(scratch, 0)
+      raw.call("advapi32.dll", "CryptAcquireContextA", scratch, strBytes(raw.load64(block + 64)), litBytes("Microsoft Enhanced Cryptographic Provider v1.0"), 1, 16)
+    end
+  end
+  if raw.load64(block + 40) == 2
+    if raw.load64(block + 48) != 0
+      raw.call("ncrypt.dll", "NCryptFreeObject", raw.load64(block + 48))
+      raw.store64(block + 48, 0)
+    end
+    if raw.load64(block + 56) != 0
+      raw.call("ncrypt.dll", "NCryptFreeObject", raw.load64(block + 56))
+      raw.store64(block + 56, 0)
+    end
+  end
+end
+
+fun tlsNewFail(block int, code int) int
+  tlsCtxDestroy(block)
+  ret code
+end
+
+fun tlsReadPemFile(path int) int
+  slotSuppressAdd(1)
+  var text int = rt_fs_read(path)
+  slotSuppressAdd(0 - 1)
+  ret text
+end
+
+fun tlsServerNewWin(cert int, key int) int
+  if not platExists(strBytes(cert))
+    ret -1
+  end
+  if not platExists(strBytes(key))
+    ret -3
+  end
+  var block int = gcAllocCommon(256, 0, 1)
+  var certText int = tlsReadPemFile(cert)
+  if strLen(certText) == 0 or strLen(certText) > 1048576
+    ret tlsNewFail(block, -2)
+  end
+  var certBlocks int = gcAllocCommon(16 * 16, 0, 1)
+  var certCount int = pemBlocks(certText, "CERTIFICATE", certBlocks, 16)
+  if certCount <= 0
+    ret tlsNewFail(block, -2)
+  end
+  var keyText int = tlsReadPemFile(key)
+  if strLen(keyText) == 0 or strLen(keyText) > 1048576
+    ret tlsNewFail(block, -4)
+  end
+  var keyBlocks int = gcAllocCommon(16, 0, 1)
+  var labelKind int = 1
+  var keyCount int = pemBlocks(keyText, "PRIVATE KEY", keyBlocks, 1)
+  if keyCount == 0
+    labelKind = 2
+    keyCount = pemBlocks(keyText, "RSA PRIVATE KEY", keyBlocks, 1)
+  end
+  if keyCount == 0
+    labelKind = 3
+    keyCount = pemBlocks(keyText, "EC PRIVATE KEY", keyBlocks, 1)
+  end
+  if keyCount <= 0
+    // Includes encrypted keys: passphrases are not supported.
+    ret tlsNewFail(block, -4)
+  end
+  var pubInfo int = gcAllocCommon(64, 0, 1)
+  if not certPublicKey(raw.load64(certBlocks), raw.load64(certBlocks + 8), pubInfo)
+    ret tlsNewFail(block, -2)
+  end
+  var keyInfo int = gcAllocCommon(64, 0, 1)
+  if not parsePrivateKey(raw.load64(keyBlocks), raw.load64(keyBlocks + 8), labelKind, keyInfo)
+    ret tlsNewFail(block, -4)
+  end
+  if raw.load64(pubInfo) != raw.load64(keyInfo)
+    ret tlsNewFail(block, -5)
+  end
+  if raw.load64(keyInfo) == 1
+    var ints int = raw.load64(keyInfo + 8)
+    if not bytesEqLen(raw.load64(ints), raw.load64(ints + 8), raw.load64(pubInfo + 8), raw.load64(pubInfo + 16))
+      ret tlsNewFail(block, -5)
+    end
+    if not bytesEqLen(raw.load64(ints + 16), raw.load64(ints + 24), raw.load64(pubInfo + 24), raw.load64(pubInfo + 32))
+      ret tlsNewFail(block, -5)
+    end
+    if raw.load64(ints + 8) < 256
+      // SCH_USE_STRONG_CRYPTO rejects RSA keys under 2048 bits.
+      ret tlsNewFail(block, -7)
+    end
+    if raw.load64(ints + 24) > 4
+      ret tlsNewFail(block, -4)
+    end
+  else
+    if raw.load64(pubInfo + 56) != 0 and raw.load64(pubInfo + 56) != raw.load64(keyInfo + 48)
+      ret tlsNewFail(block, -5)
+    end
+    var wantPointLen int = 1 + curveKeyLen(raw.load64(keyInfo + 48)) * 2
+    if raw.load64(pubInfo + 48) != wantPointLen or raw.load8(raw.load64(pubInfo + 40)) != 4
+      ret tlsNewFail(block, -2)
+    end
+    if raw.load64(keyInfo + 32) != 0 and not bytesEqLen(raw.load64(keyInfo + 32), raw.load64(keyInfo + 40), raw.load64(pubInfo + 40), raw.load64(pubInfo + 48))
+      ret tlsNewFail(block, -5)
+    end
+  end
+  // Certificate chain into an in-memory store; the leaf context
+  // from the store is the credential certificate.
+  var store int = raw.call("crypt32.dll", "CertOpenStore", 2, 1, 0, 0, 0)
+  raw.store64(block + 32, store)
+  var leaf int = 0
+  var ci int = 0
+  while ci < certCount
+    var ctx int = raw.call("crypt32.dll", "CertCreateCertificateContext", 1, raw.load64(certBlocks + ci * 16), raw.load64(certBlocks + ci * 16 + 8))
+    if ctx == 0
+      ret tlsNewFail(block, -2)
+    end
+    if store != 0
+      var addedBox int = gcAllocCommon(16, 8, 1)
+      raw.store64(addedBox, 0)
+      var addedOk int = raw.call("crypt32.dll", "CertAddCertificateContextToStore", store, ctx, 3, addedBox)
+      if ci == 0
+        if addedOk != 0 and raw.load64(addedBox) != 0
+          leaf = raw.load64(addedBox)
+          raw.call("crypt32.dll", "CertFreeCertificateContext", ctx)
+        else
+          leaf = ctx
+        end
+      else
+        if raw.load64(addedBox) != 0
+          raw.call("crypt32.dll", "CertFreeCertificateContext", raw.load64(addedBox))
+        end
+        raw.call("crypt32.dll", "CertFreeCertificateContext", ctx)
+      end
+    else if ci == 0
+      leaf = ctx
+    else
+      raw.call("crypt32.dll", "CertFreeCertificateContext", ctx)
+    end
+    ci += 1
+  end
+  raw.store64(block + 24, leaf)
+  raw.store64(block + 80, leaf)
+  // Attach the private key to the leaf certificate.
+  if raw.load64(keyInfo) == 1
+    raw.store64(block + 40, 1)
+    var counter int = raw.atomicAdd(raw.addr(gTlsContainerCounter), 1) + 1
+    var pid int = raw.call("kernel32.dll", "GetCurrentProcessId")
+    var name int = rt_str_concat(litStr("BornTls-"), rt_int_str(pid))
+    name = rt_str_concat(name, litStr("-"))
+    name = rt_str_concat(name, rt_int_str(counter))
+    raw.store64(block + 64, name)
+    var provName int = litBytes("Microsoft Enhanced Cryptographic Provider v1.0")
+    var provBox int = gcAllocCommon(16, 8, 1)
+    raw.store64(provBox, 0)
+    raw.call("advapi32.dll", "CryptAcquireContextA", provBox, strBytes(name), provName, 1, 16)
+    raw.store64(provBox, 0)
+    var acquired int = raw.call("advapi32.dll", "CryptAcquireContextA", provBox, strBytes(name), provName, 1, 8)
+    if acquired == 0
+      acquired = raw.call("advapi32.dll", "CryptAcquireContextA", provBox, strBytes(name), provName, 1, 0)
+    end
+    if acquired == 0
+      ret tlsNewFail(block, -6)
+    end
+    var prov int = raw.load64(provBox)
+    raw.store64(block + 48, prov)
+    // PRIVATEKEYBLOB: header, RSAPUBKEY, then little-endian
+    // modulus, p, q, dp, dq, qinv, d.
+    var ints2 int = raw.load64(keyInfo + 8)
+    var modLen int = raw.load64(ints2 + 8)
+    var primeLen int = (modLen + 1) / 2
+    var blobLen int = 20 + modLen + primeLen * 5 + modLen
+    var blob int = gcAllocCommon(blobLen, 8, 1)
+    raw.store8(blob, 7)
+    raw.store8(blob + 1, 2)
+    raw.store32(blob + 4, 41984)
+    raw.store32(blob + 8, 843141970)
+    raw.store32(blob + 12, modLen * 8)
+    var expVal int = 0
+    var ei int = 0
+    while ei < raw.load64(ints2 + 24)
+      expVal = expVal * 256 + raw.load8(raw.load64(ints2 + 16) + ei)
+      ei += 1
+    end
+    raw.store32(blob + 16, expVal)
+    var off int = 20
+    storeLe(blob + off, modLen, raw.load64(ints2), raw.load64(ints2 + 8))
+    off += modLen
+    var fi int = 3
+    while fi <= 7
+      storeLe(blob + off, primeLen, raw.load64(ints2 + fi * 16), raw.load64(ints2 + fi * 16 + 8))
+      off += primeLen
+      fi += 1
+    end
+    storeLe(blob + off, modLen, raw.load64(ints2 + 32), raw.load64(ints2 + 40))
+    var keyBox int = gcAllocCommon(16, 8, 1)
+    raw.store64(keyBox, 0)
+    if raw.call("advapi32.dll", "CryptImportKey", prov, blob, blobLen, 0, 1, keyBox) == 0
+      ret tlsNewFail(block, -4)
+    end
+    raw.call("advapi32.dll", "CryptDestroyKey", raw.load64(keyBox))
+    var keyCtx int = gcAllocCommon(24, 8, 1)
+    raw.store32(keyCtx, 24)
+    raw.store64(keyCtx + 8, prov)
+    raw.store32(keyCtx + 16, 1)
+    raw.call("crypt32.dll", "CertSetCertificateContextProperty", leaf, 5, 0, keyCtx)
+    var provInfo int = gcAllocCommon(48, 8, 1)
+    raw.store64(provInfo, toWide(strBytes(name)))
+    raw.store64(provInfo + 8, toWide(provName))
+    raw.store32(provInfo + 16, 1)
+    raw.store32(provInfo + 40, 1)
+    raw.call("crypt32.dll", "CertSetCertificateContextProperty", leaf, 2, 0, provInfo)
+  else
+    raw.store64(block + 40, 2)
+    var nprovBox int = gcAllocCommon(16, 8, 1)
+    raw.store64(nprovBox, 0)
+    var kspName int = litBytes("Microsoft Software Key Storage Provider")
+    if winStatus32(raw.call("ncrypt.dll", "NCryptOpenStorageProvider", nprovBox, toWide(kspName), 0)) != 0
+      ret tlsNewFail(block, -6)
+    end
+    raw.store64(block + 56, raw.load64(nprovBox))
+    var curve int = raw.load64(keyInfo + 48)
+    var keyLen int = curveKeyLen(curve)
+    var magic int = 844317509
+    if curve == 384
+      magic = 877871941
+    else if curve == 521
+      magic = 894649157
+    end
+    var eblob int = gcAllocCommon(8 + keyLen * 3, 8, 1)
+    raw.store32(eblob, magic)
+    raw.store32(eblob + 4, keyLen)
+    var point int = raw.load64(pubInfo + 40)
+    memCopy(eblob + 8, point + 1, keyLen)
+    memCopy(eblob + 8 + keyLen, point + 1 + keyLen, keyLen)
+    var dLen int = raw.load64(keyInfo + 24)
+    memCopy(eblob + 8 + keyLen * 2 + (keyLen - dLen), raw.load64(keyInfo + 16), dLen)
+    var nkeyBox int = gcAllocCommon(16, 8, 1)
+    raw.store64(nkeyBox, 0)
+    var importStatus int = raw.call("ncrypt.dll", "NCryptImportKey", raw.load64(block + 56), 0, toWide(litBytes("ECCPRIVATEBLOB")), 0, nkeyBox, eblob, 8 + keyLen * 3, 64)
+    if winStatus32(importStatus) != 0
+      ret tlsNewFail(block, -4)
+    end
+    raw.store64(block + 48, raw.load64(nkeyBox))
+    var keyHandleBox int = gcAllocCommon(16, 8, 1)
+    raw.store64(keyHandleBox, raw.load64(block + 48))
+    raw.call("crypt32.dll", "CertSetCertificateContextProperty", leaf, 78, 0, keyHandleBox)
+    var provInfo2 int = gcAllocCommon(48, 8, 1)
+    raw.store64(provInfo2, 0)
+    raw.store64(provInfo2 + 8, toWide(kspName))
+    raw.store32(provInfo2 + 16, 0)
+    raw.store32(provInfo2 + 40, -1)
+    raw.call("crypt32.dll", "CertSetCertificateContextProperty", leaf, 2, 0, provInfo2)
+  end
+  // Acquire SChannel server credentials: TLS 1.2 and 1.3,
+  // strong crypto, no default credentials. Older Windows
+  // without TLS 1.3 in SChannel retries with 1.2 only.
+  var cred int = gcAllocCommon(80, 8, 1)
+  raw.store32(cred, 4)
+  raw.store32(cred + 4, 1)
+  raw.store64(cred + 8, block + 80)
+  raw.store32(cred + 56, 5120)
+  raw.store32(cred + 72, 4194320)
+  var expiry int = gcAllocCommon(16, 8, 1)
+  var package int = litBytes("Microsoft Unified Security Protocol Provider")
+  var status int = raw.call("secur32.dll", "AcquireCredentialsHandleA", 0, package, 1, 0, cred, 0, 0, block + 8, expiry)
+  if winStatus32(status) != 0
+    raw.store32(cred + 56, 1024)
+    status = raw.call("secur32.dll", "AcquireCredentialsHandleA", 0, package, 1, 0, cred, 0, 0, block + 8, expiry)
+  end
+  if winStatus32(status) != 0
+    ret tlsNewFail(block, -7)
+  end
+  raw.store64(block + 96, 1)
+  raw.store64(block, 1)
+  ret block
+end
+
+// Client handle block (256 bytes, GC-scanned): context block
+// +0, socket +8, security context handle +16 (16 bytes), stream
+// header size +32, trailer size +40, max message +48, encrypted
+// buffer +56/length +64/capacity +72, plain buffer
+// +80/length +88/position +96/capacity +104, send buffer +112.
+fun tlsSecBuffer(desc int, buffers int, count int)
+  raw.store32(desc, 0)
+  raw.store32(desc + 4, count)
+  raw.store64(desc + 8, buffers)
+end
+
+fun tlsSetBuffer(buffers int, idx int, bufType int, ptr int, len int)
+  raw.store32(buffers + idx * 16, len)
+  raw.store32(buffers + idx * 16 + 4, bufType)
+  raw.store64(buffers + idx * 16 + 8, ptr)
+end
+
+fun tlsServerAcceptWin(ctxBlock int, sock int) int
+  var handle int = gcAllocCommon(256, 0, 1)
+  raw.store64(handle, ctxBlock)
+  raw.store64(handle + 8, sock)
+  raw.store64(handle + 56, gcAllocCommon(131072, 8, 1))
+  raw.store64(handle + 72, 131072)
+  raw.store64(handle + 80, gcAllocCommon(65536, 8, 1))
+  raw.store64(handle + 104, 65536)
+  var deadline int = rt_time_millis() + 10000
+  var haveCtx bool = false
+  var status int = 590610
+  while status == 590610 or status == 2148074264
+    var remain int = deadline - rt_time_millis()
+    if remain <= 0
+      status = -1
+      break
+    end
+    if status == 590610 or raw.load64(handle + 64) == 0
+      netSetRecvTimeout(sock, remain)
+      netSetSendTimeout(sock, remain)
+      var encLen int = raw.load64(handle + 64)
+      if encLen >= raw.load64(handle + 72)
+        status = -1
+        break
+      end
+      var got int = netRecv(sock, raw.load64(handle + 56) + encLen, raw.load64(handle + 72) - encLen)
+      if got <= 0
+        status = -1
+        break
+      end
+      raw.store64(handle + 64, encLen + got)
+    end
+    var inBufs int = gcAllocCommon(32, 8, 1)
+    tlsSetBuffer(inBufs, 0, 2, raw.load64(handle + 56), raw.load64(handle + 64))
+    tlsSetBuffer(inBufs, 1, 0, 0, 0)
+    var inDesc int = gcAllocCommon(16, 8, 1)
+    tlsSecBuffer(inDesc, inBufs, 2)
+    var outBufs int = gcAllocCommon(16, 8, 1)
+    tlsSetBuffer(outBufs, 0, 2, 0, 0)
+    var outDesc int = gcAllocCommon(16, 8, 1)
+    tlsSecBuffer(outDesc, outBufs, 1)
+    var attrs int = gcAllocCommon(16, 8, 1)
+    var expiry int = gcAllocCommon(16, 8, 1)
+    var ctxIn int = 0
+    if haveCtx
+      ctxIn = handle + 16
+    end
+    // ASC_REQ_SEQUENCE_DETECT | REPLAY_DETECT | CONFIDENTIALITY
+    // | EXTENDED_ERROR | ALLOCATE_MEMORY | STREAM
+    var rawStatus int = raw.call("secur32.dll", "AcceptSecurityContext", ctxBlock + 8, ctxIn, inDesc, 98588, 16, handle + 16, outDesc, attrs, expiry)
+    haveCtx = true
+    status = winStatus32(rawStatus)
+    var outLen int = raw.load32(outBufs)
+    var outPtr int = raw.load64(outBufs + 8)
+    if outLen > 0 and outPtr != 0
+      netSendAll(sock, outPtr, outLen)
+    end
+    if outPtr != 0
+      raw.call("secur32.dll", "FreeContextBuffer", outPtr)
+    end
+    if status == 2148074264
+      // SEC_E_INCOMPLETE_MESSAGE: keep the bytes, read more.
+      continue
+    end
+    // Consumed bytes leave; SECBUFFER_EXTRA bytes (the start of
+    // the first encrypted request) stay for DecryptMessage.
+    var extraLen int = 0
+    if raw.load32(inBufs + 20) == 5
+      extraLen = raw.load32(inBufs + 16)
+    end
+    if extraLen > 0 and extraLen <= raw.load64(handle + 64)
+      memCopy(raw.load64(handle + 56), raw.load64(handle + 56) + raw.load64(handle + 64) - extraLen, extraLen)
+      raw.store64(handle + 64, extraLen)
+    else
+      raw.store64(handle + 64, 0)
+    end
+  end
+  if status != 0
+    if haveCtx
+      raw.call("secur32.dll", "DeleteSecurityContext", handle + 16)
+    end
+    ret 0
+  end
+  var sizes int = gcAllocCommon(32, 8, 1)
+  if winStatus32(raw.call("secur32.dll", "QueryContextAttributesA", handle + 16, 4, sizes)) != 0
+    raw.call("secur32.dll", "DeleteSecurityContext", handle + 16)
+    ret 0
+  end
+  raw.store64(handle + 32, raw.load32(sizes))
+  raw.store64(handle + 40, raw.load32(sizes + 4))
+  raw.store64(handle + 48, raw.load32(sizes + 8))
+  if raw.load64(handle + 48) <= 0 or raw.load64(handle + 48) > 1048576
+    raw.store64(handle + 48, 16384)
+  end
+  raw.store64(handle + 112, gcAllocCommon(raw.load64(handle + 32) + raw.load64(handle + 48) + raw.load64(handle + 40) + 64, 8, 1))
+  netSetRecvTimeout(sock, 10000)
+  netSetSendTimeout(sock, 10000)
+  ret handle
+end
+
+fun tlsServerRecvWin(handle int, buf int, cap int) int
+  while true
+    var plainLen int = raw.load64(handle + 88)
+    var plainPos int = raw.load64(handle + 96)
+    if plainPos < plainLen
+      var n int = plainLen - plainPos
+      if n > cap
+        n = cap
+      end
+      memCopy(buf, raw.load64(handle + 80) + plainPos, n)
+      raw.store64(handle + 96, plainPos + n)
+      if plainPos + n >= plainLen
+        raw.store64(handle + 88, 0)
+        raw.store64(handle + 96, 0)
+      end
+      ret n
+    end
+    if raw.load64(handle + 64) == 0
+      var got int = netRecv(raw.load64(handle + 8), raw.load64(handle + 56), raw.load64(handle + 72))
+      if got <= 0
+        ret got
+      end
+      raw.store64(handle + 64, got)
+    end
+    var bufs int = gcAllocCommon(64, 8, 1)
+    tlsSetBuffer(bufs, 0, 1, raw.load64(handle + 56), raw.load64(handle + 64))
+    tlsSetBuffer(bufs, 1, 0, 0, 0)
+    tlsSetBuffer(bufs, 2, 0, 0, 0)
+    tlsSetBuffer(bufs, 3, 0, 0, 0)
+    var desc int = gcAllocCommon(16, 8, 1)
+    tlsSecBuffer(desc, bufs, 4)
+    var status int = winStatus32(raw.call("secur32.dll", "DecryptMessage", handle + 16, desc, 0, 0))
+    if status == 2148074264
+      // Incomplete TLS record: read more, bounded by the buffer.
+      var encLen int = raw.load64(handle + 64)
+      if encLen >= raw.load64(handle + 72)
+        ret -1
+      end
+      var got2 int = netRecv(raw.load64(handle + 8), raw.load64(handle + 56) + encLen, raw.load64(handle + 72) - encLen)
+      if got2 <= 0
+        ret got2
+      end
+      raw.store64(handle + 64, encLen + got2)
+      continue
+    end
+    if status == 590615
+      // SEC_I_CONTEXT_EXPIRED: clean close_notify from the peer.
+      raw.store64(handle + 64, 0)
+      ret 0
+    end
+    if status != 0
+      // Includes SEC_I_RENEGOTIATE: renegotiation is not
+      // supported, the connection closes.
+      ret -1
+    end
+    var dataPtr int = 0
+    var dataLen int = 0
+    var extraPtr int = 0
+    var extraLen int = 0
+    var i int = 0
+    while i < 4
+      var bufType int = raw.load32(bufs + i * 16 + 4)
+      if bufType == 1 and raw.load32(bufs + i * 16) > 0
+        dataPtr = raw.load64(bufs + i * 16 + 8)
+        dataLen = raw.load32(bufs + i * 16)
+      end
+      if bufType == 5
+        extraPtr = raw.load64(bufs + i * 16 + 8)
+        extraLen = raw.load32(bufs + i * 16)
+      end
+      i += 1
+    end
+    if dataLen > raw.load64(handle + 104)
+      ret -1
+    end
+    if dataLen > 0
+      memCopy(raw.load64(handle + 80), dataPtr, dataLen)
+      raw.store64(handle + 88, dataLen)
+      raw.store64(handle + 96, 0)
+    end
+    if extraLen > 0
+      memCopy(raw.load64(handle + 56), extraPtr, extraLen)
+      raw.store64(handle + 64, extraLen)
+    else
+      raw.store64(handle + 64, 0)
+    end
+    if dataLen == 0 and extraLen == 0
+      // Empty record (for example a TLS 1.3 session ticket was
+      // consumed internally); read the next one.
+      continue
+    end
+  end
+  ret -1
+end
+
+fun tlsServerSendWin(handle int, buf int, len int) bool
+  var headerSize int = raw.load64(handle + 32)
+  var trailerSize int = raw.load64(handle + 40)
+  var maxMsg int = raw.load64(handle + 48)
+  var msg int = raw.load64(handle + 112)
+  var sent int = 0
+  while sent < len
+    var chunk int = len - sent
+    if chunk > maxMsg
+      chunk = maxMsg
+    end
+    memCopy(msg + headerSize, buf + sent, chunk)
+    var bufs int = gcAllocCommon(64, 8, 1)
+    tlsSetBuffer(bufs, 0, 7, msg, headerSize)
+    tlsSetBuffer(bufs, 1, 1, msg + headerSize, chunk)
+    tlsSetBuffer(bufs, 2, 6, msg + headerSize + chunk, trailerSize)
+    tlsSetBuffer(bufs, 3, 0, 0, 0)
+    var desc int = gcAllocCommon(16, 8, 1)
+    tlsSecBuffer(desc, bufs, 4)
+    if winStatus32(raw.call("secur32.dll", "EncryptMessage", handle + 16, 0, desc, 0)) != 0
+      ret false
+    end
+    var total int = raw.load32(bufs) + raw.load32(bufs + 16) + raw.load32(bufs + 32)
+    if not netSendAll(raw.load64(handle + 8), msg, total)
+      ret false
+    end
+    sent += chunk
+  end
+  ret true
+end
+
+fun tlsServerCloseWin(handle int)
+  var sock int = raw.load64(handle + 8)
+  netSetRecvTimeout(sock, 250)
+  netSetSendTimeout(sock, 250)
+  // Best-effort close_notify: apply the shutdown control token,
+  // then send the token AcceptSecurityContext produces. Any
+  // failure just closes the socket.
+  var token int = gcAllocCommon(16, 8, 1)
+  raw.store32(token, 1)
+  var bufs int = gcAllocCommon(16, 8, 1)
+  tlsSetBuffer(bufs, 0, 2, token, 4)
+  var desc int = gcAllocCommon(16, 8, 1)
+  tlsSecBuffer(desc, bufs, 1)
+  if winStatus32(raw.call("secur32.dll", "ApplyControlToken", handle + 16, desc)) == 0
+    var outBufs int = gcAllocCommon(16, 8, 1)
+    tlsSetBuffer(outBufs, 0, 2, 0, 0)
+    var outDesc int = gcAllocCommon(16, 8, 1)
+    tlsSecBuffer(outDesc, outBufs, 1)
+    var attrs int = gcAllocCommon(16, 8, 1)
+    var expiry int = gcAllocCommon(16, 8, 1)
+    var ctxBlock int = raw.load64(handle)
+    raw.call("secur32.dll", "AcceptSecurityContext", ctxBlock + 8, handle + 16, 0, 98588, 16, handle + 16, outDesc, attrs, expiry)
+    var outLen int = raw.load32(outBufs)
+    var outPtr int = raw.load64(outBufs + 8)
+    if outLen > 0 and outPtr != 0
+      netSendAll(sock, outPtr, outLen)
+    end
+    if outPtr != 0
+      raw.call("secur32.dll", "FreeContextBuffer", outPtr)
+    end
+  end
+  raw.call("secur32.dll", "DeleteSecurityContext", handle + 16)
+  netClose(sock)
+end
+
+fun platTlsServerOp(block int) int
+  var op int = raw.load64(block)
+  var a int = raw.load64(block + 8)
+  var b int = raw.load64(block + 16)
+  var c int = raw.load64(block + 24)
+  var result int = 0
+  if op == 1
+    if wsaStart()
+      result = tlsServerNewWin(a, b)
+    else
+      result = -6
+    end
+  else if op == 2
+    spinLock(raw.addr(gRegistryLock))
+    raw.store64(a, raw.load64(a) + 1)
+    spinUnlock(raw.addr(gRegistryLock))
+  else if op == 3
+    spinLock(raw.addr(gRegistryLock))
+    var refs int = raw.load64(a) - 1
+    raw.store64(a, refs)
+    spinUnlock(raw.addr(gRegistryLock))
+    if refs <= 0
+      tlsCtxDestroy(a)
+    end
+  else if op == 4
+    result = tlsServerAcceptWin(a, b)
+  else if op == 5
+    if tlsServerSendWin(a, b, c)
+      result = 1
+    end
+  else if op == 6
+    result = tlsServerRecvWin(a, b, c)
+  else if op == 7
+    tlsServerCloseWin(a)
+  else if op == 8
+    netSetRecvTimeout(raw.load64(a + 8), b)
+    netSetSendTimeout(raw.load64(a + 8), b)
+  end
+  raw.store64(block + 32, result)
+  ret result
+end
+
+
 // ---------------------------------------------------------------- gui (Win32)
 // Native Win32 window (STATIC class, messages intercepted in the
 // poll loop; widgets are custom-drawn by gui.born so both platforms
@@ -893,6 +2108,7 @@ var gPlatGuiMsg int = 0
 var gPlatGuiRectBuf int = 0
 var gPlatGuiBrush int = 0
 var gPlatGuiBrushColor int = -1
+var gPlatGuiBmiBuf int = 0
 
 fun platGuiColorRef(color int) int
   var r int = raw.band(raw.shr(color, 16), 255)
@@ -909,6 +2125,7 @@ fun platGuiOpen(title int, w int, h int) int
   if gPlatGuiRectBuf == 0
     gPlatGuiRectBuf = gcAllocCommon(64, 8, 1)
     gPlatGuiMsg = gcAllocCommon(64, 8, 1)
+    gPlatGuiBmiBuf = gcAllocCommon(64, 8, 1)
   end
   // Ask for a client area of exactly w x h.
   raw.store32(gPlatGuiRectBuf, 0)
@@ -1051,107 +2268,290 @@ fun platGuiHighWord(v int) int
   ret platGuiLowWord(raw.shr(v, 16))
 end
 
-fun platGuiPollEvent(evOut int)
-  while true
-    var got int = raw.call("user32.dll", "GetMessageA", gPlatGuiMsg, 0, 0, 0)
-    if got == 0 or got == -1
-      platGuiSetEventW(evOut, 7, 0, 0, 0, 0, 0)
-      ret
-    end
-    var msg int = raw.load32(gPlatGuiMsg + 8)
-    var wParam int = raw.load64(gPlatGuiMsg + 16)
-    var lParam int = raw.load64(gPlatGuiMsg + 24)
-    var ex int = platGuiLowWord(lParam)
-    var ey int = platGuiHighWord(lParam)
-    if msg == 16 or msg == 2
-      platGuiSetEventW(evOut, 7, 0, 0, 0, 0, 0)
-      ret
-    end
-    if msg == 15 or msg == 20
-      // WM_PAINT / WM_ERASEBKGND: gui.born draws the whole window.
-      raw.call("user32.dll", "ValidateRect", gPlatGuiHwnd, 0)
-      platGuiSetEventW(evOut, 8, 0, 0, 0, 0, 0)
-      ret
-    end
-    if msg == 5
-      platGuiSetEventW(evOut, 6, 0, 0, 0, platGuiLowWord(lParam), platGuiHighWord(lParam))
-      ret
-    end
-    if msg == 512
-      platGuiSetEventW(evOut, 3, ex, ey, 0, 0, 0)
-      ret
-    end
-    if msg == 513
-      raw.call("user32.dll", "SetCapture", gPlatGuiHwnd)
-      raw.call("user32.dll", "SetFocus", gPlatGuiHwnd)
-      platGuiSetEventW(evOut, 1, ex, ey, 0, 0, 0)
-      ret
-    end
-    if msg == 514
-      raw.call("user32.dll", "ReleaseCapture")
-      platGuiSetEventW(evOut, 2, ex, ey, 0, 0, 0)
-      ret
-    end
-    if msg == 522
-      var delta int = platGuiHighWord(wParam)
-      var sign int = -1
-      if delta > 0
-        sign = 1
-      end
-      // Wheel lParam is in screen coordinates.
-      var pt int = gPlatGuiRectBuf + 32
-      raw.store32(pt, ex)
-      raw.store32(pt + 4, ey)
-      raw.call("user32.dll", "ScreenToClient", gPlatGuiHwnd, pt)
-      platGuiSetEventW(evOut, 9, raw.load32(pt), raw.load32(pt + 4), sign, 0, 0)
-      ret
-    end
-    if msg == 258
-      var ch int = raw.band(wParam, 255)
-      if ch == 8
-        platGuiSetEventW(evOut, 5, 0, 0, 1, 0, 0)
-        ret
-      end
-      if ch == 13
-        platGuiSetEventW(evOut, 5, 0, 0, 2, 0, 0)
-        ret
-      end
-      if ch >= 32 and ch != 127
-        platGuiSetEventW(evOut, 4, 0, 0, ch, 0, 0)
-        ret
-      end
-    end
-    if msg == 256
-      var vk int = raw.band(wParam, 255)
-      var special int = 0
-      if vk == 9
-        special = 3
-      else if vk == 27
-        special = 4
-      else if vk == 37
-        special = 5
-      else if vk == 39
-        special = 6
-      else if vk == 46
-        special = 7
-      else if vk == 38
-        special = 8
-      else if vk == 40
-        special = 9
-      else if vk == 36
-        special = 10
-      else if vk == 35
-        special = 11
-      end
-      if special != 0
-        platGuiSetEventW(evOut, 5, 0, 0, special, 0, 0)
-        ret
-      end
-    end
-    raw.call("user32.dll", "TranslateMessage", gPlatGuiMsg)
-    raw.call("user32.dll", "DispatchMessageA", gPlatGuiMsg)
+// Blit a w*h buffer of 0xAARRGGBB dwords (in memory BGRA, which
+// is exactly a 32bpp top-down DIB) with SetDIBitsToDevice.
+fun platGuiPixels(x int, y int, w int, h int, buf int)
+  if w <= 0 or h <= 0 or gPlatGuiDc == 0
+    ret
   end
+  var bmi int = gPlatGuiBmiBuf
+  raw.store32(bmi, 40)
+  raw.store32(bmi + 4, w)
+  raw.store32(bmi + 8, 0 - h)
+  raw.store32(bmi + 12, 1 + 32 * 65536)
+  raw.store32(bmi + 16, 0)
+  raw.store32(bmi + 20, w * h * 4)
+  raw.store32(bmi + 24, 0)
+  raw.store32(bmi + 28, 0)
+  raw.store32(bmi + 32, 0)
+  raw.store32(bmi + 36, 0)
+  raw.call("gdi32.dll", "SetDIBitsToDevice", gPlatGuiDc, x, y, w, h, 0, 0, 0, h, buf, bmi, 0)
 end
+
+// Public key code for a Win32 virtual key (see gui.born
+// mouse/key): letters/digits keep ASCII (already uppercase),
+// arrows 1001..1004, home/end 1005/1006, shift/ctrl/alt
+// 1007/1008/1009, F1..F12 1010..1021, 0 when unmapped.
+fun platGuiKeyCodeW(vk int) int
+  if vk >= 65 and vk <= 90
+    ret vk
+  end
+  if vk >= 48 and vk <= 57
+    ret vk
+  end
+  if vk == 32 or vk == 13 or vk == 27 or vk == 9 or vk == 8
+    ret vk
+  end
+  if vk == 46
+    ret 127
+  end
+  if vk == 37
+    ret 1001
+  end
+  if vk == 39
+    ret 1002
+  end
+  if vk == 38
+    ret 1003
+  end
+  if vk == 40
+    ret 1004
+  end
+  if vk == 36
+    ret 1005
+  end
+  if vk == 35
+    ret 1006
+  end
+  if vk == 16 or vk == 160 or vk == 161
+    ret 1007
+  end
+  if vk == 17 or vk == 162 or vk == 163
+    ret 1008
+  end
+  if vk == 18 or vk == 164 or vk == 165
+    ret 1009
+  end
+  if vk >= 112 and vk <= 123
+    ret 1010 + vk - 112
+  end
+  if vk == 186
+    ret 59
+  end
+  if vk == 187
+    ret 61
+  end
+  if vk == 188
+    ret 44
+  end
+  if vk == 189
+    ret 45
+  end
+  if vk == 190
+    ret 46
+  end
+  if vk == 191
+    ret 47
+  end
+  if vk == 192
+    ret 96
+  end
+  if vk == 219
+    ret 91
+  end
+  if vk == 220
+    ret 92
+  end
+  if vk == 221
+    ret 93
+  end
+  if vk == 222
+    ret 39
+  end
+  ret 0
+end
+
+// Special-key code for WM_KEYDOWN. Enter and Backspace report 0
+// here because WM_CHAR delivers them (as before 2.13.0), so a
+// key press is never handled twice.
+fun platGuiKeySpecialW(vk int) int
+  if vk == 9
+    ret 3
+  end
+  if vk == 27
+    ret 4
+  end
+  if vk == 37
+    ret 5
+  end
+  if vk == 39
+    ret 6
+  end
+  if vk == 46
+    ret 7
+  end
+  if vk == 38
+    ret 8
+  end
+  if vk == 40
+    ret 9
+  end
+  if vk == 36
+    ret 10
+  end
+  if vk == 35
+    ret 11
+  end
+  ret 0
+end
+
+// Translate the message already in gPlatGuiMsg; returns 1 when it
+// filled evOut with a meaningful event, 0 otherwise.
+fun platGuiHandleMsg(evOut int) int
+  var msg int = raw.load32(gPlatGuiMsg + 8)
+  var wParam int = raw.load64(gPlatGuiMsg + 16)
+  var lParam int = raw.load64(gPlatGuiMsg + 24)
+  var ex int = platGuiLowWord(lParam)
+  var ey int = platGuiHighWord(lParam)
+  if msg == 18 or msg == 16 or msg == 2
+    // WM_QUIT / WM_CLOSE / WM_DESTROY
+    platGuiSetEventW(evOut, 7, 0, 0, 0, 0, 0)
+    ret 1
+  end
+  if msg == 15 or msg == 20
+    // WM_PAINT / WM_ERASEBKGND: gui.born draws the whole window.
+    raw.call("user32.dll", "ValidateRect", gPlatGuiHwnd, 0)
+    platGuiSetEventW(evOut, 8, 0, 0, 0, 0, 0)
+    ret 1
+  end
+  if msg == 5
+    platGuiSetEventW(evOut, 6, 0, 0, 0, platGuiLowWord(lParam), platGuiHighWord(lParam))
+    ret 1
+  end
+  if msg == 512
+    platGuiSetEventW(evOut, 3, ex, ey, 0, 0, 0)
+    ret 1
+  end
+  if msg == 513
+    raw.call("user32.dll", "SetCapture", gPlatGuiHwnd)
+    raw.call("user32.dll", "SetFocus", gPlatGuiHwnd)
+    platGuiSetEventW(evOut, 1, ex, ey, 0, 0, 0)
+    ret 1
+  end
+  if msg == 514
+    raw.call("user32.dll", "ReleaseCapture")
+    platGuiSetEventW(evOut, 2, ex, ey, 0, 0, 0)
+    ret 1
+  end
+  if msg == 522
+    var delta int = platGuiHighWord(wParam)
+    var sign int = -1
+    if delta > 0
+      sign = 1
+    end
+    // Wheel lParam is in screen coordinates.
+    var pt int = gPlatGuiRectBuf + 32
+    raw.store32(pt, ex)
+    raw.store32(pt + 4, ey)
+    raw.call("user32.dll", "ScreenToClient", gPlatGuiHwnd, pt)
+    platGuiSetEventW(evOut, 9, raw.load32(pt), raw.load32(pt + 4), sign, 0, 0)
+    ret 1
+  end
+  if msg == 258
+    var ch int = raw.band(wParam, 255)
+    if ch == 8
+      platGuiSetEventW(evOut, 5, 0, 0, 1, 0, 0)
+      ret 1
+    end
+    if ch == 13
+      platGuiSetEventW(evOut, 5, 0, 0, 2, 0, 0)
+      ret 1
+    end
+    if ch >= 32 and ch != 127
+      platGuiSetEventW(evOut, 4, 0, 0, ch, 0, 0)
+      ret 1
+    end
+    ret 0
+  end
+  if msg == 256 or msg == 260
+    // WM_KEYDOWN / WM_SYSKEYDOWN (alt combinations). The char
+    // itself arrives separately as WM_CHAR (type 4); only the
+    // special-key part is attached here.
+    var vk int = raw.band(wParam, 255)
+    var code int = platGuiKeyCodeW(vk)
+    if code == 0
+      ret 0
+    end
+    platGuiSetEventW(evOut, 10, 0, 0, code, 0, 0)
+    raw.store64(evOut + 48, 0)
+    raw.store64(evOut + 56, platGuiKeySpecialW(vk))
+    ret 1
+  end
+  if msg == 257 or msg == 261
+    var vk2 int = raw.band(wParam, 255)
+    var code2 int = platGuiKeyCodeW(vk2)
+    if code2 == 0
+      ret 0
+    end
+    platGuiSetEventW(evOut, 11, 0, 0, code2, 0, 0)
+    ret 1
+  end
+  ret 0
+end
+
+// Wait for one meaningful event. timeoutMs < 0 blocks forever in
+// GetMessage; otherwise PeekMessage + short sleeps until the
+// deadline (timers in gui.born rely on the wake-up).
+fun platGuiPollEventTimeout(evOut int, timeoutMs int) int
+  if timeoutMs < 0
+    while true
+      var got int = raw.call("user32.dll", "GetMessageA", gPlatGuiMsg, 0, 0, 0)
+      if got == 0 or got == -1
+        platGuiSetEventW(evOut, 7, 0, 0, 0, 0, 0)
+        ret 1
+      end
+      // Translate first so WM_CHAR is queued before the key-down
+      // event returns to gui.born; dispatch syskeys so Alt+F4
+      // still closes the window through DefWindowProc.
+      raw.call("user32.dll", "TranslateMessage", gPlatGuiMsg)
+      var handled int = platGuiHandleMsg(evOut)
+      var msgId int = raw.load32(gPlatGuiMsg + 8)
+      if handled == 0 or msgId == 260 or msgId == 261
+        raw.call("user32.dll", "DispatchMessageA", gPlatGuiMsg)
+      end
+      if handled != 0
+        ret 1
+      end
+    end
+  end
+  var deadline int = platMillis() + timeoutMs
+  while true
+    var peeked int = raw.call("user32.dll", "PeekMessageA", gPlatGuiMsg, 0, 0, 0, 1)
+    if peeked != 0
+      raw.call("user32.dll", "TranslateMessage", gPlatGuiMsg)
+      var handled2 int = platGuiHandleMsg(evOut)
+      var msgId2 int = raw.load32(gPlatGuiMsg + 8)
+      if handled2 == 0 or msgId2 == 260 or msgId2 == 261
+        raw.call("user32.dll", "DispatchMessageA", gPlatGuiMsg)
+      end
+      if handled2 != 0
+        ret 1
+      end
+      continue
+    end
+    var remaining int = deadline - platMillis()
+    if remaining <= 0
+      ret 0
+    end
+    var nap int = remaining
+    if nap > 4
+      nap = 4
+    end
+    raw.call("kernel32.dll", "Sleep", nap)
+  end
+  ret 0
+end
+
 
 // ---------------------------------------------------------------- threads
 // True OS threads via CreateThread; futex-style waits via
@@ -1195,7 +2595,9 @@ fun platStopThreads()
     var slot int = gThreadSlots + i * 512
     var st int = raw.load64(slot)
     var handle int = raw.load64(slot + 16)
+    raw.store64(slot + 464, 0)
     if (st == 1 or st == 2) and handle != 0 and raw.load64(slot + 8) != selfTid
+      raw.store64(slot + 464, 1)
       raw.call("kernel32.dll", "SuspendThread", handle)
     end
     i += 1
@@ -1207,7 +2609,7 @@ fun platStopThreads()
     var slot2 int = gThreadSlots + i * 512
     var st2 int = raw.load64(slot2)
     var handle2 int = raw.load64(slot2 + 16)
-    if (st2 == 1 or st2 == 2) and handle2 != 0 and raw.load64(slot2 + 8) != selfTid
+    if (st2 == 1 or st2 == 2) and raw.load64(slot2 + 464) != 0 and handle2 != 0 and raw.load64(slot2 + 8) != selfTid
       memSet(gCtxBuf, 0, 1232)
       raw.store32(gCtxBuf + 48, 1048579)
       if raw.call("kernel32.dll", "GetThreadContext", handle2, gCtxBuf) != 0
@@ -1242,7 +2644,8 @@ fun platResumeThreads()
     var slot int = gThreadSlots + i * 512
     var st int = raw.load64(slot)
     var handle int = raw.load64(slot + 16)
-    if (st == 1 or st == 2) and handle != 0 and raw.load64(slot + 8) != selfTid
+    if (st == 1 or st == 2) and raw.load64(slot + 464) != 0 and handle != 0 and raw.load64(slot + 8) != selfTid
+      raw.store64(slot + 464, 0)
       raw.call("kernel32.dll", "ResumeThread", handle)
     end
     i += 1
@@ -1295,32 +2698,63 @@ end
 
 // ---------------------------------------------------------------- server transport
 
-fun platListen(port int) int
+// Listen on a port. v6Only=0 is dual-stack: one IPv6 socket with
+// IPV6_V6ONLY off accepts both IPv6 and IPv4 clients, falling
+// back to an IPv4 socket when IPv6 is unavailable. v6Only=1
+// binds [::] IPv6 only.
+fun platListen(port int, v6Only int) int
   if not wsaStart()
     ret -1
   end
-  var s int = raw.call("ws2_32.dll", "socket", 2, 1, 6)
-  if s == -1
+  var s int = raw.call("ws2_32.dll", "socket", 23, 1, 6)
+  if s != -1
+    var opt int = gcAllocCommon(16, 8, 1)
+    raw.store32(opt, v6Only)
+    // IPPROTO_IPV6 (41), IPV6_V6ONLY (27 on Windows).
+    raw.call("ws2_32.dll", "setsockopt", s, 41, 27, opt, 4)
+    raw.store32(opt, 1)
+    // SO_EXCLUSIVEADDRUSE (-5): another process must not be
+    // able to bind the same port (SO_REUSEADDR would allow it).
+    raw.call("ws2_32.dll", "setsockopt", s, 65535, -5, opt, 4)
+    var addr int = gcAllocCommon(32, 8, 1)
+    memSet(addr, 0, 32)
+    raw.store8(addr, 23)
+    raw.store8(addr + 2, raw.ushr(port, 8))
+    raw.store8(addr + 3, raw.band(port, 255))
+    // [::]: all interfaces, both families when dual-stack.
+    if raw.call("ws2_32.dll", "bind", s, addr, 28) == 0 and raw.call("ws2_32.dll", "listen", s, 512) == 0
+      ret s
+    end
+    raw.call("ws2_32.dll", "closesocket", s)
+    if v6Only != 0
+      ret -1
+    end
+  else if v6Only != 0
+    ret -1
+  end
+  // IPv4 fallback (no IPv6 on this machine).
+  var s4 int = raw.call("ws2_32.dll", "socket", 2, 1, 6)
+  if s4 == -1
     ret -1
   end
   var one int = gcAllocCommon(16, 8, 1)
   raw.store32(one, 1)
-  raw.call("ws2_32.dll", "setsockopt", s, 65535, 4, one, 4)
-  var addr int = gcAllocCommon(16, 8, 1)
-  memSet(addr, 0, 16)
-  raw.store8(addr, 2)
-  raw.store8(addr + 2, raw.ushr(port, 8))
-  raw.store8(addr + 3, raw.band(port, 255))
-  // 0.0.0.0: all interfaces (documented in SPEC.md).
-  if raw.call("ws2_32.dll", "bind", s, addr, 16) != 0
-    raw.call("ws2_32.dll", "closesocket", s)
+  raw.call("ws2_32.dll", "setsockopt", s4, 65535, -5, one, 4)
+  var addr4 int = gcAllocCommon(16, 8, 1)
+  memSet(addr4, 0, 16)
+  raw.store8(addr4, 2)
+  raw.store8(addr4 + 2, raw.ushr(port, 8))
+  raw.store8(addr4 + 3, raw.band(port, 255))
+  // 0.0.0.0: all IPv4 interfaces.
+  if raw.call("ws2_32.dll", "bind", s4, addr4, 16) != 0
+    raw.call("ws2_32.dll", "closesocket", s4)
     ret -1
   end
-  if raw.call("ws2_32.dll", "listen", s, 128) != 0
-    raw.call("ws2_32.dll", "closesocket", s)
+  if raw.call("ws2_32.dll", "listen", s4, 512) != 0
+    raw.call("ws2_32.dll", "closesocket", s4)
     ret -1
   end
-  ret s
+  ret s4
 end
 
 fun platAccept(srv int) int

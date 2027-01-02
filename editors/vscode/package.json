@@ -1,0 +1,75 @@
+{
+  "activationEvents": [
+    "onLanguage:born"
+  ],
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "born.restartServer",
+        "title": "Born: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "properties": {
+        "born.serverPath": {
+          "default": "born",
+          "description": "Path to the Born compiler executable. The extension runs it as `born lsp`. Set this when born/born.exe is not on your PATH, for example C:\\born\\born.exe or /home/you/born/born.",
+          "type": "string"
+        },
+        "born.trace.server": {
+          "default": "off",
+          "description": "Log language server messages to the Born Language Server output channel.",
+          "enum": [
+            "off",
+            "messages"
+          ],
+          "type": "string"
+        }
+      },
+      "title": "Born"
+    },
+    "grammars": [
+      {
+        "language": "born",
+        "path": "./syntaxes/born.tmLanguage.json",
+        "scopeName": "source.born"
+      }
+    ],
+    "languages": [
+      {
+        "aliases": [
+          "Born",
+          "born"
+        ],
+        "configuration": "./language-configuration.json",
+        "extensions": [
+          ".born"
+        ],
+        "id": "born"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "born",
+        "path": "./snippets/born.json"
+      }
+    ]
+  },
+  "description": "Born language support: syntax highlighting, snippets, and the born lsp language server (diagnostics, completion, hover, definition, symbols, formatting).",
+  "displayName": "Born",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "license": "MIT",
+  "main": "./extension.js",
+  "name": "born",
+  "publisher": "nardjay",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nardjay/born-language"
+  },
+  "version": "3.0.0"
+}

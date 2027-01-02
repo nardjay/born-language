@@ -126,6 +126,12 @@ var cgGenDepth int = 0
 // global initializers (runtime globals are zero-initialized).
 var cgEmitRuntime bool = false
 var cgPlatformAbi bool = false
+// Debug builds (2.12.0): name of the debugger error-trap
+// function to register with the runtime at startup, or ""
+// for a release build (nothing is emitted then, so release
+// output is unchanged). Set by dbgTransform in debug.born;
+// main.born clears it for non-debug builds.
+var cgDebugTrapName str = ""
 var cgRtBegins list int = []
 var cgRtEnds list int = []
 var cgStubSigBegin int = 0
@@ -3535,6 +3541,18 @@ fun cgModRt5(e Node, rtName str, p0 str, p1 str, p2 str, p3 str, p4 str, retType
   cgGenRuntimeCall(rtName, e.kids, params, retType)
 end
 
+// Six-argument runtime calls (canvas rect/line): all-int params,
+// so a count is enough and stays under the 8-parameter limit.
+fun cgModRtInts(e Node, rtName str, count int, retType str)
+  var params list str = []
+  var i = 0
+  while i < count
+    push(params, "int")
+    i += 1
+  end
+  cgGenRuntimeCall(rtName, e.kids, params, retType)
+end
+
 fun cgGenModuleCall(e Node)
   if e.name == "raw" or cgStartsWith(e.name, "raw.")
     cgGenRawCall(e)
@@ -3695,6 +3713,24 @@ fun cgGenModuleCall(e Node)
     cgModRt(e, "rt_str_index_of", "str", "str", "", "int")
   else if key == "str.repeat"
     cgModRt(e, "rt_str_repeat", "str", "int", "", "str")
+  else if key == "str.charLen"
+    cgModRt(e, "rt_str_char_len", "str", "", "", "int")
+  else if key == "str.charAt"
+    cgModRt(e, "rt_str_char_at", "str", "int", "", "str")
+  else if key == "str.codePointAt"
+    cgModRt(e, "rt_str_code_point_at", "str", "int", "", "int")
+  else if key == "str.charSlice"
+    cgModRt(e, "rt_str_char_slice", "str", "int", "int", "str")
+  else if key == "str.fromCodePoint"
+    cgModRt(e, "rt_str_from_code_point", "int", "", "", "str")
+  else if key == "str.validUtf8"
+    cgModRt(e, "rt_str_valid_utf8", "str", "", "", "bool")
+  else if key == "str.reverse"
+    cgModRt(e, "rt_str_reverse", "str", "", "", "str")
+  else if key == "str.chars"
+    cgModRt(e, "rt_str_chars", "str", "", "", "list str")
+  else if key == "str.indexOfChar"
+    cgModRt(e, "rt_str_index_of_char", "str", "str", "", "int")
   else if key == "fs.readBytes"
     cgModRt(e, "rt_fs_read_bytes", "str", "", "", "list int")
   else if key == "fs.writeBytes"
@@ -3727,6 +3763,10 @@ fun cgGenModuleCall(e Node)
     cgModRt(e, "rt_os_err", "str", "", "", "void")
   else if key == "os.cwd"
     cgModRt(e, "rt_os_cwd", "", "", "", "str")
+  else if key == "os.writeStdout"
+    cgModRt(e, "rt_os_write_stdout", "str", "", "", "void")
+  else if key == "os.readStdin"
+    cgModRt(e, "rt_os_read_stdin", "int", "", "", "str")
   else if key == "os.run"
     cgModRt(e, "rt_os_run", "list str", "", "", "int")
   else if key == "os.capture"
@@ -3793,6 +3833,78 @@ fun cgGenModuleCall(e Node)
     cgModRt(e, "rt_gui_width", "", "", "", "int")
   else if key == "gui.height"
     cgModRt(e, "rt_gui_height", "", "", "", "int")
+  else if key == "gui.row"
+    cgModRt5(e, "rt_gui_row", "int", "int", "int", "int", "", "int")
+  else if key == "gui.col"
+    cgModRt5(e, "rt_gui_col", "int", "int", "int", "int", "", "int")
+  else if key == "gui.add"
+    cgModRt(e, "rt_gui_add", "int", "int", "", "void")
+  else if key == "gui.x"
+    cgModRt(e, "rt_gui_x", "int", "", "", "int")
+  else if key == "gui.y"
+    cgModRt(e, "rt_gui_y", "int", "", "", "int")
+  else if key == "gui.w"
+    cgModRt(e, "rt_gui_w", "int", "", "", "int")
+  else if key == "gui.h"
+    cgModRt(e, "rt_gui_h", "int", "", "", "int")
+  else if key == "gui.setPos"
+    cgModRt(e, "rt_gui_set_pos", "int", "int", "int", "void")
+  else if key == "gui.redraw"
+    cgModRt(e, "rt_gui_redraw", "", "", "", "void")
+  else if key == "gui.loadImage"
+    cgModRt(e, "rt_gui_load_image", "str", "", "", "int")
+  else if key == "gui.image"
+    cgModRt5(e, "rt_gui_image", "int", "int", "int", "int", "int", "int")
+  else if key == "gui.imageWidth"
+    cgModRt(e, "rt_gui_image_width", "int", "", "", "int")
+  else if key == "gui.imageHeight"
+    cgModRt(e, "rt_gui_image_height", "int", "", "", "int")
+  else if key == "gui.setImage"
+    cgModRt(e, "rt_gui_set_image", "int", "int", "", "void")
+  else if key == "gui.menu"
+    cgModRt(e, "rt_gui_menu", "str", "", "", "int")
+  else if key == "gui.menuItem"
+    cgModRt(e, "rt_gui_menu_item", "int", "str", "", "int")
+  else if key == "gui.menuSeparator"
+    cgModRt(e, "rt_gui_menu_separator", "int", "", "", "int")
+  else if key == "gui.menuClicked"
+    cgModRt(e, "rt_gui_menu_clicked", "int", "", "", "bool")
+  else if key == "gui.timer"
+    cgModRt(e, "rt_gui_timer", "int", "", "", "int")
+  else if key == "gui.stopTimer"
+    cgModRt(e, "rt_gui_stop_timer", "int", "", "", "void")
+  else if key == "gui.timerFired"
+    cgModRt(e, "rt_gui_timer_fired", "int", "", "", "bool")
+  else if key == "gui.canvas"
+    cgModRt5(e, "rt_gui_canvas", "int", "int", "int", "int", "", "int")
+  else if key == "gui.canvasClear"
+    cgModRt(e, "rt_gui_canvas_clear", "int", "int", "", "void")
+  else if key == "gui.canvasRect"
+    cgModRtInts(e, "rt_gui_canvas_rect", 6, "void")
+  else if key == "gui.canvasCircle"
+    cgModRt5(e, "rt_gui_canvas_circle", "int", "int", "int", "int", "int", "void")
+  else if key == "gui.canvasLine"
+    cgModRtInts(e, "rt_gui_canvas_line", 6, "void")
+  else if key == "gui.canvasPixel"
+    cgModRt5(e, "rt_gui_canvas_pixel", "int", "int", "int", "int", "", "void")
+  else if key == "gui.canvasPixelAt"
+    cgModRt(e, "rt_gui_canvas_pixel_at", "int", "int", "int", "int")
+  else if key == "gui.canvasText"
+    cgModRt5(e, "rt_gui_canvas_text", "int", "int", "int", "str", "int", "void")
+  else if key == "gui.mouseX"
+    cgModRt(e, "rt_gui_mouse_x", "", "", "", "int")
+  else if key == "gui.mouseY"
+    cgModRt(e, "rt_gui_mouse_y", "", "", "", "int")
+  else if key == "gui.mouseDown"
+    cgModRt(e, "rt_gui_mouse_down", "", "", "", "bool")
+  else if key == "gui.key"
+    cgModRt(e, "rt_gui_key", "", "", "", "int")
+  else if key == "gui.keyPressed"
+    cgModRt(e, "rt_gui_key_pressed", "", "", "", "bool")
+  else if key == "gui.keyHeld"
+    cgModRt(e, "rt_gui_key_held", "int", "", "", "bool")
+  else if key == "gui.imagePixelAt"
+    cgModRt(e, "rt_gui_image_pixel_at", "int", "int", "int", "int")
   else if key == "thread.join"
     cgModRt(e, "rt_thread_join", "int", "", "", "int")
   else if key == "thread.detach"
@@ -3819,6 +3931,12 @@ fun cgGenModuleCall(e Node)
     cgModRt(e, "rt_thread_close", "int", "", "", "void")
   else if key == "server.listen"
     cgModRt(e, "rt_server_listen", "int", "", "", "int")
+  else if key == "server.listen6"
+    cgModRt(e, "rt_server_listen6", "int", "", "", "int")
+  else if key == "server.listenTls"
+    cgModRt5(e, "rt_server_listen_tls", "int", "str", "str", "", "", "int")
+  else if key == "server.listenTls6"
+    cgModRt5(e, "rt_server_listen_tls6", "int", "str", "str", "", "", "int")
   else if key == "server.accept"
     cgModRt(e, "rt_server_accept", "int", "", "", "int")
   else if key == "server.next"
@@ -4320,7 +4438,10 @@ fun cgGenStmt(s Node)
   // Pure-call CSE scope is one statement's own expressions.
   cgCacheCounts = map()
   cgCacheOrder = []
-  if s.kind != "While" and s.kind != "ForRange" and s.kind != "ForList"
+  if s.kind != "While" and s.kind != "ForRange" and s.kind != "ForList" and not cgIsDebugHookStmt(s)
+    // Debug hook statements are excluded: their snapshot
+    // expression is large, pure-call caching buys nothing
+    // there, and keying it is quadratic in the locals count.
     var e = cgStmtExpr(s)
     if e.kind != ""
       cgCollectCacheable(e)
@@ -4336,8 +4457,41 @@ fun cgGenStmt(s Node)
       entry += 1
     end
   end
-  cgGenStmtInner(s)
+  if cgIsDebugHookStmt(s)
+    // Preserve lastError() across instrumentation: the hook's
+    // snapshot encoding and prompt make library calls that
+    // would otherwise clear it (see rt_debug_save_error).
+    cgCallRuntime("rt_debug_save_error", [], false)
+    cgRestoreMagic()
+    cgPush(ASM_RAX)
+    cgGenStmtInner(s)
+    cgPop(ASM_RAX)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_debug_restore_error", [false], false)
+    cgRestoreMagic()
+  else
+    cgGenStmtInner(s)
+  end
   cgCallCache = savedCache
+end
+
+// In a debug build, is this one of the transform's hook
+// statements (hook / enter / exit call)? The prefix is the
+// trap name minus its "ErrorTrap" suffix; the transform chose
+// it so no user function can share these names.
+fun cgIsDebugHookStmt(s Node) bool
+  if cgDebugTrapName == ""
+    ret false
+  end
+  var prefix = str.slice(cgDebugTrapName, 0, len(cgDebugTrapName) - 9)
+  if s.kind == "ExprStmt" and len(s.kids) > 0 and s.kids[0].kind == "Call"
+    var name = s.kids[0].name
+    ret name == prefix + "Hook" or name == prefix + "Exit"
+  end
+  if s.kind == "VarDecl" and len(s.kids) > 0 and s.kids[0].kind == "Call"
+    ret s.kids[0].name == prefix + "Enter"
+  end
+  ret false
 end
 
 fun cgGenStmtInner(s Node)
@@ -5377,6 +5531,10 @@ fun cgReachableFuncs() map str int
   for s in cgProg.startBody
     cgCollectCalls(s, seed)
   end
+  if cgDebugTrapName != ""
+    // Reached only through the runtime handler registration.
+    push(seed, cgDebugTrapName)
+  end
   var reachable map str int = map()
   var stack = seed
   var top = len(stack)
@@ -5560,6 +5718,14 @@ fun cgGenProgram()
   asmMovRegImm64(ASM_RAX, len(cgProg.globals))
   cgPush(ASM_RAX)
   cgCallRuntime("rt_init", [false, false, false], false)
+  if cgDebugTrapName != ""
+    // Register the debugger error trap before any global
+    // initializer runs, so an uncaught error there also stops
+    // in the debugger.
+    asmLeaCode(ASM_RAX, "fun:" + cgDebugTrapName)
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_debug_set_handler", [false], false)
+  end
   asmSubRegImm(ASM_RSP, 8)
   cgSetupLocals([], [], [], [], "$none")
   cgAssignLocals([], 0)

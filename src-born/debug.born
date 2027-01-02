@@ -1,0 +1,1131 @@
+// Born debugger transform (2.12.0): turns a checked program
+// into an instrumented debug build.
+//
+// Mechanism (in-process trap, like pdb): the Born-written
+// debugger runtime in debug-runtime.born (embedded as data in
+// debug-data.born) is parsed and merged into the program, and a
+// hook call is inserted before every user statement:
+//
+//   bornDbgHook(siteId, frameId, snapshot)
+//
+// snapshot is the visible variables (params, locals, globals)
+// encoded as text by generated code at that site (see the
+// encoding table at the top of debug-runtime.born). The hook
+// decides whether to stop (entry, breakpoint, step/next/finish)
+// and runs the prompt in the debuggee process, so the same
+// build works on Linux and Windows with no pipe protocol and
+// program stdin/stdout stay the program's (the prompt shares
+// stdin, documented in SPEC section 13.4). Function entry/exit
+// hooks maintain the call stack; returns are rewritten through
+// a temp so exit hooks run and tail calls cannot skip frames.
+// Uncaught fail / checked runtime errors trap through the
+// runtime handler registered at startup (codegen emits
+// rt_debug_set_handler only when cgDebugTrapName is set).
+//
+// The caller (main.born) checks the program first, calls
+// dbgTransform, checks again (the merged runtime and hooks are
+// ordinary Born code and go through the real checker), and
+// skips the optimizer entirely for debug builds: no inlining,
+// constant folding, CSE, copy propagation, dead-store removal,
+// accumulator/induction transforms, so every statement the user
+// wrote is a statement the debugger can stop on. Codegen
+// register allocation and peepholes stay on; they do not move
+// statements, and locals are snapshot by value at each hook.
+//
+// dbgTransform returns the .bdbg debug-info text (JSON: files,
+// functions, line table sites, variable locations) that
+// `born build --debug` writes beside the executable. The same
+// site table is embedded in the executable for the prompt.
+
+import str
+import "common.born"
+import "lexer.born"
+import "parser.born"
+import "debug-data.born"
+
+type DbgSiteVar
+  name str
+  typ str
+  scope str
+end
+
+type DbgSite
+  file str
+  line int
+  func str
+  kind str
+  // .bdbg "vars" array contents, rendered at site creation so
+  // per-site variable records do not stay live for large
+  // programs.
+  varsJson str
+end
+
+var dbgProg Program = Program { funcs: [], records: [], globals: [], startBody: [], imports: [], fileImports: map(), hasStart: false }
+var dbgPrefix = "bornDbg"
+var dbgTypePrefix = "BornDbg"
+var dbgSites list DbgSite = []
+var dbgScopes list list DbgSiteVar = []
+var dbgGlobalVars list DbgSiteVar = []
+var dbgGlobalIndex map str int = map()
+var dbgEncTypes list str = []
+var dbgFuncName = ""
+var dbgFrameVar = ""
+var dbgRetVar = ""
+
+// ---------------------------------------------------------- node builders
+
+fun dbgNode(kind str, at Node) Node
+  ret makeNode(kind, at.line, at.col, at.file)
+end
+
+fun dbgStrLit(at Node, text str) Node
+  var n = dbgNode("StrLit", at)
+  n.sval = text
+  n.typ = "str"
+  ret n
+end
+
+fun dbgIntLit(at Node, value int) Node
+  var n = dbgNode("IntLit", at)
+  n.ival = value
+  n.typ = "int"
+  ret n
+end
+
+fun dbgIdent(at Node, name str) Node
+  var n = dbgNode("Ident", at)
+  n.name = name
+  ret n
+end
+
+fun dbgCall(at Node, name str, args list Node) Node
+  var n = dbgNode("Call", at)
+  n.name = name
+  n.kids = args
+  ret n
+end
+
+fun dbgBinary(at Node, op str, left Node, right Node) Node
+  var n = dbgNode("Binary", at)
+  n.name = op
+  n.kids = [left, right]
+  ret n
+end
+
+fun dbgExprStmt(at Node, expr Node) Node
+  var n = dbgNode("ExprStmt", at)
+  n.kids = [expr]
+  ret n
+end
+
+fun dbgSlice(nodes list Node, from int, upto int) list Node
+  var result list Node = []
+  var i = from
+  while i < upto and i < len(nodes)
+    push(result, nodes[i])
+    i += 1
+  end
+  ret result
+end
+
+// ---------------------------------------------------------- scopes and sites
+
+fun dbgPushScope()
+  var scope list DbgSiteVar = []
+  push(dbgScopes, scope)
+end
+
+fun dbgPopScope()
+  var kept list list DbgSiteVar = []
+  for i in 0..len(dbgScopes) - 1
+    push(kept, dbgScopes[i])
+  end
+  dbgScopes = kept
+end
+
+fun dbgDeclare(name str, typ str, scope str)
+  var top = dbgScopes[len(dbgScopes) - 1]
+  push(top, DbgSiteVar { name: name, typ: typ, scope: scope })
+end
+
+// Visible locals/params, outer to inner, inner shadowing outer.
+fun dbgVisibleVars() list DbgSiteVar
+  var result list DbgSiteVar = []
+  for scope in dbgScopes
+    for v in scope
+      var replaced = false
+      for i in 0..len(result)
+        if result[i].name == v.name
+          result[i] = v
+          replaced = true
+        end
+      end
+      if not replaced
+        push(result, v)
+      end
+    end
+  end
+  ret result
+end
+
+fun dbgSiteVarsJson(visible list DbgSiteVar) str
+  var vars list DbgSiteVar = []
+  for v in visible
+    push(vars, v)
+  end
+  for g in dbgGlobalVars
+    var shadowed = false
+    for v in visible
+      if v.name == g.name
+        shadowed = true
+      end
+    end
+    if not shadowed
+      push(vars, g)
+    end
+  end
+  var parts list str = []
+  var slot = 0
+  for i in 0..len(vars)
+    var v = vars[i]
+    if i > 0
+      push(parts, ", ")
+    end
+    var location = ""
+    if v.scope == "global"
+      location = "global " + str(dbgGlobalIndex[v.name])
+    else
+      location = "frame snapshot " + str(slot)
+      slot += 1
+    end
+    push(parts, "\{\"name\": " + dbgJsonString(v.name) + ", \"type\": " + dbgJsonString(typeStr(v.typ)) + ", \"scope\": " + dbgJsonString(v.scope) + ", \"location\": " + dbgJsonString(location) + "\}")
+  end
+  ret str.join(parts, "")
+end
+
+fun dbgAddSite(file str, line int, kind str, visible list DbgSiteVar) int
+  push(dbgSites, DbgSite { file: file, line: line, func: dbgFuncName, kind: kind, varsJson: dbgSiteVarsJson(visible) })
+  ret len(dbgSites) - 1
+end
+
+// ---------------------------------------------------------- snapshot encoding
+
+fun dbgEncHelperFor(typ str) str
+  for i in 0..len(dbgEncTypes)
+    if dbgEncTypes[i] == typ
+      ret dbgPrefix + "Enc" + str(i)
+    end
+  end
+  push(dbgEncTypes, typ)
+  ret dbgPrefix + "Enc" + str(len(dbgEncTypes) - 1)
+end
+
+fun dbgDepthNode(at Node, base str, add int) Node
+  if base == ""
+    ret dbgIntLit(at, add)
+  end
+  if add == 0
+    ret dbgIdent(at, base)
+  end
+  ret dbgBinary(at, "+", dbgIdent(at, base), dbgIntLit(at, add))
+end
+
+// Expression encoding the value of expr (of type typ) in the
+// snapshot format. depthBase is "" for a literal depth or the
+// name of the helper's depth parameter.
+fun dbgEncExpr(at Node, expr Node, typ str, depthBase str, depthAdd int) Node
+  if typ == "int"
+    ret dbgBinary(at, "+", dbgBinary(at, "+", dbgStrLit(at, "i"), dbgCall(at, "str", [expr])), dbgStrLit(at, ";"))
+  end
+  if typ == "float"
+    ret dbgBinary(at, "+", dbgBinary(at, "+", dbgStrLit(at, "f"), dbgCall(at, "str", [expr])), dbgStrLit(at, ";"))
+  end
+  if typ == "bool"
+    ret dbgCall(at, dbgPrefix + "EncBool", [expr])
+  end
+  if typ == "str"
+    ret dbgCall(at, dbgPrefix + "EncStr", [expr])
+  end
+  var helper = dbgEncHelperFor(typ)
+  ret dbgCall(at, helper, [expr, dbgDepthNode(at, depthBase, depthAdd)])
+end
+
+// Append one variable's snapshot entry to an interpolation
+// part list. A single Interp node per hook (instead of a
+// concatenation tree per variable) keeps the transformed AST
+// small enough to debug-build large programs.
+fun dbgSnapshotParts(at Node, v DbgSiteVar, parts list Node)
+  var head = v.name + "\t" + v.typ + "\t" + v.scope + "\t"
+  if v.typ == "int" or v.typ == "float"
+    var tag = "i"
+    if v.typ == "float"
+      tag = "f"
+    end
+    push(parts, dbgStrLit(at, head + tag))
+    push(parts, dbgCall(at, "str", [dbgIdent(at, v.name)]))
+    push(parts, dbgStrLit(at, ";\n"))
+    ret
+  end
+  push(parts, dbgStrLit(at, head))
+  push(parts, dbgEncExpr(at, dbgIdent(at, v.name), v.typ, "", 0))
+  push(parts, dbgStrLit(at, "\n"))
+end
+
+fun dbgSnapshotInterp(at Node, vars list DbgSiteVar, includeGlobals bool) Node
+  var parts list Node = []
+  for v in vars
+    dbgSnapshotParts(at, v, parts)
+  end
+  if includeGlobals
+    push(parts, dbgCall(at, dbgPrefix + "SnapshotGlobals", []))
+  end
+  if len(parts) == 0
+    ret dbgStrLit(at, "")
+  end
+  var interp = dbgNode("Interp", at)
+  interp.kids = parts
+  ret interp
+end
+
+fun dbgHookStmt(at Node, site int, visible list DbgSiteVar) Node
+  var snapshot = dbgSnapshotInterp(at, visible, true)
+  var hook = dbgCall(at, dbgPrefix + "Hook", [dbgIntLit(at, site), dbgIdent(at, dbgFrameVar), snapshot])
+  ret dbgExprStmt(at, hook)
+end
+
+fun dbgExitStmt(at Node) Node
+  ret dbgExprStmt(at, dbgCall(at, dbgPrefix + "Exit", [dbgIdent(at, dbgFrameVar)]))
+end
+
+// Does this block return on every path? Mirrors the checker's
+// rule (only the last statement matters) so the exit hook is
+// appended exactly when fallthrough is possible.
+fun dbgBlockReturns(body list Node) bool
+  if len(body) == 0
+    ret false
+  end
+  var last = body[len(body) - 1]
+  if last.kind == "Ret" or last.kind == "Fail"
+    ret true
+  end
+  if last.kind == "Try"
+    var elseNode = last.kids[last.a]
+    ret dbgBlockReturns(dbgSlice(last.kids, 0, last.a)) and dbgBlockReturns(elseNode.kids)
+  end
+  if last.kind == "If"
+    var thenCount = 0
+    var i = 1
+    while i < len(last.kids)
+      if last.kids[i].kind == "ElseIf" or last.kids[i].kind == "Else"
+        break
+      end
+      thenCount += 1
+      i += 1
+    end
+    if i >= len(last.kids)
+      ret false
+    end
+    if not dbgBlockReturns(dbgSlice(last.kids, 1, 1 + thenCount))
+      ret false
+    end
+    while i < len(last.kids)
+      var branch = last.kids[i]
+      if branch.kind == "ElseIf"
+        if not dbgBlockReturns(dbgSlice(branch.kids, 1, len(branch.kids)))
+          ret false
+        end
+      else
+        if not dbgBlockReturns(branch.kids)
+          ret false
+        end
+      end
+      i += 1
+    end
+    ret true
+  end
+  ret false
+end
+
+// ---------------------------------------------------------- statement walk
+
+fun dbgWalkBlock(body list Node) list Node
+  var result list Node = []
+  for s in body
+    var visible = dbgVisibleVars()
+    var site = dbgAddSite(s.file, s.line, "stmt", visible)
+    push(result, dbgHookStmt(s, site, visible))
+    for t in dbgWalkStmt(s)
+      push(result, t)
+    end
+    if s.kind == "VarDecl"
+      var typ = s.typ
+      if typ == "unknown" or typ == ""
+        typ = s.decl
+      end
+      dbgDeclare(s.name, typ, "local")
+    end
+  end
+  ret result
+end
+
+// If/else-if/else chain as nested Ifs, so every branch
+// condition line gets its own hook before it is evaluated.
+fun dbgIfChain(at Node, cond Node, thenBody list Node, branches list Node) Node
+  dbgPushScope()
+  var transformedThen = dbgWalkBlock(thenBody)
+  dbgPopScope()
+  var node = dbgNode("If", at)
+  node.kids = [cond]
+  for t in transformedThen
+    push(node.kids, t)
+  end
+  if len(branches) == 0
+    ret node
+  end
+  var first = branches[0]
+  var elseBody list Node = []
+  if first.kind == "ElseIf"
+    var visible = dbgVisibleVars()
+    var site = dbgAddSite(first.file, first.line, "stmt", visible)
+    push(elseBody, dbgHookStmt(first, site, visible))
+    push(elseBody, dbgIfChain(first, first.kids[0], dbgSlice(first.kids, 1, len(first.kids)), dbgSlice(branches, 1, len(branches))))
+  else
+    dbgPushScope()
+    var visible = dbgVisibleVars()
+    var site = dbgAddSite(first.file, first.line, "stmt", visible)
+    push(elseBody, dbgHookStmt(first, site, visible))
+    for t in dbgWalkBlock(first.kids)
+      push(elseBody, t)
+    end
+    dbgPopScope()
+  end
+  var elseNode = dbgNode("Else", first)
+  elseNode.kids = elseBody
+  push(node.kids, elseNode)
+  ret node
+end
+
+fun dbgWalkStmt(s Node) list Node
+  if s.kind == "If"
+    var thenCount = 0
+    var i = 1
+    while i < len(s.kids)
+      if s.kids[i].kind == "ElseIf" or s.kids[i].kind == "Else"
+        break
+      end
+      thenCount += 1
+      i += 1
+    end
+    ret [dbgIfChain(s, s.kids[0], dbgSlice(s.kids, 1, 1 + thenCount), dbgSlice(s.kids, 1 + thenCount, len(s.kids)))]
+  end
+  if s.kind == "While"
+    dbgPushScope()
+    var body = dbgWalkBlock(dbgSlice(s.kids, 1, len(s.kids)))
+    var visible = dbgVisibleVars()
+    var endSite = dbgAddSite(s.file, s.line, "loop-end", visible)
+    push(body, dbgHookStmt(s, endSite, visible))
+    dbgPopScope()
+    var node = copyNode(s)
+    node.kids = [s.kids[0]]
+    for t in body
+      push(node.kids, t)
+    end
+    ret [node]
+  end
+  if s.kind == "ForRange"
+    dbgPushScope()
+    dbgDeclare(s.name, "int", "local")
+    var body = dbgWalkBlock(dbgSlice(s.kids, 2, len(s.kids)))
+    var visible = dbgVisibleVars()
+    var endSite = dbgAddSite(s.file, s.line, "loop-end", visible)
+    push(body, dbgHookStmt(s, endSite, visible))
+    dbgPopScope()
+    var node = copyNode(s)
+    node.kids = [s.kids[0], s.kids[1]]
+    for t in body
+      push(node.kids, t)
+    end
+    ret [node]
+  end
+  if s.kind == "ForList"
+    dbgPushScope()
+    dbgDeclare(s.name, s.typ, "local")
+    var body = dbgWalkBlock(dbgSlice(s.kids, 1, len(s.kids)))
+    var visible = dbgVisibleVars()
+    var endSite = dbgAddSite(s.file, s.line, "loop-end", visible)
+    push(body, dbgHookStmt(s, endSite, visible))
+    dbgPopScope()
+    var node = copyNode(s)
+    node.kids = [s.kids[0]]
+    for t in body
+      push(node.kids, t)
+    end
+    ret [node]
+  end
+  if s.kind == "Try"
+    dbgPushScope()
+    var tryBody = dbgWalkBlock(dbgSlice(s.kids, 0, s.a))
+    dbgPopScope()
+    var elseNode = s.kids[s.a]
+    dbgPushScope()
+    dbgDeclare(s.name, "str", "local")
+    var visible = dbgVisibleVars()
+    var elseSite = dbgAddSite(elseNode.file, elseNode.line, "stmt", visible)
+    var elseBody list Node = [dbgHookStmt(elseNode, elseSite, visible)]
+    for t in dbgWalkBlock(elseNode.kids)
+      push(elseBody, t)
+    end
+    dbgPopScope()
+    var node = copyNode(s)
+    node.a = len(tryBody)
+    node.kids = tryBody
+    var newElse = dbgNode("Else", elseNode)
+    newElse.kids = elseBody
+    push(node.kids, newElse)
+    ret [node]
+  end
+  if s.kind == "Ret"
+    var result list Node = []
+    if len(s.kids) > 0
+      var assign = dbgNode("Assign", s)
+      assign.kids = [dbgIdent(s, dbgRetVar), s.kids[0]]
+      push(result, assign)
+      push(result, dbgExitStmt(s))
+      var retNode = dbgNode("Ret", s)
+      retNode.kids = [dbgIdent(s, dbgRetVar)]
+      push(result, retNode)
+    else
+      push(result, dbgExitStmt(s))
+      push(result, dbgNode("Ret", s))
+    end
+    ret result
+  end
+  ret [s]
+end
+
+fun dbgTransformBody(at Node, body list Node, entrySite int, retType str) list Node
+  var result list Node = []
+  var frameDecl = dbgNode("VarDecl", at)
+  frameDecl.name = dbgFrameVar
+  frameDecl.decl = "int"
+  frameDecl.kids = [dbgCall(at, dbgPrefix + "Enter", [dbgStrLit(at, dbgFuncName), dbgIntLit(at, entrySite)])]
+  push(result, frameDecl)
+  if retType != "void"
+    var retDecl = dbgNode("VarDecl", at)
+    retDecl.name = dbgRetVar
+    retDecl.decl = retType
+    push(result, retDecl)
+  end
+  if len(body) == 0
+    push(result, dbgHookStmt(at, entrySite, dbgVisibleVars()))
+  end
+  for t in dbgWalkBlock(body)
+    push(result, t)
+  end
+  if not dbgBlockReturns(body)
+    push(result, dbgExitStmt(at))
+  end
+  ret result
+end
+
+fun dbgTransformFunc(fn Node)
+  dbgFuncName = prettyDeclName(fn.name)
+  dbgFrameVar = dbgPrefix + "Frame"
+  dbgRetVar = dbgPrefix + "Ret"
+  var scopes list list DbgSiteVar = []
+  dbgScopes = scopes
+  dbgPushScope()
+  for i in 0..fn.a
+    var p = fn.kids[i]
+    dbgDeclare(p.name, p.decl, "param")
+  end
+  var entrySite = dbgAddSite(fn.file, fn.line, "entry", dbgVisibleVars())
+  var body = dbgSlice(fn.kids, fn.a, len(fn.kids))
+  var transformed = dbgTransformBody(fn, body, entrySite, fn.decl)
+  dbgPopScope()
+  var kids = dbgSlice(fn.kids, 0, fn.a)
+  for t in transformed
+    push(kids, t)
+  end
+  fn.kids = kids
+end
+
+fun dbgTransformStart(sourcePath str)
+  dbgFuncName = "start"
+  dbgFrameVar = dbgPrefix + "Frame"
+  dbgRetVar = dbgPrefix + "Ret"
+  var scopes list list DbgSiteVar = []
+  dbgScopes = scopes
+  dbgPushScope()
+  var at = makeNode("Start", 1, 1, sourcePath)
+  if len(dbgProg.startBody) > 0
+    at = dbgProg.startBody[0]
+  end
+  var entrySite = dbgAddSite(at.file, at.line, "entry", dbgVisibleVars())
+  dbgProg.startBody = dbgTransformBody(at, dbgProg.startBody, entrySite, "int")
+  dbgPopScope()
+end
+
+// ---------------------------------------------------------- generated helpers
+
+fun dbgParam(at Node, name str, typ str) Node
+  var p = dbgNode("Param", at)
+  p.name = name
+  p.decl = typ
+  ret p
+end
+
+fun dbgVarDecl(at Node, name str, decl str, init Node) Node
+  var n = dbgNode("VarDecl", at)
+  n.name = name
+  n.decl = decl
+  if init.kind != ""
+    n.kids = [init]
+  end
+  ret n
+end
+
+fun dbgNoInit() Node
+  ret makeNode("", 0, 0, "<born-debug>")
+end
+
+fun dbgAssignStmt(at Node, target Node, value Node) Node
+  var n = dbgNode("Assign", at)
+  n.kids = [target, value]
+  ret n
+end
+
+fun dbgPushStmt(at Node, listName str, value Node) Node
+  ret dbgExprStmt(at, dbgCall(at, "push", [dbgIdent(at, listName), value]))
+end
+
+fun dbgJoinParts(at Node, partsName str) Node
+  var join = dbgNode("ModuleCall", at)
+  join.name = "str"
+  join.sval = "join"
+  join.kids = [dbgIdent(at, partsName), dbgStrLit(at, "")]
+  ret join
+end
+
+fun dbgRecordFields(typ str) list Node
+  var empty list Node = []
+  for rec in dbgProg.records
+    if rec.name == typ
+      ret rec.kids
+    end
+  end
+  ret empty
+end
+
+// One encoder function per aggregate type used in a snapshot:
+//   fun bornDbgEncN(v <type>, depth int) str
+// Lists/maps cap at 64 entries, nesting at depth 8.
+fun dbgMakeEncHelper(index int) Node
+  var typ = dbgEncTypes[index]
+  var at = makeNode("Func", 1, 1, "<born-debug>")
+  var fn = dbgNode("Func", at)
+  fn.name = dbgPrefix + "Enc" + str(index)
+  fn.decl = "str"
+  fn.a = 2
+  fn.strs = ["v", "depth"]
+  fn.kids = [dbgParam(at, "v", typ), dbgParam(at, "depth", "int")]
+  var body list Node = []
+  if isListType(typ) or isMapType(typ)
+    var elem = elemType(typ)
+    if isMapType(typ)
+      push(body, dbgVarDecl(at, "ks", "list str", dbgCall(at, "keys", [dbgIdent(at, "v")])))
+      push(body, dbgVarDecl(at, "shown", "int", dbgCall(at, "len", [dbgIdent(at, "ks")])))
+    else
+      push(body, dbgVarDecl(at, "shown", "int", dbgCall(at, "len", [dbgIdent(at, "v")])))
+    end
+    var capIf = dbgNode("If", at)
+    capIf.kids = [dbgBinary(at, ">", dbgIdent(at, "shown"), dbgIntLit(at, 64)), dbgAssignStmt(at, dbgIdent(at, "shown"), dbgIntLit(at, 64))]
+    push(body, capIf)
+    var depthIf = dbgNode("If", at)
+    depthIf.kids = [dbgBinary(at, ">=", dbgIdent(at, "depth"), dbgIntLit(at, 8)), dbgAssignStmt(at, dbgIdent(at, "shown"), dbgIntLit(at, 0))]
+    push(body, depthIf)
+    var emptyList = dbgNode("ListLit", at)
+    push(body, dbgVarDecl(at, "parts", "list str", emptyList))
+    var tag = "l"
+    var totalExpr = dbgCall(at, "len", [dbgIdent(at, "v")])
+    if isMapType(typ)
+      tag = "m"
+      totalExpr = dbgCall(at, "len", [dbgIdent(at, "ks")])
+    end
+    var head = dbgBinary(at, "+", dbgBinary(at, "+", dbgBinary(at, "+", dbgStrLit(at, tag), dbgCall(at, "str", [dbgIdent(at, "shown")])), dbgStrLit(at, ",")), dbgBinary(at, "+", dbgCall(at, "str", [totalExpr]), dbgStrLit(at, ":")))
+    push(body, dbgPushStmt(at, "parts", head))
+    var loopBody list Node = []
+    if isMapType(typ)
+      var keyIndex = dbgNode("Index", at)
+      keyIndex.kids = [dbgIdent(at, "ks"), dbgIdent(at, "i")]
+      push(loopBody, dbgPushStmt(at, "parts", dbgCall(at, dbgPrefix + "EncStr", [keyIndex])))
+      var valueIndex = dbgNode("Index", at)
+      var keyIndex2 = dbgNode("Index", at)
+      keyIndex2.kids = [dbgIdent(at, "ks"), dbgIdent(at, "i")]
+      valueIndex.kids = [dbgIdent(at, "v"), keyIndex2]
+      push(loopBody, dbgPushStmt(at, "parts", dbgEncExpr(at, valueIndex, elem, "depth", 1)))
+    else
+      var index = dbgNode("Index", at)
+      index.kids = [dbgIdent(at, "v"), dbgIdent(at, "i")]
+      push(loopBody, dbgPushStmt(at, "parts", dbgEncExpr(at, index, elem, "depth", 1)))
+    end
+    var loop = dbgNode("ForRange", at)
+    loop.name = "i"
+    loop.kids = [dbgIntLit(at, 0), dbgIdent(at, "shown")]
+    for t in loopBody
+      push(loop.kids, t)
+    end
+    push(body, loop)
+    var retNode = dbgNode("Ret", at)
+    retNode.kids = [dbgJoinParts(at, "parts")]
+    push(body, retNode)
+  else
+    // Record type.
+    var fields = dbgRecordFields(typ)
+    var pretty = prettyDeclName(typ)
+    var depthIf = dbgNode("If", at)
+    var truncRet = dbgNode("Ret", at)
+    truncRet.kids = [dbgStrLit(at, "r" + pretty + ",-1:")]
+    depthIf.kids = [dbgBinary(at, ">=", dbgIdent(at, "depth"), dbgIntLit(at, 8)), truncRet]
+    push(body, depthIf)
+    var parts list Node = [dbgStrLit(at, "r" + pretty + "," + str(len(fields)) + ":")]
+    for field in fields
+      push(parts, dbgStrLit(at, "s" + str(len(field.name)) + "," + str(len(field.name)) + ":" + field.name))
+      var access = dbgNode("Field", at)
+      access.name = field.name
+      access.kids = [dbgIdent(at, "v")]
+      push(parts, dbgEncExpr(at, access, field.decl, "depth", 1))
+    end
+    var listLit = dbgNode("ListLit", at)
+    listLit.kids = parts
+    push(body, dbgVarDecl(at, "parts", "list str", listLit))
+    var retNode = dbgNode("Ret", at)
+    retNode.kids = [dbgJoinParts(at, "parts")]
+    push(body, retNode)
+  end
+  for t in body
+    push(fn.kids, t)
+  end
+  ret fn
+end
+
+// Globals snapshot, empty until start is entered (initializers
+// may call hooked functions before every global exists).
+fun dbgMakeSnapshotGlobals() Node
+  var at = makeNode("Func", 1, 1, "<born-debug>")
+  var fn = dbgNode("Func", at)
+  fn.name = dbgPrefix + "SnapshotGlobals"
+  fn.decl = "str"
+  fn.a = 0
+  var guard = dbgNode("If", at)
+  var notReady = dbgNode("Unary", at)
+  notReady.name = "not"
+  notReady.kids = [dbgIdent(at, dbgPrefix + "GlobalsReady")]
+  var emptyRet = dbgNode("Ret", at)
+  emptyRet.kids = [dbgStrLit(at, "")]
+  guard.kids = [notReady, emptyRet]
+  fn.kids = [guard]
+  var retNode = dbgNode("Ret", at)
+  retNode.kids = [dbgSnapshotInterp(at, dbgGlobalVars, false)]
+  push(fn.kids, retNode)
+  ret fn
+end
+
+// ---------------------------------------------------------- data tables
+
+fun dbgEscapeField(text str) str
+  var result = str.replace(text, "%", "%25")
+  result = str.replace(result, "\t", "%09")
+  result = str.replace(result, "\n", "%0A")
+  ret result
+end
+
+fun dbgSiteData() str
+  var parts list str = []
+  for site in dbgSites
+    push(parts, dbgEscapeField(site.file) + "\t" + str(site.line) + "\t" + dbgEscapeField(site.func) + "\t" + site.kind + "\n")
+  end
+  ret str.join(parts, "")
+end
+
+fun dbgSourceData() str
+  var files list str = []
+  for site in dbgSites
+    if not containsStr(files, site.file)
+      push(files, site.file)
+    end
+  end
+  sort(files)
+  var parts list str = []
+  for file in files
+    var text = ""
+    if has(gSourceLines, file)
+      text = str.join(gSourceLines[file], "\n")
+    end
+    push(parts, dbgEscapeField(file) + "\t" + str(len(text)) + "\n" + text + "\n")
+  end
+  ret str.join(parts, "")
+end
+
+fun dbgBaseName(path str) str
+  var idx = -1
+  for i in 0..len(path)
+    var c = str.byte(path, i)
+    if c == 47 or c == 92
+      idx = i
+    end
+  end
+  if idx < 0
+    ret path
+  end
+  ret str.slice(path, idx + 1, len(path))
+end
+
+fun dbgParseUint(text str) int
+  if len(text) == 0
+    ret -1
+  end
+  var value = 0
+  for i in 0..len(text)
+    var c = str.byte(text, i)
+    if c < 48 or c > 57
+      ret -1
+    end
+    value = value * 10 + (c - 48)
+    if value > 1000000000
+      ret -1
+    end
+  end
+  ret value
+end
+
+fun dbgResolveFile(name str) str
+  var exact = ""
+  var byBase list str = []
+  var bySuffix list str = []
+  for site in dbgSites
+    if site.file == name
+      exact = site.file
+    end
+    if dbgBaseName(site.file) == name and not containsStr(byBase, site.file)
+      push(byBase, site.file)
+    end
+    if str.endsWith(site.file, "/" + name) and not containsStr(bySuffix, site.file)
+      push(bySuffix, site.file)
+    end
+  end
+  if exact != ""
+    ret exact
+  end
+  if len(byBase) == 1
+    ret byBase[0]
+  end
+  if len(bySuffix) == 1
+    ret bySuffix[0]
+  end
+  ret ""
+end
+
+// Validate one --break spec ("line", "file:line", "function",
+// each optionally followed by " if <expr>") against the site
+// table and return its data-table line. Fails with a compile
+// error when there is no statement there.
+fun dbgInitialBreakLine(spec str, sourcePath str) str
+  var text = str.trim(spec)
+  var cond = ""
+  var ifIdx = str.indexOf(text, " if ")
+  if ifIdx > 0
+    cond = str.trim(str.slice(text, ifIdx + 4, len(text)))
+    text = str.trim(str.slice(text, 0, ifIdx))
+  end
+  cond = str.replace(cond, "\t", " ")
+  var file = ""
+  var line = -1
+  var asLine = dbgParseUint(text)
+  if asLine > 0
+    file = sourcePath
+    line = asLine
+  else
+    var colon = -1
+    for i in 0..len(text)
+      if str.byte(text, i) == 58
+        colon = i
+      end
+    end
+    var tailLine = -1
+    if colon > 0
+      tailLine = dbgParseUint(str.slice(text, colon + 1, len(text)))
+    end
+    if colon > 0 and tailLine > 0
+      file = dbgResolveFile(str.slice(text, 0, colon))
+      line = tailLine
+    else
+      for site in dbgSites
+        if site.func == text and site.kind != "loop-end"
+          file = site.file
+          line = site.line
+          break
+        end
+      end
+    end
+  end
+  var found = false
+  if file != "" and line > 0
+    for idx in 0..len(dbgSites)
+      var site = dbgSites[idx]
+      if site.file == file and site.line == line
+        found = true
+        if site.kind == "entry"
+          for j in idx + 1..len(dbgSites)
+            if dbgSites[j].func == site.func and dbgSites[j].kind == "stmt"
+              file = dbgSites[j].file
+              line = dbgSites[j].line
+              break
+            end
+          end
+        end
+        break
+      end
+    end
+  end
+  if not found
+    compileError(sourcePath, 0, 0, "--break: no statement at '" + spec + "' (breakpoints need a line with a statement)")
+  end
+  ret dbgEscapeField(file) + "\t" + str(line) + "\t" + cond + "\n"
+end
+
+// ---------------------------------------------------------- .bdbg debug info
+
+fun dbgJsonString(text str) str
+  ret "\"" + cliJsonEscape(text) + "\""
+end
+
+fun dbgBdbgText(target str, sourcePath str, version str) str
+  var parts list str = []
+  push(parts, "\{\n  \"format\": \"born-debug-info\",\n  \"version\": 1,\n")
+  push(parts, "  \"born\": " + dbgJsonString(version) + ",\n")
+  push(parts, "  \"target\": " + dbgJsonString(target) + ",\n")
+  push(parts, "  \"program\": " + dbgJsonString(sourcePath) + ",\n")
+  var files list str = []
+  for site in dbgSites
+    if not containsStr(files, site.file)
+      push(files, site.file)
+    end
+  end
+  sort(files)
+  push(parts, "  \"files\": [")
+  for i in 0..len(files)
+    if i > 0
+      push(parts, ", ")
+    end
+    var lineCount = 0
+    if has(gSourceLines, files[i])
+      lineCount = len(gSourceLines[files[i]])
+    end
+    push(parts, "\{\"path\": " + dbgJsonString(files[i]) + ", \"lines\": " + str(lineCount) + "\}")
+  end
+  push(parts, "],\n  \"functions\": [")
+  var firstFunc = true
+  for fn in dbgProg.funcs
+    if str.startsWith(fn.name, dbgPrefix)
+      continue
+    end
+    if not firstFunc
+      push(parts, ", ")
+    end
+    firstFunc = false
+    push(parts, "\{\"name\": " + dbgJsonString(prettyDeclName(fn.name)) + ", \"file\": " + dbgJsonString(fn.file) + ", \"line\": " + str(fn.line) + ", \"params\": [")
+    for i in 0..fn.a
+      if i > 0
+        push(parts, ", ")
+      end
+      push(parts, "\{\"name\": " + dbgJsonString(fn.kids[i].name) + ", \"type\": " + dbgJsonString(typeStr(fn.kids[i].decl)) + "\}")
+    end
+    push(parts, "]\}")
+  end
+  push(parts, "],\n  \"sites\": [\n")
+  for id in 0..len(dbgSites)
+    var site = dbgSites[id]
+    push(parts, "    \{\"id\": " + str(id) + ", \"file\": " + dbgJsonString(site.file) + ", \"line\": " + str(site.line) + ", \"function\": " + dbgJsonString(site.func) + ", \"kind\": " + dbgJsonString(site.kind) + ", \"vars\": [" + site.varsJson + "]\}")
+    if id + 1 < len(dbgSites)
+      push(parts, ",")
+    end
+    push(parts, "\n")
+  end
+  push(parts, "  ]\n\}\n")
+  ret str.join(parts, "")
+end
+
+// ---------------------------------------------------------- prefix choice
+
+fun dbgCollectNames(node Node, names list str)
+  var stack list Node = [node]
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.name != ""
+      push(names, cur.name)
+    end
+    for s in cur.strs
+      push(names, s)
+    end
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+  end
+end
+
+fun dbgChoosePrefix(prog Program)
+  var names list str = []
+  for fn in prog.funcs
+    push(names, fn.name)
+    dbgCollectNames(fn, names)
+  end
+  for rec in prog.records
+    push(names, rec.name)
+    dbgCollectNames(rec, names)
+  end
+  for g in prog.globals
+    push(names, g.name)
+    dbgCollectNames(g, names)
+  end
+  for s in prog.startBody
+    dbgCollectNames(s, names)
+  end
+  var suffix = ""
+  while true
+    var clash = false
+    for name in names
+      if str.startsWith(name, "bornDbg" + suffix) or str.startsWith(name, "BornDbg" + suffix)
+        clash = true
+      end
+    end
+    if not clash
+      break
+    end
+    suffix += "_"
+  end
+  dbgPrefix = "bornDbg" + suffix
+  dbgTypePrefix = "BornDbg" + suffix
+end
+
+// ---------------------------------------------------------- entry point
+
+// Instrument prog in place. prog must already be checked (types
+// on declarations drive the snapshots); the caller checks again
+// afterwards and skips the optimizer. initialBreaks are raw
+// --break specs. Returns the .bdbg text.
+fun dbgTransform(prog Program, initialBreaks list str, target str, sourcePath str, version str) str
+  dbgProg = prog
+  var emptySites list DbgSite = []
+  dbgSites = emptySites
+  var emptyEnc list str = []
+  dbgEncTypes = emptyEnc
+  dbgGlobalVars = []
+  dbgGlobalIndex = map()
+  for i in 0..len(prog.globals)
+    var g = prog.globals[i]
+    var typ = g.typ
+    if typ == "unknown" or typ == ""
+      typ = g.decl
+    end
+    push(dbgGlobalVars, DbgSiteVar { name: g.name, typ: typ, scope: "global" })
+    dbgGlobalIndex[g.name] = i
+  end
+  dbgChoosePrefix(prog)
+  var threaded = containsStr(stdImportsOf(prog), "thread")
+
+  // Parse the debugger runtime and merge it in. Its globals go
+  // first so they initialize before user globals (a hook can
+  // fire from a function called by a global initializer).
+  var runtimeSource = str.join(dbgRuntimeChunks, "")
+  if dbgPrefix != "bornDbg"
+    runtimeSource = str.replace(runtimeSource, "bornDbg", dbgPrefix)
+    runtimeSource = str.replace(runtimeSource, "BornDbg", dbgTypePrefix)
+  end
+  if threaded
+    runtimeSource = str.replace(runtimeSource, "var " + dbgPrefix + "MutexId = 0", "var " + dbgPrefix + "MutexId = thread.mutex()")
+    runtimeSource = str.replace(runtimeSource, "fun " + dbgPrefix + "Lock()\nend", "fun " + dbgPrefix + "Lock()\n  thread.lock(" + dbgPrefix + "MutexId)\nend")
+    runtimeSource = str.replace(runtimeSource, "fun " + dbgPrefix + "Unlock()\nend", "fun " + dbgPrefix + "Unlock()\n  thread.unlock(" + dbgPrefix + "MutexId)\nend")
+  end
+  registerSource("<born-debug>", runtimeSource)
+  var runtimeProg = parseProgramEx("<born-debug>", lexTokenize("<born-debug>", runtimeSource), false, false)
+  var records list Node = []
+  for rec in runtimeProg.records
+    push(records, rec)
+  end
+  for rec in prog.records
+    push(records, rec)
+  end
+  prog.records = records
+  var globals list Node = []
+  for g in runtimeProg.globals
+    push(globals, g)
+  end
+  for g in prog.globals
+    push(globals, g)
+  end
+  prog.globals = globals
+  for fn in runtimeProg.funcs
+    push(prog.funcs, fn)
+  end
+  var debugImports = "str,os"
+  if threaded
+    debugImports = "str,os,thread"
+  end
+  prog.fileImports["<born-debug>"] = debugImports
+  for mod in ["str", "os"]
+    if not containsStr(prog.imports, mod)
+      push(prog.imports, mod)
+    end
+  end
+  if threaded and not containsStr(prog.imports, "thread")
+    push(prog.imports, "thread")
+  end
+
+  // Instrument user functions and start. Runtime functions are
+  // identified by the prefix and left alone.
+  var userFuncs list Node = []
+  for fn in prog.funcs
+    if not str.startsWith(fn.name, dbgPrefix)
+      push(userFuncs, fn)
+    end
+  end
+  for fn in userFuncs
+    dbgTransformFunc(fn)
+  end
+  dbgTransformStart(sourcePath)
+
+  // Generated helpers (encoder types are discovered while
+  // building them, so this loop grows).
+  push(prog.funcs, dbgMakeSnapshotGlobals())
+  var encIndex = 0
+  while encIndex < len(dbgEncTypes)
+    push(prog.funcs, dbgMakeEncHelper(encIndex))
+    encIndex += 1
+  end
+
+  // Fill in the data tables.
+  var breakData list str = []
+  for spec in initialBreaks
+    push(breakData, dbgInitialBreakLine(spec, sourcePath))
+  end
+  for g in runtimeProg.globals
+    if g.name == dbgPrefix + "SiteData"
+      g.kids = [dbgStrLit(g, dbgSiteData())]
+    else if g.name == dbgPrefix + "SourceData"
+      g.kids = [dbgStrLit(g, dbgSourceData())]
+    else if g.name == dbgPrefix + "InitialBreaks"
+      g.kids = [dbgStrLit(g, str.join(breakData, ""))]
+    end
+  end
+
+  cgDebugTrapName = dbgPrefix + "ErrorTrap"
+  ret dbgBdbgText(target, sourcePath, version)
+end

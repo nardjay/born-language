@@ -8,8 +8,8 @@
 //   anything else    -> 404 {"error":"not found"}
 //
 // Run:  born build main.born -o api-server && ./api-server [port]
-// The port defaults to 8080. Plain HTTP on 0.0.0.0 (all
-// interfaces); there is no HTTPS server yet.
+// The port defaults to 8080. Plain HTTP, dual-stack IPv6+IPv4
+// (all interfaces). For HTTPS see examples/apps/https-server/.
 
 import json
 import os
@@ -58,7 +58,7 @@ start
   end
   counterLock = thread.mutex()
   var srv = server.listen(port)
-  out "born-api listening on http://0.0.0.0:{port}/ (Ctrl+C to stop)"
+  out "born-api listening on http://localhost:{port}/ (Ctrl+C to stop)"
   while true
     var client = server.accept(srv)
     try

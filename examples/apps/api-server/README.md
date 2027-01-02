@@ -5,7 +5,7 @@ Sample concurrent JSON API for the `thread` and `server` modules
 counter, keep-alive connections, and JSON responses.
 
 ```sh
-born build main.born -o api-server        # Linux, fully static
+born build main.born -o api-server        # Linux
 ./api-server                              # port 8080
 ./api-server 9000                         # custom port
 
@@ -32,10 +32,11 @@ curl -X POST -d 'hello' http://127.0.0.1:8080/api/echo
 
 Notes:
 
-- Plain HTTP only, bound to `0.0.0.0` (all interfaces). There is no
-  HTTPS server yet; put a TLS-terminating proxy in front for public
-  use.
+- Plain HTTP, bound dual-stack IPv6+IPv4 (all interfaces), so
+  both `http://127.0.0.1:8080/` and `http://[::1]:8080/` work.
+  For HTTPS use `examples/apps/https-server/`
+  (`server.listenTls`); the handler API is identical.
 - Worker threads are not joined — the process serves until killed,
   and `start` returning (or Ctrl+C) exits even with live threads.
 - Header blocks are capped at 16 KiB and bodies at 1 MiB; see
-  SPEC.md, "Threads and the HTTP server", for the exact rules.
+  SPEC.md section 10.12 for the exact rules.

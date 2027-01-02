@@ -1,0 +1,26 @@
+// A small program made for the debugger. Try:
+//
+//   born debug examples/debug.born
+//   (born-debug) break 23
+//   (born-debug) run
+//   (born-debug) print total
+//   (born-debug) step
+//   (born-debug) locals
+//   (born-debug) bt
+//   (born-debug) continue
+//
+// Or build a debug executable plus debug info:
+//   born build examples/debug.born --debug -o debug-demo
+
+fun add(a int, b int) int
+  var sum = a + b
+  ret sum
+end
+
+start
+  var total = 0
+  for i in 1..=3
+    total = add(total, i)
+  end
+  out total
+end
