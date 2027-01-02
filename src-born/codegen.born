@@ -3727,6 +3727,10 @@ fun cgGenModuleCall(e Node)
     cgModRt(e, "rt_os_err", "str", "", "", "void")
   else if key == "os.cwd"
     cgModRt(e, "rt_os_cwd", "", "", "", "str")
+  else if key == "os.run"
+    cgModRt(e, "rt_os_run", "list str", "", "", "int")
+  else if key == "os.capture"
+    cgModRt(e, "rt_os_capture", "list str", "", "", "str")
   else if key == "bit.and"
     cgModRt(e, "rt_bit_and", "int", "int", "", "int")
   else if key == "bit.or"

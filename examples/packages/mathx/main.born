@@ -1,0 +1,21 @@
+// mathx: a tiny example package. Only pub names are exported;
+// describe() has the same name as textx.describe() and the two
+// never collide because each package is its own namespace.
+pub fix TAU = 6.283185307
+
+pub type Vec
+  x int
+  y int
+end
+
+fun double(n int) int
+  ret n * 2
+end
+
+pub fun describe(n int) str
+  ret "mathx doubled {n} to {double(n)}"
+end
+
+pub fun length2(v Vec) int
+  ret v.x * v.x + v.y * v.y
+end

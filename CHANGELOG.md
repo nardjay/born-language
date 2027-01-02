@@ -4,6 +4,42 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 2.8.0 — namespaces and packages
+
+- **Namespaces** (SPEC section 3.2): `import "mathx.born" as mathx`
+  exports only the module's `pub` functions, constants, variables,
+  and record types through the alias — `mathx.describe(21)`,
+  `mathx.Vec { x: 3, y: 4 }`, `list mathx.Vec`,
+  `thread.spawn(mathx.worker, 1)`. Everything not `pub` is private
+  and using it (or an unknown member) is a clear compile error. A
+  module is its entry file plus the files it plain-imports; plain
+  `import "helper.born"` is unchanged, so existing programs keep
+  working. Two libraries can now both export `describe`.
+- **Packages** (SPEC section 3.3): `born.toml` manifest,
+  dependencies by git URL (tag/branch/rev) or local path,
+  `born init`, `born add <git-url>[@ref]` / `born add --path <dir>`,
+  `born install [--offline]`, and `born build` with no file builds
+  the manifest package. Git dependencies are fetched with the
+  system `git` into a cache (`$BORN_CACHE`, else `~/.born/cache`);
+  `born.lock` records each package's commit and a SHA-256 hash of
+  its files, verified before every build. No central registry, and
+  installing never runs package code. Transitive dependencies
+  resolve flat; conflicting sources for one name are an error.
+  Example: `examples/packages/` (mathx + textx + app).
+- **`os.run` / `os.capture`**: run a program directly (argv list,
+  no shell), return its exit code or capture its stdout. This is
+  also how the package manager drives `git`. On the wasm target
+  both fail cleanly (no processes in the browser sandbox).
+- Namespaces work on the wasm target and in the playground
+  compiler (`born.wasm`, 4,844,785 bytes); package imports need a
+  file system and report `unknown package` in the browser.
+- 206 tests pass with both compilers (145 program cases, 50
+  compile-error cases, 7 package tests, 4 tooling; was 192), fuzz
+  1,200 clean, stage 2 == stage 3 byte-identical, benchmarks
+  spot-checked with no native regression, Windows `born.exe`
+  verified under Wine including a namespace + `os.capture`
+  program. Physical Windows PC verification is still to do.
+
 ## 2.7.0 — WebAssembly target and playground
 
 - **`born build --target wasm`** (SPEC section 13.2): Born compiles

@@ -307,7 +307,12 @@ fun formatSource(src str) str
     var wasInBrackets = bracketDepth > 0
     bracketDepth = fmtMax(0, bracketDepth + net)
     if not wasInBrackets and bracketDepth == 0 and not firstIsComment
-      if fmtInList(["start", "fun", "type", "if", "while", "for", "try"], first)
+      // pub fun / pub type open a block like fun / type.
+      var opensBlock = fmtInList(["start", "fun", "type", "if", "while", "for", "try"], first)
+      if first == "pub" and len(toks) > 1 and (toks[1].text == "fun" or toks[1].text == "type")
+        opensBlock = true
+      end
+      if opensBlock
         indent += 1
       else if first == "end"
         indent = fmtMax(0, indent - 1)

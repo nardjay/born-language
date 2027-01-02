@@ -301,7 +301,22 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   fib benchmark win (2.3.0), garbage collection (2.4.0),
   GUI window/widgets (2.5.0),
   threads + HTTP server (2.6.0),
-  WebAssembly target + playground (2.7.0).
+  WebAssembly target + playground (2.7.0),
+  namespaces + packages (2.8.0).
+
+### Born 2.8.0 — namespaces and packages
+
+- Namespaced imports (`import "mathx.born" as mathx`, `pub`
+  exports, private by default) and package imports
+  (`import "mathx"`); plain imports unchanged.
+- `born.toml` manifest, git (tag/branch/rev) and path
+  dependencies, `born init/add/install`, `born.lock` with commit
+  + SHA-256 hashes verified on build, offline cache builds, no
+  central registry, no code execution on install.
+- `os.run` / `os.capture` (direct process execution, no shell).
+- 206/206 native tests under both compilers, fuzz 1,200 clean,
+  stage 2 == stage 3 byte-identical, namespaces in the
+  playground compiler.
 
 ## Ideas, not committed
 

@@ -1,0 +1,10 @@
+import "mathx"
+import "textx"
+
+start
+  out mathx.describe(21)
+  out textx.describe(21)
+  var v = mathx.Vec { x: 3, y: 4 }
+  out mathx.length2(v)
+  out textx.shout("born packages")
+end

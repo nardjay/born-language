@@ -9,8 +9,8 @@ or, since 2.7.0, to a WebAssembly module that runs in a browser.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable or a real `.wasm` module.
 
-**Status:** Born 2.7.0, fully self-hosted (the compiler and the
-runtime are both written in Born; see [Self-hosting](#self-hosting-born-270)) · MIT license ·
+**Status:** Born 2.8.0, fully self-hosted (the compiler and the
+runtime are both written in Born; see [Self-hosting](#self-hosting-born-280)) · MIT license ·
 Windows, Linux, and WebAssembly · native x86-64 only ·
 [playground](https://born-language.vercel.app/playground.html) ·
 [born-language.vercel.app](https://born-language.vercel.app) · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
@@ -21,8 +21,9 @@ Windows, Linux, and WebAssembly · native x86-64 only ·
 - [A first look](#a-first-look)
 - [Features](#features)
 - [Platform and limitations](#platform-and-limitations)
+- [Namespaces and packages (Born 2.8.0)](#namespaces-and-packages-born-280)
 - [WebAssembly and the playground (Born 2.7.0)](#webassembly-and-the-playground-born-270)
-- [Self-hosting (Born 2.7.0)](#self-hosting-born-270)
+- [Self-hosting (Born 2.8.0)](#self-hosting-born-280)
 - [Tests and benchmarks](#tests-and-benchmarks)
 - [Documentation](#documentation)
 - [Contributing and bug reports](#contributing-and-bug-reports)
@@ -75,7 +76,7 @@ cl /O2 /std:c++17 src\born.cpp /Fe:born.exe    # Windows, MSVC
 
 `build.sh` / `build.bat` do the same. That builds the C++
 bootstrap compiler; the Born compiler itself is in `src-born/`
-(see [Self-hosting](#self-hosting-born-270)). The full
+(see [Self-hosting](#self-hosting-born-280)). The full
 walkthrough is [TUTORIAL.md](TUTORIAL.md). No install handy? The
 [playground](https://born-language.vercel.app/playground.html) runs
 the real Born compiler, compiled to WebAssembly, in your browser.
@@ -127,26 +128,6 @@ Implemented (nothing here is planned-only):
   WebAssembly target (`--target wasm`): a real `.wasm` module plus
   a small host `.html` page, with the same core semantics, garbage
   collector, and `try`/`fail` errors (see below for what the
-  browser target does not support). Since 2.7.0 also a
-  WebAssembly target (`--target wasm`): a real `.wasm` module plus
-  a small host `.html` page, with the same core semantics, garbage
-  collector, and `try`/`fail` errors (see below for what the
-  browser target does not support). Since 2.7.0 also a
-  WebAssembly target (`--target wasm`): a real `.wasm` module plus
-  a small host `.html` page, with the same core semantics, garbage
-  collector, and `try`/`fail` errors (see below for what the
-  browser target does not support). Since 2.7.0 also a
-  WebAssembly target (`--target wasm`): a real `.wasm` module plus
-  a small host `.html` page, with the same core semantics, garbage
-  collector, and `try`/`fail` errors (see below for what the
-  browser target does not support). Since 2.7.0 also a
-  WebAssembly target (`--target wasm`): a real `.wasm` module plus
-  a small host `.html` page, with the same core semantics, garbage
-  collector, and `try`/`fail` errors (see below for what the
-  browser target does not support). Since 2.7.0 also a
-  WebAssembly target (`--target wasm`): a real `.wasm` module plus
-  a small host `.html` page, with the same core semantics, garbage
-  collector, and `try`/`fail` errors (see below for what the
   browser target does not support).
 - `start/end`, `fun/ret`, `var/fix`, `if/else if/else`,
   `for` ranges and lists, `while`, `break/continue`.
@@ -155,14 +136,17 @@ Implemented (nothing here is planned-only):
   nested lists, string interpolation, `out`, `ask`.
 - Multi-file programs: `import "helper.born"` shares functions,
   types, and constants across files, with clear errors for missing,
-  circular, or duplicate definitions.
+  circular, or duplicate definitions. Namespaced imports
+  (`import "mathx.born" as mathx`, `pub` exports) and git/path
+  packages (`born.toml`, `born add/install`, `born.lock` hashes)
+  keep libraries from colliding — see below.
 - Explicit error handling: `try/else`, `fail`, `lastError()`.
 - Standard library by import: `fs` (files, byte-exact IO, paths,
   `fs.chmod`),
   `net` (HTTP and HTTPS with certificate verification), `json`,
   `math`, `time`, `str` (split/join/trim/contains/replace/case/
   byte/char/slice/indexOf/repeat), `os` (args, env, exit, stderr,
-  cwd), `bit` (and/or/xor/not/shifts), `gc` (collector control and
+  cwd, `os.run`/`os.capture` direct process execution, no shell), `bit` (and/or/xor/not/shifts), `gc` (collector control and
   heap statistics; never required), `gui` (dark desktop window with
   label/button/input/checkbox/list widgets and a poll-event loop;
   native Win32 on Windows, X11 on Linux — see
@@ -196,15 +180,15 @@ born build main.born -o app          name the output executable "app"
 born build main.born --target windows
 born build main.born --target linux
 born build main.born --target wasm     WebAssembly module + host page
-born build main.born --target wasm     WebAssembly module + host page
-born build main.born --target wasm     WebAssembly module + host page
-born build main.born --target wasm     WebAssembly module + host page
-born build main.born --target wasm     WebAssembly module + host page
-born build main.born --target wasm     WebAssembly module + host page
 born check main.born                 check only, no executable
 born fmt main.born                   format in the canonical style
 born fmt --check main.born           report only
 born check --json main.born          machine-readable diagnostics
+born init [name]                     create born.toml and main.born
+born add <git-url>[@ref]             add a dependency and install it
+born add --path <dir>                add a local path dependency
+born install [--offline]             resolve dependencies, write born.lock
+born build                           build the manifest package
 born --version
 ```
 
@@ -217,7 +201,7 @@ born --version
 | Memory | Garbage-collected 512 MiB heap (conservative mark-sweep, `import gc` for stats) |
 | Strings | Byte strings; `len` counts bytes, UTF-8 passes through |
 | HTTPS | WinHTTP on Windows; system OpenSSL (`libssl.so.3`) on Linux; verification always on |
-| Non-goals | Package manager, classes/OOP, English-sentence syntax |
+| Non-goals | Central package registry (git/path deps only), classes/OOP, English-sentence syntax |
 | GUI | `import gui`: one dark window, label/button/input/checkbox/list, poll events, main thread only; no images/menus/layout engine in v1 |
 | Threads | `import thread`: OS threads (Linux clone+futex, static; Windows CreateThread), mutexes, channels; shared-data races are the program's responsibility |
 | Server | `import server`: HTTP/1.1 only (no HTTPS server yet), binds `0.0.0.0`, 16 KiB headers / 1 MiB body / 10 s timeouts |
@@ -225,6 +209,65 @@ born --version
 Full list, stated plainly: [LIMITATIONS.md](LIMITATIONS.md).
 Windows output is verified under Wine; a run on a physical Windows
 PC is still to do.
+
+## Namespaces and packages (Born 2.8.0)
+
+Libraries no longer collide. A namespaced import exports only its
+`pub` declarations, through an alias:
+
+```text
+// mathx.born
+pub fun describe(n int) str
+  ret "mathx {n}"
+end
+
+fun helper(n int) int
+  ret n * 2
+end
+```
+
+```text
+import "mathx.born" as mathx
+import "textx.born" as textx
+
+start
+  out mathx.describe(21)
+  out textx.describe(21)   // same name, different namespace
+end
+```
+
+`mathx.helper(1)` is a compile error (private), as is an unknown
+member. Functions, constants, variables, record types
+(`mathx.Vec { x: 3, y: 4 }`, `list mathx.Vec`), and
+`thread.spawn(mathx.worker, 1)` all work through the alias. A
+module is its entry file plus the files it plain-imports; their
+`pub` names are exported too. Plain `import "helper.born"` is
+unchanged.
+
+Packages are folders with a `born.toml`, depended on by git URL
+(tag/branch/rev) or local path, and imported by name — the
+package name is the namespace:
+
+```sh
+born init myapp
+born add https://github.com/user/mathx@v1.0.0
+born add --path ../textx
+born install
+born build
+./myapp
+```
+
+`born install` fetches git dependencies into a cache
+(`$BORN_CACHE`, else `~/.born/cache`) with the system `git` and
+writes `born.lock` with each package's commit and a SHA-256 hash
+of its files. Builds verify the lock before compiling;
+`--offline` builds from the cache alone. Installing never runs
+package code, and there is no central registry to trust or to go
+down. Transitive dependencies resolve flat, with a conflict error
+when two packages want different sources for one name. See
+`examples/packages/` (two packages, one app) and SPEC.md sections
+3.2–3.3. Namespaces work on the wasm target too; package imports
+need a file system, so they do not resolve in the playground.
 
 ## WebAssembly and the playground (Born 2.7.0)
 
@@ -245,7 +288,7 @@ rounding difference for `9223372036854775808.0`, off by 1 ulp; see
 LIMITATIONS.md).
 
 The [playground](https://born-language.vercel.app/playground.html)
-is the proof at full size: `born.wasm` (4,513,128 bytes) is the
+is the proof at full size: `born.wasm` (4,844,785 bytes) is the
 Born compiler itself compiled for the wasm target. It downloads
 lazily on the first Run, compiles your source in the browser (a
 hello program in about 272 ms, measured in browser/Node), and runs
@@ -268,14 +311,15 @@ is no worker isolation yet, so an infinite loop freezes the
 playground tab until the browser stops it. Native Windows/Linux
 builds keep the full language.
 
-## Self-hosting (Born 2.7.0)
+## Self-hosting (Born 2.8.0)
 
 The Born compiler and the Born runtime are both written in Born.
 `src-born/` holds the whole compiler — lexer, parser, checker,
 loader, optimizer, assembler, code generator, WebAssembly backend
-(`src-born/wasm.born`), formatter, and CLI
-(about 19,500 lines of Born, plus generated runtime data) — and
-`runtime-born/` holds the whole runtime (about 10,500 lines:
+(`src-born/wasm.born`), package manager (`src-born/package.born`),
+formatter, and CLI
+(about 22,400 lines of Born, plus generated runtime data) — and
+`runtime-born/` holds the whole runtime (about 10,900 lines:
 garbage collector, strings/lists/maps, fs, net including HTTPS via
 the OS TLS stack, json, math/time, os, gui widgets (Win32/X11), threads and the HTTP server,
 the WebAssembly platform layer (`platform-wasm.born`, entered via
@@ -323,11 +367,11 @@ cmp born-born2 born-born3                         # identical
 
 | Stage | Size (bytes) | SHA-256 |
 |---|---:|---|
-| stage 1 `born-born` (built by C++) | 3,245,168 | `73e5041482c3c179738430af3bf4d972fcb91e48557c0b035b3b1c6e8d366e52` |
-| stage 2 `born-born2` (built by stage 1) | 3,238,944 | `5d077fd46524dee7f2fd115ccd2e3a0cb50b9e34fe9f39cebad35b328aca8b2f` |
-| stage 3 `born-born3` (built by stage 2) | 3,238,944 | `5d077fd46524dee7f2fd115ccd2e3a0cb50b9e34fe9f39cebad35b328aca8b2f` |
-| Windows `born.exe` (built by stage 2) | 3,435,008 | `77879d337d865696c860c3e3ba2fb7eb4b6b3ac045dd2c0001ab6fdfd7532b3a` |
-| WebAssembly `born.wasm` (compiler, built by stage 2) | 4,513,128 | `c67b92b60ce570d95840516bfc26a36f9f4eadc78eaf7e84189a02e0f52e1679` |
+| stage 1 `born-born` (built by C++) | 3,435,784 | `fb7efc6e1b4261a0aa3d178052a40726da9daeb75277eec4f8837844ce08e0ec` |
+| stage 2 `born-born2` (built by stage 1) | 3,426,040 | `0a6d5ffb8bd5aebfc61f65e1ab60df9b5b5225c3957a6640dea0f6373c494cf9` |
+| stage 3 `born-born3` (built by stage 2) | 3,426,040 | `0a6d5ffb8bd5aebfc61f65e1ab60df9b5b5225c3957a6640dea0f6373c494cf9` |
+| Windows `born.exe` (built by stage 2) | 3,638,784 | `28396a1d1e7b56ae6aef3407c7b8f7e5080c530366bddc1604dd8f78eeba06f4` |
+| WebAssembly `born.wasm` (compiler, built by stage 2) | 4,844,785 | `e47fd964a65f9d6c723a61b2ec4de4082b2a66a8dc8a452bbd719b1900cb889f` |
 
 Stage 1 and stage 2 are nearly the same size since 2.6.0: the
 generated runtime data is hex-encoded string chunks decoded by
@@ -338,8 +382,10 @@ it now also carries the WebAssembly backend and the wasm runtime
 chunks. The Windows compiler was verified under Wine in earlier
 releases (`--version`, compiling and running
 `examples/main.born`, and compiling the whole Born compiler under
-Wine to a byte-identical `born-born.exe`); the 2.7.0 `born.exe`
-above is built the same way by stage 2. A run on a physical
+Wine to a byte-identical `born-born.exe`); the 2.8.0 `born.exe`
+above is built the same way by stage 2 and was verified under
+Wine (`--version`, `examples/main.born`, and a namespace +
+`os.capture` program). A run on a physical
 Windows PC is still to do. The wasm compiler above is the
 playground's `born.wasm`: it compiles a hello program in the
 browser/Node in about 272 ms and the output runs.
@@ -359,7 +405,7 @@ program is still about 0.13x the time of `gcc -O2` (about
 | whole compiler (`src-born/main.born`) | — | 1.93 s | — |
 
 Both compilers implement the same recursion optimizations and
-pass all 192 tests. For `benchmarks/fib-input.born` they emit a
+pass all 206 tests. For `benchmarks/fib-input.born` they emit a
 byte-identical executable.
 
 ## Tests and benchmarks
@@ -370,20 +416,22 @@ node tools/run_wasm_tests.mjs       # program cases on the wasm target
 python3 benchmarks/run_benchmarks.py
 ```
 
-192 tests pass with both the C++ bootstrap compiler and the
-self-hosted Born compiler (142 program cases with exact expected
-output, including multi-file cases, 46 compile-error cases, and
-4 formatter/JSON tooling tests; 142 + 46 + 4 = 192), including
-multi-file, error-handling, string-tool, and local HTTPS cases
-(trusted and untrusted certificates). On the WebAssembly target,
-118 of the 119 applicable program cases pass under Node with the
-exact expected output; 23 cases importing
-`net`/`gui`/`thread`/`server` are skipped (unsupported on wasm),
+206 tests pass with both the C++ bootstrap compiler and the
+self-hosted Born compiler (145 program cases with exact expected
+output, including multi-file and namespace cases, 50 compile-error
+cases, 7 package-manager tests, and 4 formatter/JSON tooling
+tests; 145 + 50 + 7 + 4 = 206), including multi-file, namespace,
+package install/lock/offline, error-handling, string-tool, and
+local HTTPS cases (trusted and untrusted certificates). On the
+WebAssembly target, 120 of the 121 applicable program cases pass
+under Node with the exact expected output; 24 cases importing
+`net`/`gui`/`thread`/`server` or using `os.run` are skipped
+(unsupported on wasm),
 and the one failure is a deep-recursion case that exceeds Node's
 default host stack (129-deep recursion passes with
 `--stack-size=8192`; see LIMITATIONS.md). The compiler is also
 fuzz-tested with `python3 tools/fuzz.py` (1,200 cases clean, seed
-20270101, for 2.7.0). A GitHub Actions
+20270101, for 2.8.0). A GitHub Actions
 workflow (Linux suite, Windows build/smoke) is prepared in the
 release zip at `.github/workflows/ci.yml` but is not yet added
 to the GitHub repository, so CI does not run on GitHub yet.
@@ -392,8 +440,10 @@ Native benchmarks measured for 2.6.0 on an AMD EPYC Linux VM,
 median of 11 interleaved whole-process runs, fair workloads (size
 from stdin so nothing is pre-computed, outputs verified); method
 and full tables in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
-2.7.0 adds the WebAssembly target; these native numbers were not
-re-measured for it. The VM quantizes short runs, so treat the last
+2.7.0 added the WebAssembly target and 2.8.0 namespaces/packages;
+spot-checks for 2.8.0 showed no native regression (fib, loop,
+list, string, startup at or ahead of C; nested/calls/record at
+parity), and the table was not re-measured in full. The VM quantizes short runs, so treat the last
 digits as noise:
 
 | Workload | Born 2.6.0 (measured) | C (`gcc -O2`) | Born/C |

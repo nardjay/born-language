@@ -467,6 +467,10 @@ end
 ```
 
 `os.env(name)`, `os.name()`, and `os.cwd()` round out `os`.
+`os.run(["git", "status"])` runs a program directly (no shell)
+and returns its exit code; `os.capture(["git", "--version"])`
+returns its stdout as a string and fails catchably on a nonzero
+exit.
 `bit.and/or/xor/not/shl/shr/ushr` work on `int`; shift counts must
 be 0..63. `fs.readBytes` reads a file back as `list int` bytes,
 exactly, and `fs.join/dirname/basename/isDir/mkdir` handle paths.
@@ -712,7 +716,66 @@ Two things to know:
 The reference is SPEC.md section 13.2; the limits are stated in
 LIMITATIONS.md.
 
-## 15. Where to go next
+## 15. Namespaces and packages
+
+Plain `import "helper.born"` shares one namespace, so two
+libraries that both define `describe` collide. Namespaced imports
+fix that: only `pub` declarations are visible through the alias.
+
+```text
+// mathx.born
+pub fun describe(n int) str
+  ret "mathx {n}"
+end
+
+fun helper(n int) int
+  ret n * 2
+end
+```
+
+```text
+import "mathx.born" as mathx
+import "textx.born" as textx
+
+start
+  out mathx.describe(21)
+  out textx.describe(21)
+end
+```
+
+`mathx.helper(1)` is a compile error: private names stay private.
+
+A package is a folder with `born.toml`. Depend on packages by git
+URL or local path, then import them by name — the package name is
+the namespace:
+
+```sh
+born init myapp
+born add https://github.com/user/mathx@v1.0.0
+born add --path ../textx
+born install
+born build
+./myapp
+```
+
+```text
+import "mathx"
+import "textx"
+
+start
+  out mathx.describe(21)
+  out textx.describe(21)
+end
+```
+
+`born install` fetches git dependencies into a cache and writes
+`born.lock` with a SHA-256 hash of every package; builds verify
+the lock before compiling, and `--offline` builds from the cache
+alone. Installing never runs package code. See
+`examples/packages/` for two packages and an app, and SPEC
+sections 3.2–3.3 for the full rules.
+
+## 16. Where to go next
 
 - The [playground](https://born-language.vercel.app/playground.html)
   — run Born in the browser, no install.

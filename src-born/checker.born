@@ -252,7 +252,7 @@ fun chkUnknownName(node Node)
   var msg = "unknown name '" + node.name + "'"
   var sug = chkSuggestion(node.name)
   if sug != ""
-    msg = msg + " (did you mean '" + sug + "'?)"
+    msg = msg + " (did you mean '" + prettyDeclName(sug) + "'?)"
   end
   chkErrorAt(node, msg)
 end
@@ -276,7 +276,7 @@ end
 
 fun chkValidateType(t str, file str, line int, col int)
   if isRecordType(t) and not has(chkRecordByName, t)
-    chkErrorIn(file, line, col, "unknown type '" + t + "'")
+    chkErrorIn(file, line, col, "unknown type '" + typeStr(t) + "'")
   end
   if isListType(t) or isMapType(t)
     chkValidateType(elemType(t), file, line, col)
@@ -370,6 +370,8 @@ fun chkInitModuleSigs()
   chkModuleSigs["os.name"] = ">str"
   chkModuleSigs["os.err"] = "str>void"
   chkModuleSigs["os.cwd"] = ">str"
+  chkModuleSigs["os.run"] = "list str>int"
+  chkModuleSigs["os.capture"] = "list str>str"
   chkModuleSigs["bit.and"] = "int,int>int"
   chkModuleSigs["bit.or"] = "int,int>int"
   chkModuleSigs["bit.xor"] = "int,int>int"
@@ -674,7 +676,7 @@ fun chkCheckLvalue(node Node) str
         end
         var fieldType = chkRecordFieldType(obj, n.name)
         if chkFieldIndex < 0
-          chkErrorAt(n, "type " + obj + " has no field '" + n.name + "'")
+          chkErrorAt(n, "type " + typeStr(obj) + " has no field '" + n.name + "'")
         end
         obj = fieldType
       else
@@ -913,15 +915,15 @@ fun chkCheckStmt(s Node)
       var want = fn.decl
       if want == "void"
         if len(s.kids) > 0
-          chkErrorAt(s, "function '" + fn.name + "' returns nothing, so ret cannot have a value")
+          chkErrorAt(s, "function '" + prettyDeclName(fn.name) + "' returns nothing, so ret cannot have a value")
         end
       else
         if len(s.kids) == 0
-          chkErrorAt(s, "function '" + fn.name + "' must ret a " + typeStr(want))
+          chkErrorAt(s, "function '" + prettyDeclName(fn.name) + "' must ret a " + typeStr(want))
         end
         var t = chkCheckExpr(s.kids[0], want)
         if not assignable(want, t)
-          chkErrorAt(s, "function '" + fn.name + "' must ret " + typeStr(want) + ", got " + typeStr(t))
+          chkErrorAt(s, "function '" + prettyDeclName(fn.name) + "' must ret " + typeStr(want) + ", got " + typeStr(t))
         end
       end
     end
@@ -1012,7 +1014,7 @@ fun chkCheckExprInner(node Node, expected str) str
   end
   if node.kind == "RecordLit"
     if not has(chkRecordByName, node.name)
-      chkErrorAt(node, "unknown type '" + node.name + "'")
+      chkErrorAt(node, "unknown type '" + prettyDeclName(node.name) + "'")
     end
     var rec = chkRecords[chkRecordByName[node.name]]
     var seen map str bool = map()
@@ -1020,7 +1022,7 @@ fun chkCheckExprInner(node Node, expected str) str
       var fieldName = node.strs[i]
       var want = chkRecordFieldType(node.name, fieldName)
       if chkFieldIndex < 0
-        chkErrorAt(node, "type " + rec.name + " has no field '" + fieldName + "'")
+        chkErrorAt(node, "type " + prettyDeclName(rec.name) + " has no field '" + fieldName + "'")
       end
       if has(seen, fieldName)
         chkErrorAt(node, "field '" + fieldName + "' is given twice")
@@ -1033,7 +1035,7 @@ fun chkCheckExprInner(node Node, expected str) str
     end
     for f in rec.kids
       if not has(seen, f.name)
-        chkErrorAt(node, "missing field '" + f.name + "' for type " + rec.name)
+        chkErrorAt(node, "missing field '" + f.name + "' for type " + prettyDeclName(rec.name))
       end
     end
     ret rec.name
@@ -1056,7 +1058,7 @@ fun chkCheckExprInner(node Node, expected str) str
         end
         var fieldType = chkRecordFieldType(obj, n.name)
         if chkFieldIndex < 0
-          chkErrorAt(n, "type " + obj + " has no field '" + n.name + "'")
+          chkErrorAt(n, "type " + typeStr(obj) + " has no field '" + n.name + "'")
         end
         obj = fieldType
       else
@@ -1181,7 +1183,7 @@ fun chkCheckExprInner(node Node, expected str) str
           sig = sig + typeStr(fn.kids[i].decl)
         end
         sig = sig + ") " + typeStr(fn.decl)
-        chkErrorAt(w, "thread.spawn worker '" + w.name + "' must be fun(int) int, got " + sig)
+        chkErrorAt(w, "thread.spawn worker '" + prettyDeclName(w.name) + "' must be fun(int) int, got " + sig)
       end
       w.typ = "int"
       var got = chkCheckExpr(node.kids[1], "int")
@@ -1360,13 +1362,13 @@ fun chkCheckCall(node Node, expected str) str
   end
   var fn = chkFuncs[chkFuncByName[name]]
   if len(node.kids) != fn.a
-    chkErrorAt(node, "function '" + name + "' takes " + str(fn.a) + " argument(s), got " + str(len(node.kids)))
+    chkErrorAt(node, "function '" + prettyDeclName(name) + "' takes " + str(fn.a) + " argument(s), got " + str(len(node.kids)))
   end
   for i in 0..len(node.kids)
     var paramType = fn.kids[i].decl
     var got = chkCheckExpr(node.kids[i], paramType)
     if not assignable(paramType, got)
-      chkErrorAt(node.kids[i], "argument " + str(i + 1) + " of '" + name + "' must be " + typeStr(paramType) + ", got " + typeStr(got))
+      chkErrorAt(node.kids[i], "argument " + str(i + 1) + " of '" + prettyDeclName(name) + "' must be " + typeStr(paramType) + ", got " + typeStr(got))
     end
   end
   ret fn.decl
@@ -1455,7 +1457,7 @@ fun checkProgram(prog Program)
   for fi in 0..len(chkFuncs)
     var fn = chkFuncs[fi]
     if fn.a > 8
-      chkErrorIn(fn.file, fn.line, fn.col, "function '" + fn.name + "' has more than 8 parameters")
+      chkErrorIn(fn.file, fn.line, fn.col, "function '" + prettyDeclName(fn.name) + "' has more than 8 parameters")
     end
     for i in 0..fn.a
       var p = fn.kids[i]
@@ -1487,7 +1489,7 @@ fun checkProgram(prog Program)
     var body = chkSliceKids(fn, fn.a, len(fn.kids))
     chkCheckBlock(body)
     if fn.decl != "void" and not chkBlockReturns(body)
-      chkErrorIn(fn.file, fn.line, fn.col, "function '" + fn.name + "' must ret a " + typeStr(fn.decl) + " on every path")
+      chkErrorIn(fn.file, fn.line, fn.col, "function '" + prettyDeclName(fn.name) + "' must ret a " + typeStr(fn.decl) + " on every path")
     end
     chkScopeDepth = 0
   end

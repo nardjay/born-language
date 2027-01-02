@@ -332,6 +332,12 @@ fun platOsName() int
   ret litStr("wasm")
 end
 
+// No processes in the browser sandbox: os.run/os.capture fail
+// cleanly with -2 (fs-os.born turns it into a catchable error).
+fun platRun(cmd int, capture bool) int
+  ret -2
+end
+
 // ---------------------------------------------------------------- thread stubs
 // Wasm is single-threaded and import thread is rejected at
 // compile time, so nothing ever spawns; core.born still calls

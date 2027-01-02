@@ -6,8 +6,22 @@
 // have a start block; imported files must not. parseProgramEx adds
 // requireStart (false only for "born fmt", like the C++ parser).
 // Std imports land in prog.imports and prog.fileImports[file]; file
-// imports land in prog.imports as "file\tline\tcol\tpath" entries
+// imports land in prog.imports as "file\tline\tcol\talias\tpath"
+// entries and package imports as "pkg\tline\tcol\talias\tname"
 // (see common.born) for the loader to follow.
+//
+// Born 2.8 namespaces: `pub` and `as` are contextual only (the
+// keyword count stays 23), so both remain usable as ordinary
+// names everywhere else. `pub fun/type/var/fix` sets Node.b = 1
+// on the declaration. `import "x.born" as y` and `import "pkg"`
+// (alias defaults to the package name, `as` may rename it) are
+// namespaced imports; a plain `import "x.born"` is unchanged.
+// Alias access parses generically -- alias.fn(...) is an NsCall
+// node, alias.Type { ... } a RecordLit named "alias.Type", a
+// type alias.Type stays the string "alias.Type", and alias.name
+// is a plain Field on an Ident -- because imports may appear
+// after the code that uses them; the loader resolves aliases
+// scope-aware and rewrites everything to mangled plain names.
 //
 // One parser runs at a time (module-level state). String
 // interpolation saves and restores that state around the sub-parse,
@@ -23,6 +37,8 @@ var parsePos = 0
 var parseDepth = 0
 var parseFuncNames map str bool = map()
 var parseRecordNames map str bool = map()
+var parseAliases map str bool = map()
+var parseAliasSites list str = []
 
 fun parseCur() Token
   ret parseToks[parsePos]
@@ -125,8 +141,11 @@ end
 // nesting guard cannot see because the parser builds them in a loop.
 fun parseFinish(e Node) Node
   var d = 1
-  for k in e.kids
-    d = maxInt(d, k.c + 1)
+  for i in 0..len(e.kids)
+    var kd = e.kids[i].c + 1
+    if kd > d
+      d = kd
+    end
   end
   e.c = d
   if d > maxExprDepth
@@ -166,8 +185,12 @@ fun parseType() str
     parseErrorAt(t, "expected a type (int, float, bool, str, list ..., or a type name)")
   end
   var name = parseTake().text
-  if name == "int" or name == "float" or name == "bool" or name == "str"
-    ret name
+  // Namespaced type: alias.Point (the loader resolves the alias
+  // and rewrites this to the mangled record name).
+  if parseCur().kind == "." and parsePeekAt(1).kind == "Ident" and not isKeyword(parsePeekAt(1).text)
+    parseTake()
+    var member = parseTake().text
+    ret name + "." + member
   end
   ret name
 end
@@ -184,10 +207,51 @@ fun parseStartsType() bool
   if s == "list" or s == "map"
     ret true
   end
+  // alias.Point starts a type even though the alias is lowercase.
+  if parsePeekAt(1).kind == "." and parsePeekAt(2).kind == "Ident" and not isKeyword(parsePeekAt(2).text)
+    ret true
+  end
   ret len(s) > 0 and isUpperByte(str.byte(s, 0))
 end
 
 // ------------------------------------------------------------------ program
+
+// Validate and record one import alias in this file. The alias
+// must not be a standard module name or a builtin type name and
+// must not repeat in the same file; the clash with a top-level
+// declaration of the same file is checked after the whole file
+// is parsed (declarations may come after the import).
+fun parseRegisterAlias(t Token, alias str)
+  if isModuleName(alias)
+    parseErrorAt(t, "import alias '" + alias + "' conflicts with the standard module '" + alias + "'; choose another alias")
+  end
+  if alias == "int" or alias == "float" or alias == "bool" or alias == "str" or alias == "list" or alias == "map"
+    parseErrorAt(t, "import alias '" + alias + "' is a type name; choose another alias")
+  end
+  if has(parseAliases, alias)
+    parseErrorAt(t, "import alias '" + alias + "' is already used in this file")
+  end
+  parseAliases[alias] = true
+  push(parseAliasSites, alias + "\t" + str(t.line) + "\t" + str(t.col))
+end
+
+// Optional `as alias` after a string import. defaultAlias is the
+// alias when no `as` is written ("" for a plain file import, the
+// package name for a package import); siteTok positions errors
+// for a defaulted alias.
+fun parseImportAlias(siteTok Token, defaultAlias str) str
+  if parseIsKw("as")
+    parseTake()
+    var t = parseCur()
+    var alias = parseExpectName("import alias")
+    parseRegisterAlias(t, alias)
+    ret alias
+  end
+  if defaultAlias != ""
+    parseRegisterAlias(siteTok, defaultAlias)
+  end
+  ret defaultAlias
+end
 
 fun parseProgram(file str, toks list Token, isMain bool) Program
   ret parseProgramEx(file, toks, isMain, isMain)
@@ -202,6 +266,10 @@ fun parseProgramEx(file str, toks list Token, isMain bool, requireStart bool) Pr
   parseFuncNames = noFuncs
   var noRecords map str bool = map()
   parseRecordNames = noRecords
+  var noAliases map str bool = map()
+  parseAliases = noAliases
+  var noAliasSites list str = []
+  parseAliasSites = noAliasSites
   var prog = makeProgram()
   var myModules list str = []
   parseSkipNewlines()
@@ -220,10 +288,19 @@ fun parseProgramEx(file str, toks list Token, isMain bool, requireStart bool) Pr
           push(pathParts, str.slice(part, 2, len(part)))
         end
         var path = str.join(pathParts, "")
-        if len(path) < 6 or not str.endsWith(path, ".born")
-          parseErrorAt(t, "imported file must be a .born file: import \"" + path + "\"")
+        if str.endsWith(path, ".born") and len(path) >= 6
+          // File import, plain or namespaced with `as alias`.
+          var alias = parseImportAlias(t, "")
+          push(prog.imports, makeFileImportEntry(path, t.line, t.col, alias))
+        else if isPackageName(path)
+          // Package import: import "mathx" (alias defaults to
+          // the package name; `as` may rename it). The loader
+          // resolves the name through the package map.
+          var alias = parseImportAlias(t, path)
+          push(prog.imports, makePackageImportEntry(path, t.line, t.col, alias))
+        else
+          parseErrorAt(t, "imported file must be a .born file: import \"" + path + "\" (for a package write: import \"mathx\")")
         end
-        push(prog.imports, makeFileImportEntry(path, t.line, t.col))
         parseEndOfLine()
         parseSkipNewlines()
         continue
@@ -238,10 +315,23 @@ fun parseProgramEx(file str, toks list Token, isMain bool, requireStart bool) Pr
       pushUniqueStr(prog.imports, mod)
       pushUniqueStr(myModules, mod)
       parseEndOfLine()
+    else if parseIsKw("pub")
+      // pub is contextual: only pub fun/type/var/fix at top
+      // level; anything else is the normal top-level error.
+      var pubTok = parseTake()
+      if parseIsKw("type")
+        parseRecordInto(prog, true)
+      else if parseIsKw("fun")
+        parseFunctionInto(prog, true)
+      else if parseIsKw("var") or parseIsKw("fix")
+        parseGlobalInto(prog, true)
+      else
+        parseErrorAt(pubTok, "expected import, type, fun, var, fix, or start at top level")
+      end
     else if parseIsKw("type")
-      parseRecordInto(prog)
+      parseRecordInto(prog, false)
     else if parseIsKw("fun")
-      parseFunctionInto(prog)
+      parseFunctionInto(prog, false)
     else if parseIsKw("start")
       var t = parseTake()
       if not isMain
@@ -256,11 +346,37 @@ fun parseProgramEx(file str, toks list Token, isMain bool, requireStart bool) Pr
       parseExpectKw("end")
       parseEndOfLine()
     else if parseIsKw("var") or parseIsKw("fix")
-      parseGlobalInto(prog)
+      parseGlobalInto(prog, false)
     else
       parseErrorAt(parseCur(), "expected import, type, fun, var, fix, or start at top level")
     end
     parseSkipNewlines()
+  end
+  // An import alias must not shadow a top-level declaration of
+  // the same file (checked now that every declaration is known).
+  for site in parseAliasSites
+    var alias = str.slice(site, 0, errTabAt(site, 1))
+    var clash = false
+    for fn in prog.funcs
+      if fn.name == alias
+        clash = true
+      end
+    end
+    for rec in prog.records
+      if rec.name == alias
+        clash = true
+      end
+    end
+    for g in prog.globals
+      if g.name == alias
+        clash = true
+      end
+    end
+    if clash
+      var siteLine = int(str.slice(site, errTabAt(site, 1) + 1, errTabAt(site, 2)))
+      var siteCol = int(str.slice(site, errTabAt(site, 2) + 1, len(site)))
+      compileError(file, siteLine, siteCol, "import alias '" + alias + "' conflicts with the top-level name '" + alias + "' in this file")
+    end
   end
   prog.fileImports[file] = str.join(myModules, ",")
   if not prog.hasStart and requireStart
@@ -269,9 +385,12 @@ fun parseProgramEx(file str, toks list Token, isMain bool, requireStart bool) Pr
   ret prog
 end
 
-fun parseRecordInto(prog Program)
+fun parseRecordInto(prog Program, isPub bool)
   var t = parseTake()
   var rec = parseMake("Record", t)
+  if isPub
+    rec.b = 1
+  end
   rec.name = parseExpectName("type")
   if has(parseRecordNames, rec.name)
     parseErrorAt(t, "type '" + rec.name + "' is already defined")
@@ -303,9 +422,12 @@ fun parseRecordInto(prog Program)
   push(prog.records, rec)
 end
 
-fun parseGlobalInto(prog Program)
+fun parseGlobalInto(prog Program, isPub bool)
   var t = parseCur()
   var g = parseMake("Global", t)
+  if isPub
+    g.b = 1
+  end
   if parseIsKw("fix")
     g.a = 1
   end
@@ -320,9 +442,12 @@ fun parseGlobalInto(prog Program)
   push(prog.globals, g)
 end
 
-fun parseFunctionInto(prog Program)
+fun parseFunctionInto(prog Program, isPub bool)
   var t = parseTake()
   var fn = parseMake("Func", t)
+  if isPub
+    fn.b = 1
+  end
   fn.name = parseExpectName("function")
   if has(parseFuncNames, fn.name)
     parseErrorAt(t, "function '" + fn.name + "' is already defined")
@@ -857,30 +982,38 @@ fun parsePrimary() Node
       e.sval = member
       ret e
     end
+    // Namespaced call or record literal: mathx.describe(...),
+    // mathx.Vec { x: 1 }. Parsed generically (the loader checks
+    // that the name really is an import alias of this file);
+    // alias.name without a call or brace stays an Ident here and
+    // the postfix loop makes it a Field node for the loader.
+    if parseCur().kind == "." and parsePeekAt(1).kind == "Ident" and not isKeyword(parsePeekAt(1).text)
+      var member = parsePeekAt(1).text
+      if parsePeekAt(2).kind == "("
+        parseTake()
+        parseTake()
+        var e = parseMake("NsCall", t)
+        e.name = name
+        e.sval = member
+        var args = parseCallArgs()
+        for arg in args
+          push(e.kids, arg)
+        end
+        ret parseFinish(e)
+      end
+      if parsePeekAt(2).kind == "\{"
+        parseTake()
+        parseTake()
+        var e = parseMake("RecordLit", t)
+        e.name = name + "." + member
+        ret parseRecordLitFields(e)
+      end
+    end
     // Record literal: Player { name: "Xay", hp: 100 }
     if parseCur().kind == "\{"
-      parseTake()
-      parseSkipNewlines()
       var e = parseMake("RecordLit", t)
       e.name = name
-      if parseCur().kind != "\}"
-        while true
-          var fname = parseExpectName("field")
-          parseExpect(":", "':' after field name")
-          parseSkipNewlines()
-          var val = parseExpr()
-          push(e.strs, fname)
-          push(e.kids, val)
-          parseSkipNewlines()
-          if not parseEat(",")
-            break
-          end
-          parseSkipNewlines()
-        end
-      end
-      parseSkipNewlines()
-      parseExpect("\}", "'}' after record fields")
-      ret parseFinish(e)
+      ret parseRecordLitFields(e)
     end
     // Function call.
     if parseCur().kind == "("
@@ -898,6 +1031,31 @@ fun parsePrimary() Node
   end
   parseErrorAt(t, "expected a value (number, string, name, or expression)")
   ret parseMake("IntLit", t)
+end
+
+// The "{ field: value, ... }" tail of a record literal; the
+// current token is the opening brace.
+fun parseRecordLitFields(e Node) Node
+  parseTake()
+  parseSkipNewlines()
+  if parseCur().kind != "\}"
+    while true
+      var fname = parseExpectName("field")
+      parseExpect(":", "':' after field name")
+      parseSkipNewlines()
+      var val = parseExpr()
+      push(e.strs, fname)
+      push(e.kids, val)
+      parseSkipNewlines()
+      if not parseEat(",")
+        break
+      end
+      parseSkipNewlines()
+    end
+  end
+  parseSkipNewlines()
+  parseExpect("\}", "'}' after record fields")
+  ret parseFinish(e)
 end
 
 fun parseCallArgs() list Node

@@ -323,6 +323,175 @@ fun platOsName() int
   ret litStr("linux")
 end
 
+// ---------------------------------------------------------------- os.run
+// Resolve a program name against PATH (execve does not search).
+// Returns a C string path, or 0 when not found / not executable.
+fun platResolveProgram(name int) int
+  var bytes int = strBytes(name)
+  var hasSlash bool = false
+  for i in 0..strLen(name)
+    if raw.load8(bytes + i) == 47
+      hasSlash = true
+    end
+  end
+  if hasSlash
+    if sys6(21, bytes, 1, 0, 0, 0, 0) == 0
+      ret bytes
+    end
+    ret 0
+  end
+  var pathEnv int = platEnv(litStr("PATH"))
+  var dirs int = litBytes("/usr/bin:/bin")
+  if pathEnv != 0
+    dirs = strBytes(pathEnv)
+  end
+  var startPos int = 0
+  var i int = 0
+  while true
+    var c int = raw.load8(dirs + i)
+    if c == 58 or c == 0
+      var dirLen int = i - startPos
+      var buf int = gcAllocCommon(dirLen + strLen(name) + 2, 8, 1)
+      var n int = 0
+      if dirLen == 0
+        raw.store8(buf, 46)
+        n = 1
+      else
+        memCopy(buf, dirs + startPos, dirLen)
+        n = dirLen
+      end
+      raw.store8(buf + n, 47)
+      memCopy(buf + n + 1, bytes, strLen(name))
+      raw.store8(buf + n + 1 + strLen(name), 0)
+      if sys6(21, buf, 1, 0, 0, 0, 0) == 0
+        ret buf
+      end
+      if c == 0
+        break
+      end
+      startPos = i + 1
+    end
+    i += 1
+  end
+  ret 0
+end
+
+// Run cmd (list str) with fork+execve, no shell. Capture mode
+// pipes stdout into gRunOutput. Returns exit code (128+signal
+// when killed), or -1 when the program cannot be started.
+fun platRun(cmd int, capture bool) int
+  var argc int = listLen(cmd)
+  var prog int = platResolveProgram(listElem(cmd, 0))
+  if prog == 0
+    ret -1
+  end
+  var argv int = gcAllocCommon((argc + 1) * 8, 8, 1)
+  for i in 0..argc
+    raw.store64(argv + i * 8, strBytes(listElem(cmd, i)))
+  end
+  raw.store64(argv + argc * 8, 0)
+  var envp int = 0
+  if gInitialStack != 0
+    var stackArgc int = raw.load64(gInitialStack)
+    envp = gInitialStack + (1 + stackArgc + 1) * 8
+  end
+  var outPipe int = gcAllocCommon(16, 8, 1)
+  var errPipe int = gcAllocCommon(16, 8, 1)
+  raw.store32(outPipe, -1)
+  raw.store32(outPipe + 4, -1)
+  // Error pipe is close-on-exec: EOF means exec succeeded, a byte
+  // means it failed, so a real exit code 127 is never confused
+  // with "cannot start".
+  if sys6(293, errPipe, 524288, 0, 0, 0, 0) != 0
+    ret -1
+  end
+  if capture and sys6(22, outPipe, 0, 0, 0, 0, 0) != 0
+    sys6(3, raw.load32(errPipe), 0, 0, 0, 0, 0)
+    sys6(3, raw.load32(errPipe + 4), 0, 0, 0, 0, 0)
+    ret -1
+  end
+  var pid int = sys6(57, 0, 0, 0, 0, 0, 0)
+  if pid < 0
+    sys6(3, raw.load32(errPipe), 0, 0, 0, 0, 0)
+    sys6(3, raw.load32(errPipe + 4), 0, 0, 0, 0, 0)
+    if capture
+      sys6(3, raw.load32(outPipe), 0, 0, 0, 0, 0)
+      sys6(3, raw.load32(outPipe + 4), 0, 0, 0, 0, 0)
+    end
+    ret -1
+  end
+  if pid == 0
+    // Child: no allocation, no GC, only syscalls until exec.
+    sys6(3, raw.load32(errPipe), 0, 0, 0, 0, 0)
+    if capture
+      sys6(33, raw.load32(outPipe + 4), 1, 0, 0, 0, 0)
+      sys6(3, raw.load32(outPipe), 0, 0, 0, 0, 0)
+      sys6(3, raw.load32(outPipe + 4), 0, 0, 0, 0, 0)
+    end
+    sys6(59, prog, argv, envp, 0, 0, 0)
+    raw.store8(errPipe, 1)
+    sys6(1, raw.load32(errPipe + 4), errPipe, 1, 0, 0, 0)
+    sys6(231, 127, 0, 0, 0, 0, 0)
+  end
+  sys6(3, raw.load32(errPipe + 4), 0, 0, 0, 0, 0)
+  if capture
+    sys6(3, raw.load32(outPipe + 4), 0, 0, 0, 0, 0)
+  end
+  var probe int = gcAllocCommon(8, 8, 1)
+  var execFailed bool = false
+  while true
+    var got int = sys6(0, raw.load32(errPipe), probe, 1, 0, 0, 0)
+    if got == -4
+      continue
+    end
+    if got > 0
+      execFailed = true
+    end
+    break
+  end
+  sys6(3, raw.load32(errPipe), 0, 0, 0, 0, 0)
+  if capture
+    var cap int = 65536
+    var outLen int = 0
+    var buf int = gcAllocCommon(cap, 8, 1)
+    while true
+      if outLen + 32768 > cap
+        var nb int = gcAllocCommon(cap * 2, 8, 1)
+        memCopy(nb, buf, outLen)
+        buf = nb
+        cap = cap * 2
+      end
+      var got2 int = sys6(0, raw.load32(outPipe), buf + outLen, 32768, 0, 0, 0)
+      if got2 == -4
+        continue
+      end
+      if got2 <= 0
+        break
+      end
+      outLen += got2
+    end
+    sys6(3, raw.load32(outPipe), 0, 0, 0, 0, 0)
+    gRunOutput = rt_str_new(buf, outLen)
+  end
+  var status int = gcAllocCommon(8, 8, 1)
+  while true
+    var waited int = sys6(61, pid, status, 0, 0, 0, 0)
+    if waited == -4
+      continue
+    end
+    break
+  end
+  if execFailed
+    ret -1
+  end
+  var st int = raw.load32(status)
+  var sig int = raw.band(st, 127)
+  if sig == 0
+    ret raw.band(raw.shr(st, 8), 255)
+  end
+  ret 128 + sig
+end
+
 // ---------------------------------------------------------------- net transport
 
 fun parseIpv4(s int, ip int) bool

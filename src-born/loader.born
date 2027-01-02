@@ -3,16 +3,19 @@
 // 2326-2495: readFileText, mergeProgram, Loader).
 //
 // loadProgram(mainFile) reads, lexes, and parses the main file,
-// recursively follows import "helper.born" entries (encoded in
-// Program.imports by the parser, see common.born), and merges
-// everything into one Program: imported files first (in import
-// order), then the importing file, so global initializers run
-// imported-first. A file imported more than once (diamond) is
-// included once; circular imports are an error naming the chain;
-// duplicate function/type names across files are an error naming
-// both files; only the main file may contain start (the parser
-// enforces that, and the missing-start error for the main file).
-// Std module imports stay per file in Program.fileImports.
+// recursively follows import entries (encoded in Program.imports
+// by the parser, see common.born), and merges everything into
+// one Program: imported files first (in import order), then the
+// importing file, so global initializers run imported-first. A
+// plain-imported file reached more than once in one instance
+// (diamond) is included once; circular imports are an error
+// naming the chain; duplicate declarations in one instance are
+// an error naming both files; only the main file may contain
+// start (the parser enforces that, and the missing-start error
+// for the main file). Std module imports stay per file in
+// Program.fileImports. Namespaced and package imports are
+// resolved by loader-level renaming, documented at the
+// namespaces section below.
 //
 // Paths are relative to the importing file. The display path of an
 // imported file is the lexically normalized join of the importing
@@ -32,6 +35,7 @@
 //   content length again after, matching the 64 MiB cap; a file
 //   that grows between the two is still caught by the second.
 
+import bit
 import fs
 import os
 import str
@@ -42,7 +46,6 @@ import "parser.born"
 // False only for emit-runtime: the runtime entry file has no start
 // block (C++ Loader.requireStart).
 var loadRequireStart bool = true
-var loadDone map str bool = map()
 var loadStackCanon list str = []
 var loadStackDisplay list str = []
 var loadStackCount = 0
@@ -213,73 +216,787 @@ fun loadReadFileText(path str) bool
   ret true
 end
 
-// ------------------------------------------------------------------ merging
+// ------------------------------------------------------------------ namespaces
+//
+// Born 2.8 loader-level renaming. Every file belongs to one
+// instance: the global instance (main file plus everything it
+// plain-imports, unmangled, legacy merged names) or a namespace
+// instance (an entry file imported with `as alias`, or a package
+// entry, plus the files it plain-imports transitively). A
+// namespace instance mangles every declaration it defines with
+// prefix = firstAlias + "$" + fnv1a32hex8(canonical entry path)
+// + "$", so checker/codegen/optimizer/wasm only ever see
+// ordinary names. The same entry file imported namespaced again
+// (any alias, from anywhere) is the same instance with shared
+// globals; the same file plain-imported, or internal to two
+// namespaces, is a separate instance with its own copy of the
+// declarations (the file is parsed once per instance).
+//
+// A file is rewritten once its imports are loaded: unqualified
+// names inside a namespace resolve to the file's own declarations
+// plus its plain-imported subtree (a sibling internal file must
+// be imported to be used), alias.name resolves through the
+// target instance's export table with pub checks, and locals /
+// params / loop / try variables shadow both globals and (for
+// field access) aliases. Files finish in import order and their
+// declarations append to the result program in that order, so
+// global initializers run imported-first exactly as before.
 
-// Merge src into dst (C++ mergeProgram). Duplicate record/function
-// names error at the src definition, naming the earlier file:line.
-fun loadMergeProgram(dst Program, src Program)
-  for entry in src.imports
-    if not isFileImportEntry(entry)
-      pushUniqueStr(dst.imports, entry)
+type LoadInstance
+  prefix str
+  isGlobal bool
+  entryCanon str
+  done bool
+  valKind map str str
+  valPub map str bool
+  valMangled map str str
+  valFile map str str
+  valLine map str int
+  typePub map str bool
+  typeMangled map str str
+  typeFile map str str
+  typeLine map str int
+end
+
+type LoadFile
+  canon str
+  display str
+  instance int
+  visible map str str
+  aliases map str int
+end
+
+var loadResult Program = Program { funcs: [], records: [], globals: [], startBody: [], imports: [], fileImports: map(), hasStart: false }
+var loadInstances list LoadInstance = []
+var loadFiles list LoadFile = []
+var loadFileByKey map str int = map()
+var loadNsByCanon map str int = map()
+var loadCurFile = -1
+var loadScopes list map str bool = []
+var loadScopeDepth = 0
+
+// Package name -> entry display path, set by the CLI package
+// resolution before loadProgramEx (empty when there is no
+// manifest context, which makes every package import an
+// "unknown package" error at its import site).
+var loadPackageMap map str str = map()
+
+fun loadSetPackageMap(packages map str str)
+  loadPackageMap = packages
+end
+
+// FNV-1a 32 of the canonical path (backslash -> slash), as
+// lowercase zero-padded 8-digit hex.
+fun loadFnv1a32Hex(s str) str
+  var h = 2166136261
+  for i in 0..len(s)
+    h = bit.xor(h, str.byte(s, i))
+    h = (h * 16777619) % 4294967296
+  end
+  var hex = "0123456789abcdef"
+  var parts list str = []
+  var shift = 28
+  while shift >= 0
+    var digit = bit.and (bit.ushr(h, shift), 15)
+    push(parts, str.slice(hex, digit, digit + 1))
+    shift -= 4
+  end
+  ret str.join(parts, "")
+end
+
+fun loadNewInstance(prefix str, isGlobal bool, entryCanon str) int
+  var inst = LoadInstance { prefix: prefix, isGlobal: isGlobal,
+    entryCanon: entryCanon, done: false,
+    valKind: map(), valPub: map(), valMangled: map(),
+    valFile: map(), valLine: map(),
+    typePub: map(), typeMangled: map(),
+    typeFile: map(), typeLine: map() }
+  push(loadInstances, inst)
+  ret len(loadInstances) - 1
+end
+
+// The namespace instance for an entry file, created on first
+// namespaced import (that first alias fixes the prefix).
+fun loadNamespaceInstance(entryCanon str, alias str) int
+  if has(loadNsByCanon, entryCanon)
+    ret loadNsByCanon[entryCanon]
+  end
+  var canon = str.replace(entryCanon, "\\", "/")
+  var prefix = alias + "$" + loadFnv1a32Hex(canon) + "$"
+  var idx = loadNewInstance(prefix, false, entryCanon)
+  loadNsByCanon[entryCanon] = idx
+  ret idx
+end
+
+// ------------------------------------------------------------------ visible names
+
+// visible maps a name to the kinds it has in scope, joined with
+// "+" (a function and a record may share a name, as before).
+fun loadVisibleAdd(visible map str str, name str, kind str)
+  if not has(visible, name)
+    visible[name] = kind
+    ret
+  end
+  var kinds = str.split(visible[name], "+")
+  if not containsStr(kinds, kind)
+    visible[name] = visible[name] + "+" + kind
+  end
+end
+
+fun loadVisibleHas(visible map str str, name str, kind str) bool
+  if not has(visible, name)
+    ret false
+  end
+  ret containsStr(str.split(visible[name], "+"), kind)
+end
+
+// Register one declaration in its instance: duplicate checks
+// with unmangled names, and the export table alias access
+// checks pub against. decl.b holds the pub flag here; it is
+// cleared when the declaration is appended to the result.
+fun loadRegisterDecl(instIdx int, decl Node, kind str)
+  var inst = loadInstances[instIdx]
+  var name = decl.name
+  var mangled = inst.prefix + name
+  if kind == "record"
+    if has(inst.typeMangled, name)
+      compileError(decl.file, decl.line, decl.col, "type '" + name + "' is already defined in " + inst.typeFile[name] + ":" + str(inst.typeLine[name]))
+    end
+    if has(inst.valKind, name) and inst.valKind[name] == "global"
+      compileError(decl.file, decl.line, decl.col, "'" + name + "' is already used by a function or type")
+    end
+    inst.typePub[name] = decl.b == 1
+    inst.typeMangled[name] = mangled
+    inst.typeFile[name] = decl.file
+    inst.typeLine[name] = decl.line
+    ret
+  end
+  if has(inst.valKind, name)
+    var other = inst.valKind[name]
+    if other == "func" and kind == "func"
+      compileError(decl.file, decl.line, decl.col, "function '" + name + "' is already defined in " + inst.valFile[name] + ":" + str(inst.valLine[name]))
+    end
+    if other == "global" and kind == "global"
+      compileError(decl.file, decl.line, decl.col, "'" + name + "' is already declared")
+    end
+    compileError(decl.file, decl.line, decl.col, "'" + name + "' is already used by a function or type")
+  end
+  if kind == "global" and has(inst.typeMangled, name)
+    compileError(decl.file, decl.line, decl.col, "'" + name + "' is already used by a function or type")
+  end
+  inst.valKind[name] = kind
+  inst.valPub[name] = decl.b == 1
+  inst.valMangled[name] = mangled
+  inst.valFile[name] = decl.file
+  inst.valLine[name] = decl.line
+end
+
+// Resolve alias.member for a use of the given kind ("func",
+// "global" for a value read/write, "record" for a type or
+// record literal, "spawn" for a thread.spawn worker). Returns
+// the mangled name; private, unknown, and wrong-kind members
+// are errors at the use site.
+fun loadAliasMember(instIdx int, alias str, member str, node Node, want str) str
+  var inst = loadInstances[instIdx]
+  var hasVal = has(inst.valKind, member)
+  var hasType = has(inst.typeMangled, member)
+  if want == "record" and hasType
+    if not inst.typePub[member]
+      compileError(node.file, node.line, node.col, "'" + member + "' is private in module '" + alias + "' (mark it pub to export it)")
+    end
+    ret inst.typeMangled[member]
+  end
+  if want != "record" and hasVal
+    var kind = inst.valKind[member]
+    var kindOk = (want == "func" or want == "spawn") and kind == "func"
+    if want == "global" and kind == "global"
+      kindOk = true
+    end
+    if kindOk
+      if not inst.valPub[member]
+        compileError(node.file, node.line, node.col, "'" + member + "' is private in module '" + alias + "' (mark it pub to export it)")
+      end
+      ret inst.valMangled[member]
     end
   end
-  for file in keys(src.fileImports)
-    var mods = src.fileImports[file]
-    if has(dst.fileImports, file)
-      var existing = dst.fileImports[file]
+  if not hasVal and not hasType
+    compileError(node.file, node.line, node.col, "module '" + alias + "' has no '" + member + "'")
+  end
+  // The member exists but is the wrong kind. A private member
+  // reports private rather than leaking its kind.
+  var isPub = false
+  if hasVal and inst.valPub[member]
+    isPub = true
+  end
+  if hasType and inst.typePub[member]
+    isPub = true
+  end
+  if not isPub
+    compileError(node.file, node.line, node.col, "'" + member + "' is private in module '" + alias + "' (mark it pub to export it)")
+  end
+  if want == "record"
+    compileError(node.file, node.line, node.col, "'" + member + "' in module '" + alias + "' is not a type")
+  end
+  if want == "global"
+    if hasVal and inst.valKind[member] == "func"
+      compileError(node.file, node.line, node.col, "'" + member + "' in module '" + alias + "' is a function, not a value (call it: " + alias + "." + member + "(...))")
+    end
+    compileError(node.file, node.line, node.col, "'" + member + "' in module '" + alias + "' is a type, not a value")
+  end
+  if hasVal and inst.valKind[member] == "global"
+    if want == "spawn"
+      compileError(node.file, node.line, node.col, "'" + alias + "." + member + "' is a variable, not a function; thread.spawn needs a function name")
+    end
+    compileError(node.file, node.line, node.col, "'" + member + "' in module '" + alias + "' is a variable, not a function")
+  end
+  if want == "spawn"
+    compileError(node.file, node.line, node.col, "'" + alias + "." + member + "' is a type, not a function; thread.spawn needs a function name")
+  end
+  compileError(node.file, node.line, node.col, "'" + member + "' in module '" + alias + "' is a type, not a function")
+  ret ""
+end
+
+// ------------------------------------------------------------------ rewrite scopes
+
+fun loadPushScope()
+  var scope map str bool = map()
+  if loadScopeDepth < len(loadScopes)
+    loadScopes[loadScopeDepth] = scope
+  else
+    push(loadScopes, scope)
+  end
+  loadScopeDepth += 1
+end
+
+fun loadPopScope()
+  loadScopeDepth -= 1
+end
+
+fun loadScopeHas(name str) bool
+  var i = loadScopeDepth - 1
+  while i >= 0
+    if has(loadScopes[i], name)
+      ret true
+    end
+    i -= 1
+  end
+  ret false
+end
+
+fun loadScopeDeclare(name str)
+  loadScopes[loadScopeDepth - 1][name] = true
+end
+
+fun loadCurInstance() LoadInstance
+  ret loadInstances[loadFiles[loadCurFile].instance]
+end
+
+fun loadIsBuiltinCall(name str) bool
+  if name == "len" or name == "lastError" or name == "map"
+    ret true
+  end
+  if name == "has" or name == "erase" or name == "keys"
+    ret true
+  end
+  if name == "sort" or name == "push"
+    ret true
+  end
+  ret name == "int" or name == "float" or name == "str"
+end
+
+// Rewrite one encoded type in the current file: alias.Point
+// through the alias table, a plain record name through the
+// visible set inside a namespace (the global instance keeps
+// legacy merged resolution and leaves plain names to the
+// checker).
+fun loadRewriteType(t str, node Node) str
+  if isListType(t)
+    ret "list " + loadRewriteType(elemType(t), node)
+  end
+  if isMapType(t)
+    ret "map str " + loadRewriteType(elemType(t), node)
+  end
+  if t == "int" or t == "float" or t == "bool" or t == "str"
+    ret t
+  end
+  if t == "void" or t == "unknown"
+    ret t
+  end
+  var file = loadFiles[loadCurFile]
+  var dot = str.indexOf(t, ".")
+  if dot >= 0
+    var alias = str.slice(t, 0, dot)
+    var member = str.slice(t, dot + 1, len(t))
+    if not has(file.aliases, alias)
+      compileError(node.file, node.line, node.col, "unknown module alias '" + alias + "' in type '" + t + "' (import it first: import \"...\" as " + alias + ")")
+    end
+    ret loadAliasMember(file.aliases[alias], alias, member, node, "record")
+  end
+  var inst = loadCurInstance()
+  if inst.isGlobal
+    ret t
+  end
+  if loadVisibleHas(file.visible, t, "record")
+    ret inst.prefix + t
+  end
+  if has(file.visible, t)
+    compileError(node.file, node.line, node.col, "'" + t + "' is not a type")
+  end
+  if has(file.aliases, t)
+    compileError(node.file, node.line, node.col, "'" + t + "' is a module, not a type; write " + t + ".<Type>")
+  end
+  compileError(node.file, node.line, node.col, "unknown type '" + t + "'")
+  ret t
+end
+
+// Unqualified value reference (Ident) in the current file.
+fun loadRewriteIdent(e Node)
+  var name = e.name
+  if loadScopeHas(name)
+    ret
+  end
+  var inst = loadCurInstance()
+  if inst.isGlobal
+    ret
+  end
+  var file = loadFiles[loadCurFile]
+  if loadVisibleHas(file.visible, name, "global")
+    e.name = inst.prefix + name
+    ret
+  end
+  if loadVisibleHas(file.visible, name, "func")
+    compileError(e.file, e.line, e.col, "'" + name + "' is a function, not a value (call it: " + name + "(...))")
+  end
+  if loadVisibleHas(file.visible, name, "record")
+    compileError(e.file, e.line, e.col, "'" + name + "' is a type, not a value")
+  end
+  if has(file.aliases, name)
+    compileError(e.file, e.line, e.col, "'" + name + "' is a module, not a value; write " + name + ".<name>")
+  end
+  compileError(e.file, e.line, e.col, "unknown name '" + name + "'")
+end
+
+// Unqualified call name in the current file. Builtin calls keep
+// their builtin meaning even when the namespace defines a
+// function of the same name (the checker resolves builtins
+// first, exactly as in the global instance); such a function
+// is still reachable through the alias.
+fun loadRewriteCallName(e Node)
+  var name = e.name
+  if loadScopeHas(name)
+    ret
+  end
+  if loadIsBuiltinCall(name)
+    ret
+  end
+  var inst = loadCurInstance()
+  if inst.isGlobal
+    ret
+  end
+  var file = loadFiles[loadCurFile]
+  if loadVisibleHas(file.visible, name, "func")
+    e.name = inst.prefix + name
+    ret
+  end
+  if loadVisibleHas(file.visible, name, "global")
+    compileError(e.file, e.line, e.col, "'" + name + "' is a variable, not a function")
+  end
+  if loadVisibleHas(file.visible, name, "record")
+    compileError(e.file, e.line, e.col, "'" + name + "' is a type, not a function")
+  end
+  if has(file.aliases, name)
+    compileError(e.file, e.line, e.col, "'" + name + "' is a module, not a function; write " + name + ".<name>(...)")
+  end
+  compileError(e.file, e.line, e.col, "unknown name '" + name + "'")
+end
+
+// Record literal name: plain or alias.Type.
+fun loadRewriteRecordLitName(e Node)
+  var dot = str.indexOf(e.name, ".")
+  var file = loadFiles[loadCurFile]
+  if dot >= 0
+    var alias = str.slice(e.name, 0, dot)
+    var member = str.slice(e.name, dot + 1, len(e.name))
+    if not has(file.aliases, alias)
+      if loadScopeHas(alias)
+        compileError(e.file, e.line, e.col, "'" + alias + "' is a variable, not a module")
+      end
+      compileError(e.file, e.line, e.col, "unknown module '" + alias + "' (import it first: import \"...\" as " + alias + ")")
+    end
+    e.name = loadAliasMember(file.aliases[alias], alias, member, e, "record")
+    ret
+  end
+  var inst = loadCurInstance()
+  if inst.isGlobal
+    ret
+  end
+  if loadVisibleHas(file.visible, e.name, "record")
+    e.name = inst.prefix + e.name
+    ret
+  end
+  if has(file.visible, e.name)
+    compileError(e.file, e.line, e.col, "'" + e.name + "' is not a type")
+  end
+  if has(file.aliases, e.name)
+    compileError(e.file, e.line, e.col, "'" + e.name + "' is a module, not a type; write " + e.name + ".<Type> \{ ... }")
+  end
+  compileError(e.file, e.line, e.col, "unknown type '" + e.name + "'")
+end
+
+// thread.spawn worker argument: a bare function name, or
+// alias.worker. Anything else is left for the checker to
+// reject with its usual message.
+fun loadRewriteSpawnArg(w Node)
+  var file = loadFiles[loadCurFile]
+  if w.kind == "Field" and len(w.kids) == 1 and w.kids[0].kind == "Ident"
+    var alias = w.kids[0].name
+    if has(file.aliases, alias) and not loadScopeHas(alias)
+      var mangled = loadAliasMember(file.aliases[alias], alias, w.name, w, "spawn")
+      w.kind = "Ident"
+      w.name = mangled
+      w.sval = ""
+      var noKids list Node = []
+      w.kids = noKids
+      ret
+    end
+  end
+  if w.kind == "Ident"
+    if loadScopeHas(w.name)
+      ret
+    end
+    var inst = loadCurInstance()
+    if inst.isGlobal
+      ret
+    end
+    if loadVisibleHas(file.visible, w.name, "func")
+      w.name = inst.prefix + w.name
+      ret
+    end
+    if loadVisibleHas(file.visible, w.name, "global")
+      compileError(w.file, w.line, w.col, "'" + w.name + "' is a variable, not a function; thread.spawn needs a function name")
+    end
+    if loadVisibleHas(file.visible, w.name, "record")
+      compileError(w.file, w.line, w.col, "'" + w.name + "' is a type, not a function; thread.spawn needs a function name")
+    end
+    if has(file.aliases, w.name)
+      compileError(w.file, w.line, w.col, "'" + w.name + "' is a module, not a function; thread.spawn needs a function name")
+    end
+    compileError(w.file, w.line, w.col, "unknown name '" + w.name + "'")
+    ret
+  end
+  loadWalkExpr(w)
+end
+
+fun loadWalkExpr(e Node)
+  if e.kind == "Binary"
+    // Iterative left spine, like the checker (flat chains can
+    // be thousands of nodes deep).
+    var spine list Node = []
+    var cur = e
+    while cur.kind == "Binary"
+      push(spine, cur)
+      cur = cur.kids[0]
+    end
+    loadWalkExpr(cur)
+    var i = len(spine) - 1
+    while i >= 0
+      loadWalkExpr(spine[i].kids[1])
+      i -= 1
+    end
+    ret
+  end
+  if e.kind == "Field" or e.kind == "Index"
+    var spine list Node = []
+    var cur = e
+    while cur.kind == "Field" or cur.kind == "Index"
+      push(spine, cur)
+      cur = cur.kids[0]
+    end
+    var innermost = spine[len(spine) - 1]
+    var file = loadFiles[loadCurFile]
+    var transformed = false
+    if innermost.kind == "Field" and cur.kind == "Ident" and has(file.aliases, cur.name) and not loadScopeHas(cur.name)
+      // alias.counter read/write/compound, alias.CONST, or the
+      // base of a longer chain (alias.point.x): the innermost
+      // Field becomes a plain Ident of the mangled global and
+      // any outer fields/indexes stay as they are. A local with
+      // the alias name shadows this (field access instead).
+      var mangled = loadAliasMember(file.aliases[cur.name], cur.name, innermost.name, innermost, "global")
+      innermost.kind = "Ident"
+      innermost.name = mangled
+      innermost.sval = ""
+      var noKids list Node = []
+      innermost.kids = noKids
+      transformed = true
+    else
+      loadWalkExpr(cur)
+    end
+    var i = len(spine) - 1
+    while i >= 0
+      var n = spine[i]
+      if n.kind == "Index" and not (transformed and i == len(spine) - 1)
+        loadWalkExpr(n.kids[1])
+      end
+      i -= 1
+    end
+    ret
+  end
+  if e.kind == "Ident"
+    loadRewriteIdent(e)
+    ret
+  end
+  if e.kind == "Call"
+    loadRewriteCallName(e)
+    for k in e.kids
+      loadWalkExpr(k)
+    end
+    ret
+  end
+  if e.kind == "NsCall"
+    var file = loadFiles[loadCurFile]
+    if not has(file.aliases, e.name)
+      if loadScopeHas(e.name)
+        compileError(e.file, e.line, e.col, "'" + e.name + "' is a variable, not a module; Born has no method calls")
+      end
+      if has(file.visible, e.name)
+        compileError(e.file, e.line, e.col, "'" + e.name + "' is not a module; Born has no method calls")
+      end
+      compileError(e.file, e.line, e.col, "unknown module '" + e.name + "' (import it first: import \"...\" as " + e.name + ")")
+    end
+    // A local with the alias name does not shadow a call:
+    // locals are not callable, so alias.fn(...) is always the
+    // namespace call.
+    var mangled = loadAliasMember(file.aliases[e.name], e.name, e.sval, e, "func")
+    e.kind = "Call"
+    e.name = mangled
+    e.sval = ""
+    for k in e.kids
+      loadWalkExpr(k)
+    end
+    ret
+  end
+  if e.kind == "RecordLit"
+    loadRewriteRecordLitName(e)
+    for k in e.kids
+      loadWalkExpr(k)
+    end
+    ret
+  end
+  if e.kind == "ModuleCall"
+    if e.name == "thread" and e.sval == "spawn" and len(e.kids) >= 1
+      loadRewriteSpawnArg(e.kids[0])
+      for i in 1..len(e.kids)
+        loadWalkExpr(e.kids[i])
+      end
+      ret
+    end
+    for k in e.kids
+      loadWalkExpr(k)
+    end
+    ret
+  end
+  // Interp, ListLit, Unary, Ask, literals, ModuleConst: only
+  // the children can hold references.
+  for k in e.kids
+    loadWalkExpr(k)
+  end
+end
+
+fun loadSliceKids(node Node, from int, upto int) list Node
+  var result list Node = []
+  var i = from
+  while i < upto and i < len(node.kids)
+    push(result, node.kids[i])
+    i += 1
+  end
+  ret result
+end
+
+fun loadIfThenCount(node Node) int
+  var count = 0
+  var i = 1
+  while i < len(node.kids)
+    if node.kids[i].kind == "ElseIf" or node.kids[i].kind == "Else"
+      ret count
+    end
+    count += 1
+    i += 1
+  end
+  ret count
+end
+
+fun loadWalkBlock(body list Node)
+  for s in body
+    loadWalkStmt(s)
+  end
+end
+
+fun loadWalkScoped(body list Node)
+  loadPushScope()
+  loadWalkBlock(body)
+  loadPopScope()
+end
+
+// Statement walk mirroring the checker's scoping exactly, so a
+// name is treated as a local here precisely when the checker
+// would resolve it to a local.
+fun loadWalkStmt(s Node)
+  if s.kind == "VarDecl"
+    if s.decl != "unknown"
+      s.decl = loadRewriteType(s.decl, s)
+    end
+    for k in s.kids
+      loadWalkExpr(k)
+    end
+    loadScopeDeclare(s.name)
+    ret
+  end
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    loadWalkExpr(s.kids[0])
+    loadWalkExpr(s.kids[1])
+    ret
+  end
+  if s.kind == "If"
+    loadWalkExpr(s.kids[0])
+    var thenCount = loadIfThenCount(s)
+    loadWalkScoped(loadSliceKids(s, 1, 1 + thenCount))
+    var i = 1 + thenCount
+    while i < len(s.kids)
+      var branch = s.kids[i]
+      if branch.kind == "ElseIf"
+        loadWalkExpr(branch.kids[0])
+        loadWalkScoped(loadSliceKids(branch, 1, len(branch.kids)))
+      else
+        loadWalkScoped(branch.kids)
+      end
+      i += 1
+    end
+    ret
+  end
+  if s.kind == "While"
+    loadWalkExpr(s.kids[0])
+    loadWalkScoped(loadSliceKids(s, 1, len(s.kids)))
+    ret
+  end
+  if s.kind == "ForRange"
+    loadWalkExpr(s.kids[0])
+    loadWalkExpr(s.kids[1])
+    loadPushScope()
+    loadScopeDeclare(s.name)
+    loadWalkBlock(loadSliceKids(s, 2, len(s.kids)))
+    loadPopScope()
+    ret
+  end
+  if s.kind == "ForList"
+    loadWalkExpr(s.kids[0])
+    loadPushScope()
+    loadScopeDeclare(s.name)
+    loadWalkBlock(loadSliceKids(s, 1, len(s.kids)))
+    loadPopScope()
+    ret
+  end
+  if s.kind == "Try"
+    loadWalkScoped(loadSliceKids(s, 0, s.a))
+    loadPushScope()
+    loadScopeDeclare(s.name)
+    loadWalkBlock(s.kids[s.a].kids)
+    loadPopScope()
+    ret
+  end
+  // Out, Ret, Fail, ExprStmt, Break, Continue.
+  for k in s.kids
+    loadWalkExpr(k)
+  end
+end
+
+// Rewrite one finished file's declarations and append them to
+// the result program (mangled for a namespace instance, pub
+// flag cleared: exports were recorded at registration, and the
+// optimizer reuses Func.b as its pure mark).
+fun loadRewriteFile(fileIdx int, own Program)
+  loadCurFile = fileIdx
+  loadScopeDepth = 0
+  var inst = loadCurInstance()
+  for rec in own.records
+    for f in rec.kids
+      f.decl = loadRewriteType(f.decl, f)
+    end
+  end
+  for g in own.globals
+    if g.decl != "unknown"
+      g.decl = loadRewriteType(g.decl, g)
+    end
+    loadWalkExpr(g.kids[0])
+  end
+  for fn in own.funcs
+    fn.decl = loadRewriteType(fn.decl, fn)
+    for i in 0..fn.a
+      fn.kids[i].decl = loadRewriteType(fn.kids[i].decl, fn.kids[i])
+    end
+    loadPushScope()
+    for i in 0..fn.a
+      loadScopeDeclare(fn.kids[i].name)
+    end
+    loadWalkBlock(loadSliceKids(fn, fn.a, len(fn.kids)))
+    loadPopScope()
+  end
+  if own.hasStart
+    loadPushScope()
+    loadWalkBlock(own.startBody)
+    loadPopScope()
+    loadResult.hasStart = true
+    loadResult.startBody = own.startBody
+  end
+  for entry in own.imports
+    if not isFileImportEntry(entry) and not isPackageImportEntry(entry)
+      pushUniqueStr(loadResult.imports, entry)
+    end
+  end
+  var display = loadFiles[fileIdx].display
+  if has(own.fileImports, display)
+    var mods = own.fileImports[display]
+    if has(loadResult.fileImports, display)
+      var existing = loadResult.fileImports[display]
       if existing == ""
-        dst.fileImports[file] = mods
+        loadResult.fileImports[display] = mods
       else if mods != ""
         var merged = str.split(existing, ",")
         for m in str.split(mods, ",")
           pushUniqueStr(merged, m)
         end
-        dst.fileImports[file] = str.join(merged, ",")
+        loadResult.fileImports[display] = str.join(merged, ",")
       end
     else
-      dst.fileImports[file] = mods
+      loadResult.fileImports[display] = mods
     end
   end
-  for g in src.globals
-    push(dst.globals, g)
+  for g in own.globals
+    g.name = inst.prefix + g.name
+    g.b = 0
+    push(loadResult.globals, g)
   end
-  for rec in src.records
-    var other = loadFindRecord(dst, rec.name)
-    if other.kind != ""
-      compileError(rec.file, rec.line, rec.col, "type '" + rec.name + "' is already defined in " + other.file + ":" + str(other.line))
+  for rec in own.records
+    var mangled = inst.prefix + rec.name
+    for other in loadResult.records
+      if other.name == mangled
+        compileError(rec.file, rec.line, rec.col, "type '" + prettyDeclName(mangled) + "' is already defined in " + other.file + ":" + str(other.line))
+      end
     end
-    push(dst.records, rec)
+    rec.name = mangled
+    rec.b = 0
+    push(loadResult.records, rec)
   end
-  for fn in src.funcs
-    var other = loadFindFunc(dst, fn.name)
-    if other.kind != ""
-      compileError(fn.file, fn.line, fn.col, "function '" + fn.name + "' is already defined in " + other.file + ":" + str(other.line))
+  for fn in own.funcs
+    var mangled = inst.prefix + fn.name
+    for other in loadResult.funcs
+      if other.name == mangled
+        compileError(fn.file, fn.line, fn.col, "function '" + prettyDeclName(mangled) + "' is already defined in " + other.file + ":" + str(other.line))
+      end
     end
-    push(dst.funcs, fn)
+    fn.name = mangled
+    fn.b = 0
+    push(loadResult.funcs, fn)
   end
-  if src.hasStart
-    dst.hasStart = true
-    dst.startBody = src.startBody
-  end
-end
-
-// Node with kind "" when absent.
-fun loadFindRecord(prog Program, name str) Node
-  for rec in prog.records
-    if rec.name == name
-      ret rec
-    end
-  end
-  ret makeNode("", 0, 0, "")
-end
-
-fun loadFindFunc(prog Program, name str) Node
-  for fn in prog.funcs
-    if fn.name == name
-      ret fn
-    end
-  end
-  ret makeNode("", 0, 0, "")
 end
 
 // ------------------------------------------------------------------ loader
@@ -295,11 +1012,18 @@ fun loadPushStack(canon str, display str)
   loadStackCount += 1
 end
 
-// Load one file and everything it imports. siteFile/siteLine/
-// siteCol/sitePath describe the import statement that led here
-// (siteFile "" for the main file).
-fun loadOne(displayPath str, isMain bool, siteFile str, siteLine int, siteCol int, sitePath str) Program
+// Load one file into an instance, following its imports: plain
+// imports join the same instance, aliased and package imports
+// load (or reuse) a namespace instance. Returns the file index
+// in loadFiles. siteFile/siteLine/siteCol/sitePath describe the
+// import statement that led here (siteFile "" for the main
+// file; sitePath is the import string, or the package name).
+fun loadFileInto(instIdx int, displayPath str, isMain bool, siteFile str, siteLine int, siteCol int, sitePath str) int
   var canon = loadCanonical(displayPath)
+  var key = str(instIdx) + "\t" + canon
+  if has(loadFileByKey, key)
+    ret loadFileByKey[key]
+  end
   if siteFile != ""
     for i in 0..loadStackCount
       if loadStackCanon[i] == canon
@@ -314,11 +1038,9 @@ fun loadOne(displayPath str, isMain bool, siteFile str, siteLine int, siteCol in
       end
     end
   end
-  if has(loadDone, canon)
-    ret makeProgram()
-  end
-  // loadStackCount holds the main file plus the imports above this
-  // one, so this allows maxImportDepth imported files in a chain.
+  // loadStackCount holds the main file plus the imports above
+  // this one, so this allows maxImportDepth imported files in
+  // a chain.
   if loadStackCount > maxImportDepth
     if siteFile != ""
       compileError(siteFile, siteLine, siteCol, "import chain is too deep (limit " + str(maxImportDepth) + " files)")
@@ -334,13 +1056,17 @@ fun loadOne(displayPath str, isMain bool, siteFile str, siteLine int, siteCol in
   var source = loadReadSrc
   var toks = lexTokenize(displayPath, source)
   var own = parseProgramEx(displayPath, toks, isMain, isMain and loadRequireStart)
-  loadDone[canon] = true
   loadPushStack(canon, displayPath)
-  var result = makeProgram()
+  var fileIdx = len(loadFiles)
+  var fileRec = LoadFile { canon: canon, display: displayPath,
+    instance: instIdx, visible: map(), aliases: map() }
+  push(loadFiles, fileRec)
+  var plainChildren list int = []
   var dir = loadDirname(displayPath)
   for entry in own.imports
     if isFileImportEntry(entry)
       var impPath = fileImportPath(entry)
+      var alias = fileImportAlias(entry)
       var childDisplay = impPath
       if not loadIsAbsolute(impPath)
         if dir != ""
@@ -350,13 +1076,79 @@ fun loadOne(displayPath str, isMain bool, siteFile str, siteLine int, siteCol in
       else
         childDisplay = loadNormalize(impPath)
       end
-      var childProg = loadOne(childDisplay, false, displayPath, fileImportLine(entry), fileImportCol(entry), impPath)
-      loadMergeProgram(result, childProg)
+      if alias == ""
+        var childIdx = loadFileInto(instIdx, childDisplay, false, displayPath, importEntryLine(entry), importEntryCol(entry), impPath)
+        if not loadContainsInt(plainChildren, childIdx)
+          push(plainChildren, childIdx)
+        end
+      else
+        var childCanon = loadCanonical(childDisplay)
+        var nsIdx = loadNamespaceInstance(childCanon, alias)
+        loadFiles[fileIdx].aliases[alias] = nsIdx
+        if not loadInstances[nsIdx].done
+          loadFileInto(nsIdx, childDisplay, false, displayPath, importEntryLine(entry), importEntryCol(entry), impPath)
+          var nsInst = loadInstances[nsIdx]
+          nsInst.done = true
+        end
+      end
+    else if isPackageImportEntry(entry)
+      var pkgName = packageImportName(entry)
+      var alias = importEntryAlias(entry)
+      if not has(loadPackageMap, pkgName)
+        compileError(displayPath, importEntryLine(entry), importEntryCol(entry), "unknown package '" + pkgName + "' (add it to born.toml dependencies and run: born install)")
+      end
+      var entryDisplay = loadPackageMap[pkgName]
+      var entryCanon = loadCanonical(entryDisplay)
+      var nsIdx = loadNamespaceInstance(entryCanon, alias)
+      loadFiles[fileIdx].aliases[alias] = nsIdx
+      if not loadInstances[nsIdx].done
+        loadFileInto(nsIdx, entryDisplay, false, displayPath, importEntryLine(entry), importEntryCol(entry), pkgName)
+        var nsInst = loadInstances[nsIdx]
+        nsInst.done = true
+      end
     end
   end
   loadStackCount -= 1
-  loadMergeProgram(result, own)
-  ret result
+  // Visible names: plain-imported subtree plus own declarations.
+  var visible = loadFiles[fileIdx].visible
+  for childIdx in plainChildren
+    var childVisible = loadFiles[childIdx].visible
+    for name in keys(childVisible)
+      for kind in str.split(childVisible[name], "+")
+        loadVisibleAdd(visible, name, kind)
+      end
+    end
+  end
+  for rec in own.records
+    loadVisibleAdd(visible, rec.name, "record")
+  end
+  for fn in own.funcs
+    loadVisibleAdd(visible, fn.name, "func")
+  end
+  for g in own.globals
+    loadVisibleAdd(visible, g.name, "global")
+  end
+  for rec in own.records
+    loadRegisterDecl(instIdx, rec, "record")
+  end
+  for fn in own.funcs
+    loadRegisterDecl(instIdx, fn, "func")
+  end
+  for g in own.globals
+    loadRegisterDecl(instIdx, g, "global")
+  end
+  loadRewriteFile(fileIdx, own)
+  loadFileByKey[key] = fileIdx
+  ret fileIdx
+end
+
+fun loadContainsInt(xs list int, x int) bool
+  for v in xs
+    if v == x
+      ret true
+    end
+  end
+  ret false
 end
 
 fun loadProgram(mainFile str) Program
@@ -365,8 +1157,21 @@ end
 
 fun loadProgramEx(mainFile str, requireStart bool) Program
   loadRequireStart = requireStart
-  var emptyDone map str bool = map()
-  loadDone = emptyDone
   loadStackCount = 0
-  ret loadOne(mainFile, true, "", 0, 0, "")
+  loadScopeDepth = 0
+  loadCurFile = -1
+  var noInstances list LoadInstance = []
+  loadInstances = noInstances
+  var noFiles list LoadFile = []
+  loadFiles = noFiles
+  var noFileByKey map str int = map()
+  loadFileByKey = noFileByKey
+  var noNsByCanon map str int = map()
+  loadNsByCanon = noNsByCanon
+  loadResult = makeProgram()
+  var globalIdx = loadNewInstance("", true, loadCanonical(mainFile))
+  var globalInst = loadInstances[globalIdx]
+  globalInst.done = true
+  loadFileInto(globalIdx, mainFile, true, "", 0, 0, "")
+  ret loadResult
 end

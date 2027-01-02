@@ -340,6 +340,153 @@ fun platOsName() int
   ret litStr("windows")
 end
 
+// ---------------------------------------------------------------- os.run
+// Build a quoted command line for CreateProcessA. Arguments with
+// spaces or quotes are wrapped in quotes with backslash escaping
+// (the standard Windows C-runtime rules).
+fun winQuoteArg(dst int, n int, arg int) int
+  var bytes int = strBytes(arg)
+  var len int = strLen(arg)
+  var needQuote bool = len == 0
+  for i in 0..len
+    var c int = raw.load8(bytes + i)
+    if c == 32 or c == 9 or c == 34
+      needQuote = true
+    end
+  end
+  if not needQuote
+    memCopy(dst + n, bytes, len)
+    ret n + len
+  end
+  raw.store8(dst + n, 34)
+  n += 1
+  var i int = 0
+  while i < len
+    var slashes int = 0
+    while i < len and raw.load8(bytes + i) == 92
+      slashes += 1
+      i += 1
+    end
+    if i >= len
+      for k in 0..slashes * 2
+        raw.store8(dst + n, 92)
+        n += 1
+      end
+      break
+    end
+    if raw.load8(bytes + i) == 34
+      for k in 0..slashes * 2 + 1
+        raw.store8(dst + n, 92)
+        n += 1
+      end
+      raw.store8(dst + n, 34)
+      n += 1
+      i += 1
+    else
+      for k in 0..slashes
+        raw.store8(dst + n, 92)
+        n += 1
+      end
+      raw.store8(dst + n, raw.load8(bytes + i))
+      n += 1
+      i += 1
+    end
+  end
+  raw.store8(dst + n, 34)
+  ret n + 1
+end
+
+// Run cmd (list str) with CreateProcessA, no shell. Capture mode
+// pipes stdout into gRunOutput. Returns exit code, or -1 when the
+// program cannot be started.
+fun platRun(cmd int, capture bool) int
+  var total int = 16
+  for i in 0..listLen(cmd)
+    total += strLen(listElem(cmd, i)) * 2 + 4
+  end
+  var cmdline int = gcAllocCommon(total, 8, 1)
+  var n int = 0
+  for i in 0..listLen(cmd)
+    if i > 0
+      raw.store8(cmdline + n, 32)
+      n += 1
+    end
+    n = winQuoteArg(cmdline, n, listElem(cmd, i))
+  end
+  raw.store8(cmdline + n, 0)
+  var pipeRead int = 0
+  var pipeWrite int = 0
+  if capture
+    var handles int = gcAllocCommon(16, 8, 1)
+    if raw.call("kernel32.dll", "CreatePipe", handles, handles + 8, 0, 0) == 0
+      ret -1
+    end
+    pipeRead = raw.load64(handles)
+    pipeWrite = raw.load64(handles + 8)
+    // The write end must be inheritable; the read end must not be.
+    raw.call("kernel32.dll", "SetHandleInformation", pipeWrite, 1, 1)
+    raw.call("kernel32.dll", "SetHandleInformation", pipeRead, 1, 0)
+  end
+  var si int = gcAllocCommon(128, 8, 1)
+  for i in 0..128
+    raw.store8(si + i, 0)
+  end
+  raw.store32(si, 104)
+  raw.store32(si + 60, 256)
+  raw.store64(si + 80, raw.call("kernel32.dll", "GetStdHandle", -10))
+  if capture
+    raw.store64(si + 88, pipeWrite)
+  else
+    raw.store64(si + 88, raw.call("kernel32.dll", "GetStdHandle", -11))
+  end
+  raw.store64(si + 96, raw.call("kernel32.dll", "GetStdHandle", -12))
+  var pi int = gcAllocCommon(32, 8, 1)
+  for i in 0..32
+    raw.store8(pi + i, 0)
+  end
+  var ok int = raw.call("kernel32.dll", "CreateProcessA", 0, cmdline, 0, 0, 1, 0, 0, 0, si, pi)
+  if capture
+    raw.call("kernel32.dll", "CloseHandle", pipeWrite)
+  end
+  if ok == 0
+    if capture
+      raw.call("kernel32.dll", "CloseHandle", pipeRead)
+    end
+    ret -1
+  end
+  if capture
+    var cap int = 65536
+    var outLen int = 0
+    var buf int = gcAllocCommon(cap, 8, 1)
+    var gotBox int = gcAllocCommon(8, 8, 1)
+    while true
+      if outLen + 32768 > cap
+        var nb int = gcAllocCommon(cap * 2, 8, 1)
+        memCopy(nb, buf, outLen)
+        buf = nb
+        cap = cap * 2
+      end
+      raw.store32(gotBox, 0)
+      var readOk int = raw.call("kernel32.dll", "ReadFile", pipeRead, buf + outLen, 32768, gotBox, 0)
+      var got int = raw.load32(gotBox)
+      if readOk == 0 or got == 0
+        break
+      end
+      outLen += got
+    end
+    raw.call("kernel32.dll", "CloseHandle", pipeRead)
+    gRunOutput = rt_str_new(buf, outLen)
+  end
+  raw.call("kernel32.dll", "WaitForSingleObject", raw.load64(pi), 4294967295)
+  var codeBox int = gcAllocCommon(8, 8, 1)
+  raw.store32(codeBox, 0)
+  raw.call("kernel32.dll", "GetExitCodeProcess", raw.load64(pi), codeBox)
+  var code int = raw.load32(codeBox)
+  raw.call("kernel32.dll", "CloseHandle", raw.load64(pi))
+  raw.call("kernel32.dll", "CloseHandle", raw.load64(pi + 8))
+  ret code
+end
+
 // ---------------------------------------------------------------- net transport
 
 fun wsaStart() bool

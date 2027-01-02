@@ -1,0 +1,9 @@
+import str
+
+pub fun describe(n int) str
+  ret "textx says {n}"
+end
+
+pub fun shout(s str) str
+  ret str.upper(s) + "!"
+end

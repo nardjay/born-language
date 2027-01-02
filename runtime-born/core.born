@@ -70,6 +70,7 @@ var gWsaLock int = 0
 var gStopGen int = 0
 var gResumeGen int = 0
 var gPid int = 0
+var gRunOutput int = 0
 var gMainStackTop int = 0
 var gMainStackLow int = 0
 var gMainHandle int = 0

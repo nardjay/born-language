@@ -1,0 +1,1674 @@
+// Born compiler in Born: packages (born.toml / born.lock).
+//
+// A package is a directory with a born.toml manifest:
+//
+//   [package]
+//   name = "app"
+//   version = "0.1.0"
+//   main = "main.born"
+//
+//   [dependencies]
+//   mathx = { git = "https://github.com/user/mathx", tag = "v1.0.0" }
+//   textx = { git = "https://github.com/user/textx", branch = "main" }
+//   localx = { path = "../localx" }
+//
+// A dependency may also be a plain string git URL. The entry
+// file is package.main when set, else main.born, else
+// <name>.born, else src/main.born, and must stay inside the
+// package directory. Dependencies resolve flat (transitive
+// dependencies join the same set; the same name from a
+// different source or ref is a conflict), git dependencies are
+// cloned with the system git into a cache (BORN_CACHE, else
+// ~/.born/cache) keyed by name and a hash of URL+ref, and
+// born.lock next to the root manifest records each package's
+// source, ref, commit, and SHA-256 over its files (relative
+// path + newline + bytes + newline per file, sorted by
+// relative path, .git/ and .born/ excluded). build/check
+// verify the lock before compiling; install/add (re)write it.
+// Installing never executes package code: the only external
+// program run is git, always through os.run/os.capture argv
+// lists, never a shell, with validated URLs and refs.
+
+import bit
+import fs
+import os
+import str
+import "common.born"
+import "loader.born"
+
+type PkgDep
+  name str
+  kind str
+  url str
+  ref str
+  refKind str
+  path str
+  line int
+end
+
+type PkgManifest
+  name str
+  version str
+  main str
+  dir str
+  path str
+  deps list PkgDep
+end
+
+type PkgResolved
+  name str
+  source str
+  identity str
+  ref str
+  commit str
+  sha256 str
+  dir str
+  entry str
+end
+
+type PkgLockEntry
+  name str
+  source str
+  ref str
+  commit str
+  sha256 str
+end
+
+type PkgProject
+  name str
+  manifestPath str
+  manifest PkgManifest
+  packages map str str
+  count int
+end
+
+var pkgErrFile = "born.toml"
+var pkgOffline = false
+var pkgInstallMode = false
+var pkgResolved list PkgResolved = []
+var pkgByName map str int = map()
+var pkgChain list str = []
+var pkgLock map str PkgLockEntry = map()
+var pkgLockExists = false
+var pkgCaptureErr = ""
+
+fun pkgFail(msg str)
+  compileError(pkgErrFile, 0, 0, msg)
+end
+
+fun pkgFailAt(file str, line int, msg str)
+  compileError(file, line, 1, msg)
+end
+
+// ------------------------------------------------------------------ paths
+
+fun pkgJoin(dir str, rel str) str
+  if dir == "" or dir == "."
+    ret rel
+  end
+  if str.endsWith(dir, "/") or str.endsWith(dir, "\\")
+    ret dir + rel
+  end
+  ret dir + "/" + rel
+end
+
+fun pkgBaseOf(path str) str
+  var idx = -1
+  for i in 0..len(path)
+    var b = str.byte(path, i)
+    if b == 47 or b == 92
+      idx = i
+    end
+  end
+  if idx < 0
+    ret path
+  end
+  ret str.slice(path, idx + 1, len(path))
+end
+
+fun pkgExistsFile(path str) bool
+  ret fs.exists(path) and not fs.isDir(path)
+end
+
+fun pkgReadText(path str) str
+  if not pkgExistsFile(path)
+    compileError(path, 0, 0, "cannot open " + path)
+  end
+  var size = -1
+  try
+    size = fs.size(path)
+  else err
+    size = -1
+  end
+  if size > 1048576
+    compileError(path, 0, 0, path + " is too large (manifest limit is 1 MiB)")
+  end
+  var text = ""
+  var failed = false
+  try
+    text = fs.read(path)
+  else err
+    failed = true
+  end
+  if failed
+    compileError(path, 0, 0, "cannot open " + path)
+  end
+  if len(text) > 1048576
+    compileError(path, 0, 0, path + " is too large (manifest limit is 1 MiB)")
+  end
+  ret text
+end
+
+fun pkgWriteText(path str, text str)
+  var ok = false
+  try
+    ok = fs.write(path, text)
+  else err
+    ok = false
+  end
+  if not ok
+    compileError(path, 0, 0, "cannot write " + path)
+  end
+end
+
+// mkdir -p: fs.mkdir creates one level (and reports true when
+// the directory exists afterwards).
+fun pkgMkdirAll(dir str)
+  if dir == "" or dir == "."
+    ret
+  end
+  var prefix = ""
+  var rest = dir
+  if loadIsAbsolute(dir)
+    if len(dir) >= 2 and str.byte(dir, 1) == 58
+      prefix = str.slice(dir, 0, 2) + "/"
+      rest = str.slice(dir, 2, len(dir))
+    else
+      prefix = "/"
+    end
+  end
+  var cur = prefix
+  for part in loadSplitPath(rest)
+    if part == "."
+      continue
+    end
+    if cur == "" or str.endsWith(cur, "/")
+      cur = cur + part
+    else
+      cur = cur + "/" + part
+    end
+    var ok = false
+    try
+      ok = fs.mkdir(cur)
+    else err
+      ok = false
+    end
+    if not ok and not fs.isDir(cur)
+      pkgFail("cannot create directory " + cur)
+    end
+  end
+end
+
+// Recursive delete, only ever called on a cache directory this
+// code computed itself (a failed or corrupt clone). Depth is
+// capped so a symlink cycle cannot loop forever.
+fun pkgRemoveTree(path str, depth int) bool
+  if depth > 64
+    ret false
+  end
+  if fs.isDir(path)
+    var entries list str = []
+    var failed = false
+    try
+      entries = fs.list(path)
+    else err
+      failed = true
+    end
+    if failed
+      ret false
+    end
+    for entry in entries
+      if entry == "." or entry == ".."
+        continue
+      end
+      if not pkgRemoveTree(pkgJoin(path, entry), depth + 1)
+        ret false
+      end
+    end
+  end
+  var ok = false
+  try
+    ok = fs.remove(path)
+  else err
+    ok = false
+  end
+  ret ok or not fs.exists(path)
+end
+
+// Relative path from one absolute directory to an absolute
+// target, for storing a path dependency when the manifest was
+// found in a parent directory.
+fun pkgRelativePath(fromDir str, toPath str) str
+  var fromParts = loadSplitPath(loadNormalize(fromDir))
+  var toParts = loadSplitPath(loadNormalize(toPath))
+  var common = 0
+  while common < len(fromParts) and common < len(toParts) and fromParts[common] == toParts[common]
+    common += 1
+  end
+  var parts list str = []
+  for i in common..len(fromParts)
+    push(parts, "..")
+  end
+  for i in common..len(toParts)
+    push(parts, toParts[i])
+  end
+  if len(parts) == 0
+    ret "."
+  end
+  ret str.join(parts, "/")
+end
+
+// ------------------------------------------------------------------ validation
+
+fun pkgValidRef(ref str) bool
+  if len(ref) == 0
+    ret false
+  end
+  var first = str.byte(ref, 0)
+  if first == 45 or first == 46
+    ret false
+  end
+  if str.contains(ref, "..")
+    ret false
+  end
+  for i in 0..len(ref)
+    var b = str.byte(ref, i)
+    var ok = isAlnumByte(b) or b == 46 or b == 95 or b == 47 or b == 45
+    if not ok
+      ret false
+    end
+  end
+  ret true
+end
+
+fun pkgValidUrl(url str) bool
+  if len(url) == 0 or str.byte(url, 0) == 45
+    ret false
+  end
+  var prefixOk = str.startsWith(url, "https://") or str.startsWith(url, "http://")
+  prefixOk = prefixOk or str.startsWith(url, "git@") or str.startsWith(url, "ssh://")
+  prefixOk = prefixOk or str.startsWith(url, "file://")
+  if not prefixOk
+    ret false
+  end
+  for i in 0..len(url)
+    var b = str.byte(url, i)
+    if b <= 32 or b == 127
+      ret false
+    end
+  end
+  ret true
+end
+
+fun pkgCheckUrl(url str, file str, line int)
+  if not pkgValidUrl(url)
+    pkgFailAt(file, line, "invalid git URL '" + url + "' (URLs start with https://, http://, git@, ssh://, or file://)")
+  end
+end
+
+fun pkgCheckRef(ref str, file str, line int)
+  if ref != "" and not pkgValidRef(ref)
+    pkgFailAt(file, line, "invalid git ref '" + ref + "' (refs are letters, digits, '.', '_', '-', and '/')")
+  end
+end
+
+// A directory basename turned into a package name: lowercase,
+// anything outside [a-z0-9_] becomes "_", leading non-letters
+// are dropped, and an empty result falls back to "app".
+fun pkgSanitizeName(base str) str
+  var lowered = str.lower(base)
+  var parts list str = []
+  for i in 0..len(lowered)
+    var b = str.byte(lowered, i)
+    if isLowerByte(b) or isDigitByte(b) or b == 95
+      push(parts, str.slice(lowered, i, i + 1))
+    else
+      push(parts, "_")
+    end
+  end
+  var joined = str.join(parts, "")
+  var startPos = 0
+  while startPos < len(joined) and not isLowerByte(str.byte(joined, startPos))
+    startPos += 1
+  end
+  var result = str.slice(joined, startPos, len(joined))
+  if result == ""
+    ret "app"
+  end
+  ret result
+end
+
+fun pkgValidateMainPath(manifestPath str, line int, main str)
+  if main == ""
+    ret
+  end
+  if loadIsAbsolute(main)
+    pkgFailAt(manifestPath, line, "package main '" + main + "' must be a path inside the package directory")
+  end
+  var norm = loadNormalize(str.replace(main, "\\", "/"))
+  if norm == ".." or str.startsWith(norm, "../")
+    pkgFailAt(manifestPath, line, "package main '" + main + "' escapes the package directory")
+  end
+  if not str.endsWith(norm, ".born")
+    pkgFailAt(manifestPath, line, "package main '" + main + "' must be a .born file")
+  end
+end
+
+// ------------------------------------------------------------------ TOML subset
+
+fun pkgTomlEscape(s str) str
+  var parts list str = []
+  var hex = "0123456789abcdef"
+  for i in 0..len(s)
+    var b = str.byte(s, i)
+    if b == 34
+      push(parts, "\\\"")
+    else if b == 92
+      push(parts, "\\\\")
+    else if b == 10
+      push(parts, "\\n")
+    else if b == 13
+      push(parts, "\\r")
+    else if b == 9
+      push(parts, "\\t")
+    else if b < 32 or b == 127
+      push(parts, "\\u00" + str.slice(hex, b / 16, b / 16 + 1) + str.slice(hex, b % 16, b % 16 + 1))
+    else
+      push(parts, str.slice(s, i, i + 1))
+    end
+  end
+  ret str.join(parts, "")
+end
+
+fun pkgUtf8(cp int) str
+  if cp < 128
+    ret str.char(cp)
+  end
+  if cp < 2048
+    ret str.char(192 + cp / 64) + str.char(128 + cp % 64)
+  end
+  if cp < 65536
+    ret str.char(224 + cp / 4096) + str.char(128 + (cp / 64) % 64) + str.char(128 + cp % 64)
+  end
+  ret str.char(240 + cp / 262144) + str.char(128 + (cp / 4096) % 64) + str.char(128 + (cp / 64) % 64) + str.char(128 + cp % 64)
+end
+
+var pkgStrValue = ""
+var pkgStrEnd = 0
+
+fun pkgHexDigit(b int) int
+  if b >= 48 and b <= 57
+    ret b - 48
+  end
+  if b >= 97 and b <= 102
+    ret b - 87
+  end
+  if b >= 65 and b <= 70
+    ret b - 55
+  end
+  ret -1
+end
+
+// Parse a TOML basic string starting at s[start] (a quote).
+// Sets pkgStrValue and pkgStrEnd (index just past the closing
+// quote). Basic escapes only, as in the manifest subset.
+fun pkgParseTomlString(s str, startPos int, file str, line int)
+  var parts list str = []
+  var i = startPos + 1
+  while i < len(s)
+    var b = str.byte(s, i)
+    if b == 34
+      pkgStrValue = str.join(parts, "")
+      pkgStrEnd = i + 1
+      ret
+    end
+    if b == 92
+      if i + 1 >= len(s)
+        pkgFailAt(file, line, "unterminated string in " + pkgBaseOf(file))
+      end
+      var e = str.byte(s, i + 1)
+      if e == 34
+        push(parts, "\"")
+        i += 2
+      else if e == 92
+        push(parts, "\\")
+        i += 2
+      else if e == 110
+        push(parts, "\n")
+        i += 2
+      else if e == 116
+        push(parts, "\t")
+        i += 2
+      else if e == 114
+        push(parts, "\r")
+        i += 2
+      else if e == 98
+        push(parts, str.char(8))
+        i += 2
+      else if e == 102
+        push(parts, str.char(12))
+        i += 2
+      else if e == 117 or e == 85
+        var digits = 4
+        if e == 85
+          digits = 8
+        end
+        if i + 2 + digits > len(s)
+          pkgFailAt(file, line, "bad unicode escape in string in " + pkgBaseOf(file))
+        end
+        var cp = 0
+        for j in 0..digits
+          var d = pkgHexDigit(str.byte(s, i + 2 + j))
+          if d < 0
+            pkgFailAt(file, line, "bad unicode escape in string in " + pkgBaseOf(file))
+          end
+          cp = cp * 16 + d
+        end
+        i += 2 + digits
+        // Combine a surrogate pair written as two \u escapes.
+        if cp >= 55296 and cp <= 56319 and i + 6 <= len(s) and str.byte(s, i) == 92 and str.byte(s, i + 1) == 117
+          var lo = 0
+          var loOk = true
+          for j in 0..4
+            var d = pkgHexDigit(str.byte(s, i + 2 + j))
+            if d < 0
+              loOk = false
+            else
+              lo = lo * 16 + d
+            end
+          end
+          if loOk and lo >= 56320 and lo <= 57343
+            cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+            i += 6
+          end
+        end
+        if cp > 1114111 or (cp >= 55296 and cp <= 57343)
+          pkgFailAt(file, line, "bad unicode escape in string in " + pkgBaseOf(file))
+        end
+        push(parts, pkgUtf8(cp))
+      else
+        pkgFailAt(file, line, "unknown escape in string in " + pkgBaseOf(file))
+      end
+      continue
+    end
+    if b < 32 and b != 9
+      pkgFailAt(file, line, "control character in string in " + pkgBaseOf(file))
+    end
+    push(parts, str.slice(s, i, i + 1))
+    i += 1
+  end
+  pkgFailAt(file, line, "unterminated string in " + pkgBaseOf(file))
+end
+
+// A whole TOML value that must be one basic string.
+fun pkgTomlStringValue(value str, file str, line int, what str) str
+  var v = str.trim(value)
+  if len(v) == 0 or str.byte(v, 0) != 34
+    pkgFailAt(file, line, what + " must be a string in " + pkgBaseOf(file))
+  end
+  pkgParseTomlString(v, 0, file, line)
+  if str.trim(str.slice(v, pkgStrEnd, len(v))) != ""
+    pkgFailAt(file, line, "unexpected text after string for " + what + " in " + pkgBaseOf(file))
+  end
+  ret pkgStrValue
+end
+
+// Strip a trailing # comment that is outside any string.
+fun pkgStripComment(line str) str
+  var inStr = false
+  var i = 0
+  while i < len(line)
+    var b = str.byte(line, i)
+    if inStr and b == 92
+      i += 2
+      continue
+    end
+    if b == 34
+      inStr = not inStr
+    end
+    if b == 35 and not inStr
+      ret str.slice(line, 0, i)
+    end
+    i += 1
+  end
+  ret line
+end
+
+fun pkgValidBareKey(key str) bool
+  if len(key) == 0
+    ret false
+  end
+  for i in 0..len(key)
+    var b = str.byte(key, i)
+    if not isAlnumByte(b) and b != 95 and b != 45
+      ret false
+    end
+  end
+  ret true
+end
+
+// Split on commas that are outside strings and nested braces
+// (inline table entries).
+fun pkgSplitTopLevel(s str) list str
+  var parts list str = []
+  var inStr = false
+  var depth = 0
+  var startPos = 0
+  var i = 0
+  while i < len(s)
+    var b = str.byte(s, i)
+    if inStr and b == 92
+      i += 2
+      continue
+    end
+    if b == 34
+      inStr = not inStr
+    else if not inStr and b == 123
+      depth += 1
+    else if not inStr and b == 125
+      depth -= 1
+    else if not inStr and depth == 0 and b == 44
+      push(parts, str.slice(s, startPos, i))
+      startPos = i + 1
+    end
+    i += 1
+  end
+  push(parts, str.slice(s, startPos, len(s)))
+  ret parts
+end
+
+fun pkgParseDepTable(name str, value str, file str, line int) PkgDep
+  var dep = PkgDep { name: name, kind: "", url: "", ref: "",
+    refKind: "", path: "", line: line }
+  var v = str.trim(value)
+  if len(v) < 2 or str.byte(v, 0) != 123 or str.byte(v, len(v) - 1) != 125
+    pkgFailAt(file, line, "dependency '" + name + "' must be a git URL string or a table like \{ git = \"...\", tag = \"v1.0.0\" } or \{ path = \"../" + name + "\" }")
+  end
+  var inner = str.trim(str.slice(v, 1, len(v) - 1))
+  var seen map str bool = map()
+  if inner != ""
+    for entry in pkgSplitTopLevel(inner)
+      var eq = str.indexOf(entry, "=")
+      if eq < 0
+        pkgFailAt(file, line, "dependency '" + name + "' has a malformed entry '" + str.trim(entry) + "' in born.toml")
+      end
+      var key = str.trim(str.slice(entry, 0, eq))
+      var rawVal = str.slice(entry, eq + 1, len(entry))
+      if key != "git" and key != "tag" and key != "branch" and key != "rev" and key != "path"
+        pkgFailAt(file, line, "unknown key '" + key + "' for dependency '" + name + "' in born.toml (keys are git, tag, branch, rev, path)")
+      end
+      if has(seen, key)
+        pkgFailAt(file, line, "key '" + key + "' is given twice for dependency '" + name + "' in born.toml")
+      end
+      seen[key] = true
+      var val = pkgTomlStringValue(rawVal, file, line, "dependency '" + name + "' key '" + key + "'")
+      if val == ""
+        pkgFailAt(file, line, "dependency '" + name + "' key '" + key + "' must not be empty in born.toml")
+      end
+      if key == "git"
+        dep.url = val
+      else if key == "path"
+        dep.path = val
+      else
+        if dep.ref != ""
+          pkgFailAt(file, line, "dependency '" + name + "' gives more than one of tag, branch, rev in born.toml")
+        end
+        dep.ref = val
+        dep.refKind = key
+      end
+    end
+  end
+  if dep.path != "" and dep.url != ""
+    pkgFailAt(file, line, "dependency '" + name + "' gives both git and path in born.toml")
+  end
+  if dep.path != "" and dep.ref != ""
+    pkgFailAt(file, line, "dependency '" + name + "' is a path dependency and cannot give a tag, branch, or rev in born.toml")
+  end
+  if dep.path != ""
+    dep.kind = "path"
+    ret dep
+  end
+  if dep.url == ""
+    pkgFailAt(file, line, "dependency '" + name + "' needs a git URL or a path in born.toml")
+  end
+  dep.kind = "git"
+  pkgCheckUrl(dep.url, file, line)
+  pkgCheckRef(dep.ref, file, line)
+  ret dep
+end
+
+// Parse born.toml. requireName is set for dependency packages
+// (their name must match the dependency name); the root
+// manifest may omit name/version until a command needs them,
+// but a present name/version/main is always validated.
+fun pkgParseManifest(path str, requireName bool) PkgManifest
+  var dir = loadDirname(path)
+  if dir == ""
+    dir = "."
+  end
+  var deps list PkgDep = []
+  var manifest = PkgManifest { name: "", version: "", main: "",
+    dir: dir, path: path, deps: deps }
+  var text = pkgReadText(path)
+  var section = ""
+  var seenPackage = false
+  var seenDeps = false
+  var seenKeys map str bool = map()
+  var depNames map str bool = map()
+  var lines = splitLines(text)
+  for idx in 0..len(lines)
+    var lineNo = idx + 1
+    var line = str.trim(pkgStripComment(lines[idx]))
+    if line == ""
+      continue
+    end
+    if str.startsWith(line, "[")
+      var squashed = str.replace(str.replace(line, " ", ""), "\t", "")
+      if squashed == "[package]" or squashed == "[dependencies]"
+        if squashed == "[package]"
+          if seenPackage
+            pkgFailAt(path, lineNo, "[package] is given twice in born.toml")
+          end
+          seenPackage = true
+          section = "package"
+        else
+          if seenDeps
+            pkgFailAt(path, lineNo, "[dependencies] is given twice in born.toml")
+          end
+          seenDeps = true
+          section = "dependencies"
+        end
+        continue
+      end
+      pkgFailAt(path, lineNo, "unknown section '" + line + "' in born.toml (sections are [package] and [dependencies])")
+    end
+    var eq = str.indexOf(line, "=")
+    if eq < 0
+      pkgFailAt(path, lineNo, "expected key = value in born.toml")
+    end
+    var key = str.trim(str.slice(line, 0, eq))
+    var value = str.slice(line, eq + 1, len(line))
+    if not pkgValidBareKey(key)
+      pkgFailAt(path, lineNo, "invalid key '" + key + "' in born.toml")
+    end
+    if section == ""
+      pkgFailAt(path, lineNo, "key '" + key + "' is outside any section in born.toml (write [package] or [dependencies] first)")
+    end
+    if section == "package"
+      if key != "name" and key != "version" and key != "main"
+        pkgFailAt(path, lineNo, "unknown key '" + key + "' in [package] in born.toml (keys are name, version, main)")
+      end
+      if has(seenKeys, key)
+        pkgFailAt(path, lineNo, "key '" + key + "' is given twice in [package] in born.toml")
+      end
+      seenKeys[key] = true
+      var val = pkgTomlStringValue(value, path, lineNo, "[package] " + key)
+      if key == "name"
+        if not isPackageName(val)
+          pkgFailAt(path, lineNo, "invalid package name '" + val + "' in born.toml (package names are [a-z][a-z0-9_]*)")
+        end
+        manifest.name = val
+      else if key == "version"
+        if val == ""
+          pkgFailAt(path, lineNo, "[package] version must not be empty in born.toml")
+        end
+        manifest.version = val
+      else
+        pkgValidateMainPath(path, lineNo, val)
+        manifest.main = val
+      end
+    else
+      if not isPackageName(key)
+        pkgFailAt(path, lineNo, "invalid dependency name '" + key + "' in born.toml (package names are [a-z][a-z0-9_]*)")
+      end
+      if has(depNames, key)
+        pkgFailAt(path, lineNo, "dependency '" + key + "' is given twice in born.toml")
+      end
+      depNames[key] = true
+      var trimmed = str.trim(value)
+      if len(trimmed) > 0 and str.byte(trimmed, 0) == 34
+        var url = pkgTomlStringValue(value, path, lineNo, "dependency '" + key + "'")
+        pkgCheckUrl(url, path, lineNo)
+        push(manifest.deps, PkgDep { name: key, kind: "git",
+          url: url, ref: "", refKind: "", path: "", line: lineNo })
+      else
+        push(manifest.deps, pkgParseDepTable(key, value, path, lineNo))
+      end
+    end
+  end
+  if requireName and manifest.name == ""
+    pkgFailAt(path, 1, "[package] name is required in born.toml")
+  end
+  ret manifest
+end
+
+fun pkgParseLock(path str) map str PkgLockEntry
+  var entries map str PkgLockEntry = map()
+  var text = pkgReadText(path)
+  var cur = PkgLockEntry { name: "", source: "", ref: "",
+    commit: "", sha256: "" }
+  var haveCur = false
+  var seenKeys map str bool = map()
+  var lines = splitLines(text)
+  for idx in 0..len(lines)
+    var lineNo = idx + 1
+    var line = str.trim(pkgStripComment(lines[idx]))
+    if line == ""
+      continue
+    end
+    var squashed = str.replace(str.replace(line, " ", ""), "\t", "")
+    if squashed == "[[package]]"
+      if haveCur
+        if cur.name == ""
+          pkgFailAt(path, lineNo, "a [[package]] entry in born.lock has no name (run: born install)")
+        end
+        if has(entries, cur.name)
+          pkgFailAt(path, lineNo, "package '" + cur.name + "' is given twice in born.lock (run: born install)")
+        end
+        entries[cur.name] = cur
+      end
+      cur = PkgLockEntry { name: "", source: "", ref: "",
+        commit: "", sha256: "" }
+      var freshKeys map str bool = map()
+      seenKeys = freshKeys
+      haveCur = true
+      continue
+    end
+    if not haveCur
+      pkgFailAt(path, lineNo, "born.lock is malformed (run: born install)")
+    end
+    var eq = str.indexOf(line, "=")
+    if eq < 0
+      pkgFailAt(path, lineNo, "born.lock is malformed (run: born install)")
+    end
+    var key = str.trim(str.slice(line, 0, eq))
+    var value = str.slice(line, eq + 1, len(line))
+    if key != "name" and key != "source" and key != "ref" and key != "commit" and key != "sha256"
+      pkgFailAt(path, lineNo, "unknown key '" + key + "' in born.lock (run: born install)")
+    end
+    if has(seenKeys, key)
+      pkgFailAt(path, lineNo, "key '" + key + "' is given twice in born.lock (run: born install)")
+    end
+    seenKeys[key] = true
+    var val = pkgTomlStringValue(value, path, lineNo, "born.lock " + key)
+    if key == "name"
+      cur.name = val
+    else if key == "source"
+      cur.source = val
+    else if key == "ref"
+      cur.ref = val
+    else if key == "commit"
+      cur.commit = val
+    else
+      cur.sha256 = val
+    end
+  end
+  if haveCur
+    if cur.name == ""
+      pkgFailAt(path, len(lines), "a [[package]] entry in born.lock has no name (run: born install)")
+    end
+    if has(entries, cur.name)
+      pkgFailAt(path, len(lines), "package '" + cur.name + "' is given twice in born.lock (run: born install)")
+    end
+    entries[cur.name] = cur
+  end
+  ret entries
+end
+
+// ------------------------------------------------------------------ SHA-256
+//
+// SHA-256 implemented in Born (the C++ compiler has its own;
+// both must produce the lockfile hash defined at the top of
+// this file). State is eight 32-bit words held in Born ints and
+// masked after every operation.
+
+var pkgShaState list int = []
+var pkgShaBuf list int = []
+var pkgShaLen = 0
+var pkgShaK list int = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
+
+fun pkgMask32(x int) int
+  ret bit.and (x, 4294967295)
+end
+
+fun pkgRotr(x int, n int) int
+  ret pkgMask32(bit.or (bit.ushr(x, n), bit.shl(x, 32 - n)))
+end
+
+fun pkgShaReset()
+  pkgShaState = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+  var emptyBuf list int = []
+  pkgShaBuf = emptyBuf
+  pkgShaLen = 0
+end
+
+fun pkgShaBlock(block list int)
+  var w list int = []
+  for i in 0..16
+    var v = block[i * 4] * 16777216 + block[i * 4 + 1] * 65536
+    v = v + block[i * 4 + 2] * 256 + block[i * 4 + 3]
+    push(w, v)
+  end
+  for i in 16..64
+    var s0 = bit.xor(bit.xor(pkgRotr(w[i - 15], 7), pkgRotr(w[i - 15], 18)), bit.ushr(w[i - 15], 3))
+    var s1 = bit.xor(bit.xor(pkgRotr(w[i - 2], 17), pkgRotr(w[i - 2], 19)), bit.ushr(w[i - 2], 10))
+    push(w, pkgMask32(w[i - 16] + s0 + w[i - 7] + s1))
+  end
+  var a = pkgShaState[0]
+  var b = pkgShaState[1]
+  var c = pkgShaState[2]
+  var d = pkgShaState[3]
+  var e = pkgShaState[4]
+  var f = pkgShaState[5]
+  var g = pkgShaState[6]
+  var h = pkgShaState[7]
+  for i in 0..64
+    var bigS1 = bit.xor(bit.xor(pkgRotr(e, 6), pkgRotr(e, 11)), pkgRotr(e, 25))
+    var ch = bit.xor(bit.and (e, f), bit.and (pkgMask32(bit.not (e)), g))
+    var temp1 = pkgMask32(h + bigS1 + ch + pkgShaK[i] + w[i])
+    var bigS0 = bit.xor(bit.xor(pkgRotr(a, 2), pkgRotr(a, 13)), pkgRotr(a, 22))
+    var maj = bit.xor(bit.xor(bit.and (a, b), bit.and (a, c)), bit.and (b, c))
+    var temp2 = pkgMask32(bigS0 + maj)
+    h = g
+    g = f
+    f = e
+    e = pkgMask32(d + temp1)
+    d = c
+    c = b
+    b = a
+    a = pkgMask32(temp1 + temp2)
+  end
+  pkgShaState[0] = pkgMask32(pkgShaState[0] + a)
+  pkgShaState[1] = pkgMask32(pkgShaState[1] + b)
+  pkgShaState[2] = pkgMask32(pkgShaState[2] + c)
+  pkgShaState[3] = pkgMask32(pkgShaState[3] + d)
+  pkgShaState[4] = pkgMask32(pkgShaState[4] + e)
+  pkgShaState[5] = pkgMask32(pkgShaState[5] + f)
+  pkgShaState[6] = pkgMask32(pkgShaState[6] + g)
+  pkgShaState[7] = pkgMask32(pkgShaState[7] + h)
+end
+
+fun pkgShaFeed(byteVal int, countLen bool)
+  push(pkgShaBuf, bit.and (byteVal, 255))
+  if countLen
+    pkgShaLen += 1
+  end
+  if len(pkgShaBuf) == 64
+    pkgShaBlock(pkgShaBuf)
+    var emptyBuf list int = []
+    pkgShaBuf = emptyBuf
+  end
+end
+
+fun pkgShaByte(byteVal int)
+  pkgShaFeed(byteVal, true)
+end
+
+fun pkgShaBytes(bytes list int)
+  for b in bytes
+    pkgShaFeed(b, true)
+  end
+end
+
+fun pkgShaStr(s str)
+  for i in 0..len(s)
+    pkgShaFeed(str.byte(s, i), true)
+  end
+end
+
+fun pkgShaHex() str
+  var bitLenHi = pkgShaLen / 536870912
+  var bitLenLo = (pkgShaLen % 536870912) * 8
+  pkgShaFeed(128, false)
+  while len(pkgShaBuf) != 56
+    pkgShaFeed(0, false)
+  end
+  var shift = 24
+  while shift >= 0
+    pkgShaFeed(bit.and (bit.ushr(bitLenHi, shift), 255), false)
+    shift -= 8
+  end
+  shift = 24
+  while shift >= 0
+    pkgShaFeed(bit.and (bit.ushr(bitLenLo, shift), 255), false)
+    shift -= 8
+  end
+  var hex = "0123456789abcdef"
+  var parts list str = []
+  for word in pkgShaState
+    var s = 28
+    while s >= 0
+      var digit = bit.and (bit.ushr(word, s), 15)
+      push(parts, str.slice(hex, digit, digit + 1))
+      s -= 4
+    end
+  end
+  ret str.join(parts, "")
+end
+
+fun pkgCollectFiles(dir str, rel str, files list str, depth int)
+  if depth > 64
+    pkgFail("package directory " + dir + " is nested too deeply")
+  end
+  var entries list str = []
+  var failed = false
+  try
+    entries = fs.list(dir)
+  else err
+    failed = true
+  end
+  if failed
+    pkgFail("cannot list package directory " + dir)
+  end
+  for entry in entries
+    if entry == "." or entry == ".." or entry == ".git" or entry == ".born"
+      continue
+    end
+    var full = pkgJoin(dir, entry)
+    var childRel = entry
+    if rel != ""
+      childRel = rel + "/" + entry
+    end
+    if fs.isDir(full)
+      pkgCollectFiles(full, childRel, files, depth + 1)
+    else
+      push(files, childRel)
+    end
+  end
+end
+
+// SHA-256 over the package directory: for each file sorted by
+// relative path (forward slashes), excluding .git/ and .born/,
+// the relative path bytes, a newline, the file bytes, and a
+// newline.
+fun pkgHashPackageDir(dir str) str
+  var files list str = []
+  pkgCollectFiles(dir, "", files, 0)
+  sort(files)
+  pkgShaReset()
+  for rel in files
+    pkgShaStr(rel)
+    pkgShaByte(10)
+    var bytes list int = []
+    var failed = false
+    try
+      bytes = fs.readBytes(pkgJoin(dir, rel))
+    else err
+      failed = true
+    end
+    if failed
+      pkgFail("cannot read package file " + pkgJoin(dir, rel))
+    end
+    pkgShaBytes(bytes)
+    pkgShaByte(10)
+  end
+  ret pkgShaHex()
+end
+
+// FNV-1a 64 as lowercase zero-padded 16-digit hex, computed in
+// 32-bit halves so no intermediate leaves Born int range.
+fun pkgFnv1a64Hex(s str) str
+  var hi = 3421674724
+  var lo = 2216829733
+  for i in 0..len(s)
+    lo = bit.xor(lo, str.byte(s, i))
+    var loFull = lo * 435
+    var carry = loFull / 4294967296
+    var newLo = loFull % 4294967296
+    var newHi = (hi * 435 + lo * 256 + carry) % 4294967296
+    hi = newHi
+    lo = newLo
+  end
+  var hex = "0123456789abcdef"
+  var parts list str = []
+  for wordIdx in 0..2
+    var word = hi
+    if wordIdx == 1
+      word = lo
+    end
+    var shift = 28
+    while shift >= 0
+      var digit = bit.and (bit.ushr(word, shift), 15)
+      push(parts, str.slice(hex, digit, digit + 1))
+      shift -= 4
+    end
+  end
+  ret str.join(parts, "")
+end
+
+// ------------------------------------------------------------------ git
+
+// Run git with an argv list (no shell), inheriting stdout and
+// stderr. Returns the exit code; fails only when git cannot
+// be started at all.
+fun pkgRunGit(args list str) int
+  var code = -1
+  var failed = false
+  try
+    code = os.run(args)
+  else err
+    failed = true
+  end
+  if failed
+    pkgFail("cannot run git (is git installed and on PATH?)")
+  end
+  ret code
+end
+
+// Capture git stdout; "" on any failure (pkgCaptureErr holds
+// the runtime message), for probes like rev-parse of a ref
+// that may not exist locally.
+fun pkgTryCaptureGit(args list str) str
+  var output = ""
+  pkgCaptureErr = ""
+  try
+    output = os.capture(args)
+  else err
+    pkgCaptureErr = err
+    output = ""
+  end
+  ret output
+end
+
+fun pkgGitHead(dir str) str
+  var output = pkgTryCaptureGit(["git", "-C", dir, "rev-parse", "HEAD"])
+  var commit = str.trim(output)
+  if commit == "" or not pkgIsHex(commit)
+    pkgFail("cannot read the git commit of " + dir + " (is it a git checkout?)")
+  end
+  ret commit
+end
+
+fun pkgIsHex(s str) bool
+  if len(s) != 40 and len(s) != 64
+    ret false
+  end
+  for i in 0..len(s)
+    if pkgHexDigit(str.byte(s, i)) < 0
+      ret false
+    end
+  end
+  ret true
+end
+
+fun pkgTryGitHead(dir str) str
+  var commit = str.trim(pkgTryCaptureGit(["git", "-C", dir, "rev-parse", "HEAD"]))
+  if not pkgIsHex(commit)
+    ret ""
+  end
+  ret commit
+end
+
+fun pkgTryGitCommitOf(dir str, ref str) str
+  var commit = str.trim(pkgTryCaptureGit(["git", "-C", dir, "rev-parse", "--verify", "--quiet", ref + "^\{commit}"]))
+  if not pkgIsHex(commit)
+    ret ""
+  end
+  ret commit
+end
+
+fun pkgGitCheckout(dir str, target str) bool
+  ret pkgRunGit(["git", "-C", dir, "checkout", "--quiet", target]) == 0
+end
+
+fun pkgCacheRoot() str
+  var cache = os.env("BORN_CACHE")
+  if cache != ""
+    ret cache
+  end
+  var home = ""
+  if os.name() == "windows"
+    home = os.env("USERPROFILE")
+    if home == ""
+      home = os.env("HOME")
+    end
+  else
+    home = os.env("HOME")
+    if home == ""
+      home = os.env("USERPROFILE")
+    end
+  end
+  if home == ""
+    pkgFail("cannot find your home directory for the package cache; set BORN_CACHE")
+  end
+  ret pkgJoin(home, ".born/cache")
+end
+
+// Make sure a git dependency is in the cache at the wanted
+// commit: the locked commit when verifying (lockCommit), else
+// the dependency ref. An existing checkout already at the
+// locked commit is reused with no fetch, online or offline.
+fun pkgEnsureGitDep(dep PkgDep, lockCommit str) str
+  var cacheRoot = pkgCacheRoot()
+  var dirName = dep.name + "-" + pkgFnv1a64Hex(dep.url + "@" + dep.ref)
+  var dir = pkgJoin(cacheRoot, dirName)
+  if fs.isDir(pkgJoin(dir, ".git"))
+    var head = pkgTryGitHead(dir)
+    if head != "" and lockCommit != "" and head == lockCommit
+      ret dir
+    end
+    if pkgOffline
+      if lockCommit != ""
+        if pkgTryGitCommitOf(dir, lockCommit) != "" and pkgGitCheckout(dir, lockCommit)
+          ret dir
+        end
+        pkgFail("package '" + dep.name + "' does not match born.lock (run: born install)")
+      end
+      if dep.ref != ""
+        var commit = pkgTryGitCommitOf(dir, dep.ref)
+        if commit == ""
+          pkgFail("package '" + dep.name + "' ref '" + dep.ref + "' is not in the cache and --offline was given (run: born install)")
+        end
+        if head != commit and not pkgGitCheckout(dir, commit)
+          pkgFail("cannot check out '" + dep.ref + "' for package '" + dep.name + "'")
+        end
+      end
+      ret dir
+    end
+    var fetchCode = pkgRunGit(["git", "-C", dir, "fetch", "--quiet", "--tags", "origin"])
+    if fetchCode != 0
+      pkgFail("failed to fetch package '" + dep.name + "' from " + dep.url + " (git exited " + str(fetchCode) + ")")
+    end
+    var target = lockCommit
+    if target == "" and dep.ref != "" and dep.refKind != "tag"
+      // A branch ref must move to the fetched remote tip;
+      // checking out the local branch name would stay behind.
+      target = pkgTryGitCommitOf(dir, "origin/" + dep.ref)
+    end
+    if target == ""
+      target = dep.ref
+    end
+    if target != ""
+      if not pkgGitCheckout(dir, target)
+        pkgFail("cannot check out '" + dep.ref + "' for package '" + dep.name + "' from " + dep.url)
+      end
+    else
+      var remoteHead = pkgTryGitCommitOf(dir, "origin/HEAD")
+      if remoteHead != "" and remoteHead != pkgTryGitHead(dir)
+        pkgGitCheckout(dir, remoteHead)
+      end
+    end
+    ret dir
+  end
+  if pkgOffline
+    pkgFail("package '" + dep.name + "' is not in the cache and --offline was given (run: born install)")
+  end
+  if fs.exists(dir)
+    // Something that is not a git checkout sits in our cache
+    // slot; clear it and clone fresh.
+    if not pkgRemoveTree(dir, 0)
+      pkgFail("cannot clear the package cache directory " + dir)
+    end
+  end
+  pkgMkdirAll(cacheRoot)
+  var cloneCode = pkgRunGit(["git", "clone", "--quiet", "--", dep.url, dir])
+  if cloneCode != 0
+    pkgRemoveTree(dir, 0)
+    pkgFail("failed to fetch package '" + dep.name + "' from " + dep.url + " (git exited " + str(cloneCode) + ")")
+  end
+  var target = lockCommit
+  if target == ""
+    target = dep.ref
+  end
+  if target != "" and not pkgGitCheckout(dir, target)
+    pkgFail("cannot check out '" + target + "' for package '" + dep.name + "' from " + dep.url)
+  end
+  ret dir
+end
+
+// ------------------------------------------------------------------ entry files
+
+fun pkgEntryFor(manifest PkgManifest) str
+  if manifest.main != ""
+    var entry = loadNormalize(pkgJoin(manifest.dir, str.replace(manifest.main, "\\", "/")))
+    if not pkgExistsFile(entry)
+      pkgFail("package '" + manifest.name + "' main file '" + manifest.main + "' does not exist (looked for " + entry + ")")
+    end
+    ret entry
+  end
+  var candidates = ["main.born", "src/main.born"]
+  if manifest.name != ""
+    candidates = ["main.born", manifest.name + ".born", "src/main.born"]
+  end
+  for cand in candidates
+    var entry = loadNormalize(pkgJoin(manifest.dir, cand))
+    if pkgExistsFile(entry)
+      ret entry
+    end
+  end
+  pkgFail("package '" + manifest.name + "' has no entry file (tried " + str.join(candidates, ", ") + "; set main in born.toml)")
+  ret ""
+end
+
+// ------------------------------------------------------------------ resolution
+
+fun pkgResolveDep(dep PkgDep, declaringDir str)
+  var source = ""
+  var identity = ""
+  var dir = ""
+  if dep.kind == "path"
+    dir = loadNormalize(pkgJoin(declaringDir, str.replace(dep.path, "\\", "/")))
+    source = "path " + dep.path
+    identity = "path\t" + loadCanonical(dir)
+  else
+    source = "git " + dep.url
+    identity = "git\t" + dep.url + "\t" + dep.ref
+  end
+  if containsStr(pkgChain, dep.name)
+    var chain = pkgChain
+    var shown list str = []
+    for name in chain
+      push(shown, name)
+    end
+    push(shown, dep.name)
+    pkgFail("circular package dependency: " + str.join(shown, " -> "))
+  end
+  if has(pkgByName, dep.name)
+    var existing = pkgResolved[pkgByName[dep.name]]
+    if existing.identity != identity
+      pkgFail("package '" + dep.name + "' is required with conflicting sources ('" + existing.source + "' vs '" + source + "'); align them in born.toml")
+    end
+    ret
+  end
+  var commit = ""
+  if dep.kind == "path"
+    if not fs.isDir(dir)
+      pkgFail("package '" + dep.name + "' path '" + dep.path + "' does not exist (looked for " + dir + ")")
+    end
+  else
+    var lockCommit = ""
+    if not pkgInstallMode and pkgLockExists and has(pkgLock, dep.name)
+      var lockEntry = pkgLock[dep.name]
+      if lockEntry.source == source and lockEntry.ref == dep.ref
+        lockCommit = lockEntry.commit
+      end
+    end
+    dir = pkgEnsureGitDep(dep, lockCommit)
+    commit = pkgGitHead(dir)
+  end
+  var manifestPath = pkgJoin(dir, "born.toml")
+  if not pkgExistsFile(manifestPath)
+    pkgFail("package '" + dep.name + "' has no born.toml (looked for " + manifestPath + ")")
+  end
+  var manifest = pkgParseManifest(manifestPath, true)
+  if manifest.name != dep.name
+    pkgFail("package '" + dep.name + "' has name '" + manifest.name + "' in its born.toml (expected '" + dep.name + "')")
+  end
+  var entry = pkgEntryFor(manifest)
+  var sha = pkgHashPackageDir(dir)
+  var resolved = PkgResolved { name: dep.name, source: source,
+    identity: identity, ref: dep.ref, commit: commit,
+    sha256: sha, dir: dir, entry: entry }
+  pkgByName[dep.name] = len(pkgResolved)
+  push(pkgResolved, resolved)
+  push(pkgChain, dep.name)
+  for subDep in manifest.deps
+    pkgResolveDep(subDep, manifest.dir)
+  end
+  var shrunk list str = []
+  for i in 0..len(pkgChain) - 1
+    push(shrunk, pkgChain[i])
+  end
+  pkgChain = shrunk
+end
+
+fun pkgWriteLock(manifestDir str)
+  var names list str = []
+  for resolved in pkgResolved
+    push(names, resolved.name)
+  end
+  sort(names)
+  var parts list str = []
+  push(parts, "# Generated by born install. Do not edit.\n")
+  for name in names
+    var r = pkgResolved[pkgByName[name]]
+    push(parts, "[[package]]\n")
+    push(parts, "name = \"" + pkgTomlEscape(r.name) + "\"\n")
+    push(parts, "source = \"" + pkgTomlEscape(r.source) + "\"\n")
+    push(parts, "ref = \"" + pkgTomlEscape(r.ref) + "\"\n")
+    push(parts, "commit = \"" + pkgTomlEscape(r.commit) + "\"\n")
+    push(parts, "sha256 = \"" + pkgTomlEscape(r.sha256) + "\"\n")
+    push(parts, "\n")
+  end
+  var text = str.join(parts, "")
+  if len(pkgResolved) > 0
+    // No trailing blank line after the last entry.
+    text = str.slice(text, 0, len(text) - 1)
+  end
+  pkgWriteText(pkgJoin(manifestDir, "born.lock"), text)
+end
+
+// Resolve a root manifest's dependencies flat. In install mode
+// git dependencies move to their ref and born.lock is written;
+// otherwise the lock is verified when present, and written
+// (an install) when absent but dependencies exist.
+fun pkgResolveManifest(manifest PkgManifest, offline bool, installMode bool) PkgProject
+  pkgErrFile = manifest.path
+  pkgOffline = offline
+  pkgInstallMode = installMode
+  var noResolved list PkgResolved = []
+  pkgResolved = noResolved
+  var noByName map str int = map()
+  pkgByName = noByName
+  var chain list str = []
+  if manifest.name != ""
+    push(chain, manifest.name)
+  end
+  pkgChain = chain
+  var lockPath = pkgJoin(manifest.dir, "born.lock")
+  pkgLockExists = pkgExistsFile(lockPath)
+  var noLock map str PkgLockEntry = map()
+  pkgLock = noLock
+  if pkgLockExists and not installMode
+    pkgLock = pkgParseLock(lockPath)
+  end
+  for dep in manifest.deps
+    pkgResolveDep(dep, manifest.dir)
+  end
+  if installMode
+    pkgWriteLock(manifest.dir)
+  else if pkgLockExists
+    for resolved in pkgResolved
+      var matches = false
+      if has(pkgLock, resolved.name)
+        var lockEntry = pkgLock[resolved.name]
+        matches = lockEntry.source == resolved.source and lockEntry.ref == resolved.ref
+        matches = matches and lockEntry.commit == resolved.commit
+        matches = matches and lockEntry.sha256 == resolved.sha256
+      end
+      if not matches
+        compileError(manifest.path, 0, 0, "package '" + resolved.name + "' does not match born.lock (run: born install)")
+      end
+    end
+    var lockNames = keys(pkgLock)
+    sort(lockNames)
+    for name in lockNames
+      if not has(pkgByName, name)
+        compileError(manifest.path, 0, 0, "package '" + name + "' does not match born.lock (run: born install)")
+      end
+    end
+  else if len(pkgResolved) > 0
+    pkgWriteLock(manifest.dir)
+  end
+  var packages map str str = map()
+  for resolved in pkgResolved
+    packages[resolved.name] = resolved.entry
+  end
+  ret PkgProject { name: manifest.name,
+    manifestPath: manifest.path, manifest: manifest,
+    packages: packages, count: len(pkgResolved) }
+end
+
+fun pkgResolveManifestPath(manifestPath str, offline bool, installMode bool) PkgProject
+  var manifest = pkgParseManifest(manifestPath, false)
+  ret pkgResolveManifest(manifest, offline, installMode)
+end
+
+// ------------------------------------------------------------------ finding manifests
+
+// The nearest born.toml at or above startDir, as a canonical
+// absolute path, or "" when there is none.
+fun pkgFindManifestFrom(startDir str) str
+  var dir = startDir
+  if dir == ""
+    dir = "."
+  end
+  for depth in 0..128
+    var candidate = pkgJoin(dir, "born.toml")
+    if pkgExistsFile(candidate)
+      ret loadCanonical(candidate)
+    end
+    var canon = loadCanonical(dir)
+    if canon == "/"
+      ret ""
+    end
+    if len(canon) == 3 and str.byte(canon, 1) == 58
+      ret ""
+    end
+    var parent = loadDirname(dir)
+    if parent == ""
+      parent = ".."
+    end
+    if parent == dir
+      ret ""
+    end
+    dir = parent
+  end
+  ret ""
+end
+
+fun pkgFindManifestCwd() str
+  ret pkgFindManifestFrom(".")
+end
+
+// For build/check of a named file: upward from the file's
+// directory, then upward from the working directory.
+fun pkgFindManifestForFile(filePath str) str
+  var dir = loadDirname(filePath)
+  var found = pkgFindManifestFrom(dir)
+  if found != ""
+    ret found
+  end
+  ret pkgFindManifestFrom(".")
+end
+
+// ------------------------------------------------------------------ init / add / install
+
+fun pkgManifestText(manifest PkgManifest) str
+  var parts list str = []
+  push(parts, "[package]\n")
+  push(parts, "name = \"" + pkgTomlEscape(manifest.name) + "\"\n")
+  push(parts, "version = \"" + pkgTomlEscape(manifest.version) + "\"\n")
+  if manifest.main != ""
+    push(parts, "main = \"" + pkgTomlEscape(manifest.main) + "\"\n")
+  end
+  if len(manifest.deps) > 0
+    var names list str = []
+    var byName map str PkgDep = map()
+    for dep in manifest.deps
+      push(names, dep.name)
+      byName[dep.name] = dep
+    end
+    sort(names)
+    push(parts, "\n[dependencies]\n")
+    for name in names
+      var dep = byName[name]
+      if dep.kind == "path"
+        push(parts, name + " = \{ path = \"" + pkgTomlEscape(dep.path) + "\" }\n")
+      else if dep.ref != ""
+        var refKind = dep.refKind
+        if refKind == ""
+          refKind = "rev"
+        end
+        push(parts, name + " = \{ git = \"" + pkgTomlEscape(dep.url) + "\", " + refKind + " = \"" + pkgTomlEscape(dep.ref) + "\" }\n")
+      else
+        push(parts, name + " = \{ git = \"" + pkgTomlEscape(dep.url) + "\" }\n")
+      end
+    end
+  end
+  ret str.join(parts, "")
+end
+
+fun pkgCwdName() str
+  ret pkgSanitizeName(pkgBaseOf(loadCanonical(".")))
+end
+
+// born init [name]: create born.toml in the working directory
+// (plus a hello main.born when absent). Returns a message for
+// the CLI to print.
+fun pkgInit(nameArg str) str
+  pkgErrFile = "born.toml"
+  if fs.exists("born.toml")
+    compileError("born.toml", 0, 0, "born.toml already exists")
+  end
+  var name = nameArg
+  if name != ""
+    if not isPackageName(name)
+      compileError("born.toml", 0, 0, "invalid package name '" + name + "' (package names are [a-z][a-z0-9_]*)")
+    end
+  else
+    name = pkgCwdName()
+  end
+  var noDeps list PkgDep = []
+  var manifest = PkgManifest { name: name, version: "0.1.0",
+    main: "main.born", dir: ".", path: "born.toml", deps: noDeps }
+  pkgWriteText("born.toml", pkgManifestText(manifest))
+  if not fs.exists("main.born")
+    pkgWriteText("main.born", "start\n  out \"hello\"\nend\n")
+    ret "created born.toml and main.born"
+  end
+  ret "created born.toml"
+end
+
+var pkgAddUrl = ""
+var pkgAddRef = ""
+
+fun pkgUrlHasPath(url str) bool
+  if str.startsWith(url, "git@")
+    var colon = str.indexOf(url, ":")
+    if colon < 0
+      ret false
+    end
+    ret str.contains(str.slice(url, colon + 1, len(url)), "/")
+  end
+  var scheme = str.indexOf(url, "://")
+  if scheme < 0
+    ret false
+  end
+  ret str.contains(str.slice(url, scheme + 3, len(url)), "/")
+end
+
+// Split <git-url>[@ref]: the rightmost @ whose suffix is a
+// valid ref and whose prefix is a valid URL with a path (so
+// the @ in git@github.com:user/repo or in userinfo is not
+// mistaken for the ref separator).
+fun pkgSplitAddSpec(spec str)
+  pkgAddUrl = spec
+  pkgAddRef = ""
+  var i = len(spec) - 1
+  while i > 0
+    if str.byte(spec, i) == 64
+      var prefix = str.slice(spec, 0, i)
+      var suffix = str.slice(spec, i + 1, len(spec))
+      if pkgValidRef(suffix) and pkgValidUrl(prefix) and pkgUrlHasPath(prefix)
+        pkgAddUrl = prefix
+        pkgAddRef = suffix
+        ret
+      end
+    end
+    i -= 1
+  end
+end
+
+fun pkgNameFromUrl(url str) str
+  var u = url
+  while len(u) > 1 and str.endsWith(u, "/")
+    u = str.slice(u, 0, len(u) - 1)
+  end
+  var base = pkgBaseOf(u)
+  var colon = -1
+  for i in 0..len(base)
+    if str.byte(base, i) == 58
+      colon = i
+    end
+  end
+  if colon >= 0
+    base = str.slice(base, colon + 1, len(base))
+  end
+  if str.endsWith(base, ".git")
+    base = str.slice(base, 0, len(base) - 4)
+  end
+  var name = str.replace(base, "-", "_")
+  if not isPackageName(name)
+    pkgFail("cannot derive a package name from '" + url + "' (the repository name '" + base + "' is not a valid package name; package names are [a-z][a-z0-9_]*)")
+  end
+  ret name
+end
+
+// born add <git-url>[@ref] | born add --path <dir>: create
+// born.toml when absent, add or update the dependency, then
+// install. Returns the installed package count. Rewriting the
+// manifest is canonical (comments and layout are not kept).
+fun pkgAdd(spec str, pathDir str, offline bool) int
+  pkgErrFile = "born.toml"
+  var manifestPath = pkgFindManifestCwd()
+  var manifest = PkgManifest { name: "", version: "", main: "",
+    dir: ".", path: "born.toml", deps: [] }
+  if manifestPath == ""
+    manifest.name = pkgCwdName()
+    manifest.version = "0.1.0"
+    manifest.main = "main.born"
+  else
+    manifest = pkgParseManifest(manifestPath, false)
+    if manifest.name == ""
+      manifest.name = pkgSanitizeName(pkgBaseOf(loadCanonical(manifest.dir)))
+    end
+    if manifest.version == ""
+      manifest.version = "0.1.0"
+    end
+  end
+  pkgErrFile = manifest.path
+  var dep = PkgDep { name: "", kind: "", url: "", ref: "",
+    refKind: "", path: "", line: 0 }
+  if pathDir != ""
+    var depDir = loadNormalize(str.replace(pathDir, "\\", "/"))
+    var depManifestPath = pkgJoin(depDir, "born.toml")
+    if not pkgExistsFile(depManifestPath)
+      pkgFail("package path '" + pathDir + "' has no born.toml (looked for " + depManifestPath + ")")
+    end
+    var depManifest = pkgParseManifest(depManifestPath, true)
+    dep.name = depManifest.name
+    dep.kind = "path"
+    if loadCanonical(manifest.dir) == loadCanonical(".")
+      dep.path = pathDir
+    else
+      dep.path = pkgRelativePath(loadCanonical(manifest.dir), loadCanonical(depDir))
+    end
+  else
+    pkgSplitAddSpec(spec)
+    pkgCheckUrl(pkgAddUrl, manifest.path, 0)
+    pkgCheckRef(pkgAddRef, manifest.path, 0)
+    dep.name = pkgNameFromUrl(pkgAddUrl)
+    dep.kind = "git"
+    dep.url = pkgAddUrl
+    dep.ref = pkgAddRef
+    if dep.ref != ""
+      dep.refKind = "rev"
+    end
+  end
+  var replaced = false
+  for i in 0..len(manifest.deps)
+    if manifest.deps[i].name == dep.name
+      manifest.deps[i] = dep
+      replaced = true
+    end
+  end
+  if not replaced
+    push(manifest.deps, dep)
+  end
+  pkgWriteText(manifest.path, pkgManifestText(manifest))
+  var project = pkgResolveManifest(manifest, offline, true)
+  ret project.count
+end
+
+// born install [--offline]: resolve and fetch the working
+// directory project's dependencies and write born.lock.
+fun pkgInstall(offline bool) int
+  pkgErrFile = "born.toml"
+  var manifestPath = pkgFindManifestCwd()
+  if manifestPath == ""
+    compileError("born.toml", 0, 0, "no born.toml found (run: born init)")
+  end
+  var project = pkgResolveManifestPath(manifestPath, offline, true)
+  ret project.count
+end

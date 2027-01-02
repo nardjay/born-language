@@ -1,6 +1,5 @@
-# Checksums for the binaries inside the Born 2.7.0 release zip
-# (born.exe and main.exe ship in the zip, not in this source tree;
-# website/born.wasm is the Born compiler compiled to WebAssembly).
-77879d337d865696c860c3e3ba2fb7eb4b6b3ac045dd2c0001ab6fdfd7532b3a  born.exe
-1d8121e364e83e43c1d25bece8aee5ce9de93f0f4f0b342ee80c372420effed6  main.exe
-c67b92b60ce570d95840516bfc26a36f9f4eadc78eaf7e84189a02e0f52e1679  website/born.wasm
+# SHA-256 of the prebuilt binaries in this release zip.
+# Verify: sha256sum -c SHA256SUMS.txt
+28396a1d1e7b56ae6aef3407c7b8f7e5080c530366bddc1604dd8f78eeba06f4  born.exe
+219d714183c45d4b8765b6f8752d6f9849ec8e420a9be7137887871d60e02f85  main.exe
+e47fd964a65f9d6c723a61b2ec4de4082b2a66a8dc8a452bbd719b1900cb889f  website/born.wasm

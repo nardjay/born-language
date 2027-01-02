@@ -1,7 +1,10 @@
 // Born compiler CLI, ported from src/born.cpp (printError /
 // printJsonError / printUsage / runMain / main). Commands:
-//   born build <file.born> [-o <output>] [--target windows|linux|wasm] [--json]
-//   born check <file.born> [--json]
+//   born init [name]
+//   born add <git-url>[@ref] | born add --path <dir>
+//   born install [--offline]
+//   born build [file.born] [-o <output>] [--target windows|linux|wasm] [--offline] [--json]
+//   born check [file.born] [--offline] [--json]
 //   born fmt <file.born> [--check] [--json]
 //   born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]
 //   born --version
@@ -24,6 +27,11 @@
 //              target is "linux" or "windows");
 //              cgEmitRuntimeJson(prog, target) -> str (runtime JSON)
 //   fmt:       formatSource(src) -> str
+//   package:   pkgInit / pkgAdd / pkgInstall /
+//              pkgResolveManifestPath / pkgFindManifestForFile /
+//              pkgFindManifestCwd / pkgEntryFor (born.toml
+//              packages; resolution sets the loader package map
+//              through loadSetPackageMap)
 // A did-you-mean suggestion travels inside the message text
 // ("... (did you mean 'x'?)", appended by the checker like the
 // C++ compiler) and is split back out here for the JSON
@@ -57,8 +65,9 @@ import "codegen.born"
 import "wasm.born"
 import "runtime-data.born"
 import "fmt.born"
+import "package.born"
 
-fix BORN_VERSION = "2.7.0"
+fix BORN_VERSION = "2.8.0"
 
 type CliDiag
   file str
@@ -71,7 +80,7 @@ type CliDiag
 end
 
 fun cliPrintUsage()
-  out "Born {BORN_VERSION}\n\nUsage:\n  born build <file.born> [-o <output>] [--target windows|linux|wasm] [--json]\n  born check <file.born> [--json]\n  born fmt <file.born> [--check] [--json]\n  born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux,\nor a WebAssembly module with --target wasm (plus a host .html page).\nThe default target is the operating system the compiler runs on.\ncheck reports compile errors without building. fmt rewrites a\nfile in the canonical style (--check only reports). --json prints\nmachine-readable diagnostics for tools and AI."
+  out "Born {BORN_VERSION}\n\nUsage:\n  born init [name] [--json]\n  born add <git-url>[@ref] [--offline] [--json]\n  born add --path <dir> [--offline] [--json]\n  born install [--offline] [--json]\n  born build [file.born] [-o <output>] [--target windows|linux|wasm] [--offline] [--json]\n  born check [file.born] [--offline] [--json]\n  born fmt <file.born> [--check] [--json]\n  born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]\n  born --version\n\nbuild compiles a Born program directly to a native executable:\na Windows .exe with --target windows, a Linux ELF with --target linux,\nor a WebAssembly module with --target wasm (plus a host .html page).\nThe default target is the operating system the compiler runs on.\nWith no file, build and check use the package in born.toml\n(found upward from the working directory) and build writes an\nexecutable named after the package. Dependencies in born.toml\nare resolved for build and check (born.lock is verified);\ninit creates a package, add adds a dependency, and install\nfetches dependencies and writes born.lock. --offline forbids\nfetching. check reports compile errors without building. fmt\nrewrites a file in the canonical style (--check only reports).\n--json prints machine-readable diagnostics for tools and AI."
 end
 
 fun cliTruncate(s str, cap int) str
@@ -633,6 +642,67 @@ fun cliReadSource(path str) str
   ret text
 end
 
+// born init / add / install. Success prints one line (or the
+// usual JSON ok object); package errors fail through
+// compileError and are reported by the caller like compile
+// errors, usage errors exit 2.
+fun cliRunPackageCmd(cmd str, args list str, jsonMode bool) int
+  var jsonOut = jsonMode
+  var nameArg = ""
+  var spec = ""
+  var pathDir = ""
+  var offline = false
+  var i = 1
+  while i < len(args)
+    var arg = args[i]
+    if arg == "--json"
+      jsonOut = true
+    else if arg == "--offline" and cmd != "init"
+      offline = true
+    else if arg == "--path" and cmd == "add"
+      if i + 1 >= len(args)
+        ret cliFail(jsonOut, "--path needs a directory", false)
+      end
+      if pathDir != "" or spec != ""
+        ret cliFail(jsonOut, "born add takes either a git URL or --path <dir>, not both", false)
+      end
+      i += 1
+      pathDir = args[i]
+    else if len(arg) > 0 and str.byte(arg, 0) != 45 and cmd == "init" and nameArg == ""
+      nameArg = arg
+    else if len(arg) > 0 and str.byte(arg, 0) != 45 and cmd == "add" and spec == "" and pathDir == ""
+      spec = arg
+    else
+      ret cliFail(jsonOut, "unknown option '" + arg + "' for born " + cmd, false)
+    end
+    i += 1
+  end
+  if cmd == "init"
+    var msg = pkgInit(nameArg)
+    if jsonOut
+      cliPrintJsonOk()
+    else
+      out msg
+    end
+    ret 0
+  end
+  if cmd == "add" and spec == "" and pathDir == ""
+    ret cliFail(jsonOut, "born add needs a git URL or --path <dir>", true)
+  end
+  var count = 0
+  if cmd == "add"
+    count = pkgAdd(spec, pathDir, offline)
+  else
+    count = pkgInstall(offline)
+  end
+  if jsonOut
+    cliPrintJsonOk()
+  else
+    out "ok: {count} package(s) installed"
+  end
+  ret 0
+end
+
 fun cliRun(args list str, jsonMode bool) int
   var jsonOut = jsonMode
   if len(args) == 0
@@ -651,12 +721,16 @@ fun cliRun(args list str, jsonMode bool) int
     cliPrintUsage()
     ret 0
   end
+  if cmd == "init" or cmd == "add" or cmd == "install"
+    ret cliRunPackageCmd(cmd, args, jsonOut)
+  end
   if cmd != "build" and cmd != "check" and cmd != "fmt" and cmd != "emit-runtime"
     ret cliFail(jsonOut, "unknown command '" + cmd + "'", true)
   end
   var sourcePath = ""
   var outputPath = ""
   var fmtCheck = false
+  var offline = false
   // The default target is the operating system the compiler runs
   // on, which is the target this binary was built for.
   var target = os.name()
@@ -688,6 +762,8 @@ fun cliRun(args list str, jsonMode bool) int
       end
     else if arg == "--json"
       jsonOut = true
+    else if arg == "--offline" and (cmd == "build" or cmd == "check")
+      offline = true
     else if arg == "--check" and cmd == "fmt"
       fmtCheck = true
     else if len(arg) > 0 and str.byte(arg, 0) != 45 and sourcePath == ""
@@ -697,7 +773,7 @@ fun cliRun(args list str, jsonMode bool) int
     end
     i += 1
   end
-  if sourcePath == ""
+  if sourcePath == "" and cmd != "build" and cmd != "check"
     ret cliFail(jsonOut, "missing source file", true)
   end
 
@@ -743,9 +819,56 @@ fun cliRun(args list str, jsonMode bool) int
     ret 0
   end
 
+  // Package resolution for build/check: with no file, the
+  // manifest found upward from the working directory gives the
+  // entry file (and the output name); with a file, the manifest
+  // found upward from the file, then the working directory,
+  // gives the package map for package imports. No manifest
+  // means no packages. emit-runtime never resolves packages.
+  var packageName = ""
+  if cmd == "build" or cmd == "check"
+    if sourcePath == ""
+      var manifestPath = pkgFindManifestCwd()
+      if manifestPath == ""
+        ret cliFail(jsonOut, "missing source file (and no born.toml found; run: born init, or born build <file.born>)", true)
+      end
+      var project = pkgResolveManifestPath(manifestPath, offline, false)
+      loadSetPackageMap(project.packages)
+      packageName = project.name
+      if cmd == "build" and packageName == ""
+        compileError(manifestPath, 0, 0, "[package] name is required in born.toml to build without a file")
+        ret 1
+      end
+      sourcePath = pkgEntryFor(project.manifest)
+    else
+      var manifestPath = pkgFindManifestForFile(sourcePath)
+      if manifestPath != ""
+        var project = pkgResolveManifestPath(manifestPath, offline, false)
+        loadSetPackageMap(project.packages)
+      else
+        var noPackages map str str = map()
+        loadSetPackageMap(noPackages)
+      end
+    end
+  else
+    var noPackages map str str = map()
+    loadSetPackageMap(noPackages)
+  end
+
   if cmd == "build"
     if outputPath == ""
-      outputPath = cliDefaultOutput(sourcePath, target)
+      if packageName != ""
+        // born build with no file: an executable named after
+        // the package, in the working directory.
+        outputPath = packageName
+        if target == "windows"
+          outputPath += ".exe"
+        else if target == "wasm"
+          outputPath += ".wasm"
+        end
+      else
+        outputPath = cliDefaultOutput(sourcePath, target)
+      end
     end
     // Never destroy the source: an extensionless source's default
     // output, or an explicit -o naming the source, is an error.
@@ -834,12 +957,12 @@ start
   var args = os.args()
   // Pre-scan for --json so even CLI-level errors (unknown flag or
   // target, missing file) emit one JSON object on stdout. Values of
-  // -o/--target are not flags.
+  // -o/--target/--path are not flags.
   var jsonMode = false
   var i = 0
   while i < len(args)
     var arg = args[i]
-    if arg == "-o" or arg == "--target"
+    if arg == "-o" or arg == "--target" or arg == "--path"
       i += 2
       continue
     end

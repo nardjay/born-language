@@ -18,7 +18,10 @@
 //                ForRange: 1 if inclusive (..=); BoolLit: 0/1;
 //                Try: number of try-body statements in kids;
 //                otherwise free for checker/codegen (slot/reg/flags)
-//   Node.b     = free for checker/codegen
+//   Node.b     = free for checker/codegen; on Func/Record/Global
+//                decls the parser sets b = 1 for `pub` and the
+//                loader clears it again once exports are recorded
+//                (the optimizer reuses Func.b as its pure mark)
 //
 //   Expression kinds and kids:
 //     IntLit FloatLit BoolLit StrLit(sval) Ident(name) ModuleConst
@@ -27,6 +30,8 @@
 //     RecordLit  name = record type, strs = field names, kids = values
 //     Call       name = callee, kids = arguments
 //     ModuleCall name = module, sval = member, kids = arguments
+//     NsCall     name = import alias, sval = member, kids = args
+//                (parser only; the loader rewrites it to Call)
 //     Field      name = field, kids = [object]
 //     Index      kids = [object, index]
 //     Unary      name = "-" or "not", kids = [operand]
@@ -58,11 +63,17 @@
 //
 //   Program.imports holds std module names ("fs", "str", ...) in the
 //   order imported, plus one entry per file import encoded as
-//   "file\tline\tcol\tpath" (path as written in the import string).
-//   Use isFileImportEntry / fileImportPath / fileImportLine /
-//   fileImportCol / stdImportsOf below; never treat a "file\t..." entry
-//   as a module name. (DESIGN.md gives Program no separate file-import
-//   field, so they ride in imports with an unmistakable prefix.)
+//   "file\tline\tcol\talias\tpath" (alias "" for a plain import,
+//   path as written in the import string; the alias field comes
+//   before the path so a tab inside the path cannot confuse the
+//   split) and one per package import encoded as
+//   "pkg\tline\tcol\talias\tname" (alias defaults to the package
+//   name). Use isFileImportEntry / isPackageImportEntry /
+//   fileImportPath / fileImportAlias / packageImportName /
+//   importEntryLine / importEntryCol / stdImportsOf below; never
+//   treat a "file\t..." or "pkg\t..." entry as a module name.
+//   (DESIGN.md gives Program no separate file-import field, so
+//   they ride in imports with an unmistakable prefix.)
 //   Program.fileImports maps each parsed file to its own comma-joined
 //   std module names, e.g. "fs,str" ("" if it imported none). The
 //   parser sets the entry for the file it parsed; the loader merges.
@@ -249,8 +260,36 @@ fun typeKindName(t str) str
   ret t
 end
 
+// Pretty form of a loader-mangled namespace name
+// "alias$<8 hex>$Name" -> "alias.Name"; anything else unchanged.
+// User identifiers cannot contain "$", so this cannot misfire on
+// a plain name (optimizer locals like "$cse" have no such shape).
+fun prettyDeclName(name str) str
+  var first = str.indexOf(name, "$")
+  if first <= 0
+    ret name
+  end
+  var rest = str.slice(name, first + 1, len(name))
+  var second = str.indexOf(rest, "$")
+  if second != 8
+    ret name
+  end
+  var member = str.slice(rest, 9, len(rest))
+  if member == "" or str.contains(member, "$")
+    ret name
+  end
+  for i in 0..8
+    var b = str.byte(rest, i)
+    if not isDigitByte(b) and not (b >= 97 and b <= 102)
+      ret name
+    end
+  end
+  ret str.slice(name, 0, first) + "." + member
+end
+
 // Display form, matching C++ Type.str(): void is "nothing",
-// unknown is "?".
+// unknown is "?", and a mangled namespace record type displays
+// as "alias.Name" (also inside list/map nesting).
 fun typeStr(t str) str
   if t == "void"
     ret "nothing"
@@ -258,7 +297,13 @@ fun typeStr(t str) str
   if t == "unknown"
     ret "?"
   end
-  ret t
+  if isListType(t)
+    ret "list " + typeStr(elemType(t))
+  end
+  if isMapType(t)
+    ret "map str " + typeStr(elemType(t))
+  end
+  ret prettyDeclName(t)
 end
 
 // ------------------------------------------------------------------ errors
@@ -480,23 +525,56 @@ end
 
 // ------------------------------------------------------------------ imports
 
-fun makeFileImportEntry(path str, line int, col int) str
-  ret "file\t{line}\t{col}\t{path}"
+fun makeFileImportEntry(path str, line int, col int, alias str) str
+  ret "file\t{line}\t{col}\t{alias}\t{path}"
+end
+
+fun makePackageImportEntry(name str, line int, col int, alias str) str
+  ret "pkg\t{line}\t{col}\t{alias}\t{name}"
 end
 
 fun isFileImportEntry(entry str) bool
   ret str.startsWith(entry, "file\t")
 end
 
-fun fileImportPath(entry str) str
-  var t3 = errTabAt(entry, 3)
-  if t3 < 0
-    ret ""
-  end
-  ret str.slice(entry, t3 + 1, len(entry))
+fun isPackageImportEntry(entry str) bool
+  ret str.startsWith(entry, "pkg\t")
 end
 
-fun fileImportLine(entry str) int
+// The alias of a file/package import entry ("" for a plain file
+// import; package imports always carry an alias).
+fun importEntryAlias(entry str) str
+  var t3 = errTabAt(entry, 3)
+  var t4 = errTabAt(entry, 4)
+  if t3 < 0 or t4 < 0
+    ret ""
+  end
+  ret str.slice(entry, t3 + 1, t4)
+end
+
+fun fileImportAlias(entry str) str
+  ret importEntryAlias(entry)
+end
+
+// Path of a file import entry / name of a package import entry:
+// everything after the fourth tab (a path may itself hold tabs).
+fun importEntryTarget(entry str) str
+  var t4 = errTabAt(entry, 4)
+  if t4 < 0
+    ret ""
+  end
+  ret str.slice(entry, t4 + 1, len(entry))
+end
+
+fun fileImportPath(entry str) str
+  ret importEntryTarget(entry)
+end
+
+fun packageImportName(entry str) str
+  ret importEntryTarget(entry)
+end
+
+fun importEntryLine(entry str) int
   var t1 = errTabAt(entry, 1)
   var t2 = errTabAt(entry, 2)
   if t1 < 0 or t2 < 0
@@ -505,7 +583,11 @@ fun fileImportLine(entry str) int
   ret int(str.slice(entry, t1 + 1, t2))
 end
 
-fun fileImportCol(entry str) int
+fun fileImportLine(entry str) int
+  ret importEntryLine(entry)
+end
+
+fun importEntryCol(entry str) int
   var t2 = errTabAt(entry, 2)
   var t3 = errTabAt(entry, 3)
   if t2 < 0 or t3 < 0
@@ -514,15 +596,35 @@ fun fileImportCol(entry str) int
   ret int(str.slice(entry, t2 + 1, t3))
 end
 
-// The std module names in prog.imports, file-import entries removed.
+fun fileImportCol(entry str) int
+  ret importEntryCol(entry)
+end
+
+// The std module names in prog.imports, file/package import
+// entries removed.
 fun stdImportsOf(prog Program) list str
   var result list str = []
   for entry in prog.imports
-    if not isFileImportEntry(entry)
+    if not isFileImportEntry(entry) and not isPackageImportEntry(entry)
       push(result, entry)
     end
   end
   ret result
+end
+
+// Package names (and the default import alias for them) are
+// [a-z][a-z0-9_]* so they are always usable as an alias.
+fun isPackageName(s str) bool
+  if len(s) == 0 or not isLowerByte(str.byte(s, 0))
+    ret false
+  end
+  for i in 1..len(s)
+    var b = str.byte(s, i)
+    if not isLowerByte(b) and not isDigitByte(b) and b != 95
+      ret false
+    end
+  end
+  ret true
 end
 
 // Did this file itself import the std module? (Imports are per file.)

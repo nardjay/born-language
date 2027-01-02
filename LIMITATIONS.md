@@ -44,7 +44,7 @@ exactly what Born does and does not do.
   compiled the whole Born compiler to a byte-identical binary.
 - **Linux execution testing:** the full test suite runs on Linux
   under both compilers (C++ bootstrap and self-hosted Born):
-  192 tests passed, 0 failed with each, 2027-01-02, including
+  206 tests passed, 0 failed with each, 2027-01-02, including
 a GUI case run both headless and against an Xvfb display, thread
 mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   compiler is also fuzz-tested (`tools/fuzz.py`, 1,200 cases
@@ -185,16 +185,26 @@ mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   catchable runtime error, never silently masked.
 - **Statements are line-oriented.** An expression does not continue
   onto the next line, except inside parentheses, brackets, or braces.
-- **Multi-file programs, one namespace.** `import "helper.born"`
-  shares functions, types, and constants across files, but all names
-  live in one program-wide namespace: two files cannot each define
-  the same name. There is no package manager and no versioned
-  dependency system. The standard library modules (`fs`, `net`,
-  `json`, `math`, `time`, `str`, `os`, `bit`, `gc`, `gui`) are built in and brought in with
-  `import`; a file must import a module itself to use it.
-- **No package manager, no classes or OOP, no English-sentence
-  syntax.** These are stated non-goals. Structured data is
-  expressed with `type` records and functions.
+- **Namespaces are per module, plain imports still share.** Since
+  2.8.0, `import "mathx.born" as mathx` and package imports
+  (`import "mathx"`) export only `pub` names through an alias, so
+  libraries cannot collide. Plain `import "helper.born"` is
+  unchanged: those files share one program-wide namespace and two
+  of them cannot define the same name. A module imported both
+  plain and namespaced (or inside two namespaces) is two separate
+  instances with separate globals. The standard library modules
+  are built in; a file must import a module itself to use it.
+- **Packages are git/path only.** `born add/install` resolves
+  dependencies from git URLs (tag/branch/rev) or local paths into
+  a cache, with a `born.lock` of commits and SHA-256 file hashes
+  verified on build. There is no central registry, no version
+  solver beyond flat resolution (conflicting sources for one name
+  are an error), and fetching needs the system `git`. Installing
+  never runs package code. Package imports do not resolve in the
+  browser playground (no file system); namespaces do.
+- **No classes or OOP, no English-sentence syntax.** These are
+  stated non-goals. Structured data is expressed with `type`
+  records and functions.
 
 ## GUI (since 2.5.0), stated plainly
 
@@ -371,7 +381,7 @@ verified before timing:
 
 - The Born compiler (`src-born/`), the Born runtime
   (`runtime-born/`, since 2.2.0), and the C++ bootstrap compiler
-  accept the same language and pass the same 192 tests, and the
+  accept the same language and pass the same 206 tests, and the
   Born compiler compiles itself to a byte-identical fixed point
   (stage 2 == stage 3). Their generated code matches within
   measurement noise on the benchmarks, and for
@@ -403,11 +413,11 @@ verified before timing:
   `src-born/codegen.born` are not `fmt --check` clean. Both
   compilers format identically; this is a cosmetic quirk.
 
-## Production readiness (2.7.0), stated plainly
+## Production readiness (2.8.0), stated plainly
 
 Born is ready for its author's own tools and small production
 programs: self-hosted compiler and runtime (zero C in the shipped
-build path), 192 native tests under both compilers plus 118/119
+build path), 206 native tests under both compilers plus 120/121
 applicable program cases on the WebAssembly target,
 fuzz-clean, explicit error handling, HTTPS with verification,
 custom headers and bounded redirects, a garbage collector that
@@ -418,10 +428,8 @@ no physical Windows PC verification yet, no CI or published
 GitHub Release yet (maintainer steps), a 512 MiB heap cap with
 stop-the-world pauses proportional to live data, byte strings,
 IPv4-only networking with no proxy or cookie jar, a v1 GUI
-(one window, five widgets, no layout/images), no package
-manager, one maintainer, and no independent security
-audit. The wasm target is new in 2.7.0: console core only, virtual
-file system, host-limited recursion, and no worker isolation in
-the playground yet. The wasm target is new in 2.7.0: console core only, virtual
-file system, host-limited recursion, and no worker isolation in
-the playground yet.
+(one window, five widgets, no layout/images), a git/path-only
+package system with no registry or ecosystem yet, one maintainer,
+and no independent security audit. The wasm target (2.7.0) is the
+console core only: virtual file system, host-limited recursion,
+and no worker isolation in the playground yet.

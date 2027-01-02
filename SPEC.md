@@ -194,9 +194,10 @@ Rules:
 - Imported files may import further files. A file imported more than
   once (directly or through different paths) is included once.
 - Circular imports are a compile error that names the cycle.
-- Names live in one program-wide namespace: defining the same
-  function, type, or global in two files is a compile error naming
-  both files. There is no name hiding between files.
+- Plain imports share one program-wide namespace: defining the
+  same function, type, or global in two plainly-imported files is
+  a compile error naming both files. Namespaced imports
+  (section 3.2) and packages (section 3.3) do not collide.
 - Global initializers run before `start`, imported files first (in
   import order), then the main file's globals.
 - Compile errors in an imported file report that file and line.
@@ -205,6 +206,143 @@ Rules:
   itself to use `fs`, even if another file in the program imports
   it. Using a module the file did not import is a compile error
   naming the missing `import` line.
+
+### 3.2 Namespaces
+
+`import "mathx.born" as mathx` imports a file as its own
+namespace. Only declarations marked `pub` are visible through the
+alias; everything else is private to the module.
+
+```text
+// mathx.born
+pub fix TAU = 6.283185307
+
+pub type Vec
+  x int
+  y int
+end
+
+fun double(n int) int
+  ret n * 2
+end
+
+pub fun describe(n int) str
+  ret "mathx doubled {n} to {double(n)}"
+end
+```
+
+```text
+// main.born
+import "mathx.born" as mathx
+import "textx.born" as textx
+
+start
+  out mathx.describe(21)     // mathx doubled 21 to 42
+  out textx.describe(21)     // same name, different namespace
+  var v = mathx.Vec { x: 3, y: 4 }
+  out mathx.TAU
+end
+```
+
+Rules:
+
+- `pub` is a contextual word, not a 24th keyword: `pub fun`,
+  `pub type`, `pub fix`, and `pub var` at the top level export a
+  declaration. `pub` and `as` remain usable as ordinary names
+  elsewhere.
+- Access through an alias covers functions (`mathx.describe(21)`),
+  constants and variables (`mathx.TAU`, `mathx.counter = 1`,
+  `mathx.counter += 1`), record types in annotations and literals
+  (`var v mathx.Vec`, `list mathx.Vec`, `mathx.Vec { x: 3, y: 4 }`),
+  and `thread.spawn(mathx.worker, 1)`.
+- A private name is a compile error:
+  `'double' is private in module 'mathx' (mark it pub to export it)`.
+  An unknown name is a compile error:
+  `module 'mathx' has no 'nope'`.
+- The alias must not be a standard library module name, a keyword,
+  another alias in the same file, or a top-level name in the same
+  file. A local variable with the alias's name shadows the alias
+  for field access (`mathx.x` reads the local's field).
+- A namespaced module is its entry file plus every file it
+  plain-imports, transitively: plain imports inside a namespaced
+  file join that namespace, and their `pub` declarations are
+  exported through the entry alias. Inside the namespace, names
+  are used unqualified; import each internal file you use.
+  Namespaced imports inside a module are separate namespaces.
+- Importing the same module file under several aliases, or from
+  several files, is one module instance: its globals are shared.
+  The same file plain-imported at program level and also imported
+  as a namespace (or internal to two namespaces) is two separate
+  instances with separate globals.
+- Plain `import "helper.born"` is unchanged: all of its names are
+  visible unqualified, `pub` or not.
+- Namespaces work on every target, including WebAssembly.
+
+### 3.3 Packages
+
+A package is a folder with a `born.toml` manifest. A program
+imports a dependency by name; the package name is its namespace
+alias:
+
+```text
+import "mathx"
+import "textx" as tx
+
+start
+  out mathx.describe(21)
+  out tx.describe(21)
+end
+```
+
+The manifest is a small TOML subset:
+
+```toml
+[package]
+name = "app"
+version = "0.1.0"
+main = "main.born"
+
+[dependencies]
+mathx = { git = "https://github.com/user/mathx", tag = "v1.0.0" }
+textx = { git = "https://github.com/user/textx", branch = "main" }
+localx = { path = "../localx" }
+```
+
+- Package names are lowercase letters, digits, and underscores,
+  starting with a letter, so a name is always a valid alias.
+- A dependency is a git URL with at most one of `tag`, `branch`,
+  or `rev`, or a local `path`. A plain string dependency is a git
+  URL with no ref. There is no central registry in this version;
+  git is the distribution mechanism.
+- The entry file is `[package] main`, else `main.born`, else
+  `<name>.born`, else `src/main.born`. It must stay inside the
+  package folder. A dependency's manifest name must match the
+  dependency name.
+- Transitive dependencies are resolved flat: two packages asking
+  for the same dependency name with different sources or refs is
+  a conflict error; identical requests are shared.
+- `born install` fetches git dependencies into a cache
+  (`$BORN_CACHE`, else `~/.born/cache`) using the system `git`,
+  and writes `born.lock` next to the manifest with each
+  package's source, ref, commit, and a SHA-256 hash of its files.
+  Installing never runs package code.
+- `born build` and `born check` resolve dependencies from the
+  nearest `born.toml` at or above the source file (then the
+  current folder), verify every package against `born.lock`
+  before compiling, and fail on a hash mismatch. With
+  `--offline` nothing is fetched: the cache and path dependencies
+  must already satisfy the lock.
+- `born init [name]` creates `born.toml` and a hello `main.born`.
+  `born add <git-url>[@ref]` and `born add --path <dir>` add a
+  dependency, install it, and update the lock.
+- `born build` with no file builds the manifest's `main` and
+  names the executable after the package.
+- Importing a package that is not a resolved dependency is a
+  compile error naming the fix:
+  `unknown package 'mathx' (add it to born.toml dependencies and run: born install)`.
+- Package imports need the file system, so they do not resolve in
+  the browser playground; namespaced file imports do.
+
 
 ## 4. Types
 
@@ -973,6 +1111,13 @@ copies the whole string each time and is quadratic for many parts.
 | `os.err(text)`  | —           | Print `text` plus a newline to standard error.   |
 | `os.name()`     | `str`       | `"windows"`, `"linux"`, or `"wasm"`, the target the program was built for. |
 | `os.cwd()`      | `str`       | Current working directory. Failure raises in `try`, else `""`. |
+| `os.run(cmd)`   | `int`       | Run a program directly, no shell: `cmd` is a `list str`, program first (searched on `PATH`), then arguments. Inherits stdout/stderr; returns the exit code (128 + signal when killed on Linux). Cannot-start is a catchable failure. |
+| `os.capture(cmd)` | `str`     | Like `os.run`, but stdout is captured and returned; stderr is inherited. A nonzero exit or cannot-start is a catchable failure. |
+
+`os.run` and `os.capture` run real programs with the caller's
+permissions; never build the command list from untrusted input
+without checking it. On the wasm target both fail catchably:
+`os.run is not supported on the wasm target`.
 
 ```text
 import os
@@ -1335,7 +1480,7 @@ the module's linear memory (section 13.2).
 
 ## 13. Compiler CLI
 
-The compiler is one binary with five commands:
+The compiler is one binary with these commands:
 
 ```text
 born build main.born                 compile main.born
@@ -1349,6 +1494,11 @@ born check main.born                 check the program, produce no executable
 born fmt main.born                   rewrite main.born in the canonical style
 born fmt --check main.born           report whether main.born is formatted
 born check --json main.born          machine-readable diagnostics
+born init [name]                     create born.toml and main.born
+born add <git-url>[@ref]             add a git dependency and install it
+born add --path <dir>                add a local path dependency
+born install [--offline]             resolve dependencies, write born.lock
+born build                           build the manifest package
 born --version                       print the compiler version
 born emit-runtime runtime-born/main-linux.born --target linux
 born emit-runtime runtime-born/main-wasm.born --target wasm
@@ -1384,6 +1534,9 @@ born emit-runtime runtime-born/main-wasm.born --target wasm
   on failure, where `suggestion` is the did-you-mean name or `null`.
   Exit codes are unchanged. This is the interface for editors, CI,
   and AI fix loops.
+- Package commands (`init`, `add`, `install`, and manifest-aware
+  `build`/`check`) are specified in section 3.3. `born install`
+  prints `ok: N package(s) installed` on success.
 - `born --version` prints the compiler version.
 
 ### 13.1 `import raw` — runtime-only intrinsics (not for programs)

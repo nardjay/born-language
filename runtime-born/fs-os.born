@@ -342,3 +342,61 @@ fun rt_os_env(name int) int
   end
   ret v
 end
+
+// os.run / os.capture: run a program directly (no shell). cmd is a
+// list str: program name first, then arguments. platRun returns the
+// exit code, -1 when the program cannot be started, or -2 on a
+// target without processes (wasm). Capture output lands in
+// gRunOutput as a Born string.
+fun osRunCheck(cmd int) bool
+  if listLen(cmd) == 0
+    ret false
+  end
+  for i in 0..listLen(cmd)
+    if strHasNul(listElem(cmd, i))
+      ret false
+    end
+  end
+  ret true
+end
+
+fun rt_os_run(cmd int) int
+  if not osRunCheck(cmd)
+    signalError(strFromCstr(litBytes("os.run: command must be a non-empty list str without NUL bytes")))
+    ret 0
+  end
+  var code int = platRun(cmd, false)
+  if code == -2
+    signalError(strFromCstr(litBytes("os.run is not supported on the wasm target")))
+    ret 0
+  end
+  if code < 0
+    signalError(errQuoted("os.run: cannot start '", listElem(cmd, 0)))
+    ret 0
+  end
+  clearError()
+  ret code
+end
+
+fun rt_os_capture(cmd int) int
+  if not osRunCheck(cmd)
+    signalError(strFromCstr(litBytes("os.capture: command must be a non-empty list str without NUL bytes")))
+    ret emptyStr()
+  end
+  gRunOutput = emptyStr()
+  var code int = platRun(cmd, true)
+  if code == -2
+    signalError(strFromCstr(litBytes("os.capture is not supported on the wasm target")))
+    ret emptyStr()
+  end
+  if code < 0
+    signalError(errQuoted("os.capture: cannot start '", listElem(cmd, 0)))
+    ret emptyStr()
+  end
+  if code != 0
+    signalError(strFromCstr(litBytes("os.capture: command exited with a nonzero code")))
+    ret emptyStr()
+  end
+  clearError()
+  ret gRunOutput
+end
