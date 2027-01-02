@@ -1,0 +1,5 @@
+import dec
+
+start
+  out dec.fly("1")
+end

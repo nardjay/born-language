@@ -1,0 +1,3 @@
+start
+  out ffi.load("x.so")
+end

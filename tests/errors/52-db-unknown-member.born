@@ -1,0 +1,5 @@
+import db
+
+start
+  out db.nope(1)
+end

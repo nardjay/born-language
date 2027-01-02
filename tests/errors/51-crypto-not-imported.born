@@ -1,0 +1,3 @@
+start
+  out crypto.sha256("abc")
+end

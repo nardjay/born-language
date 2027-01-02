@@ -1,0 +1,5 @@
+import gc
+
+start
+  out gc.pin(42)
+end
