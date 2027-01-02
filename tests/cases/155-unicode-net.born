@@ -1,10 +1,10 @@
 // UTF-8 over HTTP (2.11.0): the test server echoes the POST
-// body; emoji, Tagalog, and CJK bytes round-trip unchanged.
+// body; emoji, accented Latin, and CJK bytes round-trip unchanged.
 import str
 import net
 
 start
-  var text = "Kumusta 😀 你好 ñ"
+  var text = "Welcome 😀 你好 ñ"
   var back = net.post("http://127.0.0.1:18791/echo-method", text)
   out back
   out str.charLen(back)

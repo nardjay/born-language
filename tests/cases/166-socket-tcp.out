@@ -1,0 +1,16 @@
+true
+3
+3
+97
+0
+98
+4
+pong
+true
+false
+0
+socket.send: this socket is not a TCP connection
+socket.accept: bad socket id (closed?)
+socket.accept: timed out waiting for a connection
+true
+true

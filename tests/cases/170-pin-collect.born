@@ -1,0 +1,23 @@
+import gc
+import str
+
+fun makePinnedList() int
+  var xs list str = []
+  for i in 0..100
+    push(xs, "item-" + str(i))
+  end
+  ret gc.pin(xs)
+end
+
+start
+  var addr = makePinnedList()
+  gc.collect()
+  out addr != 0
+  out gc.unpin(addr)
+  out gc.unpin(addr)
+  var s = "hello"
+  var sa = gc.pin(s)
+  gc.collect()
+  out s
+  out gc.unpin(sa)
+end

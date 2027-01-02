@@ -1,7 +1,10 @@
-// Born runtime entry (WebAssembly): core + fs/os + JSON only.
-// net/gui/thread/server are not supported on the wasm target and
-// are rejected at compile time, so their runtime parts stay out.
+// Born runtime entry (WebAssembly): core + fs/os + JSON + the
+// library pack (crypto/db/regex/zip/csv/game; audio/notify are
+// rejected at compile time). net/gui/thread/server are not
+// supported on the wasm target either, so their runtime parts
+// stay out.
 import "core.born"
 import "fs-os.born"
 import "json.born"
+import "libs.born"
 import "platform-wasm.born"
