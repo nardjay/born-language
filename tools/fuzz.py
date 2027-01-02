@@ -135,7 +135,7 @@ def main():
     parser.add_argument("--cases", type=int, default=600)
     parser.add_argument("--seed", type=int, default=20270101)
     args = parser.parse_args()
-    born = Path(args.born)
+    born = Path(args.born).resolve()
     if not born.exists():
         print(f"error: compiler not found at {born}")
         return 2
