@@ -1,0 +1,4199 @@
+// wasm.born -- WebAssembly backend (Born 2.7.0), written in Born.
+//
+// Implements the shared wasm ABI spec (/tmp/born-wasm-spec.md during
+// development): real Born compiled to a .wasm module, JS is host
+// glue only. Entry points:
+//   waGenerate(prog)        -> list int   full .wasm module bytes
+//   waEmitRuntimeJson(prog) -> str        runtime chunk JSON
+//
+// Values: int/bool/str/list/map/record are i64 (pointers are i32
+// linear-memory offsets held in i64), float is f64 at call
+// boundaries and i64 bits everywhere else (shadow slots, operand
+// stack), exactly like the native backend keeps float bits in rax.
+//
+// Frames: every function allocates a shadow frame on the shadow
+// stack (wasm global 0 = sp, grows down from 0x2800000, floor
+// 0x1800000; global 1 = fail flag; global 2 = call depth). Params,
+// locals, expression temps and try frames live in 8-byte shadow
+// slots, zero-initialized in the prologue, so every live pointer is
+// in a slot or a global at any call and the GC can scan sp..top.
+// The wasm operand stack and wasm locals only hold values across
+// call-free sequences.
+//
+// Fail/try: raw.throw only sets the fail flag and returns, so after
+// every call that can fail we check the flag: inside a try we branch
+// to its handler, otherwise we return a dummy value and let the
+// caller check again, unwinding frame by frame to the handler (or
+// out of main with exit code 1). rt_try_enter/pop/last_error/
+// clear_error cannot fail and are not checked. The handler clears
+// the flag and binds rt_last_error(); throwTo already restored the
+// try chain, so the handler does not pop again. Break/continue/ret
+// pop once per try level crossed. `ret f(args)` to a Born function
+// with a matching return type at try depth 0 is a return_call.
+//
+// Linking mirrors the native backend: runtime chunks come from
+// runtime-data.born (rtbLoad("wasm") fills the rtb* tables plus
+// rtbSigNames/rtbSigParams/rtbSigRet: sig params is a string of
+// 'i'/'f' chars, ret is "i"/"f"/"v"). Reloc kinds: 0=CALL (5-byte
+// padded LEB funcidx), 1=DATA64 (10-byte padded signed LEB address),
+// 2=DATA32 (5-byte padded signed LEB address), 3=IMPORT (host import
+// funcidx). Sections 0=code, 1=data, 2=import. In the rtb tables
+// rtbRelPatchOff/rtbRelTargetOff are blob-absolute offsets (the
+// native convention: subtract rtbChunkOff[chunk] for the in-chunk
+// offset); chunk-relative values are also accepted when the
+// absolute reading would fall outside the chunk. Used runtime
+// chunks are marked from rt_init + user references transitively;
+// func indices are host imports (sorted, used only), then used
+// runtime funcs in chunk order, then reachable user funcs, then
+// the entry main last. Runtime data is laid out from 0x10000, user
+// data from 0x800000. Output is deterministic.
+//
+// This file is itself compiled to wasm later (compiler-to-wasm), so
+// it uses only the core language plus the str/bit modules.
+
+import bit
+import str
+import "common.born"
+import "checker.born"
+import "runtime-data.born"
+
+// One code or data chunk. bytes is the wasm function body (locals
+// decl + instructions + end, no size prefix) or the data bytes.
+// relocs patch bytes in place at link time. sigP is a string of
+// param type chars ('i'=i64, 'f'=f64, 'j'=i32 for host imports and
+// the entry), sigR is "i"/"f"/"j"/"v".
+type WaChunk
+  name str
+  sec int
+  bytes list int
+  align int
+  relocs list WaReloc
+  sigP str
+  sigR str
+  addr int
+  funcIdx int
+  typeIdx int
+end
+
+// targetName encodes the unresolved target for chunks this backend
+// emits: "f:name" Born function, "r:name" runtime symbol,
+// "d:label" data label; host imports use importName with kind 3.
+// Runtime-table relocs are converted with targetChunk set instead.
+type WaReloc
+  patchOff int
+  kind int
+  targetSec int
+  targetChunk int
+  targetOff int
+  addend int
+  importName str
+  targetName str
+end
+
+var waProg Program = Program { funcs: [], records: [], globals: [], startBody: [], imports: [], fileImports: map(), hasStart: false }
+var waEmitRuntime bool = false
+var waFuncIndex map str int = map()
+var waRecordIndex map str int = map()
+var waGlobalBySym map str int = map()
+var waGlobalByName map str int = map()
+
+// Data area under construction (globals chunk first, then string
+// literals / C strings / const-list blobs in creation order, which
+// is also offset order).
+var waDataParts list list int = []
+var waDataLen int = 0
+var waDataLabels map str int = map()
+var waDataLabelNames list str = []
+var waStrLits map str str = map()
+var waCstrs map str str = map()
+
+// Current function emission state.
+var waCode list int = []
+var waCurRelocs list WaReloc = []
+var waDepth int = 0
+var waTryDepth int = 0
+var waCatchDepths list int = []
+var waLoopBreak list int = []
+var waLoopCont list int = []
+var waLoopTry list int = []
+var waReturnType str = "void"
+var waInEntry bool = false
+var waFuncName str = ""
+var waFrameSize int = 0
+var waSlotCount int = 0
+var waTempBase int = 0
+var waTempCount int = 0
+var waTempDepth int = 0
+var waTryFrameBase int = 0
+var waTryCount int = 0
+var waParamCount int = 0
+var waParamTypes list str = []
+var waGenDepth int = 0
+var waLoopOrdinal int = 0
+var waPseudoCtr int = 0
+
+// Current frame locals (params first, then declaration order).
+var waLocalSyms list int = []
+var waLocalNames list str = []
+var waLocalIndex map str int = map()
+var waLocalByName map str int = map()
+
+fun waInternal(msg str)
+  compileError("<compiler>", 0, 0, "internal error: " + msg)
+  fail "internal error: " + msg
+end
+
+fun waStartsWith(s str, pre str) bool
+  ret str.slice(s, 0, len(pre)) == pre
+end
+
+fun waIsListType(t str) bool
+  ret waStartsWith(t, "list ")
+end
+
+fun waIsMapType(t str) bool
+  ret waStartsWith(t, "map str ")
+end
+
+fun waElemType(t str) str
+  if waIsListType(t)
+    ret str.slice(t, 5, len(t))
+  end
+  if waIsMapType(t)
+    ret str.slice(t, 8, len(t))
+  end
+  ret ""
+end
+
+fun waIsScalarType(t str) bool
+  ret t == "int" or t == "float" or t == "bool"
+end
+
+fun waIsComparison(op str) bool
+  ret op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">="
+end
+
+fun waNormOp(op str) str
+  if op == "+="
+    ret "+"
+  end
+  if op == "-="
+    ret "-"
+  end
+  if op == "*="
+    ret "*"
+  end
+  if op == "/="
+    ret "/"
+  end
+  ret op
+end
+
+// Return/param type char: float -> f, void -> v, everything else i.
+fun waTypeChar(t str) str
+  if t == "float"
+    ret "f"
+  end
+  if t == "void" or t == ""
+    ret "v"
+  end
+  ret "i"
+end
+
+fun waSigParams(fn Node) str
+  var parts list str = []
+  var n = waFuncParamCount(fn)
+  for i in 0..n
+    push(parts, waTypeChar(fn.kids[i].decl))
+  end
+  ret str.join(parts, "")
+end
+
+fun waFuncParamCount(fn Node) int
+  if fn.a > 0 and fn.a <= len(fn.kids)
+    ret fn.a
+  end
+  var n = 0
+  while n < len(fn.kids) and fn.kids[n].kind == "Param"
+    n += 1
+  end
+  ret n
+end
+
+fun waFuncBody(fn Node) list Node
+  var body list Node = []
+  var i = waFuncParamCount(fn)
+  while i < len(fn.kids)
+    push(body, fn.kids[i])
+    i += 1
+  end
+  ret body
+end
+
+fun waBodyFrom(s Node, startIdx int) list Node
+  var body list Node = []
+  var i = startIdx
+  while i < len(s.kids)
+    push(body, s.kids[i])
+    i += 1
+  end
+  ret body
+end
+
+// IEEE-754 bits of a float (same exact scaling algorithm as the
+// native backend's cgFloatBits; -0.0 becomes +0.0, which no Born
+// operation can distinguish... except float division by it, where
+// both are the division-by-zero error, and math.min/max zero sign,
+// documented at waGenModuleCall).
+fun waFloatBits(f float) int
+  if f != f
+    ret 9221120237041090560
+  end
+  var sign = 0
+  var a = f
+  if f < 0.0
+    sign = 1
+    a = 0.0 - f
+  end
+  if a == 0.0
+    ret bit.shl(sign, 63)
+  end
+  if a + a == a
+    ret bit.or (bit.shl(sign, 63), 9218868437227405312)
+  end
+  var e = 0
+  while a >= 2.0
+    a = a / 2.0
+    e += 1
+  end
+  while a < 1.0
+    a = a * 2.0
+    e -= 1
+  end
+  if e >= -1022
+    var mant = int((a - 1.0) * 4503599627370496.0)
+    if mant >= 4503599627370496
+      mant = 0
+      e += 1
+    end
+    ret bit.or (bit.shl(sign, 63), bit.or (bit.shl(e + 1023, 52), mant))
+  end
+  var v = a
+  var s = e + 1074
+  while s > 0
+    v = v * 2.0
+    s -= 1
+  end
+  while s < 0
+    v = v / 2.0
+    s += 1
+  end
+  ret bit.or (bit.shl(sign, 63), int(v))
+end
+
+// ------------------------------------------------------------ byte emit
+
+fun waByte(b int)
+  push(waCode, bit.and (b, 255))
+end
+
+fun waBytes(bs list int)
+  for b in bs
+    push(waCode, bit.and (b, 255))
+  end
+end
+
+fun waUlebInto(buf list int, v int)
+  var x = v
+  var done = false
+  while not done
+    var b = bit.and (x, 127)
+    x = bit.ushr(x, 7)
+    if x == 0
+      push(buf, b)
+      done = true
+    else
+      push(buf, bit.or (b, 128))
+    end
+  end
+end
+
+fun waUleb(v int)
+  waUlebInto(waCode, v)
+end
+
+fun waSlebInto(buf list int, v int)
+  var x = v
+  var done = false
+  while not done
+    var b = bit.and (x, 127)
+    x = bit.shr(x, 7)
+    var signBit = bit.and (b, 64) != 0
+    if (x == 0 and not signBit) or (x == -1 and signBit)
+      push(buf, b)
+      done = true
+    else
+      push(buf, bit.or (b, 128))
+    end
+  end
+end
+
+fun waSleb(v int)
+  waSlebInto(waCode, v)
+end
+
+// Fixed-width padded LEB placeholders that relocs patch in place.
+fun waPadUleb(width int)
+  for i in 0..width - 1
+    push(waCode, 128)
+  end
+  push(waCode, 0)
+end
+
+fun waPatchUleb(bytes list int, off int, v int, width int)
+  var x = v
+  for i in 0..width
+    var b = bit.and (x, 127)
+    x = bit.ushr(x, 7)
+    if i < width - 1
+      b = bit.or (b, 128)
+    end
+    bytes[off + i] = b
+  end
+end
+
+fun waPatchSleb(bytes list int, off int, v int, width int)
+  var x = v
+  for i in 0..width
+    var b = bit.and (x, 127)
+    x = bit.shr(x, 7)
+    if i < width - 1
+      b = bit.or (b, 128)
+    end
+    bytes[off + i] = b
+  end
+end
+
+fun waI32Const(v int)
+  waByte(65)
+  waSleb(v)
+end
+
+fun waI64Const(v int)
+  waByte(66)
+  waSleb(v)
+end
+
+// i64.const / i32.const whose value is a data address (reloc).
+fun waDataAddr64(label str, addend int)
+  waByte(66)
+  var r = WaReloc { patchOff: len(waCode), kind: 1, targetSec: 1,
+    targetChunk: -1, targetOff: 0, addend: addend, importName: "",
+    targetName: "d:" + label }
+  push(waCurRelocs, r)
+  waPadUleb(10)
+end
+
+fun waDataAddr32(label str, addend int)
+  waByte(65)
+  var r = WaReloc { patchOff: len(waCode), kind: 2, targetSec: 1,
+    targetChunk: -1, targetOff: 0, addend: addend, importName: "",
+    targetName: "d:" + label }
+  push(waCurRelocs, r)
+  waPadUleb(5)
+end
+
+// call / return_call with a reloc. targetName is "f:name" (Born
+// function), "r:name" (runtime symbol) or "" for a host import
+// (kind 3, importName set).
+fun waCallReloc(opcode int, kind int, targetName str, importName str)
+  waByte(opcode)
+  var r = WaReloc { patchOff: len(waCode), kind: kind, targetSec: 0,
+    targetChunk: -1, targetOff: 0, addend: 0, importName: importName,
+    targetName: targetName }
+  if kind == 3
+    r.targetSec = 2
+  end
+  push(waCurRelocs, r)
+  waPadUleb(5)
+end
+
+// ------------------------------------------------------------ data area
+
+// Data is kept as one byte list per label (no copying: const-list
+// blobs in the compiler's own tables are megabytes). Alignment
+// padding is appended to the previous part, so part lengths match
+// label offset differences exactly.
+fun waAddData(bytes list int) str
+  var pad = waDataLen % 8
+  if pad != 0
+    pad = 8 - pad
+    var prev = waDataParts[len(waDataParts) - 1]
+    for i in 0..pad
+      push(prev, 0)
+    end
+    waDataLen += pad
+  end
+  var name = "data" + str(len(waDataLabelNames))
+  waDataLabels[name] = waDataLen
+  push(waDataLabelNames, name)
+  push(waDataParts, bytes)
+  waDataLen += len(bytes)
+  ret name
+end
+
+fun waStringLiteral(s str) str
+  if has(waStrLits, s)
+    ret waStrLits[s]
+  end
+  var obj list int = []
+  var n = len(s)
+  var i = 0
+  while i < 8
+    push(obj, bit.and (bit.ushr(n, i * 8), 255))
+    i += 1
+  end
+  i = 0
+  while i < n
+    push(obj, str.byte(s, i))
+    i += 1
+  end
+  push(obj, 0)
+  var name = waAddData(obj)
+  waStrLits[s] = name
+  ret name
+end
+
+fun waCstrData(s str) str
+  if has(waCstrs, s)
+    ret waCstrs[s]
+  end
+  var obj list int = []
+  var i = 0
+  while i < len(s)
+    push(obj, str.byte(s, i))
+    i += 1
+  end
+  push(obj, 0)
+  var name = waAddData(obj)
+  waCstrs[s] = name
+  ret name
+end
+
+fun waRecordNoscanFlag(rec Node) int
+  for f in rec.kids
+    if not waIsScalarType(f.decl)
+      ret 0
+    end
+  end
+  ret 8
+end
+
+fun waFieldIndex(recordType str, field str) int
+  if not has(waRecordIndex, recordType)
+    waInternal("unknown record " + recordType)
+    ret 0
+  end
+  var rec = waProg.records[waRecordIndex[recordType]]
+  var i = 0
+  while i < len(rec.kids)
+    if rec.kids[i].name == field
+      ret i
+    end
+    i += 1
+  end
+  waInternal("unknown field " + field)
+  ret 0
+end
+
+fun waFieldType(recordType str, field str) str
+  var rec = waProg.records[waRecordIndex[recordType]]
+  ret rec.kids[waFieldIndex(recordType, field)].decl
+end
+
+// ------------------------------------------------------------ symbols
+
+fun waLocalIdxOf(sym int, name str) int
+  if has(waLocalIndex, str(sym))
+    ret waLocalIndex[str(sym)]
+  end
+  if name != "" and has(waLocalByName, name)
+    ret waLocalByName[name]
+  end
+  ret -1
+end
+
+fun waGlobalIdxOf(sym int, name str) int
+  if sym >= 0 and has(waGlobalBySym, str(sym))
+    ret waGlobalBySym[str(sym)]
+  end
+  if name != "" and has(waGlobalByName, name)
+    ret waGlobalByName[name]
+  end
+  ret -1
+end
+
+fun waIsGlobalSym(sym int, name str) bool
+  if sym >= 0 and symKindOf(sym) == "global"
+    ret true
+  end
+  ret waLocalIdxOf(sym, name) < 0 and waGlobalIdxOf(sym, name) >= 0
+end
+
+fun waAddLocal(sym int, name str) int
+  if has(waLocalIndex, str(sym))
+    ret waLocalIndex[str(sym)]
+  end
+  var idx = len(waLocalSyms)
+  push(waLocalSyms, sym)
+  push(waLocalNames, name)
+  waLocalIndex[str(sym)] = idx
+  if name != "" and not has(waLocalByName, name)
+    waLocalByName[name] = idx
+  end
+  ret idx
+end
+
+fun waPseudoSym() int
+  waPseudoCtr -= 1
+  ret waPseudoCtr
+end
+
+// Hidden loop variables recorded by the checker in Node.strs
+// ("$end:<id>" etc), same encoding the native backend reads. If a
+// node lacks them, create pseudo-locals and record them the same
+// way so generation finds them.
+fun waLoopHidden(s Node, hiddenName str) int
+  var prefix = hiddenName + ":"
+  for entry in s.strs
+    if waStartsWith(entry, prefix)
+      ret int(str.slice(entry, len(prefix), len(entry)))
+    end
+  end
+  var sym = 0 - 100000 - waLoopOrdinal * 8
+  waLoopOrdinal += 1
+  push(s.strs, prefix + str(sym))
+  ret sym
+end
+
+fun waIsStmtKind(kind str) bool
+  ret kind == "VarDecl" or kind == "Assign" or kind == "CompoundAssign" or kind == "Out" or kind == "ExprStmt" or kind == "If" or kind == "While" or kind == "ForRange" or kind == "ForList" or kind == "Break" or kind == "Continue" or kind == "Ret" or kind == "Try" or kind == "Fail" or kind == "Else" or kind == "ElseIf"
+end
+
+// Add a local for every non-global Ident in an expression (the
+// optimizer may reference locals whose declaration the statement
+// scan already added; this also catches its synthesized temps).
+fun waScanExprUses(e Node)
+  var stack list Node = [e]
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Ident" and cur.sym >= 0 and symKindOf(cur.sym) != "global"
+      waAddLocal(cur.sym, cur.name)
+    end
+    for kid in cur.kids
+      if not waIsStmtKind(kid.kind)
+        if top < len(stack)
+          stack[top] = kid
+        else
+          push(stack, kid)
+        end
+        top += 1
+      end
+    end
+  end
+end
+
+fun waScanStmt(s Node)
+  if s.kind == "VarDecl"
+    var sym = s.sym
+    if sym < 0
+      sym = waPseudoSym()
+      s.sym = sym
+    end
+    waAddLocal(sym, s.name)
+    for kid in s.kids
+      waScanExprUses(kid)
+    end
+    ret
+  end
+  if s.kind == "ForRange"
+    var lsym = s.sym
+    if lsym < 0
+      lsym = waPseudoSym()
+      s.sym = lsym
+    end
+    waAddLocal(lsym, s.name)
+    waAddLocal(waLoopHidden(s, "$end"), "$end")
+    if len(s.kids) > 0
+      waScanExprUses(s.kids[0])
+    end
+    if len(s.kids) > 1
+      waScanExprUses(s.kids[1])
+    end
+    for stmt in waBodyFrom(s, 2)
+      waScanStmt(stmt)
+    end
+    ret
+  end
+  if s.kind == "ForList"
+    var lsym2 = s.sym
+    if lsym2 < 0
+      lsym2 = waPseudoSym()
+      s.sym = lsym2
+    end
+    waAddLocal(lsym2, s.name)
+    waAddLocal(waLoopHidden(s, "$index"), "$index")
+    waAddLocal(waLoopHidden(s, "$list"), "$list")
+    waAddLocal(waLoopHidden(s, "$len"), "$len")
+    waAddLocal(waLoopHidden(s, "$elems"), "$elems")
+    if len(s.kids) > 0
+      waScanExprUses(s.kids[0])
+    end
+    for stmt in waBodyFrom(s, 1)
+      waScanStmt(stmt)
+    end
+    ret
+  end
+  if s.kind == "Try"
+    // Try frame slot index rides in node.b (free for codegen).
+    s.b = waTryCount
+    waTryCount += 1
+    for kid in s.kids
+      if kid.kind == "Else"
+        var esym = s.sym
+        if esym < 0
+          esym = waPseudoSym()
+          s.sym = esym
+        end
+        waAddLocal(esym, s.name)
+        for ek in kid.kids
+          waScanStmt(ek)
+        end
+      else
+        waScanStmt(kid)
+      end
+    end
+    ret
+  end
+  for kid in s.kids
+    if waIsStmtKind(kid.kind)
+      waScanStmt(kid)
+    else
+      waScanExprUses(kid)
+    end
+  end
+end
+
+// ------------------------------------------------------------ temp need
+// Upper bound on expression temp slots the generator uses for a
+// node, mirroring the evaluation strategy below (subresults that
+// survive a call sit in temp slots). Overestimating is harmless;
+// waAcquireTemp internal-errors if the bound is ever exceeded, so
+// a bug here fails the compile instead of corrupting a frame.
+
+fun waArgsTemps(args list Node) int
+  var need = len(args)
+  for i in 0..len(args)
+    var n = i + 1 + waExprTemps(args[i])
+    if n > need
+      need = n
+    end
+  end
+  ret need
+end
+
+fun waExprTemps(e Node) int
+  if e.kind == "IntLit" or e.kind == "FloatLit" or e.kind == "BoolLit"
+    ret 0
+  end
+  if e.kind == "StrLit" or e.kind == "Ident" or e.kind == "ModuleConst"
+    ret 0
+  end
+  if e.kind == "Unary" or e.kind == "Ask"
+    if len(e.kids) > 0
+      ret waExprTemps(e.kids[0]) + 1
+    end
+    ret 1
+  end
+  if e.kind == "Binary"
+    if e.name == "and" or e.name == "or"
+      ret maxInt(waExprTemps(e.kids[0]), waExprTemps(e.kids[1])) + 1
+    end
+    var need = 2
+    var cur = e
+    while cur.kind == "Binary" and cur.name != "and" and cur.name != "or"
+      need = maxInt(need, 2 + waExprTemps(cur.kids[1]))
+      cur = cur.kids[0]
+    end
+    ret maxInt(need, 1 + waExprTemps(cur))
+  end
+  if e.kind == "Cond"
+    var need2 = 0
+    for kid in e.kids
+      need2 = maxInt(need2, waExprTemps(kid))
+    end
+    ret need2 + 1
+  end
+  if e.kind == "Interp"
+    var need3 = 2
+    for kid in e.kids
+      need3 = maxInt(need3, 2 + waExprTemps(kid))
+    end
+    ret need3
+  end
+  if e.kind == "ListLit"
+    if len(e.kids) >= 4 and waIsConstList(e)
+      ret 4
+    end
+    var need4 = 2
+    for kid in e.kids
+      need4 = maxInt(need4, 2 + waExprTemps(kid))
+    end
+    ret need4
+  end
+  if e.kind == "RecordLit"
+    var need5 = 3
+    for kid in e.kids
+      need5 = maxInt(need5, 2 + waExprTemps(kid))
+    end
+    ret need5
+  end
+  if e.kind == "Field" or e.kind == "Index"
+    var need6 = 2
+    var cur2 = e
+    while cur2.kind == "Field" or cur2.kind == "Index"
+      if cur2.kind == "Index"
+        need6 = maxInt(need6, 2 + waExprTemps(cur2.kids[1]))
+      end
+      cur2 = cur2.kids[0]
+    end
+    ret maxInt(need6, 1 + waExprTemps(cur2))
+  end
+  if e.kind == "Call" or e.kind == "ModuleCall"
+    ret waArgsTemps(e.kids) + 4
+  end
+  var need7 = 1
+  for kid in e.kids
+    if not waIsStmtKind(kid.kind)
+      need7 = maxInt(need7, 1 + waExprTemps(kid))
+    end
+  end
+  ret need7
+end
+
+fun waIsConstList(e Node) bool
+  for item in e.kids
+    if item.kind != "IntLit" and item.kind != "BoolLit" and item.kind != "FloatLit"
+      ret false
+    end
+  end
+  ret true
+end
+
+fun waStmtTemps(s Node) int
+  var need = 2
+  if s.kind == "Assign" or s.kind == "CompoundAssign"
+    need = 4
+    for i in 0..len(s.kids)
+      need = maxInt(need, i + 2 + waExprTemps(s.kids[i]))
+    end
+    ret need
+  end
+  for kid in s.kids
+    if waIsStmtKind(kid.kind)
+      need = maxInt(need, waStmtTemps(kid))
+    else
+      need = maxInt(need, 1 + waExprTemps(kid))
+    end
+  end
+  ret need
+end
+
+fun waBodyTemps(body list Node) int
+  var need = 8
+  for s in body
+    need = maxInt(need, waStmtTemps(s))
+  end
+  ret need + 4
+end
+
+// ------------------------------------------------------------ frame emit
+// Wasm locals: params, then FP (i32 frame pointer), CTR (i32
+// zeroing counter), TMP (i64 scratch). TMP only holds a value
+// across call-free sequences.
+
+fun waFpLocal() int
+  ret waParamCount
+end
+
+fun waCtrLocal() int
+  ret waParamCount + 1
+end
+
+fun waTmpLocal() int
+  ret waParamCount + 2
+end
+
+fun waSlotLoad(slot int)
+  waByte(32)
+  waUleb(waFpLocal())
+  waByte(41)
+  waUleb(3)
+  waUleb(slot * 8)
+end
+
+fun waSlotStore(slot int)
+  // Stack: [value]. Address must be under it, so go through TMP.
+  waByte(33)
+  waUleb(waTmpLocal())
+  waByte(32)
+  waUleb(waFpLocal())
+  waByte(32)
+  waUleb(waTmpLocal())
+  waByte(55)
+  waUleb(3)
+  waUleb(slot * 8)
+end
+
+fun waTempSlot(tempIdx int) int
+  ret waTempBase + tempIdx
+end
+
+fun waLoadTemp(tempIdx int)
+  if tempIdx < 0 or tempIdx >= waTempCount
+    waInternal("expression temp overflow in " + waFuncName)
+  end
+  waSlotLoad(waTempSlot(tempIdx))
+end
+
+fun waStoreTemp(tempIdx int)
+  if tempIdx < 0 or tempIdx >= waTempCount
+    waInternal("expression temp overflow in " + waFuncName)
+  end
+  waSlotStore(waTempSlot(tempIdx))
+end
+
+fun waAcquireTemp() int
+  var idx = waTempDepth
+  if idx >= waTempCount
+    waInternal("expression temp overflow in " + waFuncName)
+  end
+  waTempDepth += 1
+  ret idx
+end
+
+fun waLoadSym(sym int, name str)
+  var gi = waGlobalIdxOf(sym, name)
+  var li = waLocalIdxOf(sym, name)
+  if li >= 0 and (sym < 0 or gi < 0 or symKindOf(sym) != "global")
+    waSlotLoad(li)
+    ret
+  end
+  if gi >= 0
+    waDataAddr32("globals", gi * 8)
+    waByte(41)
+    waUleb(3)
+    waUleb(0)
+    ret
+  end
+  waInternal("unknown symbol " + name)
+end
+
+fun waStoreSym(sym int, name str)
+  var gi = waGlobalIdxOf(sym, name)
+  var li = waLocalIdxOf(sym, name)
+  if li >= 0 and (sym < 0 or gi < 0 or symKindOf(sym) != "global")
+    waSlotStore(li)
+    ret
+  end
+  if gi >= 0
+    waByte(33)
+    waUleb(waTmpLocal())
+    waDataAddr32("globals", gi * 8)
+    waByte(32)
+    waUleb(waTmpLocal())
+    waByte(55)
+    waUleb(3)
+    waUleb(0)
+    ret
+  end
+  waInternal("unknown symbol " + name)
+end
+
+fun waConvert(fromType str, toType str)
+  if fromType == "int" and toType == "float"
+    waByte(185)
+    waByte(189)
+  end
+end
+
+fun waRestoreFrame()
+  waByte(32)
+  waUleb(waFpLocal())
+  waI32Const(waFrameSize)
+  waByte(106)
+  waByte(36)
+  waUleb(0)
+  waByte(35)
+  waUleb(2)
+  waI32Const(1)
+  waByte(107)
+  waByte(36)
+  waUleb(2)
+end
+
+// Return a dummy value (fail propagation / fallthrough). Entry
+// dummy is exit code 1 for fail, 0 for fallthrough: the caller
+// passes which.
+fun waEmitDummyReturn(entryCode int)
+  waRestoreFrame()
+  if waInEntry
+    waI32Const(entryCode)
+  else if waReturnType == "float"
+    waI64Const(0)
+    waByte(191)
+  else if waReturnType != "void"
+    waI64Const(0)
+  end
+  waByte(15)
+end
+
+// After a call that can fail: if the fail flag is set, branch to
+// the innermost try handler or return a dummy to the caller.
+fun waFailCheck()
+  waByte(35)
+  waUleb(1)
+  waByte(4)
+  waByte(64)
+  waDepth += 1
+  if waTryDepth > 0
+    waByte(12)
+    waUleb(waDepth - waCatchDepths[waTryDepth - 1])
+  else
+    waEmitDummyReturn(1)
+  end
+  waDepth -= 1
+  waByte(11)
+end
+
+fun waPrologue()
+  // FP = sp - frameSize; overflow if FP < 0x1800000 or depth full.
+  waByte(35)
+  waUleb(0)
+  waI32Const(waFrameSize)
+  waByte(107)
+  waByte(33)
+  waUleb(waFpLocal())
+  waByte(32)
+  waUleb(waFpLocal())
+  waI32Const(25165824)
+  waByte(73)
+  waByte(35)
+  waUleb(2)
+  waI32Const(100000)
+  waByte(79)
+  waByte(114)
+  waByte(4)
+  waByte(64)
+  waCallReloc(16, 0, "r:rt_stack_overflow", "")
+  waByte(0)
+  waByte(11)
+  waByte(32)
+  waUleb(waFpLocal())
+  waByte(36)
+  waUleb(0)
+  waByte(35)
+  waUleb(2)
+  waI32Const(1)
+  waByte(106)
+  waByte(36)
+  waUleb(2)
+  // Zero all slots (frame memory may be reused).
+  if waSlotCount <= 24
+    for slot in 0..waSlotCount
+      waByte(32)
+      waUleb(waFpLocal())
+      waI64Const(0)
+      waByte(55)
+      waUleb(3)
+      waUleb(slot * 8)
+    end
+  else
+    waI32Const(0)
+    waByte(33)
+    waUleb(waCtrLocal())
+    waByte(2)
+    waByte(64)
+    waByte(3)
+    waByte(64)
+    waByte(32)
+    waUleb(waCtrLocal())
+    waI32Const(waSlotCount)
+    waByte(79)
+    waByte(13)
+    waUleb(1)
+    waByte(32)
+    waUleb(waFpLocal())
+    waByte(32)
+    waUleb(waCtrLocal())
+    waI32Const(8)
+    waByte(108)
+    waByte(106)
+    waI64Const(0)
+    waByte(55)
+    waUleb(3)
+    waUleb(0)
+    waByte(32)
+    waUleb(waCtrLocal())
+    waI32Const(1)
+    waByte(106)
+    waByte(33)
+    waUleb(waCtrLocal())
+    waByte(12)
+    waUleb(0)
+    waByte(11)
+    waByte(11)
+  end
+  // Store params into their slots (float params as bits).
+  for i in 0..waParamCount
+    waByte(32)
+    waUleb(waFpLocal())
+    waByte(32)
+    waUleb(i)
+    if waParamTypes[i] == "float"
+      waByte(189)
+    end
+    waByte(55)
+    waUleb(3)
+    waUleb(i * 8)
+  end
+end
+
+// ------------------------------------------------------------ calls
+// Arguments sit in consecutive temp slots starting at baseTemp;
+// paramCode chars: i = i64, f = f64 (bits in slot), j = i32 (host
+// imports). Result is left as i64 bits (void leaves a dummy 0).
+
+fun waLoadCallArgs(baseTemp int, paramCode str)
+  for i in 0..len(paramCode)
+    waLoadTemp(baseTemp + i)
+    var c = str.slice(paramCode, i, i + 1)
+    if c == "f"
+      waByte(191)
+    else if c == "j"
+      waByte(167)
+    end
+  end
+end
+
+fun waCallFinish(retChar str, canFail bool)
+  if retChar == "f"
+    waByte(189)
+  else if retChar == "j"
+    waByte(172)
+  else if retChar == "v"
+    waI64Const(0)
+  end
+  if canFail
+    waFailCheck()
+  end
+end
+
+fun waCallRtAt(name str, baseTemp int, paramCode str, retChar str, canFail bool)
+  waLoadCallArgs(baseTemp, paramCode)
+  waCallReloc(16, 0, "r:" + name, "")
+  waCallFinish(retChar, canFail)
+end
+
+fun waCallFuncAt(name str, baseTemp int, paramCode str, retChar str)
+  waLoadCallArgs(baseTemp, paramCode)
+  waCallReloc(16, 0, "f:" + name, "")
+  waCallFinish(retChar, true)
+end
+
+fun waCallImportAt(name str, baseTemp int, paramCode str, retChar str)
+  waLoadCallArgs(baseTemp, paramCode)
+  waCallReloc(16, 3, "", name)
+  waCallFinish(retChar, false)
+end
+
+// Evaluate args left to right into consecutive temps (each arg's
+// own temps go above the args already held). types[i] is the
+// declared param type for int->float conversion. Returns the base
+// temp; waTempDepth is left at base + len(args).
+fun waEvalArgs(args list Node, types list str) int
+  var base = waTempDepth
+  for i in 0..len(args)
+    waTempDepth = base + i + 1
+    waGenExpr(args[i])
+    if i < len(types)
+      waConvert(args[i].typ, types[i])
+    end
+    waStoreTemp(base + i)
+  end
+  waTempDepth = base + len(args)
+  ret base
+end
+
+fun waTypesFromCode(paramCode str) list str
+  var types list str = []
+  for i in 0..len(paramCode)
+    if str.slice(paramCode, i, i + 1) == "f"
+      push(types, "float")
+    else
+      push(types, "int")
+    end
+  end
+  ret types
+end
+
+// Evaluate args and call a runtime function by mapping-table code.
+fun waRtCallExpr(name str, args list Node, paramCode str, retChar str)
+  var base = waEvalArgs(args, waTypesFromCode(paramCode))
+  waCallRtAt(name, base, paramCode, retChar, true)
+  waTempDepth = base
+end
+
+fun waRuntimeError(msg str)
+  var base = waAcquireTemp()
+  waDataAddr64(waCstrData(msg), 0)
+  waStoreTemp(base)
+  waCallRtAt("rt_error", base, "i", "v", true)
+  waByte(26)
+  waByte(0)
+  waTempDepth = base
+end
+
+// ------------------------------------------------------------ expressions
+// Result is always i64 on the operand stack (float as bits).
+
+fun waGenStrValue(e Node)
+  waGenExpr(e)
+  if e.typ == "str"
+    ret
+  end
+  var base = waAcquireTemp()
+  waStoreTemp(base)
+  if e.typ == "int"
+    waCallRtAt("rt_int_str", base, "i", "i", true)
+  else if e.typ == "float"
+    waCallRtAt("rt_float_str", base, "f", "i", true)
+  else if e.typ == "bool"
+    waCallRtAt("rt_bool_str", base, "i", "i", true)
+  else
+    waInternal("string value of non-scalar type " + e.typ)
+  end
+  waTempDepth = base
+end
+
+fun waGenInterp(e Node)
+  var acc = waAcquireTemp()
+  var first = true
+  if len(e.strs) == 0
+    if len(e.kids) == 0
+      waDataAddr64(waStringLiteral(""), 0)
+      waTempDepth = acc
+      ret
+    end
+    for kid in e.kids
+      waTempDepth = acc + 1
+      if kid.kind == "StrLit"
+        waDataAddr64(waStringLiteral(kid.sval), 0)
+      else
+        waGenStrValue(kid)
+      end
+      if first
+        waStoreTemp(acc)
+        first = false
+      else
+        waStoreTemp(acc + 1)
+        waTempDepth = acc + 2
+        waCallRtAt("rt_str_concat", acc, "ii", "i", true)
+        waStoreTemp(acc)
+      end
+    end
+  else
+    var aligned = len(e.kids) == len(e.strs)
+    var exprIdx = 0
+    for j in 0..len(e.strs)
+      var part = e.strs[j]
+      waTempDepth = acc + 1
+      if waStartsWith(part, "t:")
+        var text = str.slice(part, 2, len(part))
+        if not first and text == ""
+          continue
+        end
+        waDataAddr64(waStringLiteral(text), 0)
+      else
+        var sub = e.kids[exprIdx]
+        if aligned
+          sub = e.kids[j]
+        end
+        exprIdx += 1
+        waGenStrValue(sub)
+      end
+      if first
+        waStoreTemp(acc)
+        first = false
+      else
+        waStoreTemp(acc + 1)
+        waTempDepth = acc + 2
+        waCallRtAt("rt_str_concat", acc, "ii", "i", true)
+        waStoreTemp(acc)
+      end
+    end
+    if first
+      waDataAddr64(waStringLiteral(""), 0)
+      waStoreTemp(acc)
+    end
+  end
+  waLoadTemp(acc)
+  waTempDepth = acc
+end
+
+fun waGenConstListLit(e Node)
+  var elem = waElemType(e.typ)
+  var blob list int = []
+  for item in e.kids
+    var v = item.ival
+    if item.kind == "FloatLit"
+      v = waFloatBits(item.fval)
+    else if elem == "float"
+      v = waFloatBits(float(item.ival))
+    end
+    var i = 0
+    while i < 8
+      push(blob, bit.and (bit.ushr(v, i * 8), 255))
+      i += 1
+    end
+  end
+  var blobLabel = waAddData(blob)
+  var cap = len(e.kids)
+  if cap < 4
+    cap = 4
+  end
+  var base = waTempDepth
+  waTempDepth = base + 4
+  waI64Const(cap)
+  waStoreTemp(base + 1)
+  waCallRtAt("rt_list_new_noscan", base + 1, "i", "i", true)
+  waStoreTemp(base)
+  // list.len = n; elems = list.elems
+  waLoadTemp(base)
+  waByte(167)
+  waI64Const(len(e.kids))
+  waByte(55)
+  waUleb(3)
+  waUleb(0)
+  waLoadTemp(base)
+  waByte(167)
+  waByte(41)
+  waUleb(3)
+  waUleb(16)
+  waStoreTemp(base + 1)
+  waDataAddr64(blobLabel, 0)
+  waStoreTemp(base + 2)
+  waI64Const(0)
+  waStoreTemp(base + 3)
+  // Copy loop: elems[i] = blob[i].
+  waByte(2)
+  waByte(64)
+  waByte(3)
+  waByte(64)
+  waLoadTemp(base + 3)
+  waI64Const(len(e.kids))
+  waByte(89)
+  waByte(13)
+  waUleb(1)
+  waLoadTemp(base + 1)
+  waLoadTemp(base + 3)
+  waI64Const(8)
+  waByte(126)
+  waByte(124)
+  waByte(167)
+  waLoadTemp(base + 2)
+  waLoadTemp(base + 3)
+  waI64Const(8)
+  waByte(126)
+  waByte(124)
+  waByte(167)
+  waByte(41)
+  waUleb(3)
+  waUleb(0)
+  waByte(55)
+  waUleb(3)
+  waUleb(0)
+  waLoadTemp(base + 3)
+  waI64Const(1)
+  waByte(124)
+  waStoreTemp(base + 3)
+  waByte(12)
+  waUleb(0)
+  waByte(11)
+  waByte(11)
+  waLoadTemp(base)
+  waTempDepth = base
+end
+
+fun waGenListLit(e Node)
+  if len(e.kids) >= 4 and waIsConstList(e)
+    waGenConstListLit(e)
+    ret
+  end
+  var cap = len(e.kids)
+  if cap < 4
+    cap = 4
+  end
+  var elem = waElemType(e.typ)
+  if elem == ""
+    elem = "int"
+  end
+  var base = waAcquireTemp()
+  waI64Const(cap)
+  waStoreTemp(base + 1)
+  waTempDepth = base + 2
+  if waIsScalarType(elem)
+    waCallRtAt("rt_list_new_noscan", base + 1, "i", "i", true)
+  else
+    waCallRtAt("rt_list_new", base + 1, "i", "i", true)
+  end
+  waStoreTemp(base)
+  for item in e.kids
+    waTempDepth = base + 2
+    waGenExpr(item)
+    waConvert(item.typ, elem)
+    waStoreTemp(base + 1)
+    waTempDepth = base + 2
+    waCallRtAt("rt_list_push", base, "ii", "v", true)
+    waByte(26)
+  end
+  waLoadTemp(base)
+  waTempDepth = base
+end
+
+fun waGenRecordLit(e Node)
+  if not has(waRecordIndex, e.name)
+    waInternal("unknown record " + e.name)
+  end
+  var rec = waProg.records[waRecordIndex[e.name]]
+  var base = waAcquireTemp()
+  waI64Const(len(rec.kids) * 8)
+  waStoreTemp(base + 1)
+  waI64Const(waRecordNoscanFlag(rec))
+  waStoreTemp(base + 2)
+  waTempDepth = base + 3
+  waCallRtAt("rt_alloc2", base + 1, "ii", "i", true)
+  waStoreTemp(base)
+  // Zero every field before evaluating values, so a GC during a
+  // field evaluation never scans stale pointers.
+  for i in 0..len(rec.kids)
+    waLoadTemp(base)
+    waByte(167)
+    waI64Const(0)
+    waByte(55)
+    waUleb(3)
+    waUleb(i * 8)
+  end
+  for j in 0..len(e.kids)
+    var fname = ""
+    if j < len(e.strs)
+      fname = e.strs[j]
+    end
+    var idx = waFieldIndex(e.name, fname)
+    waTempDepth = base + 1
+    waGenExpr(e.kids[j])
+    waConvert(e.kids[j].typ, rec.kids[idx].decl)
+    waByte(33)
+    waUleb(waTmpLocal())
+    waLoadTemp(base)
+    waByte(167)
+    waByte(32)
+    waUleb(waTmpLocal())
+    waByte(55)
+    waUleb(3)
+    waUleb(idx * 8)
+  end
+  waLoadTemp(base)
+  waTempDepth = base
+end
+
+fun waGenDefaultValue(t str)
+  if t == "str"
+    waDataAddr64(waStringLiteral(""), 0)
+  else if waIsListType(t)
+    var base = waAcquireTemp()
+    waI64Const(4)
+    waStoreTemp(base)
+    waTempDepth = base + 1
+    if waIsScalarType(waElemType(t))
+      waCallRtAt("rt_list_new_noscan", base, "i", "i", true)
+    else
+      waCallRtAt("rt_list_new", base, "i", "i", true)
+    end
+    waTempDepth = base
+  else if waIsMapType(t)
+    var base2 = waTempDepth
+    waCallRtAt("rt_map_new", base2, "", "i", true)
+  else if has(waRecordIndex, t)
+    var rec = waProg.records[waRecordIndex[t]]
+    var base3 = waAcquireTemp()
+    waI64Const(len(rec.kids) * 8)
+    waStoreTemp(base3 + 1)
+    waI64Const(waRecordNoscanFlag(rec))
+    waStoreTemp(base3 + 2)
+    waTempDepth = base3 + 3
+    waCallRtAt("rt_alloc2", base3 + 1, "ii", "i", true)
+    waStoreTemp(base3)
+    for i in 0..len(rec.kids)
+      waLoadTemp(base3)
+      waByte(167)
+      waI64Const(0)
+      waByte(55)
+      waUleb(3)
+      waUleb(i * 8)
+    end
+    waLoadTemp(base3)
+    waTempDepth = base3
+  else
+    waI64Const(0)
+  end
+end
+
+// Combine acc (left, in temp acc) with right (temp acc+1) for a
+// non-logic binary node; result stored back to acc.
+fun waGenBinaryCombine(e Node, acc int)
+  var op = e.name
+  var lt = e.kids[0].typ
+  var rt = e.kids[1].typ
+  if lt == "str" and rt == "str"
+    waTempDepth = acc + 2
+    if op == "+"
+      waCallRtAt("rt_str_concat", acc, "ii", "i", true)
+    else
+      waCallRtAt("rt_str_cmp", acc, "ii", "i", true)
+      waI64Const(0)
+      waGenIntCompare(op)
+    end
+    waStoreTemp(acc)
+    ret
+  end
+  var floatOp = lt == "float" or rt == "float"
+  if floatOp
+    if lt == "int"
+      waLoadTemp(acc)
+      waConvert("int", "float")
+      waStoreTemp(acc)
+    end
+    if rt == "int"
+      waLoadTemp(acc + 1)
+      waConvert("int", "float")
+      waStoreTemp(acc + 1)
+    end
+    if waIsComparison(op)
+      waLoadTemp(acc)
+      waByte(191)
+      waLoadTemp(acc + 1)
+      waByte(191)
+      if op == "=="
+        waByte(97)
+      else if op == "!="
+        waByte(98)
+      else if op == "<"
+        waByte(99)
+      else if op == ">"
+        waByte(100)
+      else if op == "<="
+        waByte(101)
+      else
+        waByte(102)
+      end
+      waByte(173)
+      waStoreTemp(acc)
+      ret
+    end
+    if op == "/"
+      waLoadTemp(acc + 1)
+      waI64Const(1)
+      waByte(134)
+      waByte(80)
+      waByte(4)
+      waByte(64)
+      waDepth += 1
+      waRuntimeError("division by zero")
+      waDepth -= 1
+      waByte(11)
+    end
+    waLoadTemp(acc)
+    waByte(191)
+    waLoadTemp(acc + 1)
+    waByte(191)
+    if op == "+"
+      waByte(160)
+    else if op == "-"
+      waByte(161)
+    else if op == "*"
+      waByte(162)
+    else
+      waByte(163)
+    end
+    waByte(189)
+    waStoreTemp(acc)
+    ret
+  end
+  if waIsComparison(op)
+    waLoadTemp(acc)
+    waLoadTemp(acc + 1)
+    waGenIntCompare(op)
+    waStoreTemp(acc)
+    ret
+  end
+  if op == "/" or op == "%"
+    waLoadTemp(acc + 1)
+    waByte(80)
+    waByte(4)
+    waByte(64)
+    waDepth += 1
+    waRuntimeError("division by zero")
+    waDepth -= 1
+    waByte(11)
+    // INT64_MIN / -1 would trap in wasm; native wraps (div) and
+    // gives 0 (mod). Mirror: divisor -1 -> -left or 0.
+    waLoadTemp(acc + 1)
+    waI64Const(-1)
+    waByte(81)
+    waByte(4)
+    waByte(126)
+    waDepth += 1
+    if op == "%"
+      waI64Const(0)
+    else
+      waI64Const(0)
+      waLoadTemp(acc)
+      waByte(125)
+    end
+    waByte(5)
+    waLoadTemp(acc)
+    waLoadTemp(acc + 1)
+    if op == "/"
+      waByte(127)
+    else
+      waByte(129)
+    end
+    waDepth -= 1
+    waByte(11)
+    waStoreTemp(acc)
+    ret
+  end
+  waLoadTemp(acc)
+  waLoadTemp(acc + 1)
+  if op == "+"
+    waByte(124)
+  else if op == "-"
+    waByte(125)
+  else if op == "*"
+    waByte(126)
+  else
+    waInternal("unknown binary operator " + op)
+  end
+  waStoreTemp(acc)
+end
+
+// Stack: [left, right] i64 -> i64 bool.
+fun waGenIntCompare(op str)
+  if op == "=="
+    waByte(81)
+  else if op == "!="
+    waByte(82)
+  else if op == "<"
+    waByte(83)
+  else if op == ">"
+    waByte(85)
+  else if op == "<="
+    waByte(87)
+  else
+    waByte(89)
+  end
+  waByte(173)
+end
+
+fun waGenBinary(e Node)
+  var spine list Node = []
+  var cur = e
+  while cur.kind == "Binary"
+    push(spine, cur)
+    cur = cur.kids[0]
+  end
+  var acc = waAcquireTemp()
+  waTempDepth = acc + 1
+  waGenExpr(cur)
+  waStoreTemp(acc)
+  var i = len(spine) - 1
+  while i >= 0
+    var node = spine[i]
+    if node.name == "and" or node.name == "or"
+      waLoadTemp(acc)
+      waByte(167)
+      waByte(4)
+      waByte(126)
+      waDepth += 1
+      if node.name == "and"
+        waTempDepth = acc + 1
+        waGenExpr(node.kids[1])
+        waByte(5)
+        waI64Const(0)
+      else
+        waI64Const(1)
+        waByte(5)
+        waTempDepth = acc + 1
+        waGenExpr(node.kids[1])
+      end
+      waDepth -= 1
+      waByte(11)
+      waStoreTemp(acc)
+    else
+      waTempDepth = acc + 2
+      waGenExpr(node.kids[1])
+      waStoreTemp(acc + 1)
+      waGenBinaryCombine(node, acc)
+    end
+    i -= 1
+  end
+  waLoadTemp(acc)
+  waTempDepth = acc
+end
+
+fun waGenFieldIndex(e Node)
+  var spine list Node = []
+  var cur = e
+  while cur.kind == "Field" or cur.kind == "Index"
+    push(spine, cur)
+    cur = cur.kids[0]
+  end
+  var acc = waAcquireTemp()
+  waTempDepth = acc + 1
+  waGenExpr(cur)
+  waStoreTemp(acc)
+  var i = len(spine) - 1
+  while i >= 0
+    var node = spine[i]
+    if node.kind == "Field"
+      waLoadTemp(acc)
+      waByte(167)
+      waByte(41)
+      waUleb(3)
+      waUleb(waFieldIndex(node.kids[0].typ, node.name) * 8)
+      waStoreTemp(acc)
+    else
+      waTempDepth = acc + 2
+      waGenExpr(node.kids[1])
+      waStoreTemp(acc + 1)
+      if node.kids[0].typ == "str"
+        waTempDepth = acc + 2
+        waCallRtAt("rt_str_index", acc, "ii", "i", true)
+        waStoreTemp(acc)
+      else if waIsMapType(node.kids[0].typ)
+        waTempDepth = acc + 2
+        waCallRtAt("rt_map_get", acc, "ii", "i", true)
+        waStoreTemp(acc)
+      else
+        // Unsigned bounds check: index >= len (covers negative).
+        waLoadTemp(acc + 1)
+        waLoadTemp(acc)
+        waByte(167)
+        waByte(41)
+        waUleb(3)
+        waUleb(0)
+        waByte(90)
+        waByte(4)
+        waByte(64)
+        waDepth += 1
+        waRuntimeError("list index out of bounds")
+        waDepth -= 1
+        waByte(11)
+        waLoadTemp(acc)
+        waByte(167)
+        waByte(41)
+        waUleb(3)
+        waUleb(16)
+        waLoadTemp(acc + 1)
+        waI64Const(8)
+        waByte(126)
+        waByte(124)
+        waByte(167)
+        waByte(41)
+        waUleb(3)
+        waUleb(0)
+        waStoreTemp(acc)
+      end
+    end
+    i -= 1
+  end
+  waLoadTemp(acc)
+  waTempDepth = acc
+end
+
+// ------------------------------------------------------------ module map
+// Module call -> "rtName|paramCode|retChar", mirroring the native
+// backend's cgGenModuleCall table. math.sqrt/abs/min/max/floor/
+// ceil/round are inlined in waGenModuleCall; net/gui/thread/server
+// are rejected at program level before generation.
+
+fun waModuleRt(key str) str
+  if key == "fs.read"
+    ret "rt_fs_read|i|i"
+  else if key == "fs.write"
+    ret "rt_fs_write|ii|i"
+  else if key == "fs.append"
+    ret "rt_fs_append|ii|i"
+  else if key == "fs.exists"
+    ret "rt_fs_exists|i|i"
+  else if key == "fs.remove"
+    ret "rt_fs_remove|i|i"
+  else if key == "fs.list"
+    ret "rt_fs_list|i|i"
+  else if key == "fs.readBytes"
+    ret "rt_fs_read_bytes|i|i"
+  else if key == "fs.writeBytes"
+    ret "rt_fs_write_bytes|ii|i"
+  else if key == "fs.appendBytes"
+    ret "rt_fs_append_bytes|ii|i"
+  else if key == "fs.size"
+    ret "rt_fs_size|i|i"
+  else if key == "fs.isDir"
+    ret "rt_fs_is_dir|i|i"
+  else if key == "fs.mkdir"
+    ret "rt_fs_mkdir|i|i"
+  else if key == "fs.join"
+    ret "rt_fs_join|ii|i"
+  else if key == "fs.dirname"
+    ret "rt_fs_dirname|i|i"
+  else if key == "fs.basename"
+    ret "rt_fs_basename|i|i"
+  else if key == "fs.chmod"
+    ret "rt_fs_chmod|ii|i"
+  else if key == "math.pow"
+    ret "rt_pow|ff|f"
+  else if key == "math.sin"
+    ret "rt_sin|f|f"
+  else if key == "math.cos"
+    ret "rt_cos|f|f"
+  else if key == "time.now"
+    ret "rt_time_now||i"
+  else if key == "time.millis"
+    ret "rt_time_millis||i"
+  else if key == "time.sleep"
+    ret "rt_time_sleep|i|v"
+  else if key == "time.date"
+    ret "rt_time_date||i"
+  else if key == "json.valid"
+    ret "rt_json_valid|i|i"
+  else if key == "json.get"
+    ret "rt_json_get|ii|i"
+  else if key == "json.getInt"
+    ret "rt_json_get_int|ii|i"
+  else if key == "json.getFloat"
+    ret "rt_json_get_float|ii|f"
+  else if key == "json.getBool"
+    ret "rt_json_get_bool|ii|i"
+  else if key == "json.escape"
+    ret "rt_json_escape|i|i"
+  else if key == "json.quote"
+    ret "rt_json_quote|i|i"
+  else if key == "str.split"
+    ret "rt_str_split|ii|i"
+  else if key == "str.trim"
+    ret "rt_str_trim|i|i"
+  else if key == "str.contains"
+    ret "rt_str_contains|ii|i"
+  else if key == "str.replace"
+    ret "rt_str_replace|iii|i"
+  else if key == "str.upper"
+    ret "rt_str_upper|i|i"
+  else if key == "str.lower"
+    ret "rt_str_lower|i|i"
+  else if key == "str.startsWith"
+    ret "rt_str_starts_with|ii|i"
+  else if key == "str.endsWith"
+    ret "rt_str_ends_with|ii|i"
+  else if key == "str.join"
+    ret "rt_str_join|ii|i"
+  else if key == "str.byte"
+    ret "rt_str_byte|ii|i"
+  else if key == "str.char"
+    ret "rt_str_char|i|i"
+  else if key == "str.slice"
+    ret "rt_str_slice|iii|i"
+  else if key == "str.indexOf"
+    ret "rt_str_index_of|ii|i"
+  else if key == "str.repeat"
+    ret "rt_str_repeat|ii|i"
+  else if key == "os.args"
+    ret "rt_os_args||i"
+  else if key == "os.exit"
+    ret "rt_os_exit|i|v"
+  else if key == "os.env"
+    ret "rt_os_env|i|i"
+  else if key == "os.name"
+    ret "rt_os_name||i"
+  else if key == "os.err"
+    ret "rt_os_err|i|v"
+  else if key == "os.cwd"
+    ret "rt_os_cwd||i"
+  else if key == "bit.and"
+    ret "rt_bit_and|ii|i"
+  else if key == "bit.or"
+    ret "rt_bit_or|ii|i"
+  else if key == "bit.xor"
+    ret "rt_bit_xor|ii|i"
+  else if key == "bit.not"
+    ret "rt_bit_not|i|i"
+  else if key == "bit.shl"
+    ret "rt_bit_shl|ii|i"
+  else if key == "bit.shr"
+    ret "rt_bit_shr|ii|i"
+  else if key == "bit.ushr"
+    ret "rt_bit_ushr|ii|i"
+  else if key == "gc.collect"
+    ret "rt_gc_collect||v"
+  else if key == "gc.liveBytes"
+    ret "rt_gc_live_bytes||i"
+  else if key == "gc.heapUsed"
+    ret "rt_gc_heap_used||i"
+  else if key == "gc.collections"
+    ret "rt_gc_collections||i"
+  else if key == "gc.allocations"
+    ret "rt_gc_allocations||i"
+  end
+  ret ""
+end
+
+// Host import for a raw.host* intrinsic (or sin/cos/pow):
+// "importName|wasmParamCode|wasmRetChar", j = i32.
+fun waHostInfo(name str) str
+  if name == "hostWrite"
+    ret "write|jjj|j"
+  else if name == "hostReadStdin"
+    ret "read_stdin|jj|j"
+  else if name == "hostExit"
+    ret "exit|j|v"
+  else if name == "hostNowMs"
+    ret "now_ms||i"
+  else if name == "hostSleepMs"
+    ret "sleep_ms|i|v"
+  else if name == "hostFsOpenRead"
+    ret "fs_open_read|jj|j"
+  else if name == "hostFsRead"
+    ret "fs_read|jjj|j"
+  else if name == "hostFsOpenWrite"
+    ret "fs_open_write|jjj|j"
+  else if name == "hostFsWrite"
+    ret "fs_write|jjj|j"
+  else if name == "hostFsClose"
+    ret "fs_close|j|v"
+  else if name == "hostFsExists"
+    ret "fs_exists|jj|j"
+  else if name == "hostFsRemove"
+    ret "fs_remove|jj|j"
+  else if name == "hostFsSize"
+    ret "fs_size|jj|i"
+  else if name == "hostFsIsDir"
+    ret "fs_is_dir|jj|j"
+  else if name == "hostFsMkdir"
+    ret "fs_mkdir|jj|j"
+  else if name == "hostFsList"
+    ret "fs_list|jjjj|j"
+  else if name == "hostFsChmod"
+    ret "fs_chmod|jjj|j"
+  else if name == "hostArgCount"
+    ret "arg_count||j"
+  else if name == "hostArgLen"
+    ret "arg_len|j|j"
+  else if name == "hostArgCopy"
+    ret "arg_copy|jjj|j"
+  else if name == "hostEnvLen"
+    ret "env_len|jj|j"
+  else if name == "hostEnvCopy"
+    ret "env_copy|jjjj|j"
+  else if name == "hostCwdCopy"
+    ret "cwd_copy|jj|j"
+  else if name == "sin"
+    ret "sin|f|f"
+  else if name == "cos"
+    ret "cos|f|f"
+  else if name == "pow"
+    ret "pow|ff|f"
+  end
+  ret ""
+end
+
+fun waSplit3(s str, idx int) str
+  var first = str.indexOf(s, "|")
+  var second = str.indexOf(str.slice(s, first + 1, len(s)), "|") + first + 1
+  if idx == 0
+    ret str.slice(s, 0, first)
+  else if idx == 1
+    ret str.slice(s, first + 1, second)
+  end
+  ret str.slice(s, second + 1, len(s))
+end
+
+fun waModuleKey(e Node) str
+  if e.sval != ""
+    ret e.name + "." + e.sval
+  end
+  ret e.name
+end
+
+fun waModuleConstName(e Node) str
+  if e.sval != ""
+    ret e.sval
+  end
+  var dot = str.indexOf(e.name, ".")
+  if dot >= 0
+    ret str.slice(e.name, dot + 1, len(e.name))
+  end
+  ret e.name
+end
+
+// float -> int with native cvttsd2si edge semantics: NaN and
+// overflow above INT64_MAX give INT64_MIN (wasm trunc_sat would
+// give 0 / INT64_MAX); negative overflow saturates to INT64_MIN
+// in both. Stack: [float bits] -> [int].
+fun waGenFloatToInt()
+  var base = waAcquireTemp()
+  waStoreTemp(base)
+  waLoadTemp(base)
+  waByte(191)
+  waByte(252)
+  waUleb(6)
+  waStoreTemp(base + 1)
+  // Invalid if NaN (x != x) or x >= 2^63.
+  waLoadTemp(base)
+  waByte(191)
+  waLoadTemp(base)
+  waByte(191)
+  waByte(98)
+  waLoadTemp(base)
+  waByte(191)
+  waI64Const(4890909195324358656)
+  waByte(191)
+  waByte(102)
+  waByte(114)
+  waByte(4)
+  waByte(126)
+  waDepth += 1
+  waI64Const(0 - 9223372036854775807 - 1)
+  waByte(5)
+  waLoadTemp(base + 1)
+  waDepth -= 1
+  waByte(11)
+  waTempDepth = base
+end
+
+fun waGenCall(e Node)
+  var name = e.name
+  if name == "len"
+    waGenExpr(e.kids[0])
+    waByte(167)
+    waByte(41)
+    waUleb(3)
+    waUleb(0)
+    ret
+  end
+  if name == "lastError"
+    var base0 = waTempDepth
+    waCallRtAt("rt_last_error", base0, "", "i", false)
+    ret
+  end
+  if name == "map"
+    var base1 = waTempDepth
+    waCallRtAt("rt_map_new", base1, "", "i", true)
+    ret
+  end
+  if name == "has" or name == "erase"
+    if name == "has"
+      waRtCallExpr("rt_map_has", e.kids, "ii", "i")
+    else
+      waRtCallExpr("rt_map_erase", e.kids, "ii", "i")
+    end
+    ret
+  end
+  if name == "keys"
+    waRtCallExpr("rt_map_keys", e.kids, "i", "i")
+    ret
+  end
+  if name == "sort"
+    var base2 = waAcquireTemp()
+    waTempDepth = base2 + 2
+    waGenExpr(e.kids[0])
+    waStoreTemp(base2)
+    var ek = waElemType(e.kids[0].typ)
+    var kind = 0
+    if ek == "float"
+      kind = 1
+    else if ek == "str"
+      kind = 2
+    end
+    waI64Const(kind)
+    waStoreTemp(base2 + 1)
+    waTempDepth = base2 + 2
+    waCallRtAt("rt_list_sort", base2, "ii", "v", true)
+    waTempDepth = base2
+    ret
+  end
+  if name == "push"
+    var types list str = [e.kids[0].typ, waElemType(e.kids[0].typ)]
+    var base3 = waEvalArgs(e.kids, types)
+    waCallRtAt("rt_list_push", base3, "ii", "v", true)
+    waTempDepth = base3
+    ret
+  end
+  if name == "int" or name == "float" or name == "str"
+    var from = e.kids[0].typ
+    if name == "int" and from == "str"
+      waRtCallExpr("rt_parse_int", e.kids, "i", "i")
+      ret
+    end
+    if name == "float" and from == "str"
+      waRtCallExpr("rt_parse_float", e.kids, "i", "f")
+      ret
+    end
+    if name == "str" and from != "str"
+      waGenStrValue(e.kids[0])
+      ret
+    end
+    waGenExpr(e.kids[0])
+    if name == "int" and from == "float"
+      waGenFloatToInt()
+    else if name == "float" and from == "int"
+      waConvert("int", "float")
+    end
+    ret
+  end
+  if not has(waFuncIndex, name)
+    waInternal("unknown function " + name)
+  end
+  var fn = waProg.funcs[waFuncIndex[name]]
+  var paramCount = waFuncParamCount(fn)
+  var types2 list str = []
+  var codeParts list str = []
+  for i in 0..paramCount
+    push(types2, fn.kids[i].decl)
+    push(codeParts, waTypeChar(fn.kids[i].decl))
+  end
+  var base4 = waEvalArgs(e.kids, types2)
+  waCallFuncAt(name, base4, str.join(codeParts, ""), waTypeChar(fn.decl))
+  waTempDepth = base4
+end
+
+fun waGenModuleCall(e Node)
+  var key = waModuleKey(e)
+  if e.name == "raw" or waStartsWith(e.name, "raw.")
+    waGenRawCall(e)
+    ret
+  end
+  if key == "math.sqrt"
+    waGenExpr(e.kids[0])
+    waConvert(e.kids[0].typ, "float")
+    waByte(191)
+    waByte(159)
+    waByte(189)
+    ret
+  end
+  if key == "math.abs"
+    if e.typ == "float"
+      waGenExpr(e.kids[0])
+      waI64Const(9223372036854775807)
+      waByte(131)
+      ret
+    end
+    var base = waAcquireTemp()
+    waTempDepth = base + 1
+    waGenExpr(e.kids[0])
+    waStoreTemp(base)
+    waLoadTemp(base)
+    waI64Const(0)
+    waByte(83)
+    waByte(4)
+    waByte(126)
+    waDepth += 1
+    waI64Const(0)
+    waLoadTemp(base)
+    waByte(125)
+    waByte(5)
+    waLoadTemp(base)
+    waDepth -= 1
+    waByte(11)
+    waTempDepth = base
+    ret
+  end
+  if key == "math.min" or key == "math.max"
+    var base2 = waEvalArgs(e.kids, [e.typ, e.typ])
+    if e.typ == "float"
+      // Mirror x86 minsd/maxsd: the second operand wins unless
+      // the first is strictly smaller (min) / larger (max), so
+      // NaN in either operand and signed zeros both yield b.
+      // Wasm f64.min/max propagate NaN instead.
+      waLoadTemp(base2 + 1)
+      waLoadTemp(base2)
+      waLoadTemp(base2)
+      waByte(191)
+      waLoadTemp(base2 + 1)
+      waByte(191)
+      if key == "math.min"
+        waByte(99)
+      else
+        waByte(100)
+      end
+      waByte(69)
+      waByte(27)
+      waTempDepth = base2
+      ret
+    end
+    waLoadTemp(base2)
+    waLoadTemp(base2 + 1)
+    waLoadTemp(base2)
+    waLoadTemp(base2 + 1)
+    if key == "math.min"
+      waByte(83)
+    else
+      waByte(85)
+    end
+    waByte(27)
+    waTempDepth = base2
+    ret
+  end
+  if key == "math.floor" or key == "math.ceil" or key == "math.round"
+    waGenExpr(e.kids[0])
+    waConvert(e.kids[0].typ, "float")
+    waByte(191)
+    if key == "math.floor"
+      waByte(156)
+    else if key == "math.ceil"
+      waByte(155)
+    else
+      waByte(158)
+    end
+    waByte(189)
+    waGenFloatToInt()
+    ret
+  end
+  var info = waModuleRt(key)
+  if info == ""
+    if waStartsWith(key, "net.") or waStartsWith(key, "gui.") or waStartsWith(key, "thread.") or waStartsWith(key, "server.")
+      var mod = str.slice(key, 0, str.indexOf(key, "."))
+      compileError(e.file, e.line, e.col, "module '" + mod + "' is not supported on the wasm target")
+    end
+    waInternal("unmapped module call " + key)
+  end
+  waRtCallExpr(waSplit3(info, 0), e.kids, waSplit3(info, 1), waSplit3(info, 2))
+end
+
+// ------------------------------------------------------------ raw calls
+// Runtime-only intrinsics (emit-runtime). Stubs that must never be
+// called on wasm (syscall/call/callPtr/cloneCall/funcAddr/
+// sigRestorer/vehHandler/winThreadEntry) evaluate their arguments
+// for side effects where that is meaningful, then return 0
+// (cloneCall/syscall return -1, their error value).
+
+fun waGenRawCall(e Node)
+  var fn = e.sval
+  if fn == "" and waStartsWith(e.name, "raw.")
+    fn = str.slice(e.name, 4, len(e.name))
+  end
+  if fn == "load8" or fn == "load16" or fn == "load32" or fn == "load64"
+    waGenExpr(e.kids[0])
+    waByte(167)
+    if fn == "load8"
+      waByte(49)
+      waUleb(0)
+    else if fn == "load16"
+      waByte(51)
+      waUleb(1)
+    else if fn == "load32"
+      waByte(53)
+      waUleb(2)
+    else
+      waByte(41)
+      waUleb(3)
+    end
+    waUleb(0)
+    ret
+  end
+  if fn == "store8" or fn == "store16" or fn == "store32" or fn == "store64"
+    var base = waAcquireTemp()
+    waTempDepth = base + 1
+    waGenExpr(e.kids[0])
+    waStoreTemp(base)
+    waTempDepth = base + 1
+    waGenExpr(e.kids[1])
+    waByte(33)
+    waUleb(waTmpLocal())
+    waLoadTemp(base)
+    waByte(167)
+    waByte(32)
+    waUleb(waTmpLocal())
+    if fn == "store8"
+      waByte(60)
+      waUleb(0)
+    else if fn == "store16"
+      waByte(61)
+      waUleb(1)
+    else if fn == "store32"
+      waByte(62)
+      waUleb(2)
+    else
+      waByte(55)
+      waUleb(3)
+    end
+    waUleb(0)
+    waI64Const(0)
+    waTempDepth = base
+    ret
+  end
+  if fn == "band" or fn == "bor" or fn == "bxor" or fn == "shl" or fn == "shr" or fn == "ushr"
+    var base2 = waEvalArgs(e.kids, ["int", "int"])
+    waLoadTemp(base2)
+    waLoadTemp(base2 + 1)
+    if fn == "band"
+      waByte(131)
+    else if fn == "bor"
+      waByte(132)
+    else if fn == "bxor"
+      waByte(133)
+    else if fn == "shl"
+      waByte(134)
+    else if fn == "shr"
+      waByte(135)
+    else
+      waByte(136)
+    end
+    waTempDepth = base2
+    ret
+  end
+  if fn == "bnot"
+    waGenExpr(e.kids[0])
+    waI64Const(-1)
+    waByte(133)
+    ret
+  end
+  if fn == "addr"
+    var a0 = e.kids[0]
+    if a0.kind == "Ident" and waIsGlobalSym(a0.sym, a0.name)
+      // Address of the global's slot (raw.addr(gAllocLockOwner)).
+      waDataAddr64("globals", waGlobalIdxOf(a0.sym, a0.name) * 8)
+    else
+      // Address of a string value is the value itself
+      // (raw.addr(s), raw.addr(caughtErr)); same for a literal.
+      waGenExpr(a0)
+    end
+    ret
+  end
+  if fn == "toStr" or fn == "bitsFloat"
+    waGenExpr(e.kids[0])
+    ret
+  end
+  if fn == "floatBits"
+    waGenExpr(e.kids[0])
+    if e.kids[0].typ == "int"
+      waConvert("int", "float")
+    end
+    ret
+  end
+  if fn == "tryEnter"
+    waGenExpr(e.kids[0])
+    waByte(26)
+    waI64Const(0)
+    ret
+  end
+  if fn == "throw"
+    waGenExpr(e.kids[0])
+    waByte(26)
+    waI32Const(1)
+    waByte(36)
+    waUleb(1)
+    waI64Const(0)
+    waFailCheck()
+    ret
+  end
+  if fn == "gcCollect"
+    var base3 = waTempDepth
+    waTempDepth = base3 + 3
+    waByte(35)
+    waUleb(0)
+    waByte(173)
+    waStoreTemp(base3)
+    waDataAddr64("globals", 0)
+    waStoreTemp(base3 + 1)
+    waI64Const(len(waProg.globals))
+    waStoreTemp(base3 + 2)
+    waCallFuncAt("gcCollectFrom", base3, "iii", "v")
+    waTempDepth = base3
+    ret
+  end
+  if fn == "tid"
+    waI64Const(1)
+    ret
+  end
+  if fn == "cas"
+    // Single-thread compare-exchange returning the old value.
+    var base4 = waEvalArgs(e.kids, ["int", "int", "int"])
+    waLoadTemp(base4)
+    waByte(167)
+    waByte(41)
+    waUleb(3)
+    waUleb(0)
+    waStoreTemp(base4 + 3)
+    waLoadTemp(base4 + 3)
+    waLoadTemp(base4 + 1)
+    waByte(81)
+    waByte(4)
+    waByte(64)
+    waDepth += 1
+    waLoadTemp(base4)
+    waByte(167)
+    waLoadTemp(base4 + 2)
+    waByte(55)
+    waUleb(3)
+    waUleb(0)
+    waDepth -= 1
+    waByte(11)
+    waLoadTemp(base4 + 3)
+    waTempDepth = base4
+    ret
+  end
+  if fn == "atomicAdd"
+    var base5 = waEvalArgs(e.kids, ["int", "int"])
+    waLoadTemp(base5)
+    waByte(167)
+    waByte(41)
+    waUleb(3)
+    waUleb(0)
+    waStoreTemp(base5 + 2)
+    waLoadTemp(base5)
+    waByte(167)
+    waLoadTemp(base5 + 2)
+    waLoadTemp(base5 + 1)
+    waByte(124)
+    waByte(55)
+    waUleb(3)
+    waUleb(0)
+    waLoadTemp(base5 + 2)
+    waTempDepth = base5
+    ret
+  end
+  if fn == "fence" or fn == "pause"
+    waByte(1)
+    waI64Const(0)
+    ret
+  end
+  if fn == "sinX87" or fn == "cosX87" or fn == "powX87"
+    var hostName = "sin"
+    if fn == "cosX87"
+      hostName = "cos"
+    else if fn == "powX87"
+      hostName = "pow"
+    end
+    var info = waHostInfo(hostName)
+    var base6 = waEvalArgs(e.kids, waTypesFromCode(waSplit3(info, 1)))
+    waCallImportAt(waSplit3(info, 0), base6, waSplit3(info, 1), waSplit3(info, 2))
+    waTempDepth = base6
+    ret
+  end
+  if fn == "hostMemGrow"
+    waGenExpr(e.kids[0])
+    waByte(167)
+    waByte(64)
+    waByte(0)
+    waByte(172)
+    ret
+  end
+  if fn == "hostMemSize"
+    waByte(63)
+    waByte(0)
+    waByte(173)
+    ret
+  end
+  if waStartsWith(fn, "host")
+    var info2 = waHostInfo(fn)
+    if info2 == ""
+      waInternal("unmapped raw intrinsic " + fn)
+    end
+    var base7 = waEvalArgs(e.kids, waTypesFromCode(waSplit3(info2, 1)))
+    waCallImportAt(waSplit3(info2, 0), base7, waSplit3(info2, 1), waSplit3(info2, 2))
+    waTempDepth = base7
+    if fn == "hostExit"
+      // The host throws; never fall through if it returns.
+      waByte(26)
+      waByte(0)
+      waI64Const(0)
+    end
+    ret
+  end
+  if fn == "funcAddr" or fn == "sigRestorer" or fn == "vehHandler" or fn == "winThreadEntry"
+    waI64Const(0)
+    ret
+  end
+  if fn == "syscall" or fn == "call" or fn == "callPtr" or fn == "cloneCall"
+    for kid in e.kids
+      if kid.kind != "StrLit"
+        waGenExpr(kid)
+        waByte(26)
+      end
+    end
+    if fn == "syscall" or fn == "cloneCall"
+      waI64Const(-1)
+    else
+      waI64Const(0)
+    end
+    ret
+  end
+  waInternal("unmapped raw intrinsic " + fn)
+end
+
+fun waGenExpr(e Node)
+  waGenDepth += 1
+  if waGenDepth > 8192
+    waInternal("expression nested too deeply")
+  end
+  if e.kind == "IntLit"
+    waI64Const(e.ival)
+  else if e.kind == "FloatLit"
+    waI64Const(waFloatBits(e.fval))
+  else if e.kind == "BoolLit"
+    if e.ival != 0
+      waI64Const(1)
+    else
+      waI64Const(0)
+    end
+  else if e.kind == "StrLit"
+    waDataAddr64(waStringLiteral(e.sval), 0)
+  else if e.kind == "Interp"
+    waGenInterp(e)
+  else if e.kind == "Ident"
+    waLoadSym(e.sym, e.name)
+  else if e.kind == "Ask"
+    var base = waAcquireTemp()
+    if len(e.kids) == 0
+      if e.sval != ""
+        waDataAddr64(waStringLiteral(e.sval), 0)
+      else
+        waI64Const(0)
+      end
+      waStoreTemp(base)
+    else
+      waTempDepth = base + 1
+      waGenExpr(e.kids[0])
+      waStoreTemp(base)
+    end
+    waTempDepth = base + 1
+    waCallRtAt("rt_ask", base, "i", "i", true)
+    waTempDepth = base
+  else if e.kind == "ListLit"
+    waGenListLit(e)
+  else if e.kind == "RecordLit"
+    waGenRecordLit(e)
+  else if e.kind == "Field" or e.kind == "Index"
+    waGenFieldIndex(e)
+  else if e.kind == "Unary"
+    if e.name == "not"
+      waGenExpr(e.kids[0])
+      waByte(80)
+      waByte(173)
+    else if e.typ == "float"
+      waGenExpr(e.kids[0])
+      waI64Const(0 - 9223372036854775807 - 1)
+      waByte(133)
+    else
+      waI64Const(0)
+      waGenExpr(e.kids[0])
+      waByte(125)
+    end
+  else if e.kind == "Binary"
+    waGenBinary(e)
+  else if e.kind == "Cond"
+    waGenExpr(e.kids[0])
+    waByte(167)
+    waByte(4)
+    waByte(126)
+    waDepth += 1
+    waGenExpr(e.kids[1])
+    waConvert(e.kids[1].typ, e.typ)
+    waByte(5)
+    waGenExpr(e.kids[2])
+    waConvert(e.kids[2].typ, e.typ)
+    waDepth -= 1
+    waByte(11)
+  else if e.kind == "Call"
+    waGenCall(e)
+  else if e.kind == "ModuleCall"
+    waGenModuleCall(e)
+  else if e.kind == "ModuleConst"
+    if waModuleConstName(e) == "PI"
+      waI64Const(waFloatBits(3.141592653589793))
+    else
+      waI64Const(waFloatBits(2.718281828459045))
+    end
+  else
+    waInternal("unknown expression kind " + e.kind)
+  end
+  waGenDepth -= 1
+end
+
+// ------------------------------------------------------------ statements
+
+fun waPopTrys(n int)
+  for i in 0..n
+    var base = waTempDepth
+    waCallRtAt("rt_try_pop", base, "", "v", false)
+    waByte(26)
+  end
+end
+
+// Compound operation: old in temp base, rhs in temp base+1,
+// result left on the stack. Mirrors cgGenCompoundOp.
+fun waGenCompoundOp(op str, targetType str, rhsType str, base int)
+  if targetType == "str"
+    waTempDepth = base + 2
+    waCallRtAt("rt_str_concat", base, "ii", "i", true)
+    ret
+  end
+  if targetType == "float"
+    if rhsType == "int"
+      waLoadTemp(base + 1)
+      waConvert("int", "float")
+      waStoreTemp(base + 1)
+    end
+    if op == "/"
+      if rhsType == "float"
+        waLoadTemp(base + 1)
+        waI64Const(1)
+        waByte(134)
+        waByte(80)
+      else
+        waLoadTemp(base + 1)
+        waByte(80)
+      end
+      waByte(4)
+      waByte(64)
+      waDepth += 1
+      waRuntimeError("division by zero")
+      waDepth -= 1
+      waByte(11)
+    end
+    waLoadTemp(base)
+    waByte(191)
+    waLoadTemp(base + 1)
+    waByte(191)
+    if op == "+"
+      waByte(160)
+    else if op == "-"
+      waByte(161)
+    else if op == "*"
+      waByte(162)
+    else
+      waByte(163)
+    end
+    waByte(189)
+    ret
+  end
+  if op == "/"
+    waLoadTemp(base + 1)
+    waByte(80)
+    waByte(4)
+    waByte(64)
+    waDepth += 1
+    waRuntimeError("division by zero")
+    waDepth -= 1
+    waByte(11)
+    waLoadTemp(base + 1)
+    waI64Const(-1)
+    waByte(81)
+    waByte(4)
+    waByte(126)
+    waDepth += 1
+    waI64Const(0)
+    waLoadTemp(base)
+    waByte(125)
+    waByte(5)
+    waLoadTemp(base)
+    waLoadTemp(base + 1)
+    waByte(127)
+    waDepth -= 1
+    waByte(11)
+    ret
+  end
+  waLoadTemp(base)
+  waLoadTemp(base + 1)
+  if op == "+"
+    waByte(124)
+  else if op == "-"
+    waByte(125)
+  else if op == "*"
+    waByte(126)
+  else
+    waInternal("unknown compound operator " + op)
+  end
+end
+
+fun waGenAssign(s Node)
+  var t = s.kids[0]
+  var v = s.kids[1]
+  if t.kind == "Ident"
+    waGenExpr(v)
+    waConvert(v.typ, t.typ)
+    waStoreSym(t.sym, t.name)
+    ret
+  end
+  if t.kind == "Field"
+    var base = waAcquireTemp()
+    waTempDepth = base + 1
+    waGenExpr(t.kids[0])
+    waStoreTemp(base)
+    waTempDepth = base + 1
+    waGenExpr(v)
+    waConvert(v.typ, t.typ)
+    waByte(33)
+    waUleb(waTmpLocal())
+    waLoadTemp(base)
+    waByte(167)
+    waByte(32)
+    waUleb(waTmpLocal())
+    waByte(55)
+    waUleb(3)
+    waUleb(waFieldIndex(t.kids[0].typ, t.name) * 8)
+    waTempDepth = base
+    ret
+  end
+  if t.kind == "Index" and waIsMapType(t.kids[0].typ)
+    var types list str = [t.kids[0].typ, "str", t.typ]
+    var args list Node = [t.kids[0], t.kids[1], v]
+    var base2 = waEvalArgs(args, types)
+    waCallRtAt("rt_map_set", base2, "iii", "v", true)
+    waByte(26)
+    waTempDepth = base2
+    ret
+  end
+  if t.kind == "Index"
+    var base3 = waTempDepth
+    waTempDepth = base3 + 1
+    waGenExpr(t.kids[0])
+    waStoreTemp(base3)
+    waTempDepth = base3 + 2
+    waGenExpr(t.kids[1])
+    waStoreTemp(base3 + 1)
+    waTempDepth = base3 + 2
+    waGenExpr(v)
+    waConvert(v.typ, t.typ)
+    waStoreTemp(base3 + 2)
+    waLoadTemp(base3 + 1)
+    waLoadTemp(base3)
+    waByte(167)
+    waByte(41)
+    waUleb(3)
+    waUleb(0)
+    waByte(90)
+    waByte(4)
+    waByte(64)
+    waDepth += 1
+    waRuntimeError("list index out of bounds")
+    waDepth -= 1
+    waByte(11)
+    waLoadTemp(base3)
+    waByte(167)
+    waByte(41)
+    waUleb(3)
+    waUleb(16)
+    waLoadTemp(base3 + 1)
+    waI64Const(8)
+    waByte(126)
+    waByte(124)
+    waByte(167)
+    waLoadTemp(base3 + 2)
+    waByte(55)
+    waUleb(3)
+    waUleb(0)
+    waTempDepth = base3
+    ret
+  end
+  waInternal("bad assignment target")
+end
+
+fun waGenCompoundAssign(s Node)
+  var op = waNormOp(s.name)
+  var t = s.kids[0]
+  var v = s.kids[1]
+  if t.kind == "Ident"
+    // Native evaluates the rhs first, then loads the old value.
+    var base = waTempDepth
+    waTempDepth = base + 2
+    waGenExpr(v)
+    waStoreTemp(base + 1)
+    waLoadSym(t.sym, t.name)
+    waStoreTemp(base)
+    waGenCompoundOp(op, t.typ, v.typ, base)
+    waStoreSym(t.sym, t.name)
+    waTempDepth = base
+    ret
+  end
+  if t.kind == "Field"
+    var base2 = waTempDepth
+    waTempDepth = base2 + 1
+    waGenExpr(t.kids[0])
+    waStoreTemp(base2 + 2)
+    waTempDepth = base2 + 3
+    waGenExpr(v)
+    waStoreTemp(base2 + 1)
+    var off = waFieldIndex(t.kids[0].typ, t.name) * 8
+    waLoadTemp(base2 + 2)
+    waByte(167)
+    waByte(41)
+    waUleb(3)
+    waUleb(off)
+    waStoreTemp(base2)
+    waGenCompoundOp(op, t.typ, v.typ, base2)
+    waByte(33)
+    waUleb(waTmpLocal())
+    waLoadTemp(base2 + 2)
+    waByte(167)
+    waByte(32)
+    waUleb(waTmpLocal())
+    waByte(55)
+    waUleb(3)
+    waUleb(off)
+    waTempDepth = base2
+    ret
+  end
+  if t.kind == "Index" and waIsMapType(t.kids[0].typ)
+    var base3 = waTempDepth
+    waTempDepth = base3 + 1
+    waGenExpr(t.kids[0])
+    waStoreTemp(base3)
+    waTempDepth = base3 + 2
+    waGenExpr(t.kids[1])
+    waStoreTemp(base3 + 1)
+    waTempDepth = base3 + 4
+    waCallRtAt("rt_map_get", base3, "ii", "i", true)
+    waStoreTemp(base3 + 2)
+    waTempDepth = base3 + 4
+    waGenExpr(v)
+    waStoreTemp(base3 + 3)
+    waGenCompoundOp(op, t.typ, v.typ, base3 + 2)
+    waStoreTemp(base3 + 2)
+    waTempDepth = base3 + 3
+    waCallRtAt("rt_map_set", base3, "iii", "v", true)
+    waByte(26)
+    waTempDepth = base3
+    ret
+  end
+  if t.kind == "Index"
+    // Native evaluates obj, index, rhs, then bounds-checks and
+    // loads the old element.
+    var base4 = waTempDepth
+    waTempDepth = base4 + 1
+    waGenExpr(t.kids[0])
+    waStoreTemp(base4)
+    waTempDepth = base4 + 2
+    waGenExpr(t.kids[1])
+    waStoreTemp(base4 + 1)
+    waTempDepth = base4 + 4
+    waGenExpr(v)
+    waStoreTemp(base4 + 3)
+    waLoadTemp(base4 + 1)
+    waLoadTemp(base4)
+    waByte(167)
+    waByte(41)
+    waUleb(3)
+    waUleb(0)
+    waByte(90)
+    waByte(4)
+    waByte(64)
+    waDepth += 1
+    waRuntimeError("list index out of bounds")
+    waDepth -= 1
+    waByte(11)
+    waLoadTemp(base4)
+    waByte(167)
+    waByte(41)
+    waUleb(3)
+    waUleb(16)
+    waLoadTemp(base4 + 1)
+    waI64Const(8)
+    waByte(126)
+    waByte(124)
+    waByte(167)
+    waByte(41)
+    waUleb(3)
+    waUleb(0)
+    waStoreTemp(base4 + 2)
+    waGenCompoundOp(op, t.typ, v.typ, base4 + 2)
+    waByte(33)
+    waUleb(waTmpLocal())
+    waLoadTemp(base4)
+    waByte(167)
+    waByte(41)
+    waUleb(3)
+    waUleb(16)
+    waLoadTemp(base4 + 1)
+    waI64Const(8)
+    waByte(126)
+    waByte(124)
+    waByte(167)
+    waByte(32)
+    waUleb(waTmpLocal())
+    waByte(55)
+    waUleb(3)
+    waUleb(0)
+    waTempDepth = base4
+    ret
+  end
+  waInternal("bad compound assignment target")
+end
+
+fun waGenBlock(body list Node)
+  for s in body
+    waGenStmt(s)
+  end
+end
+
+fun waGenIfChain(cond Node, thenBody list Node, markers list Node, idx int)
+  waGenExpr(cond)
+  waByte(167)
+  waByte(4)
+  waByte(64)
+  waDepth += 1
+  waGenBlock(thenBody)
+  if idx < len(markers)
+    waByte(5)
+    var m = markers[idx]
+    if m.kind == "ElseIf"
+      waGenIfChain(m.kids[0], waBodyFrom(m, 1), markers, idx + 1)
+    else
+      waGenBlock(m.kids)
+    end
+  end
+  waDepth -= 1
+  waByte(11)
+end
+
+fun waGenIf(s Node)
+  var thenBody list Node = []
+  var markers list Node = []
+  for i in 1..len(s.kids)
+    if s.kids[i].kind == "ElseIf" or s.kids[i].kind == "Else"
+      push(markers, s.kids[i])
+    else
+      push(thenBody, s.kids[i])
+    end
+  end
+  waGenIfChain(s.kids[0], thenBody, markers, 0)
+end
+
+fun waPushLoop(breakDepth int, contDepth int)
+  push(waLoopBreak, breakDepth)
+  push(waLoopCont, contDepth)
+  push(waLoopTry, waTryDepth)
+end
+
+fun waPopLoop()
+  var b list int = []
+  var c list int = []
+  var t list int = []
+  for i in 0..len(waLoopBreak) - 1
+    push(b, waLoopBreak[i])
+    push(c, waLoopCont[i])
+    push(t, waLoopTry[i])
+  end
+  waLoopBreak = b
+  waLoopCont = c
+  waLoopTry = t
+end
+
+fun waGenWhile(s Node)
+  var body = waBodyFrom(s, 1)
+  waByte(2)
+  waByte(64)
+  waDepth += 1
+  var breakDepth = waDepth
+  waByte(3)
+  waByte(64)
+  waDepth += 1
+  var contDepth = waDepth
+  waGenExpr(s.kids[0])
+  waByte(80)
+  waByte(173)
+  waByte(167)
+  waByte(13)
+  waUleb(waDepth - breakDepth)
+  waPushLoop(breakDepth, contDepth)
+  waGenBlock(body)
+  waPopLoop()
+  waByte(12)
+  waUleb(waDepth - contDepth)
+  waDepth -= 1
+  waByte(11)
+  waDepth -= 1
+  waByte(11)
+end
+
+fun waGenForRange(s Node)
+  var body = waBodyFrom(s, 2)
+  waGenExpr(s.kids[0])
+  waStoreSym(s.sym, s.name)
+  waGenExpr(s.kids[1])
+  waStoreSym(waLoopHidden(s, "$end"), "$end")
+  var inclusive = s.a == 1
+  waByte(2)
+  waByte(64)
+  waDepth += 1
+  var breakDepth = waDepth
+  waByte(3)
+  waByte(64)
+  waDepth += 1
+  var loopDepth = waDepth
+  waLoadSym(s.sym, s.name)
+  waLoadSym(waLoopHidden(s, "$end"), "$end")
+  if inclusive
+    waByte(85)
+  else
+    waByte(89)
+  end
+  waByte(13)
+  waUleb(waDepth - breakDepth)
+  waByte(2)
+  waByte(64)
+  waDepth += 1
+  var contDepth = waDepth
+  waPushLoop(breakDepth, contDepth)
+  waGenBlock(body)
+  waPopLoop()
+  waDepth -= 1
+  waByte(11)
+  if inclusive
+    // Break before incrementing past INT64_MAX.
+    waLoadSym(s.sym, s.name)
+    waLoadSym(waLoopHidden(s, "$end"), "$end")
+    waByte(81)
+    waByte(13)
+    waUleb(waDepth - breakDepth)
+  end
+  waLoadSym(s.sym, s.name)
+  waI64Const(1)
+  waByte(124)
+  waStoreSym(s.sym, s.name)
+  waByte(12)
+  waUleb(waDepth - loopDepth)
+  waDepth -= 1
+  waByte(11)
+  waDepth -= 1
+  waByte(11)
+end
+
+fun waGenForList(s Node)
+  var body = waBodyFrom(s, 1)
+  waGenExpr(s.kids[0])
+  if waIsMapType(s.kids[0].typ)
+    var base = waAcquireTemp()
+    waStoreTemp(base)
+    waTempDepth = base + 1
+    waCallRtAt("rt_map_keys", base, "i", "i", true)
+    waTempDepth = base
+  end
+  waStoreSym(waLoopHidden(s, "$list"), "$list")
+  waI64Const(0)
+  waStoreSym(waLoopHidden(s, "$index"), "$index")
+  waByte(2)
+  waByte(64)
+  waDepth += 1
+  var breakDepth = waDepth
+  waByte(3)
+  waByte(64)
+  waDepth += 1
+  var loopDepth = waDepth
+  // Length and elems are re-read every iteration (native only
+  // hoists them when the body cannot call, hence cannot mutate).
+  waLoadSym(waLoopHidden(s, "$index"), "$index")
+  waLoadSym(waLoopHidden(s, "$list"), "$list")
+  waByte(167)
+  waByte(41)
+  waUleb(3)
+  waUleb(0)
+  waByte(90)
+  waByte(13)
+  waUleb(waDepth - breakDepth)
+  waLoadSym(waLoopHidden(s, "$list"), "$list")
+  waByte(167)
+  waByte(41)
+  waUleb(3)
+  waUleb(16)
+  waLoadSym(waLoopHidden(s, "$index"), "$index")
+  waI64Const(8)
+  waByte(126)
+  waByte(124)
+  waByte(167)
+  waByte(41)
+  waUleb(3)
+  waUleb(0)
+  waStoreSym(s.sym, s.name)
+  waByte(2)
+  waByte(64)
+  waDepth += 1
+  var contDepth = waDepth
+  waPushLoop(breakDepth, contDepth)
+  waGenBlock(body)
+  waPopLoop()
+  waDepth -= 1
+  waByte(11)
+  waLoadSym(waLoopHidden(s, "$index"), "$index")
+  waI64Const(1)
+  waByte(124)
+  waStoreSym(waLoopHidden(s, "$index"), "$index")
+  waByte(12)
+  waUleb(waDepth - loopDepth)
+  waDepth -= 1
+  waByte(11)
+  waDepth -= 1
+  waByte(11)
+end
+
+fun waGenTry(s Node)
+  var tryBody list Node = []
+  var elseBody list Node = []
+  for kid in s.kids
+    if kid.kind == "Else"
+      elseBody = kid.kids
+    else
+      push(tryBody, kid)
+    end
+  end
+  var frameSlot = waTryFrameBase + s.b * 8
+  var base = waAcquireTemp()
+  waByte(32)
+  waUleb(waFpLocal())
+  waI32Const(frameSlot * 8)
+  waByte(106)
+  waByte(173)
+  waStoreTemp(base)
+  waTempDepth = base + 1
+  waCallRtAt("rt_try_enter", base, "i", "i", false)
+  waByte(26)
+  waTempDepth = base
+  waByte(2)
+  waByte(64)
+  waDepth += 1
+  var doneDepth = waDepth
+  waByte(2)
+  waByte(64)
+  waDepth += 1
+  var catchDepth = waDepth
+  push(waCatchDepths, catchDepth)
+  waTryDepth += 1
+  waGenBlock(tryBody)
+  waTryDepth -= 1
+  var rest list int = []
+  for i in 0..len(waCatchDepths) - 1
+    push(rest, waCatchDepths[i])
+  end
+  waCatchDepths = rest
+  waPopTrys(1)
+  waByte(12)
+  waUleb(waDepth - doneDepth)
+  waDepth -= 1
+  waByte(11)
+  // Handler: throwTo already restored the try chain; do not pop.
+  waI32Const(0)
+  waByte(36)
+  waUleb(1)
+  var base2 = waTempDepth
+  waCallRtAt("rt_last_error", base2, "", "i", false)
+  waStoreSym(s.sym, s.name)
+  waCallRtAt("rt_clear_error", base2, "", "v", false)
+  waByte(26)
+  waGenBlock(elseBody)
+  waDepth -= 1
+  waByte(11)
+end
+
+fun waIsBuiltinName(name str) bool
+  ret name == "len" or name == "map" or name == "has" or name == "erase" or name == "keys" or name == "sort" or name == "push" or name == "int" or name == "float" or name == "str" or name == "lastError"
+end
+
+fun waGenRet(s Node)
+  if not waInEntry and waTryDepth == 0 and len(s.kids) > 0 and s.kids[0].kind == "Call" and not waIsBuiltinName(s.kids[0].name) and has(waFuncIndex, s.kids[0].name)
+    var callee = waProg.funcs[waFuncIndex[s.kids[0].name]]
+    var paramCount = waFuncParamCount(callee)
+    if len(s.kids[0].kids) == paramCount and waTypeChar(callee.decl) == waTypeChar(waReturnType)
+      var types list str = []
+      var codeParts list str = []
+      for i in 0..paramCount
+        push(types, callee.kids[i].decl)
+        push(codeParts, waTypeChar(callee.kids[i].decl))
+      end
+      var base = waEvalArgs(s.kids[0].kids, types)
+      waLoadCallArgs(base, str.join(codeParts, ""))
+      waRestoreFrame()
+      waCallReloc(18, 0, "f:" + s.kids[0].name, "")
+      waTempDepth = base
+      ret
+    end
+  end
+  if len(s.kids) > 0
+    waGenExpr(s.kids[0])
+    if not waInEntry
+      waConvert(s.kids[0].typ, waReturnType)
+    end
+  else
+    waI64Const(0)
+  end
+  waByte(33)
+  waUleb(waTmpLocal())
+  waPopTrys(waTryDepth)
+  waRestoreFrame()
+  if waInEntry
+    waByte(32)
+    waUleb(waTmpLocal())
+    waByte(167)
+  else if waReturnType == "float"
+    waByte(32)
+    waUleb(waTmpLocal())
+    waByte(191)
+  else if waReturnType != "void"
+    waByte(32)
+    waUleb(waTmpLocal())
+  end
+  waByte(15)
+end
+
+fun waGenStmt(s Node)
+  if s.kind == "VarDecl"
+    var declType = s.decl
+    if declType == "" or declType == "unknown"
+      if len(s.kids) > 0
+        declType = s.kids[0].typ
+      end
+    end
+    if len(s.kids) > 0
+      waGenExpr(s.kids[0])
+      waConvert(s.kids[0].typ, declType)
+    else
+      waGenDefaultValue(declType)
+    end
+    waStoreSym(s.sym, s.name)
+  else if s.kind == "Assign"
+    waGenAssign(s)
+  else if s.kind == "CompoundAssign"
+    waGenCompoundAssign(s)
+  else if s.kind == "Out"
+    if len(s.kids) == 0
+      var base = waTempDepth
+      waCallRtAt("rt_out_nl", base, "", "v", true)
+      waByte(26)
+    else
+      var base2 = waAcquireTemp()
+      waTempDepth = base2 + 1
+      waGenExpr(s.kids[0])
+      waStoreTemp(base2)
+      waTempDepth = base2 + 1
+      if s.kids[0].typ == "int"
+        waCallRtAt("rt_out_int", base2, "i", "v", true)
+      else if s.kids[0].typ == "float"
+        waCallRtAt("rt_out_float", base2, "f", "v", true)
+      else if s.kids[0].typ == "bool"
+        waCallRtAt("rt_out_bool", base2, "i", "v", true)
+      else if s.kids[0].typ == "str"
+        waCallRtAt("rt_out_str", base2, "i", "v", true)
+      else
+        waInternal("out of unsupported type " + s.kids[0].typ)
+      end
+      waByte(26)
+      waTempDepth = base2
+    end
+  else if s.kind == "ExprStmt"
+    if len(s.kids) > 0
+      waGenExpr(s.kids[0])
+      waByte(26)
+    end
+  else if s.kind == "If"
+    waGenIf(s)
+  else if s.kind == "While"
+    waGenWhile(s)
+  else if s.kind == "ForRange"
+    waGenForRange(s)
+  else if s.kind == "ForList"
+    waGenForList(s)
+  else if s.kind == "Try"
+    waGenTry(s)
+  else if s.kind == "Fail"
+    var base3 = waAcquireTemp()
+    waTempDepth = base3 + 1
+    waGenExpr(s.kids[0])
+    waStoreTemp(base3)
+    waTempDepth = base3 + 1
+    waCallRtAt("rt_fail", base3, "i", "v", true)
+    waByte(26)
+    waByte(0)
+    waTempDepth = base3
+  else if s.kind == "Break" or s.kind == "Continue"
+    if len(waLoopBreak) == 0
+      waInternal("break/continue outside loop")
+    end
+    var exiting = waTryDepth - waLoopTry[len(waLoopTry) - 1]
+    waPopTrys(exiting)
+    waByte(12)
+    if s.kind == "Break"
+      waUleb(waDepth - waLoopBreak[len(waLoopBreak) - 1])
+    else
+      waUleb(waDepth - waLoopCont[len(waLoopCont) - 1])
+    end
+  else if s.kind == "Ret"
+    waGenRet(s)
+  else
+    waInternal("unknown statement kind " + s.kind)
+  end
+end
+
+// ------------------------------------------------------------ functions
+
+fun waNewChunk(name str, sec int) WaChunk
+  var bytes list int = []
+  var relocs list WaReloc = []
+  var c = WaChunk { name: name, sec: sec, bytes: bytes, align: 16,
+    relocs: relocs, sigP: "", sigR: "v", addr: 0, funcIdx: -1,
+    typeIdx: -1 }
+  ret c
+end
+
+// Set up locals/temps/try frames for a body and emit the function
+// into a chunk. paramSyms/paramNames/paramTypes are empty for the
+// entry. extraTemps covers entry global initializers.
+fun waGenBodyChunk(name str, body list Node, paramSyms list int, paramNames list str, paramTypes list str, retType str, extraTemps int) WaChunk
+  waLocalSyms = []
+  waLocalNames = []
+  waLocalIndex = map()
+  waLocalByName = map()
+  waTryCount = 0
+  waLoopOrdinal = 0
+  waPseudoCtr = -300000
+  waParamCount = len(paramSyms)
+  waParamTypes = paramTypes
+  for i in 0..len(paramSyms)
+    waAddLocal(paramSyms[i], paramNames[i])
+  end
+  for s in body
+    waScanStmt(s)
+  end
+  var localCount = len(waLocalSyms)
+  waTempBase = localCount
+  waTempCount = maxInt(waBodyTemps(body), extraTemps)
+  waTryFrameBase = localCount + waTempCount
+  waSlotCount = waTryFrameBase + waTryCount * 8
+  waFrameSize = waSlotCount * 8
+  while waFrameSize % 16 != 0
+    waFrameSize += 8
+  end
+  if waFrameSize < 16
+    waFrameSize = 16
+  end
+  waCode = []
+  waCurRelocs = []
+  waDepth = 0
+  waTryDepth = 0
+  waCatchDepths = []
+  waLoopBreak = []
+  waLoopCont = []
+  waLoopTry = []
+  waTempDepth = 0
+  waGenDepth = 0
+  waReturnType = retType
+  waFuncName = name
+  // Locals declaration: FP + CTR (i32), TMP (i64).
+  waUleb(2)
+  waUleb(2)
+  waByte(127)
+  waUleb(1)
+  waByte(126)
+  waPrologue()
+  ret waNewChunk(name, 0)
+end
+
+fun waFinishChunk(chunk WaChunk) WaChunk
+  chunk.bytes = waCode
+  chunk.relocs = waCurRelocs
+  ret chunk
+end
+
+fun waGenFunction(fn Node) WaChunk
+  var body = waFuncBody(fn)
+  var paramCount = waFuncParamCount(fn)
+  var paramSyms list int = []
+  var paramNames list str = []
+  var paramTypes list str = []
+  for i in 0..paramCount
+    var psym = fn.kids[i].sym
+    if psym < 0
+      psym = 0 - 200000 - i
+    end
+    push(paramSyms, psym)
+    push(paramNames, fn.kids[i].name)
+    push(paramTypes, fn.kids[i].decl)
+  end
+  var retType = fn.decl
+  if retType == ""
+    retType = "void"
+  end
+  waInEntry = false
+  var chunk = waGenBodyChunk(fn.name, body, paramSyms, paramNames, paramTypes, retType, 0)
+  chunk.sigP = waSigParams(fn)
+  chunk.sigR = waTypeChar(retType)
+  waGenBlock(body)
+  waEmitDummyReturn(0)
+  waByte(11)
+  ret waFinishChunk(chunk)
+end
+
+fun waGenEntry() WaChunk
+  var extra = 8
+  for g in waProg.globals
+    for kid in g.kids
+      extra = maxInt(extra, 2 + waExprTemps(kid))
+    end
+  end
+  waInEntry = true
+  var emptySyms list int = []
+  var emptyNames list str = []
+  var emptyTypes list str = []
+  var chunk = waGenBodyChunk("$main", waProg.startBody, emptySyms, emptyNames, emptyTypes, "int", extra)
+  chunk.sigP = ""
+  chunk.sigR = "j"
+  // rt_init(shadowTop, userGlobalsAddr, globalsCount)
+  var base = waTempDepth
+  waTempDepth = base + 3
+  waI64Const(41943040)
+  waStoreTemp(base)
+  waDataAddr64("globals", 0)
+  waStoreTemp(base + 1)
+  waI64Const(len(waProg.globals))
+  waStoreTemp(base + 2)
+  waCallRtAt("rt_init", base, "iii", "v", true)
+  waByte(26)
+  waTempDepth = base
+  // Global initializers in order.
+  for g in waProg.globals
+    if len(g.kids) > 0
+      waGenExpr(g.kids[0])
+      var gtype = g.decl
+      if gtype == "" or gtype == "unknown"
+        gtype = g.kids[0].typ
+      end
+      waConvert(g.kids[0].typ, gtype)
+    else
+      waGenDefaultValue(g.decl)
+    end
+    waStoreSym(g.sym, g.name)
+  end
+  waGenBlock(waProg.startBody)
+  waEmitDummyReturn(0)
+  waByte(11)
+  waInEntry = false
+  ret waFinishChunk(chunk)
+end
+
+// ------------------------------------------------------------ program setup
+
+fun waCheckUnsupported(prog Program)
+  for entry in prog.imports
+    if entry == "net" or entry == "gui" or entry == "thread" or entry == "server"
+      var file = ""
+      var line = 1
+      var col = 1
+      if len(prog.startBody) > 0
+        file = prog.startBody[0].file
+        line = prog.startBody[0].line
+        col = prog.startBody[0].col
+      else if len(prog.funcs) > 0
+        file = prog.funcs[0].file
+        line = prog.funcs[0].line
+        col = prog.funcs[0].col
+      end
+      compileError(file, line, col, "module '" + entry + "' is not supported on the wasm target")
+    end
+  end
+end
+
+fun waSetupProgram(prog Program, emitRuntime bool)
+  waCheckUnsupported(prog)
+  waProg = prog
+  waEmitRuntime = emitRuntime
+  waFuncIndex = map()
+  for i in 0..len(prog.funcs)
+    waFuncIndex[prog.funcs[i].name] = i
+  end
+  waRecordIndex = map()
+  for i in 0..len(prog.records)
+    waRecordIndex[prog.records[i].name] = i
+  end
+  waGlobalBySym = map()
+  waGlobalByName = map()
+  for i in 0..len(prog.globals)
+    if prog.globals[i].sym >= 0
+      waGlobalBySym[str(prog.globals[i].sym)] = i
+    end
+    waGlobalByName[prog.globals[i].name] = i
+  end
+  waDataParts = []
+  waDataLen = 0
+  waDataLabels = map()
+  waDataLabelNames = []
+  waStrLits = map()
+  waCstrs = map()
+  waDataLabels["globals"] = 0
+  push(waDataLabelNames, "globals")
+  var gcount = len(prog.globals)
+  if gcount < 1
+    gcount = 1
+  end
+  var globalsBytes list int = []
+  for i in 0..gcount * 8
+    push(globalsBytes, 0)
+  end
+  push(waDataParts, globalsBytes)
+  waDataLen = len(globalsBytes)
+end
+
+fun waCollectCalls(root Node, into list str)
+  var stack list Node = [root]
+  var top = 1
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if cur.kind == "Call" and has(waFuncIndex, cur.name) and not containsStr(into, cur.name)
+      push(into, cur.name)
+    end
+    for kid in cur.kids
+      if top < len(stack)
+        stack[top] = kid
+      else
+        push(stack, kid)
+      end
+      top += 1
+    end
+  end
+end
+
+fun waReachableFuncs() map str int
+  var seed list str = []
+  for g in waProg.globals
+    for kid in g.kids
+      waCollectCalls(kid, seed)
+    end
+  end
+  for s in waProg.startBody
+    waCollectCalls(s, seed)
+  end
+  var reachable map str int = map()
+  var stack = seed
+  var top = len(stack)
+  while top > 0
+    top -= 1
+    var cur = stack[top]
+    if has(waFuncIndex, cur) and not has(reachable, cur)
+      reachable[cur] = 1
+      var fn = waProg.funcs[waFuncIndex[cur]]
+      var calls list str = []
+      for s in waFuncBody(fn)
+        waCollectCalls(s, calls)
+      end
+      for c in calls
+        if top < len(stack)
+          stack[top] = c
+        else
+          push(stack, c)
+        end
+        top += 1
+      end
+    end
+  end
+  ret reachable
+end
+
+// Data chunks from the data area labels, in offset order.
+fun waDataChunks() list WaChunk
+  var chunks list WaChunk = []
+  for i in 0..len(waDataLabelNames)
+    var label = waDataLabelNames[i]
+    var chunk = waNewChunk(label, 1)
+    chunk.align = 8
+    chunk.bytes = waDataParts[i]
+    push(chunks, chunk)
+  end
+  ret chunks
+end
+
+// ------------------------------------------------------------ linker
+
+fun waAlignUp(v int, alignment int) int
+  var a = alignment
+  if a < 1
+    a = 1
+  end
+  if a > 4096
+    a = 4096
+  end
+  var r = v % a
+  if r == 0
+    ret v
+  end
+  ret v + a - r
+end
+
+// In-chunk offset from a runtime-table offset. Tables store
+// blob-absolute offsets (native convention); accept chunk-relative
+// too when the absolute reading falls outside the chunk.
+fun waInChunkOff(tableOff int, chunkOff int, chunkSize int) int
+  var rel = tableOff - chunkOff
+  if rel >= 0 and rel <= chunkSize
+    ret rel
+  end
+  ret tableOff
+end
+
+fun waSection(buf list int, id int, payload list int)
+  push(buf, id)
+  waUlebInto(buf, len(payload))
+  for b in payload
+    push(buf, b)
+  end
+end
+
+fun waUlebLen(v int) int
+  var n = 1
+  var x = bit.ushr(v, 7)
+  while x != 0
+    n += 1
+    x = bit.ushr(x, 7)
+  end
+  ret n
+end
+
+fun waSlebLen(v int) int
+  var n = 0
+  var x = v
+  var done = false
+  while not done
+    var b = bit.and (x, 127)
+    x = bit.shr(x, 7)
+    n += 1
+    var signBit = bit.and (b, 64) != 0
+    if (x == 0 and not signBit) or (x == -1 and signBit)
+      done = true
+    end
+  end
+  ret n
+end
+
+fun waNameInto(buf list int, s str)
+  waUlebInto(buf, len(s))
+  for i in 0..len(s)
+    push(buf, str.byte(s, i))
+  end
+end
+
+fun waTypeByte(c str) int
+  if c == "f"
+    ret 124
+  else if c == "j"
+    ret 127
+  end
+  ret 126
+end
+
+// Parse a runtime sig params entry defensively: chars i/f are
+// kept, a "params>ret" form is split if present.
+fun waSigParamsOf(raw str) str
+  var parts list str = []
+  for i in 0..len(raw)
+    var c = str.slice(raw, i, i + 1)
+    if c == ">"
+      ret str.join(parts, "")
+    end
+    if c == "i" or c == "f"
+      push(parts, c)
+    end
+  end
+  ret str.join(parts, "")
+end
+
+fun waSigRetOf(rawParams str, rawRet str) str
+  if rawRet == "i" or rawRet == "f" or rawRet == "v"
+    ret rawRet
+  end
+  var gt = str.indexOf(rawParams, ">")
+  if gt >= 0 and gt + 1 < len(rawParams)
+    ret str.slice(rawParams, gt + 1, gt + 2)
+  end
+  ret "v"
+end
+
+fun waGenerate(prog Program) list int
+  waSetupProgram(prog, false)
+  var entry = waGenEntry()
+  var reachable = waReachableFuncs()
+  var userChunks list WaChunk = []
+  for fn in prog.funcs
+    if has(reachable, fn.name)
+      push(userChunks, waGenFunction(fn))
+    end
+  end
+  var userData = waDataChunks()
+  rtbLoad("wasm")
+  if len(rtbChunkSec) == 0
+    waInternal("wasm runtime tables are missing (rtbLoad wasm)")
+  end
+  // Runtime chunks from the tables.
+  var rtChunks list WaChunk = []
+  var rtChunkByName map str int = map()
+  var sigByName map str str = map()
+  for i in 0..len(rtbSigNames)
+    var rawP = ""
+    var rawR = ""
+    if i < len(rtbSigParams)
+      rawP = rtbSigParams[i]
+    end
+    if i < len(rtbSigRet)
+      rawR = rtbSigRet[i]
+    end
+    sigByName[rtbSigNames[i]] = waSigParamsOf(rawP) + ">" + waSigRetOf(rawP, rawR)
+  end
+  for i in 0..len(rtbChunkSec)
+    var name = ""
+    if i < len(rtbChunkNames)
+      name = rtbChunkNames[i]
+    end
+    var chunk = waNewChunk(name, rtbChunkSec[i])
+    chunk.align = rtbChunkAlign[i]
+    var bytes list int = []
+    if rtbChunkSec[i] == 0
+      for j in 0..rtbChunkSize[i]
+        push(bytes, rtbCode[rtbChunkOff[i] + j])
+      end
+    else
+      for j in 0..rtbChunkSize[i]
+        push(bytes, rtbData[rtbChunkOff[i] + j])
+      end
+    end
+    chunk.bytes = bytes
+    if rtbChunkSec[i] == 0 and has(sigByName, name)
+      var sig = sigByName[name]
+      var gt = str.indexOf(sig, ">")
+      chunk.sigP = str.slice(sig, 0, gt)
+      chunk.sigR = str.slice(sig, gt + 1, len(sig))
+    end
+    push(rtChunks, chunk)
+    if name != "" and not has(rtChunkByName, name)
+      rtChunkByName[name] = i
+    end
+  end
+  var rtSymChunk map str int = map()
+  for i in 0..len(rtbSymNames)
+    if not has(rtSymChunk, rtbSymNames[i])
+      rtSymChunk[rtbSymNames[i]] = rtbSymChunk[i]
+    end
+  end
+  // Reloc adjacency by patch chunk.
+  var relByChunk list list int = []
+  for i in 0..len(rtChunks)
+    var empty list int = []
+    push(relByChunk, empty)
+  end
+  for i in 0..len(rtbRelKind)
+    var pc = rtbRelPatchChunk[i]
+    if pc >= 0 and pc < len(rtChunks)
+      push(relByChunk[pc], i)
+    end
+  end
+  // Mark used runtime chunks: rt_init, rt_stack_overflow and every
+  // runtime symbol user code references, transitively via relocs.
+  var used list bool = []
+  for i in 0..len(rtChunks)
+    push(used, false)
+  end
+  var work list int = []
+  var seeds list str = ["rt_init", "rt_stack_overflow"]
+  var allUser list WaChunk = []
+  for c in userChunks
+    push(allUser, c)
+  end
+  push(allUser, entry)
+  for c in allUser
+    for r in c.relocs
+      if waStartsWith(r.targetName, "r:")
+        pushUniqueStr(seeds, str.slice(r.targetName, 2, len(r.targetName)))
+      end
+    end
+  end
+  for seed in seeds
+    var ci = -1
+    if has(rtSymChunk, seed)
+      ci = rtSymChunk[seed]
+    else if has(rtChunkByName, seed)
+      ci = rtChunkByName[seed]
+    end
+    if ci < 0
+      waInternal("missing runtime symbol " + seed)
+    end
+    if not used[ci]
+      used[ci] = true
+      push(work, ci)
+    end
+  end
+  var workTop = len(work)
+  while workTop > 0
+    workTop -= 1
+    var cur = work[workTop]
+    for ri in relByChunk[cur]
+      if rtbRelTargetSec[ri] != 2
+        var tc = rtbRelTargetChunk[ri]
+        if tc >= 0 and tc < len(rtChunks) and not used[tc]
+          used[tc] = true
+          if workTop < len(work)
+            work[workTop] = tc
+          else
+            push(work, tc)
+          end
+          workTop += 1
+        end
+      end
+    end
+  end
+  // Host imports used only, sorted by name.
+  var importNames list str = []
+  for i in 0..len(rtChunks)
+    if used[i]
+      for ri in relByChunk[i]
+        if rtbRelKind[ri] == 3
+          pushUniqueStr(importNames, rtbRelImport[ri])
+        end
+      end
+    end
+  end
+  for c in allUser
+    for r in c.relocs
+      if r.kind == 3
+        pushUniqueStr(importNames, r.importName)
+      end
+    end
+  end
+  sort(importNames)
+  var importIdx map str int = map()
+  var importChunks list WaChunk = []
+  for i in 0..len(importNames)
+    var info = ""
+    // Import names are env names; find the host table entry by
+    // scanning the known intrinsics through waHostInfo keys is not
+    // possible, so map env name -> sig directly.
+    info = waImportSig(importNames[i])
+    if info == ""
+      waInternal("unknown host import " + importNames[i])
+    end
+    var ic = waNewChunk(importNames[i], 2)
+    ic.sigP = waSplit3(info, 1)
+    ic.sigR = waSplit3(info, 2)
+    ic.funcIdx = i
+    push(importChunks, ic)
+    importIdx[importNames[i]] = i
+  end
+  // Func indices: imports, used runtime funcs (chunk order), user
+  // funcs (program order), entry last.
+  var nextIdx = len(importNames)
+  var defined list WaChunk = []
+  for i in 0..len(rtChunks)
+    if used[i] and rtChunks[i].sec == 0
+      if not has(sigByName, rtChunks[i].name)
+        waInternal("missing signature for runtime function " + rtChunks[i].name)
+      end
+      rtChunks[i].funcIdx = nextIdx
+      nextIdx += 1
+      push(defined, rtChunks[i])
+    end
+  end
+  var userFuncIdx map str int = map()
+  for c in userChunks
+    c.funcIdx = nextIdx
+    userFuncIdx[c.name] = nextIdx
+    nextIdx += 1
+    push(defined, c)
+  end
+  entry.funcIdx = nextIdx
+  nextIdx += 1
+  push(defined, entry)
+  // Data layout: runtime from 0x10000, user from 0x800000.
+  var rtAddr = 65536
+  for i in 0..len(rtChunks)
+    if used[i] and rtChunks[i].sec == 1
+      var alignment = rtChunks[i].align
+      if alignment < 8
+        alignment = 8
+      end
+      rtAddr = waAlignUp(rtAddr, alignment)
+      rtChunks[i].addr = rtAddr
+      rtAddr += len(rtChunks[i].bytes)
+    end
+  end
+  if rtAddr > 8388608
+    compileError("", 0, 0, "runtime data too large for the wasm target")
+  end
+  var userAddr = 8388608
+  var userDataAddr map str int = map()
+  for c in userData
+    userAddr = waAlignUp(userAddr, 8)
+    c.addr = userAddr
+    userDataAddr[c.name] = userAddr
+    userAddr += len(c.bytes)
+  end
+  if userAddr > 25165824
+    compileError("", 0, 0, "program data too large for the wasm target")
+  end
+  // Patch runtime chunk relocs.
+  for i in 0..len(rtChunks)
+    if used[i]
+      for ri in relByChunk[i]
+        var kind = rtbRelKind[ri]
+        var patchOff = waInChunkOff(rtbRelPatchOff[ri], rtbChunkOff[i], rtbChunkSize[i])
+        var width = 5
+        if kind == 1
+          width = 10
+        end
+        if patchOff < 0 or patchOff + width > len(rtChunks[i].bytes)
+          waInternal("runtime reloc out of bounds in chunk " + rtChunks[i].name)
+        end
+        if kind == 0
+          var tc2 = rtbRelTargetChunk[ri]
+          if tc2 < 0 or tc2 >= len(rtChunks) or rtChunks[tc2].funcIdx < 0
+            waInternal("runtime call reloc to missing chunk in " + rtChunks[i].name)
+          end
+          waPatchUleb(rtChunks[i].bytes, patchOff, rtChunks[tc2].funcIdx, 5)
+        else if kind == 3
+          waPatchUleb(rtChunks[i].bytes, patchOff, importIdx[rtbRelImport[ri]], 5)
+        else
+          var tc3 = rtbRelTargetChunk[ri]
+          if tc3 < 0 or tc3 >= len(rtChunks)
+            waInternal("runtime data reloc to missing chunk in " + rtChunks[i].name)
+          end
+          var targetOff = waInChunkOff(rtbRelTargetOff[ri], rtbChunkOff[tc3], rtbChunkSize[tc3])
+          var addr = rtChunks[tc3].addr + targetOff + rtbRelAddend[ri]
+          waPatchSleb(rtChunks[i].bytes, patchOff, addr, width)
+        end
+      end
+    end
+  end
+  // Patch user/entry relocs.
+  for c in allUser
+    for r in c.relocs
+      if r.kind == 0
+        var targetIdx = -1
+        if waStartsWith(r.targetName, "f:")
+          var fname = str.slice(r.targetName, 2, len(r.targetName))
+          if has(userFuncIdx, fname)
+            targetIdx = userFuncIdx[fname]
+          end
+        else if waStartsWith(r.targetName, "r:")
+          var rname = str.slice(r.targetName, 2, len(r.targetName))
+          var ci2 = -1
+          if has(rtSymChunk, rname)
+            ci2 = rtSymChunk[rname]
+          else if has(rtChunkByName, rname)
+            ci2 = rtChunkByName[rname]
+          end
+          if ci2 >= 0
+            targetIdx = rtChunks[ci2].funcIdx
+          end
+        end
+        if targetIdx < 0
+          waInternal("call to missing function " + r.targetName)
+        end
+        waPatchUleb(c.bytes, r.patchOff, targetIdx, 5)
+      else if r.kind == 3
+        waPatchUleb(c.bytes, r.patchOff, importIdx[r.importName], 5)
+      else
+        var label = str.slice(r.targetName, 2, len(r.targetName))
+        if not has(userDataAddr, label)
+          waInternal("data reloc to missing label " + label)
+        end
+        var width2 = 5
+        if r.kind == 1
+          width2 = 10
+        end
+        waPatchSleb(c.bytes, r.patchOff, userDataAddr[label] + r.addend, width2)
+      end
+    end
+  end
+  ret waAssembleModule(importChunks, defined, rtChunks, used, userData, entry)
+end
+
+// env import name -> "name|wasmParamCode|wasmRetChar".
+fun waImportSig(name str) str
+  var keys list str = ["hostWrite", "hostReadStdin", "hostExit", "hostNowMs", "hostSleepMs", "hostFsOpenRead", "hostFsRead", "hostFsOpenWrite", "hostFsWrite", "hostFsClose", "hostFsExists", "hostFsRemove", "hostFsSize", "hostFsIsDir", "hostFsMkdir", "hostFsList", "hostFsChmod", "hostArgCount", "hostArgLen", "hostArgCopy", "hostEnvLen", "hostEnvCopy", "hostCwdCopy", "sin", "cos", "pow"]
+  for k in keys
+    var info = waHostInfo(k)
+    if waSplit3(info, 0) == name
+      ret info
+    end
+  end
+  ret ""
+end
+
+fun waAssembleModule(imports list WaChunk, defined list WaChunk, rtChunks list WaChunk, used list bool, userData list WaChunk, entry WaChunk) list int
+  // Type section: distinct signatures in first-use order (imports,
+  // then defined funcs in func-index order).
+  var typeKeys list str = []
+  var typeIdxOf map str int = map()
+  var allFuncs list WaChunk = []
+  for c in imports
+    push(allFuncs, c)
+  end
+  for c in defined
+    push(allFuncs, c)
+  end
+  for c in allFuncs
+    var key = c.sigP + ">" + c.sigR
+    if not has(typeIdxOf, key)
+      typeIdxOf[key] = len(typeKeys)
+      push(typeKeys, key)
+    end
+    c.typeIdx = typeIdxOf[key]
+  end
+  var buf list int = [0, 97, 115, 109, 1, 0, 0, 0]
+  var payload list int = []
+  waUlebInto(payload, len(typeKeys))
+  for key in typeKeys
+    var gt2 = str.indexOf(key, ">")
+    var params = str.slice(key, 0, gt2)
+    var retChar = str.slice(key, gt2 + 1, len(key))
+    push(payload, 96)
+    waUlebInto(payload, len(params))
+    for i in 0..len(params)
+      push(payload, waTypeByte(str.slice(params, i, i + 1)))
+    end
+    if retChar == "v"
+      waUlebInto(payload, 0)
+    else
+      waUlebInto(payload, 1)
+      push(payload, waTypeByte(retChar))
+    end
+  end
+  waSection(buf, 1, payload)
+  if len(imports) > 0
+    payload = []
+    waUlebInto(payload, len(imports))
+    for c in imports
+      waNameInto(payload, "env")
+      waNameInto(payload, c.name)
+      push(payload, 0)
+      waUlebInto(payload, c.typeIdx)
+    end
+    waSection(buf, 2, payload)
+  end
+  payload = []
+  waUlebInto(payload, len(defined))
+  for c in defined
+    waUlebInto(payload, c.typeIdx)
+  end
+  waSection(buf, 3, payload)
+  // Memory: initial 1024 pages, max 9216.
+  payload = []
+  waUlebInto(payload, 1)
+  push(payload, 1)
+  waUlebInto(payload, 1024)
+  waUlebInto(payload, 9216)
+  waSection(buf, 5, payload)
+  // Globals: sp, fail flag, call depth (i32 mutable).
+  payload = []
+  waUlebInto(payload, 3)
+  push(payload, 127)
+  push(payload, 1)
+  push(payload, 65)
+  waSlebInto(payload, 41943040)
+  push(payload, 11)
+  push(payload, 127)
+  push(payload, 1)
+  push(payload, 65)
+  waSlebInto(payload, 0)
+  push(payload, 11)
+  push(payload, 127)
+  push(payload, 1)
+  push(payload, 65)
+  waSlebInto(payload, 0)
+  push(payload, 11)
+  waSection(buf, 6, payload)
+  // Exports: memory, main.
+  payload = []
+  waUlebInto(payload, 2)
+  waNameInto(payload, "memory")
+  push(payload, 2)
+  waUlebInto(payload, 0)
+  waNameInto(payload, "main")
+  push(payload, 0)
+  waUlebInto(payload, entry.funcIdx)
+  waSection(buf, 7, payload)
+  // Code (emitted directly: bodies can be megabytes in total).
+  var codeLen = waUlebLen(len(defined))
+  for c in defined
+    codeLen += waUlebLen(len(c.bytes)) + len(c.bytes)
+  end
+  push(buf, 10)
+  waUlebInto(buf, codeLen)
+  waUlebInto(buf, len(defined))
+  for c in defined
+    waUlebInto(buf, len(c.bytes))
+    for b in c.bytes
+      push(buf, b)
+    end
+  end
+  // Data segments: used runtime data, then user data.
+  var segments list WaChunk = []
+  for i in 0..len(rtChunks)
+    if used[i] and rtChunks[i].sec == 1 and len(rtChunks[i].bytes) > 0
+      push(segments, rtChunks[i])
+    end
+  end
+  for c in userData
+    if len(c.bytes) > 0
+      push(segments, c)
+    end
+  end
+  var dataLen = waUlebLen(len(segments))
+  for c in segments
+    dataLen += 1 + 1 + waSlebLen(c.addr) + 1 + waUlebLen(len(c.bytes)) + len(c.bytes)
+  end
+  push(buf, 11)
+  waUlebInto(buf, dataLen)
+  waUlebInto(buf, len(segments))
+  for c in segments
+    waUlebInto(buf, 0)
+    push(buf, 65)
+    waSlebInto(buf, c.addr)
+    push(buf, 11)
+    waUlebInto(buf, len(c.bytes))
+    for b in c.bytes
+      push(buf, b)
+    end
+  end
+  ret buf
+end
+
+// ------------------------------------------------------------ emit runtime
+
+fun waHexBytes(bytes list int) str
+  var hex = "0123456789abcdef"
+  var parts list str = []
+  for b in bytes
+    push(parts, str.slice(hex, b / 16, b / 16 + 1) + str.slice(hex, b % 16, b % 16 + 1))
+  end
+  ret str.join(parts, "")
+end
+
+// Compile the runtime program into chunks: every function is a
+// code chunk (wasm body incl. locals decl, no size prefix), globals
+// and literals are data chunks. No start block, no global
+// initializers (runtime globals are zero-initialized). JSON shape
+// mirrors the native emit-runtime plus "sigs".
+fun waEmitRuntimeJson(prog Program) str
+  waSetupProgram(prog, true)
+  var funcChunks list WaChunk = []
+  for fn in prog.funcs
+    push(funcChunks, waGenFunction(fn))
+  end
+  var dataChunks = waDataChunks()
+  var chunkIdx map str int = map()
+  var codeBlob list int = []
+  var chunkOffs list int = []
+  for i in 0..len(funcChunks)
+    chunkIdx[funcChunks[i].name] = i
+    push(chunkOffs, len(codeBlob))
+    for b in funcChunks[i].bytes
+      push(codeBlob, b)
+    end
+  end
+  var dataChunkBase = len(funcChunks)
+  for i in 0..len(dataChunks)
+    chunkIdx[dataChunks[i].name] = dataChunkBase + i
+  end
+  var parts list str = []
+  var dataBlob list int = []
+  for part in waDataParts
+    for b in part
+      push(dataBlob, b)
+    end
+  end
+  push(parts, "\{\"code\":\"" + waHexBytes(codeBlob) + "\",\"data\":\"" + waHexBytes(dataBlob) + "\",\"chunks\":[")
+  var first = true
+  for i in 0..len(funcChunks)
+    if not first
+      push(parts, ",")
+    end
+    first = false
+    push(parts, "[\"" + funcChunks[i].name + "\",0," + str(chunkOffs[i]) + "," + str(len(funcChunks[i].bytes)) + ",16]")
+  end
+  for i in 0..len(dataChunks)
+    if not first
+      push(parts, ",")
+    end
+    first = false
+    push(parts, "[\"" + dataChunks[i].name + "\",1," + str(waDataLabels[dataChunks[i].name]) + "," + str(len(dataChunks[i].bytes)) + ",16]")
+  end
+  push(parts, "],\"symbols\":[")
+  first = true
+  for i in 0..len(funcChunks)
+    if not first
+      push(parts, ",")
+    end
+    first = false
+    push(parts, "[\"" + funcChunks[i].name + "\"," + str(i) + ",0]")
+  end
+  for i in 0..len(prog.globals)
+    if not first
+      push(parts, ",")
+    end
+    first = false
+    push(parts, "[\"" + prog.globals[i].name + "\"," + str(chunkIdx["globals"]) + "," + str(i * 8) + "]")
+  end
+  push(parts, "],\"relocs\":[")
+  first = true
+  for i in 0..len(funcChunks)
+    for r in funcChunks[i].relocs
+      var targetChunk = -1
+      var targetSec = r.targetSec
+      if r.kind == 3
+        targetSec = 2
+      else
+        var targetName = str.slice(r.targetName, 2, len(r.targetName))
+        if has(chunkIdx, targetName)
+          targetChunk = chunkIdx[targetName]
+        end
+        if r.kind == 0
+          targetSec = 0
+        else
+          targetSec = 1
+        end
+      end
+      if not first
+        push(parts, ",")
+      end
+      first = false
+      push(parts, "[" + str(i) + ",0," + str(r.patchOff) + "," + str(r.kind) + "," + str(targetSec) + "," + str(targetChunk) + ",0," + str(r.addend) + ",\"" + r.importName + "\"]")
+    end
+  end
+  push(parts, "],\"sigs\":[")
+  first = true
+  for c in funcChunks
+    if not first
+      push(parts, ",")
+    end
+    first = false
+    push(parts, "[\"" + c.name + "\",\"" + c.sigP + ">" + c.sigR + "\"]")
+  end
+  push(parts, "]\}\n")
+  ret str.join(parts, "")
+end

@@ -32,7 +32,7 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 2.6.0";
+static const char* kVersion = "Born 2.7.0";
 // The raw module (raw memory / syscall / OS-call intrinsics) exists
 // only so the Born-written runtime (runtime-born/) can be compiled.
 // It is enabled solely by `born emit-runtime`; normal programs that
@@ -490,6 +490,10 @@ struct FileImport {
 
 struct Program {
   std::set<std::string> imports;
+  // Std module imports in first-import order (children merged
+  // before the importing file, as in the Born loader); the wasm
+  // backend reports the first unsupported module in this order.
+  std::vector<std::string> importOrder;
   // Built-in module imports are per file: a file may use fs only if
   // that file itself says import fs.
   std::map<std::string, std::set<std::string>> importsByFile;
@@ -655,6 +659,9 @@ struct Parser {
                        "' (modules are: fs, net, json, math, time, str, os, bit, gc, gui, thread, server; "
                        "for your own file write: import \"helper.born\")");
         prog.imports.insert(mod);
+        if (std::find(prog.importOrder.begin(), prog.importOrder.end(),
+                      mod) == prog.importOrder.end())
+          prog.importOrder.push_back(mod);
         prog.importsByFile[file].insert(mod);
         endOfLine();
       } else if (isKw("type")) {
@@ -1824,6 +1831,35 @@ struct Checker {
                                  T(TypeKind::Int)},
                                 T(TypeKind::Int)};
       sigs["raw.winThreadEntry"] = {{}, T(TypeKind::Int)};
+      // Wasm host imports (platform-wasm.born only): all int args
+      // and returns; the wasm backend wraps/extends at the env.*
+      // import call. Native codegen leaves these unmapped
+      // (internal error).
+      for (const char* f : {"hostWrite", "hostFsRead", "hostFsOpenWrite",
+                            "hostFsWrite", "hostFsChmod", "hostArgCopy"})
+        sigs[std::string("raw.") + f] = {
+            {T(TypeKind::Int), T(TypeKind::Int), T(TypeKind::Int)},
+            T(TypeKind::Int)};
+      for (const char* f : {"hostReadStdin", "hostFsOpenRead",
+                            "hostFsExists", "hostFsRemove", "hostFsSize",
+                            "hostFsIsDir", "hostFsMkdir", "hostEnvLen",
+                            "hostCwdCopy"})
+        sigs[std::string("raw.") + f] = {
+            {T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
+      for (const char* f : {"hostFsList", "hostEnvCopy"})
+        sigs[std::string("raw.") + f] = {{T(TypeKind::Int),
+                                          T(TypeKind::Int),
+                                          T(TypeKind::Int),
+                                          T(TypeKind::Int)},
+                                         T(TypeKind::Int)};
+      for (const char* f : {"hostArgLen", "hostMemGrow"})
+        sigs[std::string("raw.") + f] = {{T(TypeKind::Int)},
+                                         T(TypeKind::Int)};
+      for (const char* f : {"hostNowMs", "hostArgCount", "hostMemSize"})
+        sigs[std::string("raw.") + f] = {{}, T(TypeKind::Int)};
+      sigs["raw.hostExit"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["raw.hostSleepMs"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["raw.hostFsClose"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
     }
     return sigs;
   }
@@ -2671,6 +2707,10 @@ static bool readFileText(const std::string& path, std::string& out,
 
 static void mergeProgram(Program& dst, Program& src) {
   for (auto& m : src.imports) dst.imports.insert(m);
+  for (auto& m : src.importOrder)
+    if (std::find(dst.importOrder.begin(), dst.importOrder.end(), m) ==
+        dst.importOrder.end())
+      dst.importOrder.push_back(m);
   for (auto& kv : src.importsByFile) {
     dst.importsByFile[kv.first];  // keep files with no std imports
     for (auto& m : kv.second) dst.importsByFile[kv.first].insert(m);
@@ -4338,7 +4378,7 @@ struct Optimizer {
 
 // ------------------------------------------------------------------ codegen
 
-enum class Target { Linux, Windows };
+enum class Target { Linux, Windows, Wasm };
 
 struct CodeGen {
   Program& prog;
@@ -8579,6 +8619,3388 @@ struct CodeGen {
   }
 };
 
+// ------------------------------------------------------------------ wasm
+// WebAssembly backend (Born 2.7.0), ported from src-born/wasm.born,
+// which is the reference implementation; this is a near-literal
+// translation so both compilers emit byte-identical .wasm modules
+// and emit-runtime JSON. The C++ AST is first adapted into WaNode
+// records mirroring the Born compiler's Node encoding (common.born):
+// kind/name/sval/typ/decl/kids/strs/a/b/sym, with symbol ids assigned
+// per distinct Symbol (only identity and global-vs-local kind matter
+// to the backend; locals are ordered by the backend's own scan).
+//
+// Values: int/bool/str/list/map/record are i64 (pointers are i32
+// linear-memory offsets held in i64), float is f64 at call
+// boundaries and i64 bits everywhere else (shadow slots, operand
+// stack), exactly like the native backend keeps float bits in rax.
+//
+// Frames: every function allocates a shadow frame on the shadow
+// stack (wasm global 0 = sp, grows down from 0x2800000, floor
+// 0x1800000; global 1 = fail flag; global 2 = call depth). Params,
+// locals, expression temps and try frames live in 8-byte shadow
+// slots, zero-initialized in the prologue, so every live pointer is
+// in a slot or a global at any call and the GC can scan sp..top.
+// The wasm operand stack and wasm locals only hold values across
+// call-free sequences.
+//
+// Fail/try: raw.throw only sets the fail flag and returns, so after
+// every call that can fail we check the flag: inside a try we branch
+// to its handler, otherwise we return a dummy value and let the
+// caller check again, unwinding frame by frame to the handler (or
+// out of main with exit code 1). rt_try_enter/pop/last_error/
+// clear_error cannot fail and are not checked. The handler clears
+// the flag and binds rt_last_error(); throwTo already restored the
+// try chain, so the handler does not pop again. Break/continue/ret
+// pop once per try level crossed. `ret f(args)` to a Born function
+// with a matching return type at try depth 0 is a return_call.
+//
+// Linking mirrors the native backend: runtime chunks come from
+// kRtWasmBlob in runtime_blobs.h (plus its RtSig table: sig params
+// is a string of 'i'/'f' chars, ret is "i"/"f"/"v"). Reloc kinds:
+// 0=CALL (5-byte padded LEB funcidx), 1=DATA64 (10-byte padded
+// signed LEB address), 2=DATA32 (5-byte padded signed LEB address),
+// 3=IMPORT (host import funcidx). Sections 0=code, 1=data,
+// 2=import. In the blob tables patch/target offsets are
+// blob-absolute (the native convention: subtract the chunk offset
+// for the in-chunk offset); chunk-relative values are also accepted
+// when the absolute reading would fall outside the chunk. Chunk
+// names are derived exactly like tools/gen_runtime_born.py: the
+// first symbol (symbols are sorted) defined in the chunk, else
+// "chunk<index>". Used runtime chunks are marked from rt_init +
+// user references transitively; func indices are host imports
+// (sorted, used only), then used runtime funcs in chunk order, then
+// reachable user funcs, then the entry main last. Runtime data is
+// laid out from 0x10000, user data from 0x800000. Output is
+// deterministic.
+
+struct WaNode {
+  std::string kind, name, sval, typ = "unknown", decl = "unknown", file;
+  int64_t ival = 0;
+  double fval = 0;
+  std::vector<std::shared_ptr<WaNode>> kids;
+  std::vector<std::string> strs;
+  int line = 1, col = 1, a = 0, b = 0, c = 1, sym = -1;
+};
+using WaNodePtr = std::shared_ptr<WaNode>;
+
+struct WaProgram {
+  std::vector<WaNodePtr> funcs, records, globals, startBody;
+  std::vector<std::string> imports;
+  bool hasStart = false;
+};
+
+// One code or data chunk. bytes is the wasm function body (locals
+// decl + instructions + end, no size prefix) or the data bytes.
+// relocs patch bytes in place at link time. sigP is a string of
+// param type chars ('i'=i64, 'f'=f64, 'j'=i32 for host imports and
+// the entry), sigR is "i"/"f"/"j"/"v". Chunks are shared_ptr so the
+// linker's defined/allUser lists alias the same chunk the patch
+// pass mutates, matching Born record/list sharing in wasm.born.
+struct WaReloc {
+  int64_t patchOff = 0;
+  int kind = 0, targetSec = 0, targetChunk = -1;
+  int64_t targetOff = 0, addend = 0;
+  std::string importName, targetName;  // "f:name" / "r:name" / "d:label"
+};
+struct WaChunk {
+  std::string name;
+  int sec = 0;
+  std::vector<uint8_t> bytes;
+  int64_t align = 16;
+  std::vector<WaReloc> relocs;
+  std::string sigP, sigR = "v";
+  int64_t addr = 0;
+  int funcIdx = -1, typeIdx = -1;
+};
+using WaChunkPtr = std::shared_ptr<WaChunk>;
+
+struct WaGen {
+  WaProgram prog;
+  bool emitRuntime = false;
+  std::map<std::string, int> funcIndex, recordIndex;
+  std::map<std::string, int> globalBySym, globalByName;
+  std::vector<std::string> symKind;  // by symbol id: "global" or other
+
+  // Data area under construction (globals chunk first, then string
+  // literals / C strings / const-list blobs in creation order).
+  std::vector<std::vector<uint8_t>> dataParts;
+  int64_t dataLen = 0;
+  std::map<std::string, int64_t> dataLabels;
+  std::vector<std::string> dataLabelNames;
+  std::map<std::string, std::string> strLits, cstrs;
+
+  // Current function emission state.
+  std::vector<uint8_t> code;
+  std::vector<WaReloc> curRelocs;
+  int depth = 0, tryDepth = 0;
+  std::vector<int> catchDepths, loopBreak, loopCont, loopTry;
+  std::string returnType = "void";
+  bool inEntry = false;
+  std::string funcName;
+  int64_t frameSize = 0;
+  int slotCount = 0, tempBase = 0, tempCount = 0, tempDepth = 0;
+  int tryFrameBase = 0, tryCount = 0, paramCount = 0;
+  std::vector<std::string> paramTypes;
+  int genDepth = 0, loopOrdinal = 0, pseudoCtr = 0;
+
+  // Current frame locals (params first, then declaration order).
+  std::vector<int> localSyms;
+  std::vector<std::string> localNames;
+  std::map<std::string, int> localIndex, localByName;
+
+  [[noreturn]] void internal(const std::string& msg) {
+    fail("<compiler>", 0, 0, "internal error: " + msg, "");
+  }
+  static bool startsWith(const std::string& s, const std::string& pre) {
+    return s.size() >= pre.size() && s.compare(0, pre.size(), pre) == 0;
+  }
+  static bool isListType(const std::string& t) { return startsWith(t, "list "); }
+  static bool isMapType(const std::string& t) { return startsWith(t, "map str "); }
+  static std::string elemType(const std::string& t) {
+    if (isListType(t)) return t.substr(5);
+    if (isMapType(t)) return t.substr(8);
+    return "";
+  }
+  static bool isScalarType(const std::string& t) {
+    return t == "int" || t == "float" || t == "bool";
+  }
+  static bool isComparison(const std::string& op) {
+    return op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" ||
+           op == ">=";
+  }
+  static std::string normOp(const std::string& op) {
+    if (op == "+=") return "+";
+    if (op == "-=") return "-";
+    if (op == "*=") return "*";
+    if (op == "/=") return "/";
+    return op;
+  }
+  // Return/param type char: float -> f, void -> v, everything else i.
+  static std::string typeChar(const std::string& t) {
+    if (t == "float") return "f";
+    if (t == "void" || t.empty()) return "v";
+    return "i";
+  }
+  static int funcParamCount(const WaNodePtr& fn) {
+    if (fn->a > 0 && fn->a <= (int)fn->kids.size()) return fn->a;
+    int n = 0;
+    while (n < (int)fn->kids.size() && fn->kids[n]->kind == "Param") n++;
+    return n;
+  }
+  std::string sigParams(const WaNodePtr& fn) {
+    std::string out;
+    int n = funcParamCount(fn);
+    for (int i = 0; i < n; i++) out += typeChar(fn->kids[i]->decl);
+    return out;
+  }
+  static std::vector<WaNodePtr> funcBody(const WaNodePtr& fn) {
+    return bodyFrom(fn, funcParamCount(fn));
+  }
+  static std::vector<WaNodePtr> bodyFrom(const WaNodePtr& s, int startIdx) {
+    std::vector<WaNodePtr> body;
+    for (int i = startIdx; i < (int)s->kids.size(); i++) body.push_back(s->kids[i]);
+    return body;
+  }
+
+  // IEEE-754 bits of a float (same exact scaling algorithm as
+  // wasm.born's waFloatBits / the native cgFloatBits; -0.0 keeps its
+  // sign bit through the a == 0 path).
+  static int64_t floatBits(double f) {
+    if (f != f) return (int64_t)9221120237041090560ULL;
+    int64_t sign = 0;
+    double a = f;
+    if (f < 0.0) { sign = 1; a = 0.0 - f; }
+    if (a == 0.0) return (int64_t)((uint64_t)sign << 63);
+    if (a + a == a)
+      return (int64_t)(((uint64_t)sign << 63) | 9218868437227405312ULL);
+    int64_t e = 0;
+    while (a >= 2.0) { a = a / 2.0; e++; }
+    while (a < 1.0) { a = a * 2.0; e--; }
+    if (e >= -1022) {
+      int64_t mant = (int64_t)((a - 1.0) * 4503599627370496.0);
+      if (mant >= 4503599627370496LL) { mant = 0; e++; }
+      return (int64_t)(((uint64_t)sign << 63) |
+                       ((uint64_t)(e + 1023) << 52) | (uint64_t)mant);
+    }
+    double v = a;
+    int64_t s = e + 1074;
+    while (s > 0) { v = v * 2.0; s--; }
+    while (s < 0) { v = v / 2.0; s++; }
+    return (int64_t)(((uint64_t)sign << 63) | (uint64_t)(int64_t)v);
+  }
+
+  // ---------------------------------------------------------- byte emit
+  void byte(int b) { code.push_back((uint8_t)(b & 255)); }
+  static void ulebInto(std::vector<uint8_t>& buf, int64_t v) {
+    uint64_t x = (uint64_t)v;
+    for (;;) {
+      uint8_t b = (uint8_t)(x & 127);
+      x >>= 7;
+      if (x == 0) { buf.push_back(b); break; }
+      buf.push_back((uint8_t)(b | 128));
+    }
+  }
+  void uleb(int64_t v) { ulebInto(code, v); }
+  static void slebInto(std::vector<uint8_t>& buf, int64_t v) {
+    int64_t x = v;
+    for (;;) {
+      uint8_t b = (uint8_t)(x & 127);
+      x >>= 7;  // arithmetic shift, as Born bit.shr
+      bool signBit = (b & 64) != 0;
+      if ((x == 0 && !signBit) || (x == -1 && signBit)) {
+        buf.push_back(b);
+        break;
+      }
+      buf.push_back((uint8_t)(b | 128));
+    }
+  }
+  void sleb(int64_t v) { slebInto(code, v); }
+  // Fixed-width padded LEB placeholders that relocs patch in place.
+  void padUleb(int width) {
+    for (int i = 0; i < width - 1; i++) code.push_back(128);
+    code.push_back(0);
+  }
+  static void patchUleb(std::vector<uint8_t>& bytes, int64_t off, int64_t v,
+                        int width) {
+    uint64_t x = (uint64_t)v;
+    for (int i = 0; i < width; i++) {
+      uint8_t b = (uint8_t)(x & 127);
+      x >>= 7;
+      if (i < width - 1) b = (uint8_t)(b | 128);
+      bytes[(size_t)off + i] = b;
+    }
+  }
+  static void patchSleb(std::vector<uint8_t>& bytes, int64_t off, int64_t v,
+                        int width) {
+    int64_t x = v;
+    for (int i = 0; i < width; i++) {
+      uint8_t b = (uint8_t)(x & 127);
+      x >>= 7;
+      if (i < width - 1) b = (uint8_t)(b | 128);
+      bytes[(size_t)off + i] = b;
+    }
+  }
+  void i32Const(int64_t v) { byte(65); sleb(v); }
+  void i64Const(int64_t v) { byte(66); sleb(v); }
+  // i64.const / i32.const whose value is a data address (reloc).
+  void dataAddr64(const std::string& label, int64_t addend) {
+    byte(66);
+    WaReloc r;
+    r.patchOff = (int64_t)code.size(); r.kind = 1; r.targetSec = 1;
+    r.addend = addend; r.targetName = "d:" + label;
+    curRelocs.push_back(r);
+    padUleb(10);
+  }
+  void dataAddr32(const std::string& label, int64_t addend) {
+    byte(65);
+    WaReloc r;
+    r.patchOff = (int64_t)code.size(); r.kind = 2; r.targetSec = 1;
+    r.addend = addend; r.targetName = "d:" + label;
+    curRelocs.push_back(r);
+    padUleb(5);
+  }
+  // call / return_call with a reloc. targetName is "f:name" (Born
+  // function), "r:name" (runtime symbol) or "" for a host import
+  // (kind 3, importName set).
+  void callReloc(int opcode, int kind, const std::string& targetName,
+                 const std::string& importName) {
+    byte(opcode);
+    WaReloc r;
+    r.patchOff = (int64_t)code.size(); r.kind = kind;
+    r.targetSec = kind == 3 ? 2 : 0;
+    r.importName = importName; r.targetName = targetName;
+    curRelocs.push_back(r);
+    padUleb(5);
+  }
+
+  // ---------------------------------------------------------- data area
+  // Data is kept as one byte list per label (no copying: const-list
+  // blobs in the compiler's own tables are megabytes). Alignment
+  // padding is appended to the previous part, so part lengths match
+  // label offset differences exactly.
+  std::string addData(std::vector<uint8_t> bytes) {
+    int64_t pad = dataLen % 8;
+    if (pad != 0) {
+      pad = 8 - pad;
+      auto& prev = dataParts.back();
+      for (int64_t i = 0; i < pad; i++) prev.push_back(0);
+      dataLen += pad;
+    }
+    std::string name = "data" + std::to_string(dataLabelNames.size());
+    dataLabels[name] = dataLen;
+    dataLabelNames.push_back(name);
+    dataLen += (int64_t)bytes.size();
+    dataParts.push_back(std::move(bytes));
+    return name;
+  }
+  std::string stringLiteral(const std::string& s) {
+    auto it = strLits.find(s);
+    if (it != strLits.end()) return it->second;
+    std::vector<uint8_t> obj;
+    uint64_t n = s.size();
+    for (int i = 0; i < 8; i++) obj.push_back((uint8_t)((n >> (i * 8)) & 255));
+    for (char c : s) obj.push_back((uint8_t)c);
+    obj.push_back(0);
+    std::string name = addData(std::move(obj));
+    strLits[s] = name;
+    return name;
+  }
+  std::string cstrData(const std::string& s) {
+    auto it = cstrs.find(s);
+    if (it != cstrs.end()) return it->second;
+    std::vector<uint8_t> obj;
+    for (char c : s) obj.push_back((uint8_t)c);
+    obj.push_back(0);
+    std::string name = addData(std::move(obj));
+    cstrs[s] = name;
+    return name;
+  }
+  static int recordNoscanFlag(const WaNodePtr& rec) {
+    for (auto& f : rec->kids)
+      if (!isScalarType(f->decl)) return 0;
+    return 8;
+  }
+  int fieldIndex(const std::string& recordType, const std::string& field) {
+    auto it = recordIndex.find(recordType);
+    if (it == recordIndex.end()) internal("unknown record " + recordType);
+    auto& rec = prog.records[it->second];
+    for (int i = 0; i < (int)rec->kids.size(); i++)
+      if (rec->kids[i]->name == field) return i;
+    internal("unknown field " + field);
+  }
+  std::string fieldType(const std::string& recordType, const std::string& field) {
+    auto& rec = prog.records[recordIndex[recordType]];
+    return rec->kids[fieldIndex(recordType, field)]->decl;
+  }
+
+  // ---------------------------------------------------------- symbols
+  std::string symKindOf(int sym) const {
+    if (sym >= 0 && sym < (int)symKind.size()) return symKind[sym];
+    return "";
+  }
+  int localIdxOf(int sym, const std::string& name) {
+    auto it = localIndex.find(std::to_string(sym));
+    if (it != localIndex.end()) return it->second;
+    if (!name.empty()) {
+      auto it2 = localByName.find(name);
+      if (it2 != localByName.end()) return it2->second;
+    }
+    return -1;
+  }
+  int globalIdxOf(int sym, const std::string& name) {
+    if (sym >= 0) {
+      auto it = globalBySym.find(std::to_string(sym));
+      if (it != globalBySym.end()) return it->second;
+    }
+    if (!name.empty()) {
+      auto it = globalByName.find(name);
+      if (it != globalByName.end()) return it->second;
+    }
+    return -1;
+  }
+  bool isGlobalSym(int sym, const std::string& name) {
+    if (sym >= 0 && symKindOf(sym) == "global") return true;
+    return localIdxOf(sym, name) < 0 && globalIdxOf(sym, name) >= 0;
+  }
+  int addLocal(int sym, const std::string& name) {
+    auto it = localIndex.find(std::to_string(sym));
+    if (it != localIndex.end()) return it->second;
+    int idx = (int)localSyms.size();
+    localSyms.push_back(sym);
+    localNames.push_back(name);
+    localIndex[std::to_string(sym)] = idx;
+    if (!name.empty() && !localByName.count(name)) localByName[name] = idx;
+    return idx;
+  }
+  int pseudoSym() { return --pseudoCtr; }
+  // Hidden loop variables recorded by the checker in Node.strs
+  // ("$end:<id>" etc), same encoding the native backend reads. If a
+  // node lacks them, create pseudo-locals and record them the same
+  // way so generation finds them.
+  int loopHidden(const WaNodePtr& s, const std::string& hiddenName) {
+    std::string prefix = hiddenName + ":";
+    for (auto& entry : s->strs)
+      if (startsWith(entry, prefix))
+        return std::stoi(entry.substr(prefix.size()));
+    int sym = -100000 - loopOrdinal * 8;
+    loopOrdinal++;
+    s->strs.push_back(prefix + std::to_string(sym));
+    return sym;
+  }
+  static bool isStmtKind(const std::string& kind) {
+    return kind == "VarDecl" || kind == "Assign" || kind == "CompoundAssign" ||
+           kind == "Out" || kind == "ExprStmt" || kind == "If" ||
+           kind == "While" || kind == "ForRange" || kind == "ForList" ||
+           kind == "Break" || kind == "Continue" || kind == "Ret" ||
+           kind == "Try" || kind == "Fail" || kind == "Else" || kind == "ElseIf";
+  }
+  // Add a local for every non-global Ident in an expression (the
+  // optimizer may reference locals whose declaration the statement
+  // scan already added; this also catches its synthesized temps).
+  void scanExprUses(const WaNodePtr& e) {
+    std::vector<WaNodePtr> stack = {e};
+    int top = 1;
+    while (top > 0) {
+      top--;
+      WaNodePtr cur = stack[top];
+      if (cur->kind == "Ident" && cur->sym >= 0 &&
+          symKindOf(cur->sym) != "global")
+        addLocal(cur->sym, cur->name);
+      for (auto& kid : cur->kids) {
+        if (!isStmtKind(kid->kind)) {
+          if (top < (int)stack.size()) stack[top] = kid;
+          else stack.push_back(kid);
+          top++;
+        }
+      }
+    }
+  }
+  void scanStmt(const WaNodePtr& s) {
+    if (s->kind == "VarDecl") {
+      int sym = s->sym;
+      if (sym < 0) { sym = pseudoSym(); s->sym = sym; }
+      addLocal(sym, s->name);
+      for (auto& kid : s->kids) scanExprUses(kid);
+      return;
+    }
+    if (s->kind == "ForRange") {
+      int lsym = s->sym;
+      if (lsym < 0) { lsym = pseudoSym(); s->sym = lsym; }
+      addLocal(lsym, s->name);
+      addLocal(loopHidden(s, "$end"), "$end");
+      if (!s->kids.empty()) scanExprUses(s->kids[0]);
+      if (s->kids.size() > 1) scanExprUses(s->kids[1]);
+      for (auto& stmt : bodyFrom(s, 2)) scanStmt(stmt);
+      return;
+    }
+    if (s->kind == "ForList") {
+      int lsym = s->sym;
+      if (lsym < 0) { lsym = pseudoSym(); s->sym = lsym; }
+      addLocal(lsym, s->name);
+      addLocal(loopHidden(s, "$index"), "$index");
+      addLocal(loopHidden(s, "$list"), "$list");
+      addLocal(loopHidden(s, "$len"), "$len");
+      addLocal(loopHidden(s, "$elems"), "$elems");
+      if (!s->kids.empty()) scanExprUses(s->kids[0]);
+      for (auto& stmt : bodyFrom(s, 1)) scanStmt(stmt);
+      return;
+    }
+    if (s->kind == "Try") {
+      // Try frame slot index rides in node.b (free for codegen).
+      s->b = tryCount;
+      tryCount++;
+      for (auto& kid : s->kids) {
+        if (kid->kind == "Else") {
+          int esym = s->sym;
+          if (esym < 0) { esym = pseudoSym(); s->sym = esym; }
+          addLocal(esym, s->name);
+          for (auto& ek : kid->kids) scanStmt(ek);
+        } else {
+          scanStmt(kid);
+        }
+      }
+      return;
+    }
+    for (auto& kid : s->kids) {
+      if (isStmtKind(kid->kind)) scanStmt(kid);
+      else scanExprUses(kid);
+    }
+  }
+
+  // ---------------------------------------------------------- temp need
+  // Upper bound on expression temp slots the generator uses for a
+  // node, mirroring the evaluation strategy below (subresults that
+  // survive a call sit in temp slots). Overestimating is harmless;
+  // acquireTemp internal-errors if the bound is ever exceeded, so
+  // a bug here fails the compile instead of corrupting a frame.
+  int argsTemps(const std::vector<WaNodePtr>& args) {
+    int need = (int)args.size();
+    for (int i = 0; i < (int)args.size(); i++)
+      need = std::max(need, i + 1 + exprTemps(args[i]));
+    return need;
+  }
+  int exprTemps(const WaNodePtr& e) {
+    if (e->kind == "IntLit" || e->kind == "FloatLit" || e->kind == "BoolLit")
+      return 0;
+    if (e->kind == "StrLit" || e->kind == "Ident" || e->kind == "ModuleConst")
+      return 0;
+    if (e->kind == "Unary" || e->kind == "Ask") {
+      if (!e->kids.empty()) return exprTemps(e->kids[0]) + 1;
+      return 1;
+    }
+    if (e->kind == "Binary") {
+      if (e->name == "and" || e->name == "or")
+        return std::max(exprTemps(e->kids[0]), exprTemps(e->kids[1])) + 1;
+      int need = 2;
+      WaNodePtr cur = e;
+      while (cur->kind == "Binary" && cur->name != "and" && cur->name != "or") {
+        need = std::max(need, 2 + exprTemps(cur->kids[1]));
+        cur = cur->kids[0];
+      }
+      return std::max(need, 1 + exprTemps(cur));
+    }
+    if (e->kind == "Cond") {
+      int need = 0;
+      for (auto& kid : e->kids) need = std::max(need, exprTemps(kid));
+      return need + 1;
+    }
+    if (e->kind == "Interp") {
+      int need = 2;
+      for (auto& kid : e->kids) need = std::max(need, 2 + exprTemps(kid));
+      return need;
+    }
+    if (e->kind == "ListLit") {
+      if (e->kids.size() >= 4 && isConstList(e)) return 4;
+      int need = 2;
+      for (auto& kid : e->kids) need = std::max(need, 2 + exprTemps(kid));
+      return need;
+    }
+    if (e->kind == "RecordLit") {
+      int need = 3;
+      for (auto& kid : e->kids) need = std::max(need, 2 + exprTemps(kid));
+      return need;
+    }
+    if (e->kind == "Field" || e->kind == "Index") {
+      int need = 2;
+      WaNodePtr cur = e;
+      while (cur->kind == "Field" || cur->kind == "Index") {
+        if (cur->kind == "Index")
+          need = std::max(need, 2 + exprTemps(cur->kids[1]));
+        cur = cur->kids[0];
+      }
+      return std::max(need, 1 + exprTemps(cur));
+    }
+    if (e->kind == "Call" || e->kind == "ModuleCall")
+      return argsTemps(e->kids) + 4;
+    int need = 1;
+    for (auto& kid : e->kids)
+      if (!isStmtKind(kid->kind)) need = std::max(need, 1 + exprTemps(kid));
+    return need;
+  }
+  static bool isConstList(const WaNodePtr& e) {
+    for (auto& item : e->kids)
+      if (item->kind != "IntLit" && item->kind != "BoolLit" &&
+          item->kind != "FloatLit")
+        return false;
+    return true;
+  }
+  int stmtTemps(const WaNodePtr& s) {
+    int need = 2;
+    if (s->kind == "Assign" || s->kind == "CompoundAssign") {
+      need = 4;
+      for (int i = 0; i < (int)s->kids.size(); i++)
+        need = std::max(need, i + 2 + exprTemps(s->kids[i]));
+      return need;
+    }
+    for (auto& kid : s->kids) {
+      if (isStmtKind(kid->kind)) need = std::max(need, stmtTemps(kid));
+      else need = std::max(need, 1 + exprTemps(kid));
+    }
+    return need;
+  }
+  int bodyTemps(const std::vector<WaNodePtr>& body) {
+    int need = 8;
+    for (auto& s : body) need = std::max(need, stmtTemps(s));
+    return need + 4;
+  }
+
+  // ---------------------------------------------------------- frame emit
+  // Wasm locals: params, then FP (i32 frame pointer), CTR (i32
+  // zeroing counter), TMP (i64 scratch). TMP only holds a value
+  // across call-free sequences.
+  int fpLocal() const { return paramCount; }
+  int ctrLocal() const { return paramCount + 1; }
+  int tmpLocal() const { return paramCount + 2; }
+  void slotLoad(int slot) {
+    byte(32); uleb(fpLocal()); byte(41); uleb(3); uleb((int64_t)slot * 8);
+  }
+  void slotStore(int slot) {
+    // Stack: [value]. Address must be under it, so go through TMP.
+    byte(33); uleb(tmpLocal());
+    byte(32); uleb(fpLocal());
+    byte(32); uleb(tmpLocal());
+    byte(55); uleb(3); uleb((int64_t)slot * 8);
+  }
+  int tempSlot(int tempIdx) const { return tempBase + tempIdx; }
+  void loadTemp(int tempIdx) {
+    if (tempIdx < 0 || tempIdx >= tempCount)
+      internal("expression temp overflow in " + funcName);
+    slotLoad(tempSlot(tempIdx));
+  }
+  void storeTemp(int tempIdx) {
+    if (tempIdx < 0 || tempIdx >= tempCount)
+      internal("expression temp overflow in " + funcName);
+    slotStore(tempSlot(tempIdx));
+  }
+  int acquireTemp() {
+    int idx = tempDepth;
+    if (idx >= tempCount) internal("expression temp overflow in " + funcName);
+    tempDepth++;
+    return idx;
+  }
+  void loadSym(int sym, const std::string& name) {
+    int gi = globalIdxOf(sym, name);
+    int li = localIdxOf(sym, name);
+    if (li >= 0 && (sym < 0 || gi < 0 || symKindOf(sym) != "global")) {
+      slotLoad(li);
+      return;
+    }
+    if (gi >= 0) {
+      dataAddr32("globals", (int64_t)gi * 8);
+      byte(41); uleb(3); uleb(0);
+      return;
+    }
+    internal("unknown symbol " + name);
+  }
+  void storeSym(int sym, const std::string& name) {
+    int gi = globalIdxOf(sym, name);
+    int li = localIdxOf(sym, name);
+    if (li >= 0 && (sym < 0 || gi < 0 || symKindOf(sym) != "global")) {
+      slotStore(li);
+      return;
+    }
+    if (gi >= 0) {
+      byte(33); uleb(tmpLocal());
+      dataAddr32("globals", (int64_t)gi * 8);
+      byte(32); uleb(tmpLocal());
+      byte(55); uleb(3); uleb(0);
+      return;
+    }
+    internal("unknown symbol " + name);
+  }
+  void convert(const std::string& fromType, const std::string& toType) {
+    if (fromType == "int" && toType == "float") { byte(185); byte(189); }
+  }
+  void restoreFrame() {
+    byte(32); uleb(fpLocal()); i32Const(frameSize); byte(106);
+    byte(36); uleb(0);
+    byte(35); uleb(2); i32Const(1); byte(107);
+    byte(36); uleb(2);
+  }
+  // Return a dummy value (fail propagation / fallthrough). Entry
+  // dummy is exit code 1 for fail, 0 for fallthrough: the caller
+  // passes which.
+  void emitDummyReturn(int entryCode) {
+    restoreFrame();
+    if (inEntry) i32Const(entryCode);
+    else if (returnType == "float") { i64Const(0); byte(191); }
+    else if (returnType != "void") i64Const(0);
+    byte(15);
+  }
+  // After a call that can fail: if the fail flag is set, branch to
+  // the innermost try handler or return a dummy to the caller.
+  void failCheck() {
+    byte(35); uleb(1); byte(4); byte(64);
+    depth++;
+    if (tryDepth > 0) {
+      byte(12); uleb(depth - catchDepths[tryDepth - 1]);
+    } else {
+      emitDummyReturn(1);
+    }
+    depth--;
+    byte(11);
+  }
+  void prologue() {
+    // FP = sp - frameSize; overflow if FP < 0x1800000 or depth full.
+    byte(35); uleb(0); i32Const(frameSize); byte(107);
+    byte(33); uleb(fpLocal());
+    byte(32); uleb(fpLocal()); i32Const(25165824); byte(73);
+    byte(35); uleb(2); i32Const(100000); byte(79);
+    byte(114); byte(4); byte(64);
+    callReloc(16, 0, "r:rt_stack_overflow", "");
+    byte(0); byte(11);
+    byte(32); uleb(fpLocal()); byte(36); uleb(0);
+    byte(35); uleb(2); i32Const(1); byte(106); byte(36); uleb(2);
+    // Zero all slots (frame memory may be reused).
+    if (slotCount <= 24) {
+      for (int slot = 0; slot < slotCount; slot++) {
+        byte(32); uleb(fpLocal()); i64Const(0);
+        byte(55); uleb(3); uleb((int64_t)slot * 8);
+      }
+    } else {
+      i32Const(0); byte(33); uleb(ctrLocal());
+      byte(2); byte(64); byte(3); byte(64);
+      byte(32); uleb(ctrLocal()); i32Const(slotCount); byte(79);
+      byte(13); uleb(1);
+      byte(32); uleb(fpLocal());
+      byte(32); uleb(ctrLocal()); i32Const(8); byte(108); byte(106);
+      i64Const(0); byte(55); uleb(3); uleb(0);
+      byte(32); uleb(ctrLocal()); i32Const(1); byte(106);
+      byte(33); uleb(ctrLocal());
+      byte(12); uleb(0); byte(11); byte(11);
+    }
+    // Store params into their slots (float params as bits).
+    for (int i = 0; i < paramCount; i++) {
+      byte(32); uleb(fpLocal());
+      byte(32); uleb(i);
+      if (paramTypes[i] == "float") byte(189);
+      byte(55); uleb(3); uleb((int64_t)i * 8);
+    }
+  }
+
+  // ---------------------------------------------------------- calls
+  // Arguments sit in consecutive temp slots starting at baseTemp;
+  // paramCode chars: i = i64, f = f64 (bits in slot), j = i32 (host
+  // imports). Result is left as i64 bits (void leaves a dummy 0).
+  void loadCallArgs(int baseTemp, const std::string& paramCode) {
+    for (int i = 0; i < (int)paramCode.size(); i++) {
+      loadTemp(baseTemp + i);
+      char c = paramCode[i];
+      if (c == 'f') byte(191);
+      else if (c == 'j') byte(167);
+    }
+  }
+  void callFinish(const std::string& retChar, bool canFail) {
+    if (retChar == "f") byte(189);
+    else if (retChar == "j") byte(172);
+    else if (retChar == "v") i64Const(0);
+    if (canFail) failCheck();
+  }
+  void callRtAt(const std::string& name, int baseTemp,
+                const std::string& paramCode, const std::string& retChar,
+                bool canFail) {
+    loadCallArgs(baseTemp, paramCode);
+    callReloc(16, 0, "r:" + name, "");
+    callFinish(retChar, canFail);
+  }
+  void callFuncAt(const std::string& name, int baseTemp,
+                  const std::string& paramCode, const std::string& retChar) {
+    loadCallArgs(baseTemp, paramCode);
+    callReloc(16, 0, "f:" + name, "");
+    callFinish(retChar, true);
+  }
+  void callImportAt(const std::string& name, int baseTemp,
+                    const std::string& paramCode, const std::string& retChar) {
+    loadCallArgs(baseTemp, paramCode);
+    callReloc(16, 3, "", name);
+    callFinish(retChar, false);
+  }
+  // Evaluate args left to right into consecutive temps (each arg's
+  // own temps go above the args already held). types[i] is the
+  // declared param type for int->float conversion. Returns the base
+  // temp; tempDepth is left at base + len(args).
+  int evalArgs(const std::vector<WaNodePtr>& args,
+               const std::vector<std::string>& types) {
+    int base = tempDepth;
+    for (int i = 0; i < (int)args.size(); i++) {
+      tempDepth = base + i + 1;
+      genExpr(args[i]);
+      if (i < (int)types.size()) convert(args[i]->typ, types[i]);
+      storeTemp(base + i);
+    }
+    tempDepth = base + (int)args.size();
+    return base;
+  }
+  static std::vector<std::string> typesFromCode(const std::string& paramCode) {
+    std::vector<std::string> types;
+    for (char c : paramCode) types.push_back(c == 'f' ? "float" : "int");
+    return types;
+  }
+  // Evaluate args and call a runtime function by mapping-table code.
+  void rtCallExpr(const std::string& name, const std::vector<WaNodePtr>& args,
+                  const std::string& paramCode, const std::string& retChar) {
+    int base = evalArgs(args, typesFromCode(paramCode));
+    callRtAt(name, base, paramCode, retChar, true);
+    tempDepth = base;
+  }
+  void runtimeError(const std::string& msg) {
+    int base = acquireTemp();
+    dataAddr64(cstrData(msg), 0);
+    storeTemp(base);
+    callRtAt("rt_error", base, "i", "v", true);
+    byte(26); byte(0);
+    tempDepth = base;
+  }
+
+
+  // ---------------------------------------------------------- expressions
+  // Result is always i64 on the operand stack (float as bits).
+  void genStrValue(const WaNodePtr& e) {
+    genExpr(e);
+    if (e->typ == "str") return;
+    int base = acquireTemp();
+    storeTemp(base);
+    if (e->typ == "int") callRtAt("rt_int_str", base, "i", "i", true);
+    else if (e->typ == "float") callRtAt("rt_float_str", base, "f", "i", true);
+    else if (e->typ == "bool") callRtAt("rt_bool_str", base, "i", "i", true);
+    else internal("string value of non-scalar type " + e->typ);
+    tempDepth = base;
+  }
+  void genInterp(const WaNodePtr& e) {
+    int acc = acquireTemp();
+    bool first = true;
+    if (e->strs.empty()) {
+      if (e->kids.empty()) {
+        dataAddr64(stringLiteral(""), 0);
+        tempDepth = acc;
+        return;
+      }
+      for (auto& kid : e->kids) {
+        tempDepth = acc + 1;
+        if (kid->kind == "StrLit") dataAddr64(stringLiteral(kid->sval), 0);
+        else genStrValue(kid);
+        if (first) {
+          storeTemp(acc);
+          first = false;
+        } else {
+          storeTemp(acc + 1);
+          tempDepth = acc + 2;
+          callRtAt("rt_str_concat", acc, "ii", "i", true);
+          storeTemp(acc);
+        }
+      }
+    } else {
+      bool aligned = e->kids.size() == e->strs.size();
+      int exprIdx = 0;
+      for (int j = 0; j < (int)e->strs.size(); j++) {
+        const std::string& part = e->strs[j];
+        tempDepth = acc + 1;
+        if (startsWith(part, "t:")) {
+          std::string text = part.substr(2);
+          if (!first && text.empty()) continue;
+          dataAddr64(stringLiteral(text), 0);
+        } else {
+          WaNodePtr sub = aligned ? e->kids[j] : e->kids[exprIdx];
+          exprIdx++;
+          genStrValue(sub);
+        }
+        if (first) {
+          storeTemp(acc);
+          first = false;
+        } else {
+          storeTemp(acc + 1);
+          tempDepth = acc + 2;
+          callRtAt("rt_str_concat", acc, "ii", "i", true);
+          storeTemp(acc);
+        }
+      }
+      if (first) {
+        dataAddr64(stringLiteral(""), 0);
+        storeTemp(acc);
+      }
+    }
+    loadTemp(acc);
+    tempDepth = acc;
+  }
+  void genConstListLit(const WaNodePtr& e) {
+    std::string elem = elemType(e->typ);
+    std::vector<uint8_t> blob;
+    for (auto& item : e->kids) {
+      int64_t v = item->ival;
+      if (item->kind == "FloatLit") v = floatBits(item->fval);
+      else if (elem == "float") v = floatBits((double)item->ival);
+      for (int i = 0; i < 8; i++)
+        blob.push_back((uint8_t)(((uint64_t)v >> (i * 8)) & 255));
+    }
+    std::string blobLabel = addData(std::move(blob));
+    int64_t cap = (int64_t)e->kids.size();
+    if (cap < 4) cap = 4;
+    int base = tempDepth;
+    tempDepth = base + 4;
+    i64Const(cap);
+    storeTemp(base + 1);
+    callRtAt("rt_list_new_noscan", base + 1, "i", "i", true);
+    storeTemp(base);
+    // list.len = n; elems = list.elems
+    loadTemp(base); byte(167); i64Const((int64_t)e->kids.size());
+    byte(55); uleb(3); uleb(0);
+    loadTemp(base); byte(167); byte(41); uleb(3); uleb(16);
+    storeTemp(base + 1);
+    dataAddr64(blobLabel, 0);
+    storeTemp(base + 2);
+    i64Const(0);
+    storeTemp(base + 3);
+    // Copy loop: elems[i] = blob[i].
+    byte(2); byte(64); byte(3); byte(64);
+    loadTemp(base + 3); i64Const((int64_t)e->kids.size()); byte(89);
+    byte(13); uleb(1);
+    loadTemp(base + 1); loadTemp(base + 3); i64Const(8); byte(126);
+    byte(124); byte(167);
+    loadTemp(base + 2); loadTemp(base + 3); i64Const(8); byte(126);
+    byte(124); byte(167);
+    byte(41); uleb(3); uleb(0);
+    byte(55); uleb(3); uleb(0);
+    loadTemp(base + 3); i64Const(1); byte(124);
+    storeTemp(base + 3);
+    byte(12); uleb(0); byte(11); byte(11);
+    loadTemp(base);
+    tempDepth = base;
+  }
+  void genListLit(const WaNodePtr& e) {
+    if (e->kids.size() >= 4 && isConstList(e)) { genConstListLit(e); return; }
+    int64_t cap = (int64_t)e->kids.size();
+    if (cap < 4) cap = 4;
+    std::string elem = elemType(e->typ);
+    if (elem.empty()) elem = "int";
+    int base = acquireTemp();
+    i64Const(cap);
+    storeTemp(base + 1);
+    tempDepth = base + 2;
+    if (isScalarType(elem))
+      callRtAt("rt_list_new_noscan", base + 1, "i", "i", true);
+    else
+      callRtAt("rt_list_new", base + 1, "i", "i", true);
+    storeTemp(base);
+    for (auto& item : e->kids) {
+      tempDepth = base + 2;
+      genExpr(item);
+      convert(item->typ, elem);
+      storeTemp(base + 1);
+      tempDepth = base + 2;
+      callRtAt("rt_list_push", base, "ii", "v", true);
+      byte(26);
+    }
+    loadTemp(base);
+    tempDepth = base;
+  }
+  void genRecordLit(const WaNodePtr& e) {
+    if (!recordIndex.count(e->name)) internal("unknown record " + e->name);
+    WaNodePtr rec = prog.records[recordIndex[e->name]];
+    int base = acquireTemp();
+    i64Const((int64_t)rec->kids.size() * 8);
+    storeTemp(base + 1);
+    i64Const(recordNoscanFlag(rec));
+    storeTemp(base + 2);
+    tempDepth = base + 3;
+    callRtAt("rt_alloc2", base + 1, "ii", "i", true);
+    storeTemp(base);
+    // Zero every field before evaluating values, so a GC during a
+    // field evaluation never scans stale pointers.
+    for (int i = 0; i < (int)rec->kids.size(); i++) {
+      loadTemp(base); byte(167); i64Const(0);
+      byte(55); uleb(3); uleb((int64_t)i * 8);
+    }
+    for (int j = 0; j < (int)e->kids.size(); j++) {
+      std::string fname = j < (int)e->strs.size() ? e->strs[j] : "";
+      int idx = fieldIndex(e->name, fname);
+      tempDepth = base + 1;
+      genExpr(e->kids[j]);
+      convert(e->kids[j]->typ, rec->kids[idx]->decl);
+      byte(33); uleb(tmpLocal());
+      loadTemp(base); byte(167);
+      byte(32); uleb(tmpLocal());
+      byte(55); uleb(3); uleb((int64_t)idx * 8);
+    }
+    loadTemp(base);
+    tempDepth = base;
+  }
+  void genDefaultValue(const std::string& t) {
+    if (t == "str") {
+      dataAddr64(stringLiteral(""), 0);
+    } else if (isListType(t)) {
+      int base = acquireTemp();
+      i64Const(4);
+      storeTemp(base);
+      tempDepth = base + 1;
+      if (isScalarType(elemType(t)))
+        callRtAt("rt_list_new_noscan", base, "i", "i", true);
+      else
+        callRtAt("rt_list_new", base, "i", "i", true);
+      tempDepth = base;
+    } else if (isMapType(t)) {
+      callRtAt("rt_map_new", tempDepth, "", "i", true);
+    } else if (recordIndex.count(t)) {
+      WaNodePtr rec = prog.records[recordIndex[t]];
+      int base = acquireTemp();
+      i64Const((int64_t)rec->kids.size() * 8);
+      storeTemp(base + 1);
+      i64Const(recordNoscanFlag(rec));
+      storeTemp(base + 2);
+      tempDepth = base + 3;
+      callRtAt("rt_alloc2", base + 1, "ii", "i", true);
+      storeTemp(base);
+      for (int i = 0; i < (int)rec->kids.size(); i++) {
+        loadTemp(base); byte(167); i64Const(0);
+        byte(55); uleb(3); uleb((int64_t)i * 8);
+      }
+      loadTemp(base);
+      tempDepth = base;
+    } else {
+      i64Const(0);
+    }
+  }
+  // Stack: [left, right] i64 -> i64 bool.
+  void genIntCompare(const std::string& op) {
+    if (op == "==") byte(81);
+    else if (op == "!=") byte(82);
+    else if (op == "<") byte(83);
+    else if (op == ">") byte(85);
+    else if (op == "<=") byte(87);
+    else byte(89);
+    byte(173);
+  }
+  // Combine acc (left, in temp acc) with right (temp acc+1) for a
+  // non-logic binary node; result stored back to acc.
+  void genBinaryCombine(const WaNodePtr& e, int acc) {
+    const std::string& op = e->name;
+    const std::string& lt = e->kids[0]->typ;
+    const std::string& rt = e->kids[1]->typ;
+    if (lt == "str" && rt == "str") {
+      tempDepth = acc + 2;
+      if (op == "+") {
+        callRtAt("rt_str_concat", acc, "ii", "i", true);
+      } else {
+        callRtAt("rt_str_cmp", acc, "ii", "i", true);
+        i64Const(0);
+        genIntCompare(op);
+      }
+      storeTemp(acc);
+      return;
+    }
+    bool floatOp = lt == "float" || rt == "float";
+    if (floatOp) {
+      if (lt == "int") {
+        loadTemp(acc); convert("int", "float"); storeTemp(acc);
+      }
+      if (rt == "int") {
+        loadTemp(acc + 1); convert("int", "float"); storeTemp(acc + 1);
+      }
+      if (isComparison(op)) {
+        loadTemp(acc); byte(191); loadTemp(acc + 1); byte(191);
+        if (op == "==") byte(97);
+        else if (op == "!=") byte(98);
+        else if (op == "<") byte(99);
+        else if (op == ">") byte(100);
+        else if (op == "<=") byte(101);
+        else byte(102);
+        byte(173);
+        storeTemp(acc);
+        return;
+      }
+      if (op == "/") {
+        loadTemp(acc + 1); i64Const(1); byte(134); byte(80);
+        byte(4); byte(64);
+        depth++;
+        runtimeError("division by zero");
+        depth--;
+        byte(11);
+      }
+      loadTemp(acc); byte(191); loadTemp(acc + 1); byte(191);
+      if (op == "+") byte(160);
+      else if (op == "-") byte(161);
+      else if (op == "*") byte(162);
+      else byte(163);
+      byte(189);
+      storeTemp(acc);
+      return;
+    }
+    if (isComparison(op)) {
+      loadTemp(acc); loadTemp(acc + 1);
+      genIntCompare(op);
+      storeTemp(acc);
+      return;
+    }
+    if (op == "/" || op == "%") {
+      loadTemp(acc + 1); byte(80);
+      byte(4); byte(64);
+      depth++;
+      runtimeError("division by zero");
+      depth--;
+      byte(11);
+      // INT64_MIN / -1 would trap in wasm; native wraps (div) and
+      // gives 0 (mod). Mirror: divisor -1 -> -left or 0.
+      loadTemp(acc + 1); i64Const(-1); byte(81);
+      byte(4); byte(126);
+      depth++;
+      if (op == "%") {
+        i64Const(0);
+      } else {
+        i64Const(0); loadTemp(acc); byte(125);
+      }
+      byte(5);
+      loadTemp(acc); loadTemp(acc + 1);
+      byte(op == "/" ? 127 : 129);
+      depth--;
+      byte(11);
+      storeTemp(acc);
+      return;
+    }
+    loadTemp(acc); loadTemp(acc + 1);
+    if (op == "+") byte(124);
+    else if (op == "-") byte(125);
+    else if (op == "*") byte(126);
+    else internal("unknown binary operator " + op);
+    storeTemp(acc);
+  }
+  void genBinary(const WaNodePtr& e) {
+    std::vector<WaNodePtr> spine;
+    WaNodePtr cur = e;
+    while (cur->kind == "Binary") {
+      spine.push_back(cur);
+      cur = cur->kids[0];
+    }
+    int acc = acquireTemp();
+    tempDepth = acc + 1;
+    genExpr(cur);
+    storeTemp(acc);
+    for (int i = (int)spine.size() - 1; i >= 0; i--) {
+      WaNodePtr node = spine[i];
+      if (node->name == "and" || node->name == "or") {
+        loadTemp(acc); byte(167);
+        byte(4); byte(126);
+        depth++;
+        if (node->name == "and") {
+          tempDepth = acc + 1;
+          genExpr(node->kids[1]);
+          byte(5);
+          i64Const(0);
+        } else {
+          i64Const(1);
+          byte(5);
+          tempDepth = acc + 1;
+          genExpr(node->kids[1]);
+        }
+        depth--;
+        byte(11);
+        storeTemp(acc);
+      } else {
+        tempDepth = acc + 2;
+        genExpr(node->kids[1]);
+        storeTemp(acc + 1);
+        genBinaryCombine(node, acc);
+      }
+    }
+    loadTemp(acc);
+    tempDepth = acc;
+  }
+  void genFieldIndex(const WaNodePtr& e) {
+    std::vector<WaNodePtr> spine;
+    WaNodePtr cur = e;
+    while (cur->kind == "Field" || cur->kind == "Index") {
+      spine.push_back(cur);
+      cur = cur->kids[0];
+    }
+    int acc = acquireTemp();
+    tempDepth = acc + 1;
+    genExpr(cur);
+    storeTemp(acc);
+    for (int i = (int)spine.size() - 1; i >= 0; i--) {
+      WaNodePtr node = spine[i];
+      if (node->kind == "Field") {
+        loadTemp(acc); byte(167);
+        byte(41); uleb(3);
+        uleb((int64_t)fieldIndex(node->kids[0]->typ, node->name) * 8);
+        storeTemp(acc);
+      } else {
+        tempDepth = acc + 2;
+        genExpr(node->kids[1]);
+        storeTemp(acc + 1);
+        if (node->kids[0]->typ == "str") {
+          tempDepth = acc + 2;
+          callRtAt("rt_str_index", acc, "ii", "i", true);
+          storeTemp(acc);
+        } else if (isMapType(node->kids[0]->typ)) {
+          tempDepth = acc + 2;
+          callRtAt("rt_map_get", acc, "ii", "i", true);
+          storeTemp(acc);
+        } else {
+          // Unsigned bounds check: index >= len (covers negative).
+          loadTemp(acc + 1);
+          loadTemp(acc); byte(167); byte(41); uleb(3); uleb(0);
+          byte(90);
+          byte(4); byte(64);
+          depth++;
+          runtimeError("list index out of bounds");
+          depth--;
+          byte(11);
+          loadTemp(acc); byte(167); byte(41); uleb(3); uleb(16);
+          loadTemp(acc + 1); i64Const(8); byte(126); byte(124); byte(167);
+          byte(41); uleb(3); uleb(0);
+          storeTemp(acc);
+        }
+      }
+    }
+    loadTemp(acc);
+    tempDepth = acc;
+  }
+
+  // ---------------------------------------------------------- module map
+  // Module call -> "rtName|paramCode|retChar", mirroring the native
+  // backend's module-call table. math.sqrt/abs/min/max/floor/ceil/
+  // round are inlined in genModuleCall; net/gui/thread/server are
+  // rejected at program level before generation.
+  static std::string moduleRt(const std::string& key) {
+    static const std::map<std::string, const char*> table = {
+        {"fs.read", "rt_fs_read|i|i"},
+        {"fs.write", "rt_fs_write|ii|i"},
+        {"fs.append", "rt_fs_append|ii|i"},
+        {"fs.exists", "rt_fs_exists|i|i"},
+        {"fs.remove", "rt_fs_remove|i|i"},
+        {"fs.list", "rt_fs_list|i|i"},
+        {"fs.readBytes", "rt_fs_read_bytes|i|i"},
+        {"fs.writeBytes", "rt_fs_write_bytes|ii|i"},
+        {"fs.appendBytes", "rt_fs_append_bytes|ii|i"},
+        {"fs.size", "rt_fs_size|i|i"},
+        {"fs.isDir", "rt_fs_is_dir|i|i"},
+        {"fs.mkdir", "rt_fs_mkdir|i|i"},
+        {"fs.join", "rt_fs_join|ii|i"},
+        {"fs.dirname", "rt_fs_dirname|i|i"},
+        {"fs.basename", "rt_fs_basename|i|i"},
+        {"fs.chmod", "rt_fs_chmod|ii|i"},
+        {"math.pow", "rt_pow|ff|f"},
+        {"math.sin", "rt_sin|f|f"},
+        {"math.cos", "rt_cos|f|f"},
+        {"time.now", "rt_time_now||i"},
+        {"time.millis", "rt_time_millis||i"},
+        {"time.sleep", "rt_time_sleep|i|v"},
+        {"time.date", "rt_time_date||i"},
+        {"json.valid", "rt_json_valid|i|i"},
+        {"json.get", "rt_json_get|ii|i"},
+        {"json.getInt", "rt_json_get_int|ii|i"},
+        {"json.getFloat", "rt_json_get_float|ii|f"},
+        {"json.getBool", "rt_json_get_bool|ii|i"},
+        {"json.escape", "rt_json_escape|i|i"},
+        {"json.quote", "rt_json_quote|i|i"},
+        {"str.split", "rt_str_split|ii|i"},
+        {"str.trim", "rt_str_trim|i|i"},
+        {"str.contains", "rt_str_contains|ii|i"},
+        {"str.replace", "rt_str_replace|iii|i"},
+        {"str.upper", "rt_str_upper|i|i"},
+        {"str.lower", "rt_str_lower|i|i"},
+        {"str.startsWith", "rt_str_starts_with|ii|i"},
+        {"str.endsWith", "rt_str_ends_with|ii|i"},
+        {"str.join", "rt_str_join|ii|i"},
+        {"str.byte", "rt_str_byte|ii|i"},
+        {"str.char", "rt_str_char|i|i"},
+        {"str.slice", "rt_str_slice|iii|i"},
+        {"str.indexOf", "rt_str_index_of|ii|i"},
+        {"str.repeat", "rt_str_repeat|ii|i"},
+        {"os.args", "rt_os_args||i"},
+        {"os.exit", "rt_os_exit|i|v"},
+        {"os.env", "rt_os_env|i|i"},
+        {"os.name", "rt_os_name||i"},
+        {"os.err", "rt_os_err|i|v"},
+        {"os.cwd", "rt_os_cwd||i"},
+        {"bit.and", "rt_bit_and|ii|i"},
+        {"bit.or", "rt_bit_or|ii|i"},
+        {"bit.xor", "rt_bit_xor|ii|i"},
+        {"bit.not", "rt_bit_not|i|i"},
+        {"bit.shl", "rt_bit_shl|ii|i"},
+        {"bit.shr", "rt_bit_shr|ii|i"},
+        {"bit.ushr", "rt_bit_ushr|ii|i"},
+        {"gc.collect", "rt_gc_collect||v"},
+        {"gc.liveBytes", "rt_gc_live_bytes||i"},
+        {"gc.heapUsed", "rt_gc_heap_used||i"},
+        {"gc.collections", "rt_gc_collections||i"},
+        {"gc.allocations", "rt_gc_allocations||i"},
+    };
+    auto it = table.find(key);
+    return it == table.end() ? "" : it->second;
+  }
+  // Host import for a raw.host* intrinsic (or sin/cos/pow):
+  // "importName|wasmParamCode|wasmRetChar", j = i32.
+  static std::string hostInfo(const std::string& name) {
+    static const std::map<std::string, const char*> table = {
+        {"hostWrite", "write|jjj|j"},
+        {"hostReadStdin", "read_stdin|jj|j"},
+        {"hostExit", "exit|j|v"},
+        {"hostNowMs", "now_ms||i"},
+        {"hostSleepMs", "sleep_ms|i|v"},
+        {"hostFsOpenRead", "fs_open_read|jj|j"},
+        {"hostFsRead", "fs_read|jjj|j"},
+        {"hostFsOpenWrite", "fs_open_write|jjj|j"},
+        {"hostFsWrite", "fs_write|jjj|j"},
+        {"hostFsClose", "fs_close|j|v"},
+        {"hostFsExists", "fs_exists|jj|j"},
+        {"hostFsRemove", "fs_remove|jj|j"},
+        {"hostFsSize", "fs_size|jj|i"},
+        {"hostFsIsDir", "fs_is_dir|jj|j"},
+        {"hostFsMkdir", "fs_mkdir|jj|j"},
+        {"hostFsList", "fs_list|jjjj|j"},
+        {"hostFsChmod", "fs_chmod|jjj|j"},
+        {"hostArgCount", "arg_count||j"},
+        {"hostArgLen", "arg_len|j|j"},
+        {"hostArgCopy", "arg_copy|jjj|j"},
+        {"hostEnvLen", "env_len|jj|j"},
+        {"hostEnvCopy", "env_copy|jjjj|j"},
+        {"hostCwdCopy", "cwd_copy|jj|j"},
+        {"sin", "sin|f|f"},
+        {"cos", "cos|f|f"},
+        {"pow", "pow|ff|f"},
+    };
+    auto it = table.find(name);
+    return it == table.end() ? "" : it->second;
+  }
+  static std::string split3(const std::string& s, int idx) {
+    size_t first = s.find('|');
+    size_t second = s.find('|', first + 1);
+    if (idx == 0) return s.substr(0, first);
+    if (idx == 1) return s.substr(first + 1, second - first - 1);
+    return s.substr(second + 1);
+  }
+  static std::string moduleKey(const WaNodePtr& e) {
+    if (!e->sval.empty()) return e->name + "." + e->sval;
+    return e->name;
+  }
+  static std::string moduleConstName(const WaNodePtr& e) {
+    if (!e->sval.empty()) return e->sval;
+    size_t dot = e->name.find('.');
+    if (dot != std::string::npos) return e->name.substr(dot + 1);
+    return e->name;
+  }
+  // float -> int with native cvttsd2si edge semantics: NaN and
+  // overflow above INT64_MAX give INT64_MIN (wasm trunc_sat would
+  // give 0 / INT64_MAX); negative overflow saturates to INT64_MIN
+  // in both. Stack: [float bits] -> [int].
+  void genFloatToInt() {
+    int base = acquireTemp();
+    storeTemp(base);
+    loadTemp(base); byte(191);
+    byte(252); uleb(6);
+    storeTemp(base + 1);
+    // Invalid if NaN (x != x) or x >= 2^63.
+    loadTemp(base); byte(191); loadTemp(base); byte(191); byte(98);
+    loadTemp(base); byte(191);
+    i64Const(4890909195324358656LL); byte(191); byte(102);
+    byte(114);
+    byte(4); byte(126);
+    depth++;
+    i64Const(INT64_MIN);
+    byte(5);
+    loadTemp(base + 1);
+    depth--;
+    byte(11);
+    tempDepth = base;
+  }
+  void genCall(const WaNodePtr& e) {
+    const std::string& name = e->name;
+    if (name == "len") {
+      genExpr(e->kids[0]);
+      byte(167); byte(41); uleb(3); uleb(0);
+      return;
+    }
+    if (name == "lastError") {
+      callRtAt("rt_last_error", tempDepth, "", "i", false);
+      return;
+    }
+    if (name == "map") {
+      callRtAt("rt_map_new", tempDepth, "", "i", true);
+      return;
+    }
+    if (name == "has" || name == "erase") {
+      rtCallExpr(name == "has" ? "rt_map_has" : "rt_map_erase", e->kids, "ii",
+                 "i");
+      return;
+    }
+    if (name == "keys") {
+      rtCallExpr("rt_map_keys", e->kids, "i", "i");
+      return;
+    }
+    if (name == "sort") {
+      int base = acquireTemp();
+      tempDepth = base + 2;
+      genExpr(e->kids[0]);
+      storeTemp(base);
+      std::string ek = elemType(e->kids[0]->typ);
+      int kind = ek == "float" ? 1 : ek == "str" ? 2 : 0;
+      i64Const(kind);
+      storeTemp(base + 1);
+      tempDepth = base + 2;
+      callRtAt("rt_list_sort", base, "ii", "v", true);
+      tempDepth = base;
+      return;
+    }
+    if (name == "push") {
+      std::vector<std::string> types = {e->kids[0]->typ,
+                                        elemType(e->kids[0]->typ)};
+      int base = evalArgs(e->kids, types);
+      callRtAt("rt_list_push", base, "ii", "v", true);
+      tempDepth = base;
+      return;
+    }
+    if (name == "int" || name == "float" || name == "str") {
+      const std::string& from = e->kids[0]->typ;
+      if (name == "int" && from == "str") {
+        rtCallExpr("rt_parse_int", e->kids, "i", "i");
+        return;
+      }
+      if (name == "float" && from == "str") {
+        rtCallExpr("rt_parse_float", e->kids, "i", "f");
+        return;
+      }
+      if (name == "str" && from != "str") {
+        genStrValue(e->kids[0]);
+        return;
+      }
+      genExpr(e->kids[0]);
+      if (name == "int" && from == "float") genFloatToInt();
+      else if (name == "float" && from == "int") convert("int", "float");
+      return;
+    }
+    if (!funcIndex.count(name)) internal("unknown function " + name);
+    WaNodePtr fn = prog.funcs[funcIndex[name]];
+    int paramCount = funcParamCount(fn);
+    std::vector<std::string> types;
+    std::string code;
+    for (int i = 0; i < paramCount; i++) {
+      types.push_back(fn->kids[i]->decl);
+      code += typeChar(fn->kids[i]->decl);
+    }
+    int base = evalArgs(e->kids, types);
+    callFuncAt(name, base, code, typeChar(fn->decl));
+    tempDepth = base;
+  }
+  void genModuleCall(const WaNodePtr& e) {
+    std::string key = moduleKey(e);
+    if (e->name == "raw" || startsWith(e->name, "raw.")) {
+      genRawCall(e);
+      return;
+    }
+    if (key == "math.sqrt") {
+      genExpr(e->kids[0]);
+      convert(e->kids[0]->typ, "float");
+      byte(191); byte(159); byte(189);
+      return;
+    }
+    if (key == "math.abs") {
+      if (e->typ == "float") {
+        genExpr(e->kids[0]);
+        i64Const(INT64_MAX);
+        byte(131);
+        return;
+      }
+      int base = acquireTemp();
+      tempDepth = base + 1;
+      genExpr(e->kids[0]);
+      storeTemp(base);
+      loadTemp(base); i64Const(0); byte(83);
+      byte(4); byte(126);
+      depth++;
+      i64Const(0); loadTemp(base); byte(125);
+      byte(5);
+      loadTemp(base);
+      depth--;
+      byte(11);
+      tempDepth = base;
+      return;
+    }
+    if (key == "math.min" || key == "math.max") {
+      int base = evalArgs(e->kids, {e->typ, e->typ});
+      if (e->typ == "float") {
+        // Mirror x86 minsd/maxsd: the second operand wins unless
+        // the first is strictly smaller (min) / larger (max), so
+        // NaN in either operand and signed zeros both yield b.
+        // Wasm f64.min/max propagate NaN instead.
+        loadTemp(base + 1);
+        loadTemp(base);
+        loadTemp(base); byte(191); loadTemp(base + 1); byte(191);
+        byte(key == "math.min" ? 99 : 100);
+        byte(69); byte(27);
+        tempDepth = base;
+        return;
+      }
+      loadTemp(base); loadTemp(base + 1);
+      loadTemp(base); loadTemp(base + 1);
+      byte(key == "math.min" ? 83 : 85);
+      byte(27);
+      tempDepth = base;
+      return;
+    }
+    if (key == "math.floor" || key == "math.ceil" || key == "math.round") {
+      genExpr(e->kids[0]);
+      convert(e->kids[0]->typ, "float");
+      byte(191);
+      byte(key == "math.floor" ? 156 : key == "math.ceil" ? 155 : 158);
+      byte(189);
+      genFloatToInt();
+      return;
+    }
+    std::string info = moduleRt(key);
+    if (info.empty()) {
+      if (startsWith(key, "net.") || startsWith(key, "gui.") ||
+          startsWith(key, "thread.") || startsWith(key, "server.")) {
+        std::string mod = key.substr(0, key.find('.'));
+        fail(e->file, e->line, e->col,
+             "module '" + mod + "' is not supported on the wasm target",
+             sourceLineOf(e->file, e->line));
+      }
+      internal("unmapped module call " + key);
+    }
+    rtCallExpr(split3(info, 0), e->kids, split3(info, 1), split3(info, 2));
+  }
+
+  // ---------------------------------------------------------- raw calls
+  // Runtime-only intrinsics (emit-runtime). Stubs that must never be
+  // called on wasm (syscall/call/callPtr/cloneCall/funcAddr/
+  // sigRestorer/vehHandler/winThreadEntry) evaluate their arguments
+  // for side effects where that is meaningful, then return 0
+  // (cloneCall/syscall return -1, their error value).
+  void genRawCall(const WaNodePtr& e) {
+    std::string fn = e->sval;
+    if (fn.empty() && startsWith(e->name, "raw.")) fn = e->name.substr(4);
+    if (fn == "load8" || fn == "load16" || fn == "load32" || fn == "load64") {
+      genExpr(e->kids[0]);
+      byte(167);
+      if (fn == "load8") { byte(49); uleb(0); }
+      else if (fn == "load16") { byte(51); uleb(1); }
+      else if (fn == "load32") { byte(53); uleb(2); }
+      else { byte(41); uleb(3); }
+      uleb(0);
+      return;
+    }
+    if (fn == "store8" || fn == "store16" || fn == "store32" ||
+        fn == "store64") {
+      int base = acquireTemp();
+      tempDepth = base + 1;
+      genExpr(e->kids[0]);
+      storeTemp(base);
+      tempDepth = base + 1;
+      genExpr(e->kids[1]);
+      byte(33); uleb(tmpLocal());
+      loadTemp(base); byte(167);
+      byte(32); uleb(tmpLocal());
+      if (fn == "store8") { byte(60); uleb(0); }
+      else if (fn == "store16") { byte(61); uleb(1); }
+      else if (fn == "store32") { byte(62); uleb(2); }
+      else { byte(55); uleb(3); }
+      uleb(0);
+      i64Const(0);
+      tempDepth = base;
+      return;
+    }
+    if (fn == "band" || fn == "bor" || fn == "bxor" || fn == "shl" ||
+        fn == "shr" || fn == "ushr") {
+      int base = evalArgs(e->kids, {"int", "int"});
+      loadTemp(base); loadTemp(base + 1);
+      byte(fn == "band" ? 131 : fn == "bor" ? 132 : fn == "bxor" ? 133
+           : fn == "shl" ? 134 : fn == "shr" ? 135 : 136);
+      tempDepth = base;
+      return;
+    }
+    if (fn == "bnot") {
+      genExpr(e->kids[0]);
+      i64Const(-1);
+      byte(133);
+      return;
+    }
+    if (fn == "addr") {
+      WaNodePtr a0 = e->kids[0];
+      if (a0->kind == "Ident" && isGlobalSym(a0->sym, a0->name)) {
+        // Address of the global's slot (raw.addr(gAllocLockOwner)).
+        dataAddr64("globals", (int64_t)globalIdxOf(a0->sym, a0->name) * 8);
+      } else {
+        // Address of a string value is the value itself
+        // (raw.addr(s), raw.addr(caughtErr)); same for a literal.
+        genExpr(a0);
+      }
+      return;
+    }
+    if (fn == "toStr" || fn == "bitsFloat") {
+      genExpr(e->kids[0]);
+      return;
+    }
+    if (fn == "floatBits") {
+      genExpr(e->kids[0]);
+      if (e->kids[0]->typ == "int") convert("int", "float");
+      return;
+    }
+    if (fn == "tryEnter") {
+      genExpr(e->kids[0]);
+      byte(26);
+      i64Const(0);
+      return;
+    }
+    if (fn == "throw") {
+      genExpr(e->kids[0]);
+      byte(26);
+      i32Const(1);
+      byte(36); uleb(1);
+      i64Const(0);
+      failCheck();
+      return;
+    }
+    if (fn == "gcCollect") {
+      int base = tempDepth;
+      tempDepth = base + 3;
+      byte(35); uleb(0); byte(173);
+      storeTemp(base);
+      dataAddr64("globals", 0);
+      storeTemp(base + 1);
+      i64Const((int64_t)prog.globals.size());
+      storeTemp(base + 2);
+      callFuncAt("gcCollectFrom", base, "iii", "v");
+      tempDepth = base;
+      return;
+    }
+    if (fn == "tid") { i64Const(1); return; }
+    if (fn == "cas") {
+      // Single-thread compare-exchange returning the old value.
+      int base = evalArgs(e->kids, {"int", "int", "int"});
+      loadTemp(base); byte(167); byte(41); uleb(3); uleb(0);
+      storeTemp(base + 3);
+      loadTemp(base + 3); loadTemp(base + 1); byte(81);
+      byte(4); byte(64);
+      depth++;
+      loadTemp(base); byte(167); loadTemp(base + 2);
+      byte(55); uleb(3); uleb(0);
+      depth--;
+      byte(11);
+      loadTemp(base + 3);
+      tempDepth = base;
+      return;
+    }
+    if (fn == "atomicAdd") {
+      int base = evalArgs(e->kids, {"int", "int"});
+      loadTemp(base); byte(167); byte(41); uleb(3); uleb(0);
+      storeTemp(base + 2);
+      loadTemp(base); byte(167);
+      loadTemp(base + 2); loadTemp(base + 1); byte(124);
+      byte(55); uleb(3); uleb(0);
+      loadTemp(base + 2);
+      tempDepth = base;
+      return;
+    }
+    if (fn == "fence" || fn == "pause") {
+      byte(1);
+      i64Const(0);
+      return;
+    }
+    if (fn == "sinX87" || fn == "cosX87" || fn == "powX87") {
+      std::string hostName =
+          fn == "cosX87" ? "cos" : fn == "powX87" ? "pow" : "sin";
+      std::string info = hostInfo(hostName);
+      int base = evalArgs(e->kids, typesFromCode(split3(info, 1)));
+      callImportAt(split3(info, 0), base, split3(info, 1), split3(info, 2));
+      tempDepth = base;
+      return;
+    }
+    if (fn == "hostMemGrow") {
+      genExpr(e->kids[0]);
+      byte(167); byte(64); byte(0); byte(172);
+      return;
+    }
+    if (fn == "hostMemSize") {
+      byte(63); byte(0); byte(173);
+      return;
+    }
+    if (startsWith(fn, "host")) {
+      std::string info = hostInfo(fn);
+      if (info.empty()) internal("unmapped raw intrinsic " + fn);
+      int base = evalArgs(e->kids, typesFromCode(split3(info, 1)));
+      callImportAt(split3(info, 0), base, split3(info, 1), split3(info, 2));
+      tempDepth = base;
+      if (fn == "hostExit") {
+        // The host throws; never fall through if it returns.
+        byte(26); byte(0);
+        i64Const(0);
+      }
+      return;
+    }
+    if (fn == "funcAddr" || fn == "sigRestorer" || fn == "vehHandler" ||
+        fn == "winThreadEntry") {
+      i64Const(0);
+      return;
+    }
+    if (fn == "syscall" || fn == "call" || fn == "callPtr" ||
+        fn == "cloneCall") {
+      for (auto& kid : e->kids) {
+        if (kid->kind != "StrLit") {
+          genExpr(kid);
+          byte(26);
+        }
+      }
+      i64Const(fn == "syscall" || fn == "cloneCall" ? -1 : 0);
+      return;
+    }
+    internal("unmapped raw intrinsic " + fn);
+  }
+  void genExpr(const WaNodePtr& e) {
+    genDepth++;
+    if (genDepth > 8192) internal("expression nested too deeply");
+    if (e->kind == "IntLit") {
+      i64Const(e->ival);
+    } else if (e->kind == "FloatLit") {
+      i64Const(floatBits(e->fval));
+    } else if (e->kind == "BoolLit") {
+      i64Const(e->ival != 0 ? 1 : 0);
+    } else if (e->kind == "StrLit") {
+      dataAddr64(stringLiteral(e->sval), 0);
+    } else if (e->kind == "Interp") {
+      genInterp(e);
+    } else if (e->kind == "Ident") {
+      loadSym(e->sym, e->name);
+    } else if (e->kind == "Ask") {
+      int base = acquireTemp();
+      if (e->kids.empty()) {
+        if (!e->sval.empty()) dataAddr64(stringLiteral(e->sval), 0);
+        else i64Const(0);
+        storeTemp(base);
+      } else {
+        tempDepth = base + 1;
+        genExpr(e->kids[0]);
+        storeTemp(base);
+      }
+      tempDepth = base + 1;
+      callRtAt("rt_ask", base, "i", "i", true);
+      tempDepth = base;
+    } else if (e->kind == "ListLit") {
+      genListLit(e);
+    } else if (e->kind == "RecordLit") {
+      genRecordLit(e);
+    } else if (e->kind == "Field" || e->kind == "Index") {
+      genFieldIndex(e);
+    } else if (e->kind == "Unary") {
+      if (e->name == "not") {
+        genExpr(e->kids[0]);
+        byte(80); byte(173);
+      } else if (e->typ == "float") {
+        genExpr(e->kids[0]);
+        i64Const(INT64_MIN);
+        byte(133);
+      } else {
+        i64Const(0);
+        genExpr(e->kids[0]);
+        byte(125);
+      }
+    } else if (e->kind == "Binary") {
+      genBinary(e);
+    } else if (e->kind == "Cond") {
+      genExpr(e->kids[0]);
+      byte(167);
+      byte(4); byte(126);
+      depth++;
+      genExpr(e->kids[1]);
+      convert(e->kids[1]->typ, e->typ);
+      byte(5);
+      genExpr(e->kids[2]);
+      convert(e->kids[2]->typ, e->typ);
+      depth--;
+      byte(11);
+    } else if (e->kind == "Call") {
+      genCall(e);
+    } else if (e->kind == "ModuleCall") {
+      genModuleCall(e);
+    } else if (e->kind == "ModuleConst") {
+      if (moduleConstName(e) == "PI") i64Const(floatBits(3.141592653589793));
+      else i64Const(floatBits(2.718281828459045));
+    } else {
+      internal("unknown expression kind " + e->kind);
+    }
+    genDepth--;
+  }
+
+  // ---------------------------------------------------------- statements
+  void popTrys(int n) {
+    for (int i = 0; i < n; i++) {
+      callRtAt("rt_try_pop", tempDepth, "", "v", false);
+      byte(26);
+    }
+  }
+  // Compound operation: old in temp base, rhs in temp base+1,
+  // result left on the stack. Mirrors the native compound op.
+  void genCompoundOp(const std::string& op, const std::string& targetType,
+                     const std::string& rhsType, int base) {
+    if (targetType == "str") {
+      tempDepth = base + 2;
+      callRtAt("rt_str_concat", base, "ii", "i", true);
+      return;
+    }
+    if (targetType == "float") {
+      if (rhsType == "int") {
+        loadTemp(base + 1); convert("int", "float"); storeTemp(base + 1);
+      }
+      if (op == "/") {
+        if (rhsType == "float") {
+          loadTemp(base + 1); i64Const(1); byte(134); byte(80);
+        } else {
+          loadTemp(base + 1); byte(80);
+        }
+        byte(4); byte(64);
+        depth++;
+        runtimeError("division by zero");
+        depth--;
+        byte(11);
+      }
+      loadTemp(base); byte(191); loadTemp(base + 1); byte(191);
+      byte(op == "+" ? 160 : op == "-" ? 161 : op == "*" ? 162 : 163);
+      byte(189);
+      return;
+    }
+    if (op == "/") {
+      loadTemp(base + 1); byte(80);
+      byte(4); byte(64);
+      depth++;
+      runtimeError("division by zero");
+      depth--;
+      byte(11);
+      loadTemp(base + 1); i64Const(-1); byte(81);
+      byte(4); byte(126);
+      depth++;
+      i64Const(0); loadTemp(base); byte(125);
+      byte(5);
+      loadTemp(base); loadTemp(base + 1); byte(127);
+      depth--;
+      byte(11);
+      return;
+    }
+    loadTemp(base); loadTemp(base + 1);
+    if (op == "+") byte(124);
+    else if (op == "-") byte(125);
+    else if (op == "*") byte(126);
+    else internal("unknown compound operator " + op);
+  }
+  void genAssign(const WaNodePtr& s) {
+    WaNodePtr t = s->kids[0], v = s->kids[1];
+    if (t->kind == "Ident") {
+      genExpr(v);
+      convert(v->typ, t->typ);
+      storeSym(t->sym, t->name);
+      return;
+    }
+    if (t->kind == "Field") {
+      int base = acquireTemp();
+      tempDepth = base + 1;
+      genExpr(t->kids[0]);
+      storeTemp(base);
+      tempDepth = base + 1;
+      genExpr(v);
+      convert(v->typ, t->typ);
+      byte(33); uleb(tmpLocal());
+      loadTemp(base); byte(167);
+      byte(32); uleb(tmpLocal());
+      byte(55); uleb(3);
+      uleb((int64_t)fieldIndex(t->kids[0]->typ, t->name) * 8);
+      tempDepth = base;
+      return;
+    }
+    if (t->kind == "Index" && isMapType(t->kids[0]->typ)) {
+      std::vector<std::string> types = {t->kids[0]->typ, "str", t->typ};
+      std::vector<WaNodePtr> args = {t->kids[0], t->kids[1], v};
+      int base = evalArgs(args, types);
+      callRtAt("rt_map_set", base, "iii", "v", true);
+      byte(26);
+      tempDepth = base;
+      return;
+    }
+    if (t->kind == "Index") {
+      int base = tempDepth;
+      tempDepth = base + 1;
+      genExpr(t->kids[0]);
+      storeTemp(base);
+      tempDepth = base + 2;
+      genExpr(t->kids[1]);
+      storeTemp(base + 1);
+      tempDepth = base + 2;
+      genExpr(v);
+      convert(v->typ, t->typ);
+      storeTemp(base + 2);
+      loadTemp(base + 1);
+      loadTemp(base); byte(167); byte(41); uleb(3); uleb(0);
+      byte(90);
+      byte(4); byte(64);
+      depth++;
+      runtimeError("list index out of bounds");
+      depth--;
+      byte(11);
+      loadTemp(base); byte(167); byte(41); uleb(3); uleb(16);
+      loadTemp(base + 1); i64Const(8); byte(126); byte(124); byte(167);
+      loadTemp(base + 2);
+      byte(55); uleb(3); uleb(0);
+      tempDepth = base;
+      return;
+    }
+    internal("bad assignment target");
+  }
+  void genCompoundAssign(const WaNodePtr& s) {
+    std::string op = normOp(s->name);
+    WaNodePtr t = s->kids[0], v = s->kids[1];
+    if (t->kind == "Ident") {
+      // Native evaluates the rhs first, then loads the old value.
+      int base = tempDepth;
+      tempDepth = base + 2;
+      genExpr(v);
+      storeTemp(base + 1);
+      loadSym(t->sym, t->name);
+      storeTemp(base);
+      genCompoundOp(op, t->typ, v->typ, base);
+      storeSym(t->sym, t->name);
+      tempDepth = base;
+      return;
+    }
+    if (t->kind == "Field") {
+      int base = tempDepth;
+      tempDepth = base + 1;
+      genExpr(t->kids[0]);
+      storeTemp(base + 2);
+      tempDepth = base + 3;
+      genExpr(v);
+      storeTemp(base + 1);
+      int64_t off = (int64_t)fieldIndex(t->kids[0]->typ, t->name) * 8;
+      loadTemp(base + 2); byte(167); byte(41); uleb(3); uleb(off);
+      storeTemp(base);
+      genCompoundOp(op, t->typ, v->typ, base);
+      byte(33); uleb(tmpLocal());
+      loadTemp(base + 2); byte(167);
+      byte(32); uleb(tmpLocal());
+      byte(55); uleb(3); uleb(off);
+      tempDepth = base;
+      return;
+    }
+    if (t->kind == "Index" && isMapType(t->kids[0]->typ)) {
+      int base = tempDepth;
+      tempDepth = base + 1;
+      genExpr(t->kids[0]);
+      storeTemp(base);
+      tempDepth = base + 2;
+      genExpr(t->kids[1]);
+      storeTemp(base + 1);
+      tempDepth = base + 4;
+      callRtAt("rt_map_get", base, "ii", "i", true);
+      storeTemp(base + 2);
+      tempDepth = base + 4;
+      genExpr(v);
+      storeTemp(base + 3);
+      genCompoundOp(op, t->typ, v->typ, base + 2);
+      storeTemp(base + 2);
+      tempDepth = base + 3;
+      callRtAt("rt_map_set", base, "iii", "v", true);
+      byte(26);
+      tempDepth = base;
+      return;
+    }
+    if (t->kind == "Index") {
+      // Native evaluates obj, index, rhs, then bounds-checks and
+      // loads the old element.
+      int base = tempDepth;
+      tempDepth = base + 1;
+      genExpr(t->kids[0]);
+      storeTemp(base);
+      tempDepth = base + 2;
+      genExpr(t->kids[1]);
+      storeTemp(base + 1);
+      tempDepth = base + 4;
+      genExpr(v);
+      storeTemp(base + 3);
+      loadTemp(base + 1);
+      loadTemp(base); byte(167); byte(41); uleb(3); uleb(0);
+      byte(90);
+      byte(4); byte(64);
+      depth++;
+      runtimeError("list index out of bounds");
+      depth--;
+      byte(11);
+      loadTemp(base); byte(167); byte(41); uleb(3); uleb(16);
+      loadTemp(base + 1); i64Const(8); byte(126); byte(124); byte(167);
+      byte(41); uleb(3); uleb(0);
+      storeTemp(base + 2);
+      genCompoundOp(op, t->typ, v->typ, base + 2);
+      byte(33); uleb(tmpLocal());
+      loadTemp(base); byte(167); byte(41); uleb(3); uleb(16);
+      loadTemp(base + 1); i64Const(8); byte(126); byte(124); byte(167);
+      byte(32); uleb(tmpLocal());
+      byte(55); uleb(3); uleb(0);
+      tempDepth = base;
+      return;
+    }
+    internal("bad compound assignment target");
+  }
+  void genBlock(const std::vector<WaNodePtr>& body) {
+    for (auto& s : body) genStmt(s);
+  }
+  void genIfChain(const WaNodePtr& cond, const std::vector<WaNodePtr>& thenBody,
+                  const std::vector<WaNodePtr>& markers, int idx) {
+    genExpr(cond);
+    byte(167);
+    byte(4); byte(64);
+    depth++;
+    genBlock(thenBody);
+    if (idx < (int)markers.size()) {
+      byte(5);
+      WaNodePtr m = markers[idx];
+      if (m->kind == "ElseIf")
+        genIfChain(m->kids[0], bodyFrom(m, 1), markers, idx + 1);
+      else
+        genBlock(m->kids);
+    }
+    depth--;
+    byte(11);
+  }
+  void genIf(const WaNodePtr& s) {
+    std::vector<WaNodePtr> thenBody, markers;
+    for (int i = 1; i < (int)s->kids.size(); i++) {
+      if (s->kids[i]->kind == "ElseIf" || s->kids[i]->kind == "Else")
+        markers.push_back(s->kids[i]);
+      else
+        thenBody.push_back(s->kids[i]);
+    }
+    genIfChain(s->kids[0], thenBody, markers, 0);
+  }
+  void pushLoop(int breakDepth, int contDepth) {
+    loopBreak.push_back(breakDepth);
+    loopCont.push_back(contDepth);
+    loopTry.push_back(tryDepth);
+  }
+  void popLoop() {
+    loopBreak.pop_back();
+    loopCont.pop_back();
+    loopTry.pop_back();
+  }
+  void genWhile(const WaNodePtr& s) {
+    auto body = bodyFrom(s, 1);
+    byte(2); byte(64);
+    depth++;
+    int breakDepth = depth;
+    byte(3); byte(64);
+    depth++;
+    int contDepth = depth;
+    genExpr(s->kids[0]);
+    byte(80); byte(173); byte(167);
+    byte(13); uleb(depth - breakDepth);
+    pushLoop(breakDepth, contDepth);
+    genBlock(body);
+    popLoop();
+    byte(12); uleb(depth - contDepth);
+    depth--;
+    byte(11);
+    depth--;
+    byte(11);
+  }
+  void genForRange(const WaNodePtr& s) {
+    auto body = bodyFrom(s, 2);
+    genExpr(s->kids[0]);
+    storeSym(s->sym, s->name);
+    genExpr(s->kids[1]);
+    storeSym(loopHidden(s, "$end"), "$end");
+    bool inclusive = s->a == 1;
+    byte(2); byte(64);
+    depth++;
+    int breakDepth = depth;
+    byte(3); byte(64);
+    depth++;
+    int loopDepth = depth;
+    loadSym(s->sym, s->name);
+    loadSym(loopHidden(s, "$end"), "$end");
+    byte(inclusive ? 85 : 89);
+    byte(13); uleb(depth - breakDepth);
+    byte(2); byte(64);
+    depth++;
+    int contDepth = depth;
+    pushLoop(breakDepth, contDepth);
+    genBlock(body);
+    popLoop();
+    depth--;
+    byte(11);
+    if (inclusive) {
+      // Break before incrementing past INT64_MAX.
+      loadSym(s->sym, s->name);
+      loadSym(loopHidden(s, "$end"), "$end");
+      byte(81);
+      byte(13); uleb(depth - breakDepth);
+    }
+    loadSym(s->sym, s->name);
+    i64Const(1); byte(124);
+    storeSym(s->sym, s->name);
+    byte(12); uleb(depth - loopDepth);
+    depth--;
+    byte(11);
+    depth--;
+    byte(11);
+  }
+  void genForList(const WaNodePtr& s) {
+    auto body = bodyFrom(s, 1);
+    genExpr(s->kids[0]);
+    if (isMapType(s->kids[0]->typ)) {
+      int base = acquireTemp();
+      storeTemp(base);
+      tempDepth = base + 1;
+      callRtAt("rt_map_keys", base, "i", "i", true);
+      tempDepth = base;
+    }
+    storeSym(loopHidden(s, "$list"), "$list");
+    i64Const(0);
+    storeSym(loopHidden(s, "$index"), "$index");
+    byte(2); byte(64);
+    depth++;
+    int breakDepth = depth;
+    byte(3); byte(64);
+    depth++;
+    int loopDepth = depth;
+    // Length and elems are re-read every iteration (native only
+    // hoists them when the body cannot call, hence cannot mutate).
+    loadSym(loopHidden(s, "$index"), "$index");
+    loadSym(loopHidden(s, "$list"), "$list");
+    byte(167); byte(41); uleb(3); uleb(0);
+    byte(90);
+    byte(13); uleb(depth - breakDepth);
+    loadSym(loopHidden(s, "$list"), "$list");
+    byte(167); byte(41); uleb(3); uleb(16);
+    loadSym(loopHidden(s, "$index"), "$index");
+    i64Const(8); byte(126); byte(124); byte(167);
+    byte(41); uleb(3); uleb(0);
+    storeSym(s->sym, s->name);
+    byte(2); byte(64);
+    depth++;
+    int contDepth = depth;
+    pushLoop(breakDepth, contDepth);
+    genBlock(body);
+    popLoop();
+    depth--;
+    byte(11);
+    loadSym(loopHidden(s, "$index"), "$index");
+    i64Const(1); byte(124);
+    storeSym(loopHidden(s, "$index"), "$index");
+    byte(12); uleb(depth - loopDepth);
+    depth--;
+    byte(11);
+    depth--;
+    byte(11);
+  }
+  void genTry(const WaNodePtr& s) {
+    std::vector<WaNodePtr> tryBody, elseBody;
+    for (auto& kid : s->kids) {
+      if (kid->kind == "Else") elseBody = kid->kids;
+      else tryBody.push_back(kid);
+    }
+    int frameSlot = tryFrameBase + s->b * 8;
+    int base = acquireTemp();
+    byte(32); uleb(fpLocal()); i32Const((int64_t)frameSlot * 8); byte(106);
+    byte(173);
+    storeTemp(base);
+    tempDepth = base + 1;
+    callRtAt("rt_try_enter", base, "i", "i", false);
+    byte(26);
+    tempDepth = base;
+    byte(2); byte(64);
+    depth++;
+    int doneDepth = depth;
+    byte(2); byte(64);
+    depth++;
+    int catchDepth = depth;
+    catchDepths.push_back(catchDepth);
+    tryDepth++;
+    genBlock(tryBody);
+    tryDepth--;
+    catchDepths.pop_back();
+    popTrys(1);
+    byte(12); uleb(depth - doneDepth);
+    depth--;
+    byte(11);
+    // Handler: throwTo already restored the try chain; do not pop.
+    i32Const(0);
+    byte(36); uleb(1);
+    int base2 = tempDepth;
+    callRtAt("rt_last_error", base2, "", "i", false);
+    storeSym(s->sym, s->name);
+    callRtAt("rt_clear_error", base2, "", "v", false);
+    byte(26);
+    genBlock(elseBody);
+    depth--;
+    byte(11);
+  }
+  static bool isBuiltinName(const std::string& name) {
+    return name == "len" || name == "map" || name == "has" || name == "erase" ||
+           name == "keys" || name == "sort" || name == "push" || name == "int" ||
+           name == "float" || name == "str" || name == "lastError";
+  }
+  void genRet(const WaNodePtr& s) {
+    if (!inEntry && tryDepth == 0 && !s->kids.empty() &&
+        s->kids[0]->kind == "Call" && !isBuiltinName(s->kids[0]->name) &&
+        funcIndex.count(s->kids[0]->name)) {
+      WaNodePtr callee = prog.funcs[funcIndex[s->kids[0]->name]];
+      int paramCount = funcParamCount(callee);
+      if ((int)s->kids[0]->kids.size() == paramCount &&
+          typeChar(callee->decl) == typeChar(returnType)) {
+        std::vector<std::string> types;
+        std::string code;
+        for (int i = 0; i < paramCount; i++) {
+          types.push_back(callee->kids[i]->decl);
+          code += typeChar(callee->kids[i]->decl);
+        }
+        int base = evalArgs(s->kids[0]->kids, types);
+        loadCallArgs(base, code);
+        restoreFrame();
+        callReloc(18, 0, "f:" + s->kids[0]->name, "");
+        tempDepth = base;
+        return;
+      }
+    }
+    if (!s->kids.empty()) {
+      genExpr(s->kids[0]);
+      if (!inEntry) convert(s->kids[0]->typ, returnType);
+    } else {
+      i64Const(0);
+    }
+    byte(33); uleb(tmpLocal());
+    popTrys(tryDepth);
+    restoreFrame();
+    if (inEntry) {
+      byte(32); uleb(tmpLocal()); byte(167);
+    } else if (returnType == "float") {
+      byte(32); uleb(tmpLocal()); byte(191);
+    } else if (returnType != "void") {
+      byte(32); uleb(tmpLocal());
+    }
+    byte(15);
+  }
+  void genStmt(const WaNodePtr& s) {
+    if (s->kind == "VarDecl") {
+      std::string declType = s->decl;
+      if (declType.empty() || declType == "unknown") {
+        if (!s->kids.empty()) declType = s->kids[0]->typ;
+      }
+      if (!s->kids.empty()) {
+        genExpr(s->kids[0]);
+        convert(s->kids[0]->typ, declType);
+      } else {
+        genDefaultValue(declType);
+      }
+      storeSym(s->sym, s->name);
+    } else if (s->kind == "Assign") {
+      genAssign(s);
+    } else if (s->kind == "CompoundAssign") {
+      genCompoundAssign(s);
+    } else if (s->kind == "Out") {
+      if (s->kids.empty()) {
+        callRtAt("rt_out_nl", tempDepth, "", "v", true);
+        byte(26);
+      } else {
+        int base = acquireTemp();
+        tempDepth = base + 1;
+        genExpr(s->kids[0]);
+        storeTemp(base);
+        tempDepth = base + 1;
+        if (s->kids[0]->typ == "int")
+          callRtAt("rt_out_int", base, "i", "v", true);
+        else if (s->kids[0]->typ == "float")
+          callRtAt("rt_out_float", base, "f", "v", true);
+        else if (s->kids[0]->typ == "bool")
+          callRtAt("rt_out_bool", base, "i", "v", true);
+        else if (s->kids[0]->typ == "str")
+          callRtAt("rt_out_str", base, "i", "v", true);
+        else
+          internal("out of unsupported type " + s->kids[0]->typ);
+        byte(26);
+        tempDepth = base;
+      }
+    } else if (s->kind == "ExprStmt") {
+      if (!s->kids.empty()) {
+        genExpr(s->kids[0]);
+        byte(26);
+      }
+    } else if (s->kind == "If") {
+      genIf(s);
+    } else if (s->kind == "While") {
+      genWhile(s);
+    } else if (s->kind == "ForRange") {
+      genForRange(s);
+    } else if (s->kind == "ForList") {
+      genForList(s);
+    } else if (s->kind == "Try") {
+      genTry(s);
+    } else if (s->kind == "Fail") {
+      int base = acquireTemp();
+      tempDepth = base + 1;
+      genExpr(s->kids[0]);
+      storeTemp(base);
+      tempDepth = base + 1;
+      callRtAt("rt_fail", base, "i", "v", true);
+      byte(26); byte(0);
+      tempDepth = base;
+    } else if (s->kind == "Break" || s->kind == "Continue") {
+      if (loopBreak.empty()) internal("break/continue outside loop");
+      int exiting = tryDepth - loopTry.back();
+      popTrys(exiting);
+      byte(12);
+      uleb(depth - (s->kind == "Break" ? loopBreak.back() : loopCont.back()));
+    } else if (s->kind == "Ret") {
+      genRet(s);
+    } else {
+      internal("unknown statement kind " + s->kind);
+    }
+  }
+
+  // ---------------------------------------------------------- functions
+  static WaChunkPtr newChunk(const std::string& name, int sec) {
+    auto c = std::make_shared<WaChunk>();
+    c->name = name;
+    c->sec = sec;
+    return c;
+  }
+  // Set up locals/temps/try frames for a body and emit the function
+  // into a chunk. paramSyms/paramNames/paramTypes are empty for the
+  // entry. extraTemps covers entry global initializers.
+  WaChunkPtr genBodyChunk(const std::string& name,
+                          const std::vector<WaNodePtr>& body,
+                          const std::vector<int>& paramSyms,
+                          const std::vector<std::string>& paramNames,
+                          const std::vector<std::string>& pTypes,
+                          const std::string& retType, int extraTemps) {
+    localSyms.clear();
+    localNames.clear();
+    localIndex.clear();
+    localByName.clear();
+    tryCount = 0;
+    loopOrdinal = 0;
+    pseudoCtr = -300000;
+    paramCount = (int)paramSyms.size();
+    paramTypes = pTypes;
+    for (int i = 0; i < (int)paramSyms.size(); i++)
+      addLocal(paramSyms[i], paramNames[i]);
+    for (auto& s : body) scanStmt(s);
+    int localCount = (int)localSyms.size();
+    tempBase = localCount;
+    tempCount = std::max(bodyTemps(body), extraTemps);
+    tryFrameBase = localCount + tempCount;
+    slotCount = tryFrameBase + tryCount * 8;
+    frameSize = (int64_t)slotCount * 8;
+    while (frameSize % 16 != 0) frameSize += 8;
+    if (frameSize < 16) frameSize = 16;
+    code.clear();
+    curRelocs.clear();
+    depth = 0;
+    tryDepth = 0;
+    catchDepths.clear();
+    loopBreak.clear();
+    loopCont.clear();
+    loopTry.clear();
+    tempDepth = 0;
+    genDepth = 0;
+    returnType = retType;
+    funcName = name;
+    // Locals declaration: FP + CTR (i32), TMP (i64).
+    uleb(2); uleb(2); byte(127); uleb(1); byte(126);
+    prologue();
+    return newChunk(name, 0);
+  }
+  WaChunkPtr finishChunk(const WaChunkPtr& chunk) {
+    chunk->bytes = code;
+    chunk->relocs = curRelocs;
+    return chunk;
+  }
+  WaChunkPtr genFunction(const WaNodePtr& fn) {
+    auto body = funcBody(fn);
+    int paramCount = funcParamCount(fn);
+    std::vector<int> paramSyms;
+    std::vector<std::string> paramNames, pTypes;
+    for (int i = 0; i < paramCount; i++) {
+      int psym = fn->kids[i]->sym;
+      if (psym < 0) psym = -200000 - i;
+      paramSyms.push_back(psym);
+      paramNames.push_back(fn->kids[i]->name);
+      pTypes.push_back(fn->kids[i]->decl);
+    }
+    std::string retType = fn->decl.empty() ? "void" : fn->decl;
+    inEntry = false;
+    WaChunkPtr chunk =
+        genBodyChunk(fn->name, body, paramSyms, paramNames, pTypes, retType, 0);
+    chunk->sigP = sigParams(fn);
+    chunk->sigR = typeChar(retType);
+    genBlock(body);
+    emitDummyReturn(0);
+    byte(11);
+    return finishChunk(chunk);
+  }
+  WaChunkPtr genEntry() {
+    int extra = 8;
+    for (auto& g : prog.globals)
+      for (auto& kid : g->kids)
+        extra = std::max(extra, 2 + exprTemps(kid));
+    inEntry = true;
+    WaChunkPtr chunk =
+        genBodyChunk("$main", prog.startBody, {}, {}, {}, "int", extra);
+    chunk->sigP = "";
+    chunk->sigR = "j";
+    // rt_init(shadowTop, userGlobalsAddr, globalsCount)
+    int base = tempDepth;
+    tempDepth = base + 3;
+    i64Const(41943040);
+    storeTemp(base);
+    dataAddr64("globals", 0);
+    storeTemp(base + 1);
+    i64Const((int64_t)prog.globals.size());
+    storeTemp(base + 2);
+    callRtAt("rt_init", base, "iii", "v", true);
+    byte(26);
+    tempDepth = base;
+    // Global initializers in order.
+    for (auto& g : prog.globals) {
+      if (!g->kids.empty()) {
+        genExpr(g->kids[0]);
+        std::string gtype = g->decl;
+        if (gtype.empty() || gtype == "unknown") gtype = g->kids[0]->typ;
+        convert(g->kids[0]->typ, gtype);
+      } else {
+        genDefaultValue(g->decl);
+      }
+      storeSym(g->sym, g->name);
+    }
+    genBlock(prog.startBody);
+    emitDummyReturn(0);
+    byte(11);
+    inEntry = false;
+    return finishChunk(chunk);
+  }
+
+  // ---------------------------------------------------------- program setup
+  void checkUnsupported() {
+    for (auto& entry : prog.imports) {
+      if (entry == "net" || entry == "gui" || entry == "thread" ||
+          entry == "server") {
+        std::string file;
+        int line = 1, col = 1;
+        if (!prog.startBody.empty()) {
+          file = prog.startBody[0]->file;
+          line = prog.startBody[0]->line;
+          col = prog.startBody[0]->col;
+        } else if (!prog.funcs.empty()) {
+          file = prog.funcs[0]->file;
+          line = prog.funcs[0]->line;
+          col = prog.funcs[0]->col;
+        }
+        fail(file, line, col,
+             "module '" + entry + "' is not supported on the wasm target",
+             sourceLineOf(file, line));
+      }
+    }
+  }
+  void setupProgram(bool emitRt) {
+    checkUnsupported();
+    emitRuntime = emitRt;
+    funcIndex.clear();
+    for (int i = 0; i < (int)prog.funcs.size(); i++)
+      funcIndex[prog.funcs[i]->name] = i;
+    recordIndex.clear();
+    for (int i = 0; i < (int)prog.records.size(); i++)
+      recordIndex[prog.records[i]->name] = i;
+    globalBySym.clear();
+    globalByName.clear();
+    for (int i = 0; i < (int)prog.globals.size(); i++) {
+      if (prog.globals[i]->sym >= 0)
+        globalBySym[std::to_string(prog.globals[i]->sym)] = i;
+      globalByName[prog.globals[i]->name] = i;
+    }
+    dataParts.clear();
+    dataLen = 0;
+    dataLabels.clear();
+    dataLabelNames.clear();
+    strLits.clear();
+    cstrs.clear();
+    dataLabels["globals"] = 0;
+    dataLabelNames.push_back("globals");
+    int64_t gcount = (int64_t)prog.globals.size();
+    if (gcount < 1) gcount = 1;
+    std::vector<uint8_t> globalsBytes((size_t)gcount * 8, 0);
+    dataLen = (int64_t)globalsBytes.size();
+    dataParts.push_back(std::move(globalsBytes));
+  }
+  void collectCalls(const WaNodePtr& root, std::vector<std::string>& into) {
+    std::vector<WaNodePtr> stack = {root};
+    int top = 1;
+    while (top > 0) {
+      top--;
+      WaNodePtr cur = stack[top];
+      if (cur->kind == "Call" && funcIndex.count(cur->name) &&
+          std::find(into.begin(), into.end(), cur->name) == into.end())
+        into.push_back(cur->name);
+      for (auto& kid : cur->kids) {
+        if (top < (int)stack.size()) stack[top] = kid;
+        else stack.push_back(kid);
+        top++;
+      }
+    }
+  }
+  std::map<std::string, int> reachableFuncs() {
+    std::vector<std::string> seed;
+    for (auto& g : prog.globals)
+      for (auto& kid : g->kids) collectCalls(kid, seed);
+    for (auto& s : prog.startBody) collectCalls(s, seed);
+    std::map<std::string, int> reachable;
+    std::vector<std::string> stack = seed;
+    int top = (int)stack.size();
+    while (top > 0) {
+      top--;
+      std::string cur = stack[top];
+      if (funcIndex.count(cur) && !reachable.count(cur)) {
+        reachable[cur] = 1;
+        WaNodePtr fn = prog.funcs[funcIndex[cur]];
+        std::vector<std::string> calls;
+        for (auto& s : funcBody(fn)) collectCalls(s, calls);
+        for (auto& c : calls) {
+          if (top < (int)stack.size()) stack[top] = c;
+          else stack.push_back(c);
+          top++;
+        }
+      }
+    }
+    return reachable;
+  }
+  // Data chunks from the data area labels, in offset order.
+  std::vector<WaChunkPtr> dataChunks() {
+    std::vector<WaChunkPtr> chunks;
+    for (int i = 0; i < (int)dataLabelNames.size(); i++) {
+      WaChunkPtr chunk = newChunk(dataLabelNames[i], 1);
+      chunk->align = 8;
+      chunk->bytes = dataParts[i];
+      chunks.push_back(chunk);
+    }
+    return chunks;
+  }
+
+  // ---------------------------------------------------------- linker
+  static int64_t alignUp(int64_t v, int64_t alignment) {
+    int64_t a = alignment;
+    if (a < 1) a = 1;
+    if (a > 4096) a = 4096;
+    int64_t r = v % a;
+    return r == 0 ? v : v + a - r;
+  }
+  // In-chunk offset from a runtime-table offset. Tables store
+  // blob-absolute offsets (native convention); accept chunk-relative
+  // too when the absolute reading falls outside the chunk.
+  static int64_t inChunkOff(int64_t tableOff, int64_t chunkOff,
+                            int64_t chunkSize) {
+    int64_t rel = tableOff - chunkOff;
+    if (rel >= 0 && rel <= chunkSize) return rel;
+    return tableOff;
+  }
+  static void section(std::vector<uint8_t>& buf, int id,
+                      const std::vector<uint8_t>& payload) {
+    buf.push_back((uint8_t)id);
+    ulebInto(buf, (int64_t)payload.size());
+    buf.insert(buf.end(), payload.begin(), payload.end());
+  }
+  static int ulebLen(int64_t v) {
+    int n = 1;
+    uint64_t x = (uint64_t)v >> 7;
+    while (x != 0) { n++; x >>= 7; }
+    return n;
+  }
+  static int slebLen(int64_t v) {
+    int n = 0;
+    int64_t x = v;
+    for (;;) {
+      uint8_t b = (uint8_t)(x & 127);
+      x >>= 7;
+      n++;
+      bool signBit = (b & 64) != 0;
+      if ((x == 0 && !signBit) || (x == -1 && signBit)) break;
+    }
+    return n;
+  }
+  static void nameInto(std::vector<uint8_t>& buf, const std::string& s) {
+    ulebInto(buf, (int64_t)s.size());
+    for (char c : s) buf.push_back((uint8_t)c);
+  }
+  static int typeByte(const std::string& c) {
+    if (c == "f") return 124;
+    if (c == "j") return 127;
+    return 126;
+  }
+  // Parse a runtime sig params entry defensively: chars i/f are
+  // kept, a "params>ret" form is split if present.
+  static std::string sigParamsOf(const std::string& raw) {
+    std::string parts;
+    for (char c : raw) {
+      if (c == '>') return parts;
+      if (c == 'i' || c == 'f') parts += c;
+    }
+    return parts;
+  }
+  static std::string sigRetOf(const std::string& rawParams,
+                              const std::string& rawRet) {
+    if (rawRet == "i" || rawRet == "f" || rawRet == "v") return rawRet;
+    size_t gt = rawParams.find('>');
+    if (gt != std::string::npos && gt + 1 < rawParams.size())
+      return rawParams.substr(gt + 1, 1);
+    return "v";
+  }
+  // env import name -> "name|wasmParamCode|wasmRetChar".
+  static std::string importSig(const std::string& name) {
+    static const char* keys[] = {
+        "hostWrite", "hostReadStdin", "hostExit", "hostNowMs", "hostSleepMs",
+        "hostFsOpenRead", "hostFsRead", "hostFsOpenWrite", "hostFsWrite",
+        "hostFsClose", "hostFsExists", "hostFsRemove", "hostFsSize",
+        "hostFsIsDir", "hostFsMkdir", "hostFsList", "hostFsChmod",
+        "hostArgCount", "hostArgLen", "hostArgCopy", "hostEnvLen",
+        "hostEnvCopy", "hostCwdCopy", "sin", "cos", "pow"};
+    for (const char* k : keys) {
+      std::string info = hostInfo(k);
+      if (split3(info, 0) == name) return info;
+    }
+    return "";
+  }
+  static void pushUniqueStr(std::vector<std::string>& xs,
+                            const std::string& s) {
+    if (std::find(xs.begin(), xs.end(), s) == xs.end()) xs.push_back(s);
+  }
+
+  std::vector<uint8_t> generate() {
+    setupProgram(false);
+    WaChunkPtr entry = genEntry();
+    auto reachable = reachableFuncs();
+    std::vector<WaChunkPtr> userChunks;
+    for (auto& fn : prog.funcs)
+      if (reachable.count(fn->name)) userChunks.push_back(genFunction(fn));
+    std::vector<WaChunkPtr> userData = dataChunks();
+    const RtBlob& blob = kRtWasmBlob;
+    if (blob.chunkCount == 0)
+      internal("wasm runtime tables are missing (rtbLoad wasm)");
+    // Runtime chunk names: first symbol defined in the chunk
+    // (symbols are sorted, so this is stable), else "chunk<index>"
+    // -- the same derivation gen_runtime_born.py uses for the Born
+    // tables, since RtChunk carries no name.
+    std::vector<std::string> chunkNames(blob.chunkCount);
+    for (size_t i = 0; i < blob.symbolCount; i++) {
+      int ci = blob.symbols[i].chunk;
+      if (ci >= 0 && ci < (int)blob.chunkCount && chunkNames[ci].empty())
+        chunkNames[ci] = blob.symbols[i].name;
+    }
+    for (size_t i = 0; i < blob.chunkCount; i++)
+      if (chunkNames[i].empty()) chunkNames[i] = "chunk" + std::to_string(i);
+    // Runtime chunks from the tables.
+    std::vector<WaChunkPtr> rtChunks;
+    std::map<std::string, int> rtChunkByName;
+    std::map<std::string, std::string> sigByName;
+    for (size_t i = 0; i < blob.sigCount; i++) {
+      std::string rawP = blob.sigs[i].params;
+      std::string rawR = blob.sigs[i].ret;
+      sigByName[blob.sigs[i].name] =
+          sigParamsOf(rawP) + ">" + sigRetOf(rawP, rawR);
+    }
+    for (size_t i = 0; i < blob.chunkCount; i++) {
+      const RtChunk& rc = blob.chunks[i];
+      WaChunkPtr chunk = newChunk(chunkNames[i], rc.section);
+      chunk->align = rc.alignment;
+      const unsigned char* src = rc.section == 0 ? blob.code : blob.data;
+      chunk->bytes.assign(src + rc.offset, src + rc.offset + rc.size);
+      if (rc.section == 0 && sigByName.count(chunk->name)) {
+        const std::string& sig = sigByName[chunk->name];
+        size_t gt = sig.find('>');
+        chunk->sigP = sig.substr(0, gt);
+        chunk->sigR = sig.substr(gt + 1);
+      }
+      rtChunks.push_back(chunk);
+      if (!chunk->name.empty() && !rtChunkByName.count(chunk->name))
+        rtChunkByName[chunk->name] = (int)i;
+    }
+    std::map<std::string, int> rtSymChunk;
+    for (size_t i = 0; i < blob.symbolCount; i++)
+      if (!rtSymChunk.count(blob.symbols[i].name))
+        rtSymChunk[blob.symbols[i].name] = blob.symbols[i].chunk;
+    // Reloc adjacency by patch chunk.
+    std::vector<std::vector<int>> relByChunk(rtChunks.size());
+    for (size_t i = 0; i < blob.relocCount; i++) {
+      int pc = blob.relocs[i].patchChunk;
+      if (pc >= 0 && pc < (int)rtChunks.size()) relByChunk[pc].push_back((int)i);
+    }
+    // Mark used runtime chunks: rt_init, rt_stack_overflow and every
+    // runtime symbol user code references, transitively via relocs.
+    std::vector<bool> used(rtChunks.size(), false);
+    std::vector<int> work;
+    std::vector<std::string> seeds = {"rt_init", "rt_stack_overflow"};
+    std::vector<WaChunkPtr> allUser = userChunks;
+    allUser.push_back(entry);
+    for (auto& c : allUser)
+      for (auto& r : c->relocs)
+        if (startsWith(r.targetName, "r:"))
+          pushUniqueStr(seeds, r.targetName.substr(2));
+    for (auto& seed : seeds) {
+      int ci = -1;
+      if (rtSymChunk.count(seed)) ci = rtSymChunk[seed];
+      else if (rtChunkByName.count(seed)) ci = rtChunkByName[seed];
+      if (ci < 0) internal("missing runtime symbol " + seed);
+      if (!used[ci]) {
+        used[ci] = true;
+        work.push_back(ci);
+      }
+    }
+    int workTop = (int)work.size();
+    while (workTop > 0) {
+      workTop--;
+      int cur = work[workTop];
+      for (int ri : relByChunk[cur]) {
+        if (blob.relocs[ri].targetSection != 2) {
+          int tc = blob.relocs[ri].targetChunk;
+          if (tc >= 0 && tc < (int)rtChunks.size() && !used[tc]) {
+            used[tc] = true;
+            if (workTop < (int)work.size()) work[workTop] = tc;
+            else work.push_back(tc);
+            workTop++;
+          }
+        }
+      }
+    }
+    // Host imports used only, sorted by name.
+    std::vector<std::string> importNames;
+    for (size_t i = 0; i < rtChunks.size(); i++)
+      if (used[i])
+        for (int ri : relByChunk[i])
+          if (blob.relocs[ri].kind == 3)
+            pushUniqueStr(importNames, blob.relocs[ri].importName);
+    for (auto& c : allUser)
+      for (auto& r : c->relocs)
+        if (r.kind == 3) pushUniqueStr(importNames, r.importName);
+    std::sort(importNames.begin(), importNames.end());
+    std::map<std::string, int> importIdx;
+    std::vector<WaChunkPtr> importChunks;
+    for (int i = 0; i < (int)importNames.size(); i++) {
+      std::string info = importSig(importNames[i]);
+      if (info.empty()) internal("unknown host import " + importNames[i]);
+      WaChunkPtr ic = newChunk(importNames[i], 2);
+      ic->sigP = split3(info, 1);
+      ic->sigR = split3(info, 2);
+      ic->funcIdx = i;
+      importChunks.push_back(ic);
+      importIdx[importNames[i]] = i;
+    }
+    // Func indices: imports, used runtime funcs (chunk order), user
+    // funcs (program order), entry last.
+    int nextIdx = (int)importNames.size();
+    std::vector<WaChunkPtr> defined;
+    for (size_t i = 0; i < rtChunks.size(); i++) {
+      if (used[i] && rtChunks[i]->sec == 0) {
+        if (!sigByName.count(rtChunks[i]->name))
+          internal("missing signature for runtime function " +
+                   rtChunks[i]->name);
+        rtChunks[i]->funcIdx = nextIdx++;
+        defined.push_back(rtChunks[i]);
+      }
+    }
+    std::map<std::string, int> userFuncIdx;
+    for (auto& c : userChunks) {
+      c->funcIdx = nextIdx;
+      userFuncIdx[c->name] = nextIdx;
+      nextIdx++;
+      defined.push_back(c);
+    }
+    entry->funcIdx = nextIdx++;
+    defined.push_back(entry);
+    // Data layout: runtime from 0x10000, user from 0x800000.
+    int64_t rtAddr = 65536;
+    for (size_t i = 0; i < rtChunks.size(); i++) {
+      if (used[i] && rtChunks[i]->sec == 1) {
+        int64_t alignment = rtChunks[i]->align;
+        if (alignment < 8) alignment = 8;
+        rtAddr = alignUp(rtAddr, alignment);
+        rtChunks[i]->addr = rtAddr;
+        rtAddr += (int64_t)rtChunks[i]->bytes.size();
+      }
+    }
+    if (rtAddr > 8388608)
+      fail("", 0, 0, "runtime data too large for the wasm target", "");
+    int64_t userAddr = 8388608;
+    std::map<std::string, int64_t> userDataAddr;
+    for (auto& c : userData) {
+      userAddr = alignUp(userAddr, 8);
+      c->addr = userAddr;
+      userDataAddr[c->name] = userAddr;
+      userAddr += (int64_t)c->bytes.size();
+    }
+    if (userAddr > 25165824)
+      fail("", 0, 0, "program data too large for the wasm target", "");
+    // Patch runtime chunk relocs.
+    for (size_t i = 0; i < rtChunks.size(); i++) {
+      if (!used[i]) continue;
+      for (int ri : relByChunk[i]) {
+        const RtReloc& rel = blob.relocs[ri];
+        int kind = rel.kind;
+        int64_t patchOff = inChunkOff(rel.patchOffset, blob.chunks[i].offset,
+                                      blob.chunks[i].size);
+        int width = kind == 1 ? 10 : 5;
+        if (patchOff < 0 ||
+            patchOff + width > (int64_t)rtChunks[i]->bytes.size())
+          internal("runtime reloc out of bounds in chunk " + rtChunks[i]->name);
+        if (kind == 0) {
+          int tc = rel.targetChunk;
+          if (tc < 0 || tc >= (int)rtChunks.size() ||
+              rtChunks[tc]->funcIdx < 0)
+            internal("runtime call reloc to missing chunk in " +
+                     rtChunks[i]->name);
+          patchUleb(rtChunks[i]->bytes, patchOff, rtChunks[tc]->funcIdx, 5);
+        } else if (kind == 3) {
+          patchUleb(rtChunks[i]->bytes, patchOff, importIdx[rel.importName],
+                    5);
+        } else {
+          int tc = rel.targetChunk;
+          if (tc < 0 || tc >= (int)rtChunks.size())
+            internal("runtime data reloc to missing chunk in " +
+                     rtChunks[i]->name);
+          int64_t targetOff = inChunkOff(rel.targetOffset,
+                                         blob.chunks[tc].offset,
+                                         blob.chunks[tc].size);
+          int64_t addr = rtChunks[tc]->addr + targetOff + rel.addend;
+          patchSleb(rtChunks[i]->bytes, patchOff, addr, width);
+        }
+      }
+    }
+    // Patch user/entry relocs.
+    for (auto& c : allUser) {
+      for (auto& r : c->relocs) {
+        if (r.kind == 0) {
+          int targetIdx = -1;
+          if (startsWith(r.targetName, "f:")) {
+            std::string fname = r.targetName.substr(2);
+            if (userFuncIdx.count(fname)) targetIdx = userFuncIdx[fname];
+          } else if (startsWith(r.targetName, "r:")) {
+            std::string rname = r.targetName.substr(2);
+            int ci = -1;
+            if (rtSymChunk.count(rname)) ci = rtSymChunk[rname];
+            else if (rtChunkByName.count(rname)) ci = rtChunkByName[rname];
+            if (ci >= 0) targetIdx = rtChunks[ci]->funcIdx;
+          }
+          if (targetIdx < 0)
+            internal("call to missing function " + r.targetName);
+          patchUleb(c->bytes, r.patchOff, targetIdx, 5);
+        } else if (r.kind == 3) {
+          patchUleb(c->bytes, r.patchOff, importIdx[r.importName], 5);
+        } else {
+          std::string label = r.targetName.substr(2);
+          if (!userDataAddr.count(label))
+            internal("data reloc to missing label " + label);
+          int width = r.kind == 1 ? 10 : 5;
+          patchSleb(c->bytes, r.patchOff, userDataAddr[label] + r.addend,
+                    width);
+        }
+      }
+    }
+    return assembleModule(importChunks, defined, rtChunks, used, userData,
+                          entry);
+  }
+
+  std::vector<uint8_t> assembleModule(
+      const std::vector<WaChunkPtr>& imports,
+      const std::vector<WaChunkPtr>& defined,
+      const std::vector<WaChunkPtr>& rtChunks, const std::vector<bool>& used,
+      const std::vector<WaChunkPtr>& userData, const WaChunkPtr& entry) {
+    // Type section: distinct signatures in first-use order (imports,
+    // then defined funcs in func-index order).
+    std::vector<std::string> typeKeys;
+    std::map<std::string, int> typeIdxOf;
+    std::vector<WaChunkPtr> allFuncs = imports;
+    allFuncs.insert(allFuncs.end(), defined.begin(), defined.end());
+    for (auto& c : allFuncs) {
+      std::string key = c->sigP + ">" + c->sigR;
+      if (!typeIdxOf.count(key)) {
+        typeIdxOf[key] = (int)typeKeys.size();
+        typeKeys.push_back(key);
+      }
+      c->typeIdx = typeIdxOf[key];
+    }
+    std::vector<uint8_t> buf = {0, 97, 115, 109, 1, 0, 0, 0};
+    std::vector<uint8_t> payload;
+    ulebInto(payload, (int64_t)typeKeys.size());
+    for (auto& key : typeKeys) {
+      size_t gt = key.find('>');
+      std::string params = key.substr(0, gt);
+      std::string retChar = key.substr(gt + 1);
+      payload.push_back(96);
+      ulebInto(payload, (int64_t)params.size());
+      for (size_t i = 0; i < params.size(); i++)
+        payload.push_back((uint8_t)typeByte(params.substr(i, 1)));
+      if (retChar == "v") {
+        ulebInto(payload, 0);
+      } else {
+        ulebInto(payload, 1);
+        payload.push_back((uint8_t)typeByte(retChar));
+      }
+    }
+    section(buf, 1, payload);
+    if (!imports.empty()) {
+      payload.clear();
+      ulebInto(payload, (int64_t)imports.size());
+      for (auto& c : imports) {
+        nameInto(payload, "env");
+        nameInto(payload, c->name);
+        payload.push_back(0);
+        ulebInto(payload, c->typeIdx);
+      }
+      section(buf, 2, payload);
+    }
+    payload.clear();
+    ulebInto(payload, (int64_t)defined.size());
+    for (auto& c : defined) ulebInto(payload, c->typeIdx);
+    section(buf, 3, payload);
+    // Memory: initial 1024 pages, max 9216.
+    payload.clear();
+    ulebInto(payload, 1);
+    payload.push_back(1);
+    ulebInto(payload, 1024);
+    ulebInto(payload, 9216);
+    section(buf, 5, payload);
+    // Globals: sp, fail flag, call depth (i32 mutable).
+    payload.clear();
+    ulebInto(payload, 3);
+    payload.push_back(127); payload.push_back(1); payload.push_back(65);
+    slebInto(payload, 41943040);
+    payload.push_back(11);
+    payload.push_back(127); payload.push_back(1); payload.push_back(65);
+    slebInto(payload, 0);
+    payload.push_back(11);
+    payload.push_back(127); payload.push_back(1); payload.push_back(65);
+    slebInto(payload, 0);
+    payload.push_back(11);
+    section(buf, 6, payload);
+    // Exports: memory, main.
+    payload.clear();
+    ulebInto(payload, 2);
+    nameInto(payload, "memory");
+    payload.push_back(2);
+    ulebInto(payload, 0);
+    nameInto(payload, "main");
+    payload.push_back(0);
+    ulebInto(payload, entry->funcIdx);
+    section(buf, 7, payload);
+    // Code (emitted directly: bodies can be megabytes in total).
+    int64_t codeLen = ulebLen((int64_t)defined.size());
+    for (auto& c : defined)
+      codeLen += ulebLen((int64_t)c->bytes.size()) + (int64_t)c->bytes.size();
+    buf.push_back(10);
+    ulebInto(buf, codeLen);
+    ulebInto(buf, (int64_t)defined.size());
+    for (auto& c : defined) {
+      ulebInto(buf, (int64_t)c->bytes.size());
+      buf.insert(buf.end(), c->bytes.begin(), c->bytes.end());
+    }
+    // Data segments: used runtime data, then user data.
+    std::vector<WaChunkPtr> segments;
+    for (size_t i = 0; i < rtChunks.size(); i++)
+      if (used[i] && rtChunks[i]->sec == 1 && !rtChunks[i]->bytes.empty())
+        segments.push_back(rtChunks[i]);
+    for (auto& c : userData)
+      if (!c->bytes.empty()) segments.push_back(c);
+    int64_t dataLen = ulebLen((int64_t)segments.size());
+    for (auto& c : segments)
+      dataLen += 1 + 1 + slebLen(c->addr) + 1 +
+                 ulebLen((int64_t)c->bytes.size()) + (int64_t)c->bytes.size();
+    buf.push_back(11);
+    ulebInto(buf, dataLen);
+    ulebInto(buf, (int64_t)segments.size());
+    for (auto& c : segments) {
+      ulebInto(buf, 0);
+      buf.push_back(65);
+      slebInto(buf, c->addr);
+      buf.push_back(11);
+      ulebInto(buf, (int64_t)c->bytes.size());
+      buf.insert(buf.end(), c->bytes.begin(), c->bytes.end());
+    }
+    return buf;
+  }
+
+  // ---------------------------------------------------------- emit runtime
+  static std::string hexBytes(const std::vector<uint8_t>& bytes) {
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (uint8_t b : bytes) {
+      out += hex[b / 16];
+      out += hex[b % 16];
+    }
+    return out;
+  }
+  // Compile the runtime program into chunks: every function is a
+  // code chunk (wasm body incl. locals decl, no size prefix), globals
+  // and literals are data chunks. No start block, no global
+  // initializers (runtime globals are zero-initialized). JSON shape
+  // mirrors the native emit-runtime plus "sigs".
+  std::string emitRuntimeJson() {
+    setupProgram(true);
+    std::vector<WaChunkPtr> funcChunks;
+    for (auto& fn : prog.funcs) funcChunks.push_back(genFunction(fn));
+    std::vector<WaChunkPtr> dChunks = dataChunks();
+    std::map<std::string, int> chunkIdx;
+    std::vector<uint8_t> codeBlob;
+    std::vector<int64_t> chunkOffs;
+    for (int i = 0; i < (int)funcChunks.size(); i++) {
+      chunkIdx[funcChunks[i]->name] = i;
+      chunkOffs.push_back((int64_t)codeBlob.size());
+      codeBlob.insert(codeBlob.end(), funcChunks[i]->bytes.begin(),
+                      funcChunks[i]->bytes.end());
+    }
+    int dataChunkBase = (int)funcChunks.size();
+    for (int i = 0; i < (int)dChunks.size(); i++)
+      chunkIdx[dChunks[i]->name] = dataChunkBase + i;
+    std::string out;
+    std::vector<uint8_t> dataBlob;
+    for (auto& part : dataParts)
+      dataBlob.insert(dataBlob.end(), part.begin(), part.end());
+    out += "{\"code\":\"" + hexBytes(codeBlob) + "\",\"data\":\"" +
+           hexBytes(dataBlob) + "\",\"chunks\":[";
+    bool first = true;
+    for (int i = 0; i < (int)funcChunks.size(); i++) {
+      if (!first) out += ",";
+      first = false;
+      out += "[\"" + funcChunks[i]->name + "\",0," +
+             std::to_string(chunkOffs[i]) + "," +
+             std::to_string(funcChunks[i]->bytes.size()) + ",16]";
+    }
+    for (int i = 0; i < (int)dChunks.size(); i++) {
+      if (!first) out += ",";
+      first = false;
+      out += "[\"" + dChunks[i]->name + "\",1," +
+             std::to_string(dataLabels[dChunks[i]->name]) + "," +
+             std::to_string(dChunks[i]->bytes.size()) + ",16]";
+    }
+    out += "],\"symbols\":[";
+    first = true;
+    for (int i = 0; i < (int)funcChunks.size(); i++) {
+      if (!first) out += ",";
+      first = false;
+      out += "[\"" + funcChunks[i]->name + "\"," + std::to_string(i) + ",0]";
+    }
+    for (int i = 0; i < (int)prog.globals.size(); i++) {
+      if (!first) out += ",";
+      first = false;
+      out += "[\"" + prog.globals[i]->name + "\"," +
+             std::to_string(chunkIdx["globals"]) + "," +
+             std::to_string(i * 8) + "]";
+    }
+    out += "],\"relocs\":[";
+    first = true;
+    for (int i = 0; i < (int)funcChunks.size(); i++) {
+      for (auto& r : funcChunks[i]->relocs) {
+        int targetChunk = -1;
+        int targetSec = r.targetSec;
+        if (r.kind == 3) {
+          targetSec = 2;
+        } else {
+          std::string targetName = r.targetName.substr(2);
+          if (chunkIdx.count(targetName)) targetChunk = chunkIdx[targetName];
+          targetSec = r.kind == 0 ? 0 : 1;
+        }
+        if (!first) out += ",";
+        first = false;
+        out += "[" + std::to_string(i) + ",0," + std::to_string(r.patchOff) +
+               "," + std::to_string(r.kind) + "," + std::to_string(targetSec) +
+               "," + std::to_string(targetChunk) + ",0," +
+               std::to_string(r.addend) + ",\"" + r.importName + "\"]";
+      }
+    }
+    out += "],\"sigs\":[";
+    first = true;
+    for (auto& c : funcChunks) {
+      if (!first) out += ",";
+      first = false;
+      out += "[\"" + c->name + "\",\"" + c->sigP + ">" + c->sigR + "\"]";
+    }
+    out += "]}\n";
+    return out;
+  }
+};
+
+// ---------------------------------------------------------- AST adapter
+// Convert the checked+optimized C++ AST into the WaNode encoding
+// wasm.born consumes. Symbol ids are assigned per distinct Symbol;
+// only identity and global-vs-local kind are observable to the
+// backend (frame local order comes from its own scan). Converted
+// nodes are cached by AST node identity: the optimizer shares
+// subtrees (substitution, the $acc helper body), and sharing the
+// WaNode matches Born list/record sharing. Expression conversion
+// is iterative because flat operator chains can be thousands deep.
+struct WaAdapter {
+  WaGen& gen;
+  std::map<const Symbol*, int> symIds;
+  std::map<const Expr*, WaNodePtr> exprCache;
+  std::map<const Stmt*, WaNodePtr> stmtCache;
+  explicit WaAdapter(WaGen& g) : gen(g) {}
+
+  static std::string typeStr(const Type& t) {
+    switch (t.kind) {
+      case TypeKind::Int: return "int";
+      case TypeKind::Float: return "float";
+      case TypeKind::Bool: return "bool";
+      case TypeKind::Str: return "str";
+      case TypeKind::Void: return "void";
+      case TypeKind::List:
+        return "list " + (t.elem ? typeStr(*t.elem) : std::string("unknown"));
+      case TypeKind::Map:
+        return "map str " + (t.elem ? typeStr(*t.elem) : std::string("unknown"));
+      case TypeKind::Record: return t.record;
+      default: return "unknown";
+    }
+  }
+  int symId(const std::shared_ptr<Symbol>& sym) {
+    if (!sym) return -1;
+    auto it = symIds.find(sym.get());
+    if (it != symIds.end()) return it->second;
+    int id = (int)gen.symKind.size();
+    symIds[sym.get()] = id;
+    gen.symKind.push_back(sym->kind == Symbol::Global ? "global" : "var");
+    return id;
+  }
+  static WaNodePtr makeNode(const std::string& kind, int line, int col,
+                            const std::string& file) {
+    auto n = std::make_shared<WaNode>();
+    n->kind = kind;
+    n->line = line;
+    n->col = col;
+    n->file = file;
+    return n;
+  }
+  WaNodePtr exprNode(const ExprPtr& e) {
+    auto n = makeNode("", e->line, e->col, e->file);
+    n->typ = typeStr(e->type);
+    n->c = e->astDepth;
+    switch (e->kind) {
+      case Expr::IntLit:
+        n->kind = "IntLit"; n->ival = e->intVal; break;
+      case Expr::FloatLit:
+        n->kind = "FloatLit"; n->fval = e->floatVal; break;
+      case Expr::BoolLit:
+        n->kind = "BoolLit"; n->ival = e->boolVal ? 1 : 0; n->a = n->ival;
+        break;
+      case Expr::StrLit:
+        n->kind = "StrLit"; n->sval = e->text; break;
+      case Expr::Interp: n->kind = "Interp"; break;
+      case Expr::Ident:
+        n->kind = "Ident"; n->name = e->text; n->sym = symId(e->symbol);
+        break;
+      case Expr::ListLit: n->kind = "ListLit"; break;
+      case Expr::RecordLit:
+        n->kind = "RecordLit"; n->name = e->text;
+        for (auto& f : e->fields) n->strs.push_back(f.first);
+        break;
+      case Expr::Call: n->kind = "Call"; n->name = e->text; break;
+      case Expr::ModuleCall:
+        n->kind = "ModuleCall"; n->name = e->text; n->sval = e->text2; break;
+      case Expr::ModuleConst:
+        n->kind = "ModuleConst"; n->name = e->text; n->sval = e->text2; break;
+      case Expr::Field: n->kind = "Field"; n->name = e->text; break;
+      case Expr::Index: n->kind = "Index"; break;
+      case Expr::Unary: n->kind = "Unary"; n->name = e->text; break;
+      case Expr::Binary: n->kind = "Binary"; n->name = e->text; break;
+      case Expr::Ask: n->kind = "Ask"; break;
+      case Expr::Cond: n->kind = "Cond"; break;
+    }
+    return n;
+  }
+  WaNodePtr convertExpr(const ExprPtr& root) {
+    if (!root) return nullptr;
+    auto cached = exprCache.find(root.get());
+    if (cached != exprCache.end()) return cached->second;
+    // Post-order with an explicit stack; children are args, or the
+    // record-literal field values in order.
+    struct Frame { ExprPtr e; size_t child; WaNodePtr node; };
+    std::vector<Frame> stack;
+    auto pushFrame = [&](const ExprPtr& e) {
+      Frame f;
+      f.e = e;
+      f.child = 0;
+      f.node = exprNode(e);
+      exprCache[e.get()] = f.node;
+      stack.push_back(std::move(f));
+    };
+    pushFrame(root);
+    while (!stack.empty()) {
+      Frame& fr = stack.back();
+      size_t childCount =
+          fr.e->kind == Expr::RecordLit ? fr.e->fields.size() : fr.e->args.size();
+      if (fr.child < childCount) {
+        ExprPtr kid = fr.e->kind == Expr::RecordLit
+                          ? fr.e->fields[fr.child].second
+                          : fr.e->args[fr.child];
+        fr.child++;
+        auto it = exprCache.find(kid.get());
+        if (it != exprCache.end()) {
+          fr.node->kids.push_back(it->second);
+        } else {
+          // Placeholder slot, filled when the child frame finishes;
+          // kids stay in source order.
+          fr.node->kids.push_back(nullptr);
+          pushFrame(kid);
+        }
+      } else {
+        WaNodePtr done = fr.node;
+        stack.pop_back();
+        if (!stack.empty()) {
+          // Fill the placeholder this frame was pushed for (the
+          // last null kid of the parent; frames finish in order).
+          auto& pkids = stack.back().node->kids;
+          for (size_t i = pkids.size(); i-- > 0;) {
+            if (!pkids[i]) { pkids[i] = done; break; }
+          }
+        }
+      }
+    }
+    return exprCache[root.get()];
+  }
+  std::vector<WaNodePtr> convertBlock(const std::vector<StmtPtr>& body) {
+    std::vector<WaNodePtr> out;
+    for (auto& s : body) out.push_back(convertStmt(s));
+    return out;
+  }
+  WaNodePtr convertStmt(const StmtPtr& s) {
+    auto cached = stmtCache.find(s.get());
+    if (cached != stmtCache.end()) return cached->second;
+    WaNodePtr n;
+    switch (s->kind) {
+      case Stmt::VarDecl: {
+        n = makeNode("VarDecl", s->line, s->col, s->file);
+        n->name = s->name;
+        n->decl = typeStr(s->declaredType);
+        n->typ = s->symbol ? typeStr(s->symbol->type) : n->decl;
+        n->a = s->isFix ? 1 : 0;
+        n->sym = symId(s->symbol);
+        if (s->expr) n->kids.push_back(convertExpr(s->expr));
+        break;
+      }
+      case Stmt::Assign:
+      case Stmt::CompoundAssign: {
+        n = makeNode(s->kind == Stmt::Assign ? "Assign" : "CompoundAssign",
+                     s->line, s->col, s->file);
+        n->name = s->op;
+        n->kids.push_back(convertExpr(s->target));
+        n->kids.push_back(convertExpr(s->expr));
+        n->typ = n->kids[0]->typ;
+        break;
+      }
+      case Stmt::Out:
+      case Stmt::ExprStmt:
+      case Stmt::Ret:
+      case Stmt::Fail: {
+        const char* kind = s->kind == Stmt::Out ? "Out"
+                           : s->kind == Stmt::ExprStmt ? "ExprStmt"
+                           : s->kind == Stmt::Ret ? "Ret" : "Fail";
+        n = makeNode(kind, s->line, s->col, s->file);
+        if (s->expr) n->kids.push_back(convertExpr(s->expr));
+        break;
+      }
+      case Stmt::If: {
+        n = makeNode("If", s->line, s->col, s->file);
+        n->kids.push_back(convertExpr(s->expr));
+        for (auto& st : convertBlock(s->body)) n->kids.push_back(st);
+        for (auto& ei : s->elseIfs) {
+          WaNodePtr m = makeNode("ElseIf", s->line, s->col, s->file);
+          m->kids.push_back(convertExpr(ei.first));
+          for (auto& st : convertBlock(ei.second)) m->kids.push_back(st);
+          n->kids.push_back(m);
+        }
+        if (s->hasElse) {
+          WaNodePtr m = makeNode("Else", s->line, s->col, s->file);
+          m->kids = convertBlock(s->elseBody);
+          n->kids.push_back(m);
+        }
+        break;
+      }
+      case Stmt::While: {
+        n = makeNode("While", s->line, s->col, s->file);
+        n->kids.push_back(convertExpr(s->expr));
+        for (auto& st : convertBlock(s->body)) n->kids.push_back(st);
+        break;
+      }
+      case Stmt::ForRange: {
+        n = makeNode("ForRange", s->line, s->col, s->file);
+        n->name = s->name;
+        n->a = s->inclusive ? 1 : 0;
+        n->typ = "int";
+        n->sym = symId(s->symbol);
+        int hidden = symId(s->hidden);
+        n->b = hidden;
+        n->strs.push_back("$end:" + std::to_string(hidden));
+        n->kids.push_back(convertExpr(s->expr));
+        n->kids.push_back(convertExpr(s->expr2));
+        for (auto& st : convertBlock(s->body)) n->kids.push_back(st);
+        break;
+      }
+      case Stmt::ForList: {
+        n = makeNode("ForList", s->line, s->col, s->file);
+        n->name = s->name;
+        n->typ = s->symbol ? typeStr(s->symbol->type) : "unknown";
+        n->sym = symId(s->symbol);
+        int hiddenList = symId(s->hidden2);
+        int hiddenIdx = symId(s->hidden);
+        int hiddenLen = symId(s->hidden3);
+        int hiddenElems = symId(s->hidden4);
+        n->b = hiddenList;
+        n->strs.push_back("$list:" + std::to_string(hiddenList));
+        n->strs.push_back("$index:" + std::to_string(hiddenIdx));
+        n->strs.push_back("$len:" + std::to_string(hiddenLen));
+        n->strs.push_back("$elems:" + std::to_string(hiddenElems));
+        n->kids.push_back(convertExpr(s->expr));
+        for (auto& st : convertBlock(s->body)) n->kids.push_back(st);
+        break;
+      }
+      case Stmt::Break:
+        n = makeNode("Break", s->line, s->col, s->file);
+        break;
+      case Stmt::Continue:
+        n = makeNode("Continue", s->line, s->col, s->file);
+        break;
+      case Stmt::Try: {
+        n = makeNode("Try", s->line, s->col, s->file);
+        n->name = s->name;
+        n->a = (int)s->body.size();
+        n->typ = "str";
+        n->sym = symId(s->symbol);
+        for (auto& st : convertBlock(s->body)) n->kids.push_back(st);
+        WaNodePtr m = makeNode("Else", s->line, s->col, s->file);
+        m->kids = convertBlock(s->elseBody);
+        n->kids.push_back(m);
+        break;
+      }
+    }
+    stmtCache[s.get()] = n;
+    return n;
+  }
+  WaProgram convert(Program& prog) {
+    WaProgram out;
+    out.hasStart = prog.hasStart;
+    if (!prog.importOrder.empty()) {
+      out.imports = prog.importOrder;
+    } else {
+      for (auto& m : prog.imports) out.imports.push_back(m);
+    }
+    for (auto& name : prog.recordOrder) {
+      RecordDecl& rec = prog.records[name];
+      WaNodePtr n = makeNode("Record", rec.line, rec.col, rec.file);
+      n->name = rec.name;
+      n->typ = rec.name;
+      for (auto& f : rec.fields) {
+        WaNodePtr fld = makeNode("Field", rec.line, rec.col, rec.file);
+        fld->name = f.first;
+        fld->decl = typeStr(f.second);
+        fld->typ = fld->decl;
+        n->kids.push_back(fld);
+      }
+      out.records.push_back(n);
+    }
+    for (auto& g : prog.globals) {
+      WaNodePtr n = makeNode("Global", g.line, g.col, g.file);
+      n->name = g.name;
+      n->decl = typeStr(g.declaredType);
+      n->typ = g.symbol ? typeStr(g.symbol->type) : n->decl;
+      n->a = g.isFix ? 1 : 0;
+      n->sym = symId(g.symbol);
+      if (g.init) n->kids.push_back(convertExpr(g.init));
+      out.globals.push_back(n);
+    }
+    for (auto& name : prog.functionOrder) {
+      FuncDecl& fn = prog.functions[name];
+      WaNodePtr n = makeNode("Func", fn.line, fn.col, fn.file);
+      n->name = fn.name;
+      n->decl = typeStr(fn.returnType);
+      n->typ = n->decl;
+      n->a = (int)fn.params.size();
+      for (size_t i = 0; i < fn.params.size(); i++) {
+        n->strs.push_back(fn.params[i].name);
+        WaNodePtr p = makeNode("Param", fn.params[i].line, fn.params[i].col,
+                               fn.params[i].file);
+        p->name = fn.params[i].name;
+        p->decl = typeStr(fn.params[i].type);
+        p->typ = p->decl;
+        if (i < fn.localsInOrder.size()) p->sym = symId(fn.localsInOrder[i]);
+        n->kids.push_back(p);
+      }
+      for (auto& st : convertBlock(fn.body)) n->kids.push_back(st);
+      out.funcs.push_back(n);
+    }
+    out.startBody = convertBlock(prog.startBody);
+    return out;
+  }
+};
+
+static std::vector<uint8_t> waGenerateWasm(Program& prog) {
+  WaGen gen;
+  WaAdapter adapter(gen);
+  gen.prog = adapter.convert(prog);
+  return gen.generate();
+}
+static std::string waEmitRuntimeJsonWasm(Program& prog) {
+  WaGen gen;
+  WaAdapter adapter(gen);
+  gen.prog = adapter.convert(prog);
+  return gen.emitRuntimeJson();
+}
+
 // ------------------------------------------------------------------ fmt
 //
 // born fmt: the canonical formatter. It rewrites a .born file in the
@@ -8913,13 +12335,14 @@ static void printJsonErrorMessage(const std::string& msg) {
 static void printUsage() {
   printf("%s\n\n", kVersion);
   printf("Usage:\n");
-  printf("  born build <file.born> [-o <output>] [--target windows|linux] [--json]\n");
+  printf("  born build <file.born> [-o <output>] [--target windows|linux|wasm] [--json]\n");
   printf("  born check <file.born> [--json]\n");
   printf("  born fmt <file.born> [--check] [--json]\n");
-  printf("  born emit-runtime <file.born> --target windows|linux [-o <out.json>]\n");
+  printf("  born emit-runtime <file.born> --target windows|linux|wasm [-o <out.json>]\n");
   printf("  born --version\n\n");
   printf("build compiles a Born program directly to a native executable:\n");
-  printf("a Windows .exe with --target windows, a Linux ELF with --target linux.\n");
+  printf("a Windows .exe with --target windows, a Linux ELF with --target linux,\n");
+  printf("or a WebAssembly module with --target wasm (plus a host .html page).\n");
   printf("The default target is the operating system the compiler runs on.\n");
   printf("check reports compile errors without building. fmt rewrites a\n");
   printf("file in the canonical style (--check only reports). --json prints\n");
@@ -9004,6 +12427,60 @@ static bool writeFileAtomic(const std::string& path,
   return true;
 }
 
+// Minimal host page for a Born .wasm program. Glue only: it
+// instantiates the module and provides the env imports (stdout,
+// stdin via prompt, clock, libm, an in-memory file system). The
+// program itself is Born compiled to WebAssembly. Byte-identical
+// to cliWasmHostHtml in src-born/main.born.
+static std::string wasmHostHtml(const std::string& wasmName) {
+  return std::string(R"WA(<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Born program</title>
+<style>body{background:#121110;color:#e8e2d9;font:16px/1.6 system-ui,sans-serif;margin:24px}pre{background:#1b1917;border:1px solid #33302b;padding:16px;white-space:pre-wrap;word-break:break-word}</style>
+</head><body><pre id="out"></pre>
+<script>
+const out=document.getElementById('out');
+const dec=new TextDecoder(),enc=new TextEncoder();
+let mem=null;const files=new Map(),handles=new Map();let nextH=3;
+let stdin=new Uint8Array(0),stdinPos=0;
+class BornExit extends Error{constructor(c){super('exit');this.code=c}}
+function bytes(){return new Uint8Array(mem.buffer)}
+function readStr(p,l){return dec.decode(bytes().subarray(p,p+l))}
+function writeBytes(p,b,cap){const n=Math.min(b.length,cap);bytes().set(b.subarray(0,n),p);return n}
+const env={
+write(fd,p,l){out.textContent+=readStr(p,l);return l},
+read_stdin(p,cap){if(stdinPos>=stdin.length){const line=prompt('Input:');if(line===null)return 0;stdin=enc.encode(line+'\n');stdinPos=0}const n=Math.min(cap,stdin.length-stdinPos);bytes().set(stdin.subarray(stdinPos,stdinPos+n),p);stdinPos+=n;return n},
+exit(c){throw new BornExit(c)},
+now_ms(){return BigInt(Date.now())},
+sleep_ms(ms){const end=Date.now()+Number(ms);while(Date.now()<end){}},
+sin:Math.sin,cos:Math.cos,pow:Math.pow,
+fs_open_read(p,l){const d=files.get(readStr(p,l));if(!d)return -1;const h=nextH++;handles.set(h,{data:d,pos:0});return h},
+fs_read(h,p,cap){const e=handles.get(h);if(!e||!e.data)return -1;const n=Math.min(cap,e.data.length-e.pos);if(n<=0)return 0;bytes().set(e.data.subarray(e.pos,e.pos+n),p);e.pos+=n;return n},
+fs_open_write(p,l,a){const h=nextH++;handles.set(h,{path:readStr(p,l),chunks:[],append:!!a});return h},
+fs_write(h,p,l){const e=handles.get(h);if(!e||!e.chunks)return 0;e.chunks.push(bytes().slice(p,p+l));return 1},
+fs_close(h){const e=handles.get(h);if(e&&e.chunks){let t=0;for(const c of e.chunks)t+=c.length;const all=new Uint8Array(t);let o=0;for(const c of e.chunks){all.set(c,o);o+=c.length}if(e.append&&files.has(e.path)){const old=files.get(e.path);const m=new Uint8Array(old.length+all.length);m.set(old);m.set(all,old.length);files.set(e.path,m)}else files.set(e.path,all)}handles.delete(h)},
+fs_exists(p,l){return files.has(readStr(p,l))?1:0},
+fs_remove(p,l){return files.delete(readStr(p,l))?1:0},
+fs_size(p,l){const d=files.get(readStr(p,l));return d?BigInt(d.length):-1n},
+fs_is_dir(p,l){const d=readStr(p,l);if(d==='.'||d==='/'||d==='')return 1;const k=d.replace(/\/?$/,'/');if(files.has(k))return 1;for(const key of files.keys())if(key.startsWith(k))return 1;return 0},fs_mkdir(p,l){const k=readStr(p,l).replace(/\/?$/,'/');if(files.has(k))return 0;files.set(k,new Uint8Array(0));return 1},
+fs_list(p,l,buf,cap){return writeBytes(buf,enc.encode([...files.keys()].sort().join('\n')),cap)},
+fs_chmod(p,l){return files.has(readStr(p,l))?1:0},
+arg_count(){return 0},arg_len(){return -1},arg_copy(){return -1},
+env_len(){return -1},env_copy(){return -1},
+cwd_copy(p,cap){return writeBytes(p,enc.encode('/'),cap)}};
+WebAssembly.instantiateStreaming(fetch(')WA") + wasmName +
+         R"WA('),{env}).then(({instance})=>{mem=instance.exports.memory;try{const code=instance.exports.main();if(code!==0)out.textContent+='\n[exit '+code+']'}catch(e){if(e instanceof BornExit){if(e.code!==0)out.textContent+='\n[exit '+e.code+']'}else if(e instanceof RangeError){out.textContent+='runtime error: stack overflow\n[exit 1]'}else{out.textContent+='\n'+e}}}).catch(e=>{out.textContent+='\n'+e});
+</script></body></html>
+)WA";
+}
+static std::string wasmHtmlPath(const std::string& outputPath) {
+  if (outputPath.size() >= 5 &&
+      outputPath.compare(outputPath.size() - 5, 5, ".wasm") == 0)
+    return outputPath.substr(0, outputPath.size() - 5) + ".html";
+  return outputPath + ".html";
+}
+
 static int runMain(int argc, char** argv, bool json) {
   auto cliFail = [&](const std::string& msg, bool usage = false) {
     // CLI-level errors honor --json too: one JSON object on stdout.
@@ -9049,11 +12526,12 @@ static int runMain(int argc, char** argv, bool json) {
     } else if (arg == "--target") {
       if (cmd != "build" && cmd != "emit-runtime")
         return cliFail("unknown option '--target' for born " + cmd);
-      if (i + 1 >= argc) return cliFail("--target needs windows or linux");
+      if (i + 1 >= argc) return cliFail("--target needs windows, linux or wasm");
       std::string t = argv[++i];
       if (t == "windows") target = Target::Windows;
       else if (t == "linux") target = Target::Linux;
-      else return cliFail("unknown target '" + t + "' (use windows or linux)");
+      else if (t == "wasm") target = Target::Wasm;
+      else return cliFail("unknown target '" + t + "' (use windows, linux or wasm)");
     } else if (arg == "--json") {
       json = true;
     } else if (arg == "--check" && cmd == "fmt") {
@@ -9108,6 +12586,7 @@ static int runMain(int argc, char** argv, bool json) {
       std::string stem = p.stem().string();
       std::filesystem::path out = p.parent_path() / stem;
       if (target == Target::Windows) out += ".exe";
+      else if (target == Target::Wasm) out += ".wasm";
       outputPath = out.string();
     }
     // Never destroy the source: an extensionless source's default
@@ -9149,8 +12628,13 @@ static int runMain(int argc, char** argv, bool json) {
   optimizer.run();
   CodeGen gen(prog, checker, target);
   if (cmd == "emit-runtime") {
-    gen.genRuntimeProgram();
-    std::string jsonOut = gen.runtimeJson();
+    std::string jsonOut;
+    if (target == Target::Wasm) {
+      jsonOut = waEmitRuntimeJsonWasm(prog);
+    } else {
+      gen.genRuntimeProgram();
+      jsonOut = gen.runtimeJson();
+    }
     if (outputPath.empty()) {
       fwrite(jsonOut.data(), 1, jsonOut.size(), stdout);
     } else if (!writeFileChecked(outputPath, jsonOut.data(),
@@ -9159,9 +12643,23 @@ static int runMain(int argc, char** argv, bool json) {
     }
     return 0;
   }
-  std::vector<uint8_t> image = gen.buildImage();
+  std::vector<uint8_t> image = target == Target::Wasm
+                                   ? waGenerateWasm(prog)
+                                   : gen.buildImage();
   if (!writeFileChecked(outputPath, (const char*)image.data(), image.size()))
     fail(outputPath, 0, 0, "cannot write " + outputPath, "");
+  if (target == Target::Wasm) {
+    // Minimal host page beside the .wasm: glue only (instantiate,
+    // stdout, virtual FS); the program itself is Born WebAssembly.
+    std::string htmlPath = wasmHtmlPath(outputPath);
+    std::error_code ec;
+    if (!samePath(htmlPath, sourcePath) &&
+        !std::filesystem::is_directory(htmlPath, ec)) {
+      std::string html = wasmHostHtml(
+          std::filesystem::path(outputPath).filename().string());
+      writeFileChecked(htmlPath, html.data(), html.size());
+    }
+  }
 #ifndef _WIN32
   {
     std::error_code ec;
