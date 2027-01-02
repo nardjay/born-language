@@ -40,7 +40,7 @@
 #include <unistd.h>
 #endif
 
-static const char* kVersion = "Born 3.0.0";
+static const char* kVersion = "Born 3.1.0";
 // The raw module (raw memory / syscall / OS-call intrinsics) exists
 // only so the Born-written runtime (runtime-born/) can be compiled.
 // It is enabled solely by `born emit-runtime`; normal programs that
@@ -2039,6 +2039,7 @@ struct Checker {
       sigs["raw.fence"] = {{}, T(TypeKind::Void)};
       sigs["raw.pause"] = {{}, T(TypeKind::Void)};
       sigs["raw.tid"] = {{}, T(TypeKind::Int)};
+      sigs["raw.sp"] = {{}, T(TypeKind::Int)};
       sigs["raw.cloneCall"] = {{T(TypeKind::Int), T(TypeKind::Int),
                                  T(TypeKind::Int)},
                                 T(TypeKind::Int)};
@@ -2311,7 +2312,7 @@ struct Checker {
           result = Type::simple(TypeKind::Int);
           break;
         }
-        if (key == "raw.call" || key == "raw.addr" ||
+        if (key == "raw.call" || key == "raw.callF" || key == "raw.addr" ||
             key == "raw.funcAddr") {
           if (key == "raw.addr") {
             if (e->args.size() != 1)
@@ -2339,7 +2340,8 @@ struct Checker {
             if (got.kind != TypeKind::Int && got.kind != TypeKind::Bool)
               errorAt(*e->args[i], "raw.call arguments must be int");
           }
-          result = Type::simple(TypeKind::Int);
+          result = Type::simple(key == "raw.callF" ? TypeKind::Float
+                                                    : TypeKind::Int);
           break;
         }
         auto it = moduleSigs().find(key);
@@ -16122,7 +16124,11 @@ static int runMain(int argc, char** argv, bool json) {
       if (t == "windows") target = Target::Windows;
       else if (t == "linux") target = Target::Linux;
       else if (t == "wasm") target = Target::Wasm;
-      else return cliFail("unknown target '" + t + "' (use windows, linux or wasm)");
+      else if (t == "android" || t == "android-console")
+        return cliFail("the Android target is in the Born-written compiler "
+                       "(born-born / shipped born); this C++ bootstrap "
+                       "builds windows, linux and wasm only");
+      else return cliFail("unknown target '" + t + "' (use windows, linux, wasm, android or android-console)");
     } else if (arg == "--path") {
       if (cmd != "add")
         return cliFail("unknown option '--path' for born " + cmd);
