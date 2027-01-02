@@ -1,0 +1,10 @@
+import thread
+
+fun worker(x int) int
+  ret x
+end
+
+start
+  var worker = 3
+  out thread.spawn(worker, 1)
+end

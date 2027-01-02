@@ -1,0 +1,74 @@
+// Born API server sample (2.6.0): a concurrent JSON API over the
+// thread and server modules. One thread per client; a mutex
+// guards the shared counter.
+//
+//   GET  /           -> {"service":"born-api","version":"2.6.0"}
+//   GET  /api/count  -> {"count":N}   (increments on every call)
+//   POST /api/echo   -> {"echo":"<request body, JSON-escaped>"}
+//   anything else    -> 404 {"error":"not found"}
+//
+// Run:  born build main.born -o api-server && ./api-server [port]
+// The port defaults to 8080. Plain HTTP on 0.0.0.0 (all
+// interfaces); there is no HTTPS server yet.
+
+import json
+import os
+import server
+import thread
+
+var counter int = 0
+var counterLock int = 0
+
+fun handle(client int) int
+  try
+    while server.next(client)
+      var method = server.method(client)
+      var path = server.path(client)
+      if method == "GET" and path == "/"
+        server.respond(client, 200, "application/json", "\{\"service\":\"born-api\",\"version\":\"2.6.0\"\}")
+      else if method == "GET" and path == "/api/count"
+        thread.lock(counterLock)
+        counter += 1
+        var n = counter
+        thread.unlock(counterLock)
+        server.respond(client, 200, "application/json", "\{\"count\":{n}\}")
+      else if method == "POST" and path == "/api/echo"
+        var body = server.body(client)
+        server.respond(client, 200, "application/json", "\{\"echo\":" + json.quote(body) + "\}")
+      else
+        server.respond(client, 404, "application/json", "\{\"error\":\"not found\"\}")
+      end
+    end
+  else err
+    out "client error: {err}"
+  end
+  try
+    server.closeClient(client)
+  else err
+    out "close error: {err}"
+  end
+  ret 0
+end
+
+start
+  var port = 8080
+  var args = os.args()
+  if len(args) > 0
+    port = int(args[0])
+  end
+  counterLock = thread.mutex()
+  var srv = server.listen(port)
+  out "born-api listening on http://0.0.0.0:{port}/ (Ctrl+C to stop)"
+  while true
+    var client = server.accept(srv)
+    try
+      // Detach: nobody joins handler threads, and detached
+      // threads are reaped by the runtime when they finish, so a
+      // long-running server does not fill the thread table.
+      thread.detach(thread.spawn(handle, client))
+    else err
+      out "spawn failed: {err}"
+      server.closeClient(client)
+    end
+  end
+end

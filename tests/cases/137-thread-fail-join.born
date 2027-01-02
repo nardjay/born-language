@@ -1,0 +1,37 @@
+import thread
+
+fun failer(x int) int
+  var local = x + 1
+  try
+    fail "inner {local}"
+  else err
+    out "worker caught {err}"
+  end
+  fail "boom {x}"
+  ret 0
+end
+
+fun divider(x int) int
+  ret 100 / x
+end
+
+start
+  var a = thread.spawn(failer, 7)
+  try
+    out thread.join(a)
+  else err
+    out "join caught {err}"
+  end
+  var b = thread.spawn(divider, 0)
+  try
+    out thread.join(b)
+  else err
+    out "join caught {err}"
+  end
+  try
+    out thread.join(b)
+  else err
+    out "double join: {err}"
+  end
+  out "alive"
+end

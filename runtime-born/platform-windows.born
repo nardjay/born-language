@@ -6,9 +6,36 @@
 
 import raw
 
+var gWinScratch int = 0
+
+// Per-thread scratch word for Win32 out-params (WriteFile count
+// and friends), so output never allocates while holding the
+// stdout lock. Falls back to a process scratch before rt_init has
+// built the slot table.
+fun winScratch() int
+  var slot int = curSlot()
+  if slot != 0
+    ret slot + 280
+  end
+  ret gWinScratch
+end
+
 fun platInit()
   gStdout = raw.call("kernel32.dll", "GetStdHandle", -11)
   gStdin = raw.call("kernel32.dll", "GetStdHandle", -10)
+  gWinScratch = platArena(64)
+  var limits int = platArena(32)
+  if limits != 0
+    raw.call("kernel32.dll", "GetCurrentThreadStackLimits", limits, limits + 8)
+    gMainStackLow = raw.load64(limits)
+    gMainStackTop = raw.load64(limits + 8)
+    // A real handle to the main thread, so a worker-triggered GC
+    // can SuspendThread it (the GetCurrentThread pseudo-handle
+    // would refer to the calling thread instead).
+    raw.store64(limits + 16, 0)
+    raw.call("kernel32.dll", "DuplicateHandle", -1, -2, -1, limits + 16, 0, 0, 2)
+    gMainHandle = raw.load64(limits + 16)
+  end
 end
 
 fun platWrite(fd int, buf int, len int)
@@ -18,7 +45,7 @@ fun platWrite(fd int, buf int, len int)
   end
   var p int = buf
   var left int = len
-  var written int = gcAllocCommon(16, 8, 1)
+  var written int = winScratch()
   while left > 0
     var chunk int = left
     if chunk > 1073741824
@@ -36,7 +63,7 @@ fun platWrite(fd int, buf int, len int)
 end
 
 fun platReadStdin(buf int, cap int) int
-  var got int = gcAllocCommon(16, 8, 1)
+  var got int = winScratch()
   raw.store32(got, 0)
   if raw.call("kernel32.dll", "ReadFile", gStdin, buf, cap, got, 0) == 0
     ret -1
@@ -84,7 +111,7 @@ fun platOpenRead(path int) int
 end
 
 fun platRead(handle int, buf int, n int) int
-  var got int = gcAllocCommon(16, 8, 1)
+  var got int = winScratch()
   raw.store32(got, 0)
   if raw.call("kernel32.dll", "ReadFile", handle, buf, n, got, 0) == 0
     ret -1
@@ -114,7 +141,7 @@ end
 fun platWriteHandle(handle int, buf int, len int) bool
   var p int = buf
   var left int = len
-  var written int = gcAllocCommon(16, 8, 1)
+  var written int = winScratch()
   while left > 0
     var chunk int = left
     if chunk > 1073741824
@@ -307,12 +334,18 @@ fun wsaStart() bool
   if gWsaStarted != 0
     ret true
   end
-  var wsadata int = gcAllocCommon(512, 8, 1)
-  if raw.call("ws2_32.dll", "WSAStartup", 514, wsadata) != 0
-    ret false
+  spinLock(raw.addr(gWsaLock))
+  var ok bool = true
+  if gWsaStarted == 0
+    var wsadata int = gcAllocCommon(512, 8, 1)
+    if raw.call("ws2_32.dll", "WSAStartup", 514, wsadata) != 0
+      ok = false
+    else
+      gWsaStarted = 1
+    end
   end
-  gWsaStarted = 1
-  ret true
+  spinUnlock(raw.addr(gWsaLock))
+  ret ok
 end
 
 fun netConnect(host int, port int) int
@@ -379,6 +412,15 @@ fun netClose(sock int)
   raw.call("ws2_32.dll", "closesocket", sock)
 end
 
+fun netSetSendTimeout(sock int, ms int)
+  if ms < 1
+    ms = 1
+  end
+  var tmo int = gcAllocCommon(16, 8, 1)
+  raw.store32(tmo, ms)
+  raw.call("ws2_32.dll", "setsockopt", sock, 65535, 4101, tmo, 4)
+end
+
 fun netSetRecvTimeout(sock int, ms int)
   if ms < 1
     ms = 1
@@ -389,7 +431,7 @@ fun netSetRecvTimeout(sock int, ms int)
 end
 
 fun platTlsConnect(host int, port int) int
-  gHopErr = 2
+  raw.store64(curSlot() + 264, 2)
   ret 0
 end
 
@@ -442,12 +484,12 @@ end
 fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   var remain int = deadline - rt_time_millis()
   if remain <= 0
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var session int = raw.call("winhttp.dll", "WinHttpOpen", wideLit("Born"), 1, 0, 0, 0)
   if session == 0
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var cap int = remain
@@ -469,7 +511,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   var conn int = raw.call("winhttp.dll", "WinHttpConnect", session, toWide(host), port, 0)
   if conn == 0
     winClose3(session, 0, 0)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var method int = wideLit("GET")
@@ -479,14 +521,14 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   var req int = raw.call("winhttp.dll", "WinHttpOpenRequest", conn, method, toWide(path), 0, 0, 0, 8388608)
   if req == 0
     winClose3(conn, session, 0)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var disable int = gcAllocCommon(16, 8, 1)
   raw.store32(disable, 7)
   if raw.call("winhttp.dll", "WinHttpSetOption", req, 63, disable, 4) == 0
     winClose3(req, conn, session)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   raw.store32(disable, 0)
@@ -551,7 +593,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   end
   if not ok
     winClose3(req, conn, session)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var statusBuf int = gcAllocCommon(16, 8, 1)
@@ -560,13 +602,13 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   raw.store32(slen, 4)
   if raw.call("winhttp.dll", "WinHttpQueryHeaders", req, 536870931, 0, statusBuf, slen, 0) == 0
     winClose3(req, conn, session)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var status int = raw.load32(statusBuf)
   if status < 100 or status > 599
     winClose3(req, conn, session)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var hlenBuf int = gcAllocCommon(16, 8, 1)
@@ -578,13 +620,13 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
     if hlen != 0
       oomThrow()
     end
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var wbuf int = gcAllocCommon(hlen + 2, 8, 1)
   if raw.call("winhttp.dll", "WinHttpQueryHeaders", req, 22, 0, wbuf, hlenBuf, 0) == 0
     winClose3(req, conn, session)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var need int = raw.call("kernel32.dll", "WideCharToMultiByte", 65001, 0, wbuf, -1, 0, 0, 0, 0)
@@ -593,13 +635,13 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
     if need > 0
       oomThrow()
     end
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var rawBuf int = gcAllocCommon(need, 8, 1)
   if raw.call("kernel32.dll", "WideCharToMultiByte", 65001, 0, wbuf, -1, rawBuf, need, 0, 0) <= 0
     winClose3(req, conn, session)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var rawLen int = need - 1
@@ -615,7 +657,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   var resp int = gcAllocCommon(24, 0, 1)
   if not parseRespHeaders(rawBuf + hstart, rawLen - hstart, resp)
     winClose3(req, conn, session)
-    gHopErr = 4
+    raw.store64(curSlot() + 264, 4)
     ret 0
   end
   var capb int = 65536
@@ -665,7 +707,7 @@ fun platHttpsHop(url int, isPost int, body int, headers int, deadline int) int
   end
   winClose3(req, conn, session)
   if not readOk
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   if status == 204 or status == 304
@@ -950,4 +992,179 @@ fun platGuiPollEvent(evOut int)
     raw.call("user32.dll", "TranslateMessage", gPlatGuiMsg)
     raw.call("user32.dll", "DispatchMessageA", gPlatGuiMsg)
   end
+end
+
+// ---------------------------------------------------------------- threads
+// True OS threads via CreateThread; futex-style waits via
+// WaitOnAddress/WakeByAddress; GC stop-the-world via
+// SuspendThread + GetThreadContext.
+
+fun platYield()
+  raw.call("kernel32.dll", "SwitchToThread")
+end
+
+fun platWaitWord(addr int, expected int)
+  // WaitOnAddress compares 4 bytes; callers keep wait words in
+  // 31 bits and re-check their condition in a loop. The compare
+  // value goes in the per-thread scratch word (no allocation).
+  var cmp int = winScratch()
+  raw.store32(cmp, raw.band(expected, 2147483647))
+  raw.call("kernelbase.dll", "WaitOnAddress", addr, cmp, 4, -1)
+end
+
+fun platWakeWord(addr int, all bool)
+  if all
+    raw.call("kernelbase.dll", "WakeByAddressAll", addr)
+  else
+    raw.call("kernelbase.dll", "WakeByAddressSingle", addr)
+  end
+end
+
+fun platFree(ptr int, size int)
+  if ptr != 0
+    raw.call("kernel32.dll", "VirtualFree", ptr, 0, 32768)
+  end
+end
+
+fun platStopThreads()
+  if gThreadsEver == 0
+    ret
+  end
+  var selfTid int = raw.tid()
+  var i int = 0
+  while i < 256
+    var slot int = gThreadSlots + i * 512
+    var st int = raw.load64(slot)
+    var handle int = raw.load64(slot + 16)
+    if (st == 1 or st == 2) and handle != 0 and raw.load64(slot + 8) != selfTid
+      raw.call("kernel32.dll", "SuspendThread", handle)
+    end
+    i += 1
+  end
+  // All stopped: copy each thread's registers into its slot
+  // (CONTEXT offsets for AMD64; slot layout in core.born).
+  i = 0
+  while i < 256
+    var slot2 int = gThreadSlots + i * 512
+    var st2 int = raw.load64(slot2)
+    var handle2 int = raw.load64(slot2 + 16)
+    if (st2 == 1 or st2 == 2) and handle2 != 0 and raw.load64(slot2 + 8) != selfTid
+      memSet(gCtxBuf, 0, 1232)
+      raw.store32(gCtxBuf + 48, 1048579)
+      if raw.call("kernel32.dll", "GetThreadContext", handle2, gCtxBuf) != 0
+        raw.store64(slot2 + 104, raw.load64(gCtxBuf + 120))
+        raw.store64(slot2 + 112, raw.load64(gCtxBuf + 144))
+        raw.store64(slot2 + 120, raw.load64(gCtxBuf + 128))
+        raw.store64(slot2 + 128, raw.load64(gCtxBuf + 136))
+        raw.store64(slot2 + 136, raw.load64(gCtxBuf + 168))
+        raw.store64(slot2 + 144, raw.load64(gCtxBuf + 176))
+        raw.store64(slot2 + 152, raw.load64(gCtxBuf + 160))
+        raw.store64(slot2 + 160, raw.load64(gCtxBuf + 152))
+        var k int = 0
+        while k < 8
+          raw.store64(slot2 + 168 + k * 8, raw.load64(gCtxBuf + 184 + k * 8))
+          k += 1
+        end
+      else
+        raw.store64(slot2 + 160, 0)
+      end
+    end
+    i += 1
+  end
+end
+
+fun platResumeThreads()
+  if gThreadsEver == 0
+    ret
+  end
+  var selfTid int = raw.tid()
+  var i int = 0
+  while i < 256
+    var slot int = gThreadSlots + i * 512
+    var st int = raw.load64(slot)
+    var handle int = raw.load64(slot + 16)
+    if (st == 1 or st == 2) and handle != 0 and raw.load64(slot + 8) != selfTid
+      raw.call("kernel32.dll", "ResumeThread", handle)
+    end
+    i += 1
+  end
+end
+
+// Per-thread setup in the trampoline: record the stack limits so
+// the collector can scan this thread's stack.
+fun platThreadSetup(slot int)
+  var limits int = slot + 360
+  raw.call("kernel32.dll", "GetCurrentThreadStackLimits", limits, limits + 8)
+  raw.store64(slot + 24, raw.load64(limits))
+  raw.store64(slot + 32, raw.load64(limits + 8))
+end
+
+// Create a worker thread for the claimed slot idx, suspended; the
+// caller sets the go word and resumes it (platThreadResume).
+// Stores tid and handle in the slot; returns 1, or 0 on failure.
+fun platThreadCreate(idx int, slot int) int
+  var tidOut int = gcAllocCommon(16, 8, 1)
+  raw.store32(tidOut, 0)
+  // CREATE_SUSPENDED = 4; 8 MiB stack.
+  var handle int = raw.call("kernel32.dll", "CreateThread", 0, 8388608, raw.winThreadEntry(), idx, 4, tidOut)
+  if handle == 0
+    ret 0
+  end
+  raw.store64(slot + 8, raw.load32(tidOut))
+  raw.store64(slot + 16, handle)
+  ret 1
+end
+
+fun platThreadResume(slot int)
+  raw.call("kernel32.dll", "ResumeThread", raw.load64(slot + 16))
+end
+
+// Wait until the worker has fully exited, then close its handle.
+fun platThreadReap(slot int)
+  var handle int = raw.load64(slot + 16)
+  if handle != 0
+    raw.call("kernel32.dll", "WaitForSingleObject", handle, -1)
+    raw.call("kernel32.dll", "CloseHandle", handle)
+    raw.store64(slot + 16, 0)
+  end
+end
+
+fun platThreadStackAlloc(slot int) bool
+  // Windows allocates the stack in CreateThread; nothing to do.
+  ret true
+end
+
+// ---------------------------------------------------------------- server transport
+
+fun platListen(port int) int
+  if not wsaStart()
+    ret -1
+  end
+  var s int = raw.call("ws2_32.dll", "socket", 2, 1, 6)
+  if s == -1
+    ret -1
+  end
+  var one int = gcAllocCommon(16, 8, 1)
+  raw.store32(one, 1)
+  raw.call("ws2_32.dll", "setsockopt", s, 65535, 4, one, 4)
+  var addr int = gcAllocCommon(16, 8, 1)
+  memSet(addr, 0, 16)
+  raw.store8(addr, 2)
+  raw.store8(addr + 2, raw.ushr(port, 8))
+  raw.store8(addr + 3, raw.band(port, 255))
+  // 0.0.0.0: all interfaces (documented in SPEC.md).
+  if raw.call("ws2_32.dll", "bind", s, addr, 16) != 0
+    raw.call("ws2_32.dll", "closesocket", s)
+    ret -1
+  end
+  if raw.call("ws2_32.dll", "listen", s, 128) != 0
+    raw.call("ws2_32.dll", "closesocket", s)
+    ret -1
+  end
+  ret s
+end
+
+fun platAccept(srv int) int
+  var c int = raw.call("ws2_32.dll", "accept", srv, 0, 0)
+  ret c
 end

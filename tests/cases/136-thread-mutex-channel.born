@@ -1,0 +1,54 @@
+import thread
+
+var counter int = 0
+var lock int = 0
+var chan int = 0
+
+fun bumper(n int) int
+  var i = 0
+  while i < n
+    thread.lock(lock)
+    counter += 1
+    thread.unlock(lock)
+    i += 1
+  end
+  ret n
+end
+
+fun producer(n int) int
+  var i = 1
+  while i <= n
+    thread.send(chan, i)
+    i += 1
+  end
+  thread.close(chan)
+  ret n
+end
+
+start
+  lock = thread.mutex()
+  var ids list int = []
+  var t = 0
+  while t < 8
+    push(ids, thread.spawn(bumper, 2500))
+    t += 1
+  end
+  t = 0
+  while t < 8
+    thread.join(ids[t])
+    t += 1
+  end
+  out counter
+  chan = thread.channel(4)
+  var p = thread.spawn(producer, 100)
+  var sum = 0
+  try
+    while true
+      sum += thread.recv(chan)
+    end
+  else err
+    out err
+  end
+  out sum
+  out thread.join(p)
+end

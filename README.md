@@ -8,8 +8,8 @@ x86-64 machine code — a Windows `.exe` or a Linux ELF executable.
 There is no interpreter and no transpiler; a Born program becomes a
 native executable.
 
-**Status:** Born 2.5.0, fully self-hosted (the compiler and the
-runtime are both written in Born; see [Self-hosting](#self-hosting-born-250)) · MIT license ·
+**Status:** Born 2.6.0, fully self-hosted (the compiler and the
+runtime are both written in Born; see [Self-hosting](#self-hosting-born-260)) · MIT license ·
 Windows and Linux · x86-64 only · [born-language.vercel.app](https://born-language.vercel.app) · [github.com/nardjay/born-language](https://github.com/nardjay/born-language)
 
 ## Contents
@@ -18,7 +18,7 @@ Windows and Linux · x86-64 only · [born-language.vercel.app](https://born-lang
 - [A first look](#a-first-look)
 - [Features](#features)
 - [Platform and limitations](#platform-and-limitations)
-- [Self-hosting (Born 2.5.0)](#self-hosting-born-250)
+- [Self-hosting (Born 2.6.0)](#self-hosting-born-260)
 - [Tests and benchmarks](#tests-and-benchmarks)
 - [Documentation](#documentation)
 - [Contributing and bug reports](#contributing-and-bug-reports)
@@ -136,7 +136,12 @@ Implemented (nothing here is planned-only):
   heap statistics; never required), `gui` (dark desktop window with
   label/button/input/checkbox/list widgets and a poll-event loop;
   native Win32 on Windows, X11 on Linux — see
-  `examples/apps/gui-counter/`). `sort(list)` is built in.
+  `examples/apps/gui-counter/`), `thread` (real OS threads:
+  spawn/join, mutexes, bounded int channels; per-thread errors,
+  stop-the-world GC scans every thread's stack and registers),
+  `server` (HTTP/1.1 server with keep-alive and strict size
+  limits; one thread per client — see
+  `examples/apps/api-server/`). `sort(list)` is built in.
   Together these are the tools a compiler written in Born needs;
   see `examples/selfhost-ready.born`.
 - One-binary tooling: `born build`, `born check`, `born fmt`
@@ -177,13 +182,15 @@ born --version
 | Strings | Byte strings; `len` counts bytes, UTF-8 passes through |
 | HTTPS | WinHTTP on Windows; system OpenSSL (`libssl.so.3`) on Linux; verification always on |
 | Non-goals | Package manager, classes/OOP, English-sentence syntax |
-| GUI | `import gui`: one dark window, label/button/input/checkbox/list, poll events; no images/menus/layout engine in v1 |
+| GUI | `import gui`: one dark window, label/button/input/checkbox/list, poll events, main thread only; no images/menus/layout engine in v1 |
+| Threads | `import thread`: OS threads (Linux clone+futex, static; Windows CreateThread), mutexes, channels; shared-data races are the program's responsibility |
+| Server | `import server`: HTTP/1.1 only (no HTTPS server yet), binds `0.0.0.0`, 16 KiB headers / 1 MiB body / 10 s timeouts |
 
 Full list, stated plainly: [LIMITATIONS.md](LIMITATIONS.md).
 Windows output is verified under Wine; a run on a physical Windows
 PC is still to do.
 
-## Self-hosting (Born 2.5.0)
+## Self-hosting (Born 2.6.0)
 
 The Born compiler and the Born runtime are both written in Born.
 `src-born/` holds the whole compiler — lexer, parser, checker,
@@ -191,7 +198,7 @@ loader, optimizer, assembler, code generator, formatter, and CLI
 (about 12,000 lines of Born, plus generated runtime data) — and
 `runtime-born/` holds the whole runtime (about 7,400 lines:
 garbage collector, strings/lists/maps, fs, net including HTTPS via
-the OS TLS stack, json, math/time, os, gui widgets (Win32/X11),
+the OS TLS stack, json, math/time, os, gui widgets (Win32/X11), threads and the HTTP server,
 try unwinding,
 stack-overflow handling, float formatting/parsing). The runtime
 is compiled into the machine-code chunks embedded in every Born
@@ -213,9 +220,10 @@ enables. A normal
 program that imports `raw` is rejected at compile time, so the
 unsafe surface cannot leak into user code. It is documented in
 SPEC.md section 13.1. The only non-Born code left in a shipped
-program is two tiny compiler-emitted stubs (the Linux signal
-restorer, 9 bytes, and the Windows stack-overflow exception
-handler, 111 bytes — both must run with almost no stack), plus
+program is three tiny compiler-emitted stubs (the Linux signal
+restorer, 9 bytes, the Windows stack-overflow exception
+handler, 111 bytes, and the Windows thread entry, 12 bytes —
+they must run with almost no stack or before any Born frame), plus
 the operating system's own libraries (OpenSSL on Linux,
 WinHTTP/Winsock/kernel32 on Windows) for TLS and OS services.
 Python remains build/test tooling only.
@@ -234,14 +242,15 @@ cmp born-born2 born-born3                         # identical
 
 | Stage | Size (bytes) | SHA-256 |
 |---|---:|---|
-| stage 1 `born-born` (built by C++) | 13,818,128 | `86ef7a57536a03ec82df1bf73e6c9bfba66216e3c92ee83ca93fa04a56301c7b` |
-| stage 2 `born-born2` (built by stage 1) | 3,473,872 | `2a5b3ce6b751490c0499e645b8d300737a61c678847863768e8a7f3d820af5e5` |
-| stage 3 `born-born3` (built by stage 2) | 3,473,872 | `2a5b3ce6b751490c0499e645b8d300737a61c678847863768e8a7f3d820af5e5` |
-| Windows `born.exe` (built by stage 2) | 3,598,336 | `6c9922ce6483852e7109f29e1502370c4151b2d657f578e6504f55db3a3206c0` |
+| stage 1 `born-born` (built by C++) | 2,405,872 | `4a137bb427d959c3945ea81917108b2db9682e5cedecfbc46e285928a2b85f51` |
+| stage 2 `born-born2` (built by stage 1) | 2,399,584 | `ce13aca50ed0c9070c25463ee75bb53f5a076a7db0f1dbaca42f7ad08c8f3ff4` |
+| stage 3 `born-born3` (built by stage 2) | 2,399,584 | `ce13aca50ed0c9070c25463ee75bb53f5a076a7db0f1dbaca42f7ad08c8f3ff4` |
+| Windows `born.exe` (built by stage 2) | 2,562,048 | `02455cc6622736360556097b42f6d11906eed9a61f16d58553db234ab4d3befb` |
 
-The stage-1 binary is larger because the C++ code generator emits
-the compiler's large constant data tables less compactly than the
-Born code generator does; from stage 2 on the size is stable. The
+Stage 1 and stage 2 are nearly the same size since 2.6.0: the
+generated runtime data is hex-encoded string chunks decoded by
+the compiler for the selected target, instead of int-list
+literals that cost an AST node and a data slot per byte. The
 Windows compiler was verified under Wine: `--version`, compiling
 and running `examples/main.born` (`hello Xay` / `45` / `55`), and
 compiling the whole Born compiler under Wine produced a
@@ -249,22 +258,19 @@ byte-identical `born-born.exe`. A run on a physical Windows PC is
 still to do.
 
 Compile speed, C++ bootstrap vs self-hosted stage 2 (median of 11
-interleaved runs, AMD EPYC Linux VM, 2027-01-01; whole compiler is
-median of 5). The Born compiler is slower to compile than the C++
-bootstrap, especially on its own large source; small programs still
-compile in a few milliseconds:
+runs for the fib program, AMD EPYC Linux VM, 2027-01-02; whole
+compiler is one timed run each). The Born compiler is slower to
+compile than the C++ bootstrap — it hex-decodes the embedded
+runtime tables on every build — but small programs still compile
+in tens of milliseconds:
 
 | Compile | C++ bootstrap | Born (stage 2) | Born/C++ |
 |---|---:|---:|---:|
-| `benchmarks/fib.born` | 6.39 ms | 8.03 ms | 1.26x |
-| whole compiler (`src-born/main.born`) | 607 ms | 1,319 ms | 2.17x |
-
-The self-compile is slower than the 2.3.0 arena build (about
-0.9 s): the compiler keeps a large live graph and marking it is
-real work. Small programs still compile in a few milliseconds.
+| `benchmarks/fib.born` | 6.75 ms | 20.11 ms | 2.98x |
+| whole compiler (`src-born/main.born`) | 289 ms | 1,361 ms | 4.71x |
 
 Both compilers implement the same recursion optimizations and
-pass all 179 tests. For `benchmarks/fib-input.born` they emit a
+pass all 192 tests. For `benchmarks/fib-input.born` they emit a
 byte-identical executable.
 
 ## Tests and benchmarks
@@ -274,10 +280,10 @@ python3 tests/run_tests.py          # full suite (programs, errors, tooling)
 python3 benchmarks/run_benchmarks.py
 ```
 
-179 tests pass with both the C++ bootstrap compiler and the
-self-hosted Born compiler (134 program cases with exact expected
-output, including multi-file cases, 41 compile-error cases, and
-4 formatter/JSON tooling tests; 134 + 41 + 4 = 179), including
+192 tests pass with both the C++ bootstrap compiler and the
+self-hosted Born compiler (142 program cases with exact expected
+output, including multi-file cases, 46 compile-error cases, and
+4 formatter/JSON tooling tests; 142 + 46 + 4 = 192), including
 multi-file, error-handling, string-tool, and local HTTPS cases
 (trusted and untrusted certificates). The compiler is also
 fuzz-tested with `python3 tools/fuzz.py`. A GitHub Actions
@@ -291,17 +297,17 @@ pre-computed, outputs verified); method and full tables in
 [benchmarks/RESULTS.md](benchmarks/RESULTS.md). The VM quantizes
 short runs, so treat the last digits as noise:
 
-| Workload | Born 2.5.0 | C (`gcc -O2`) | Born/C |
+| Workload | Born 2.6.0 | C (`gcc -O2`) | Born/C |
 |---|---:|---:|---:|
-| fib(32), n from stdin | 1.46 ms | 7.66 ms | 0.19x |
-| loop sum 50M, n from stdin | 15.84 ms | 31.98 ms | 0.50x |
-| nested loops 3000x3000 | 15.70 ms | 15.82 ms | 0.99x |
-| call-heavy 20M calls | 164.62 ms | 164.67 ms | 1.00x |
-| list push/sum 2M | 16.10 ms | 32.20 ms | 0.50x |
-| string building | 32.26 ms | 164.60 ms | 0.20x |
-| record access 1M | 64.37 ms | 64.53 ms | 1.00x |
-| empty program startup | 1.30 ms | 1.32 ms | 0.98x |
-| compile the fib program | 7.87 ms | 114.31 ms | 0.07x |
+| fib(32), n from stdin | 1.91 ms | 16.12 ms | 0.12x |
+| loop sum 50M, n from stdin | 16.20 ms | 32.37 ms | 0.50x |
+| nested loops 3000x3000 | 32.47 ms | 32.60 ms | 1.00x |
+| call-heavy 20M calls | 165.15 ms | 165.20 ms | 1.00x |
+| list push/sum 2M | 32.46 ms | 64.65 ms | 0.50x |
+| string building | 64.73 ms | 265.56 ms | 0.24x |
+| record access 1M | 114.90 ms | 114.99 ms | 1.00x |
+| empty program startup | 1.63 ms | 1.87 ms | 0.87x |
+| compile the fib program | 8.28 ms | 165.02 ms | 0.05x |
 
 The VM quantizes runs into roughly 16 ms slices, so the nested
 and record rows are slice-bound for both languages. Dedicated
@@ -311,7 +317,7 @@ fib(34) at 0.70 ms vs 13.71/14.07 ms, record access 1M at about
 48 ms vs C about 49 ms, and list push/sum 2M at about 15 ms vs
 C about 26 ms.
 
-Stated plainly: Born 2.5.0 is at or ahead of C/C++ on every fair
+Stated plainly: Born 2.6.0 is at or ahead of C/C++ on every fair
 workload above, including recursive fib, the last remaining loss.
 The fib win comes from two general optimizations, not from
 recognizing the benchmark: small pure self-recursive functions are
@@ -352,6 +358,7 @@ runtime code: the split runtime only links what a program uses.
 | [benchmarks/RESULTS.md](benchmarks/RESULTS.md) | Benchmark method and numbers |
 | [examples/](examples/) | Runnable programs for every feature |
 | [examples/apps/api-client/](examples/apps/api-client/) | Sample app: weather/fx/JSON API client in Born |
+| [examples/apps/api-server/](examples/apps/api-server/) | Sample app: concurrent HTTP JSON API, thread per client |
 | [docs/archive/RESEARCH-NOTES.md](docs/archive/RESEARCH-NOTES.md) | Design research behind 1.3 |
 | [docs/archive/SPEED-PLAN.md](docs/archive/SPEED-PLAN.md), [docs/archive/SYNTAX-PLAN.md](docs/archive/SYNTAX-PLAN.md) | Historical design notes (see headers) |
 

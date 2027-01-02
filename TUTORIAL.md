@@ -24,7 +24,7 @@ born --version
 ```
 
 ```text
-Born 2.5.0
+Born 2.6.0
 ```
 
 Create a file `hello.born`:
@@ -521,7 +521,132 @@ program builds as a GUI executable with no console window; on Linux
 it uses X11. The full sample is `examples/apps/gui-counter/`, and
 the reference is SPEC.md section 10.10.
 
-## 12. Formatting and machine-readable errors
+## 12. Threads and an HTTP server
+
+`import thread` starts real OS threads. Born has no closures, so
+`thread.spawn(worker, arg)` names a `fun(int) int` function
+directly; `thread.join(id)` waits and returns its result. If the
+worker fails and nothing catches it, `join` rethrows the error in
+your thread. If nobody will ever join a worker — a server
+handling each client on its own thread — call
+`thread.detach(id)` instead, so the runtime reaps it when it
+finishes and the thread table does not fill up; its result and
+uncaught error are then discarded.
+
+```text
+import thread
+
+fun square(n int) int
+  ret n * n
+end
+
+start
+  var id = thread.spawn(square, 12)
+  out thread.join(id)
+end
+```
+
+Shared data needs guarding. A mutex allows one thread at a time
+into a section; a channel passes ints between threads and blocks
+when full or empty. Closing a channel lets the receiver drain
+what is left, then `thread.recv` fails (catch it with `try`).
+
+```text
+import thread
+
+var counter = 0
+var lock = 0
+
+fun bumper(n int) int
+  var i = 0
+  while i < n
+    thread.lock(lock)
+    counter += 1
+    thread.unlock(lock)
+    i += 1
+  end
+  ret n
+end
+
+fun producer(ch int) int
+  var i = 1
+  while i <= 100
+    thread.send(ch, i)
+    i += 1
+  end
+  thread.close(ch)
+  ret 100
+end
+
+start
+  lock = thread.mutex()
+  var a = thread.spawn(bumper, 10000)
+  var b = thread.spawn(bumper, 10000)
+  thread.join(a)
+  thread.join(b)
+  out counter
+  var ch = thread.channel(8)
+  var p = thread.spawn(producer, ch)
+  var sum = 0
+  var done = false
+  while not done
+    try
+      sum += thread.recv(ch)
+    else err
+      done = true
+    end
+  end
+  thread.join(p)
+  out sum
+end
+```
+
+Rules worth remembering: errors and `lastError()` are per-thread;
+`gui` is main-thread only; when `start` returns the process exits
+even if workers still run, so join what matters; unsynchronized
+shared mutation is a data race (the garbage collector stays safe
+regardless). Full reference: SPEC.md section 10.11.
+
+`import server` is a small HTTP/1.1 server (plain HTTP; no HTTPS
+server yet). One thread per client is the intended shape:
+
+```text
+import server
+import thread
+
+fun handle(client int) int
+  while server.next(client)
+    if server.path(client) == "/"
+      server.respond(client, 200, "text/plain", "hello")
+    else
+      server.respond(client, 404, "text/plain", "not found")
+    end
+  end
+  server.closeClient(client)
+  ret 0
+end
+
+start
+  var srv = server.listen(8080)
+  while true
+    var client = server.accept(srv)
+    thread.detach(thread.spawn(handle, client))
+  end
+end
+```
+
+`server.next` parses one request and returns `false` when the
+connection ends; looping on it gives keep-alive. Inside the loop,
+`server.method`, `server.path` (query string included),
+`server.body`, and `server.header(client, name)` read the
+request, and `server.respond` answers it exactly once. Limits:
+16 KiB headers, 1 MiB body, 10-second timeouts; malformed
+requests are answered 400. The listener binds all interfaces
+(`0.0.0.0`). A complete concurrent JSON API is in
+`examples/apps/api-server/`; the reference is SPEC.md section
+10.12.
+
+## 13. Formatting and machine-readable errors
 
 `born fmt main.born` rewrites a file in the one canonical style
 (two-space indent, spaces around operators). It is idempotent and
@@ -536,13 +661,14 @@ $ born check --json main.born
 {"ok":false,"diagnostics":[{"file":"main.born","line":3,"column":7,"message":"unknown name 'coutn' (did you mean 'count'?)","suggestion":"count","source":"  out coutn"}]}
 ```
 
-## 13. Where to go next
+## 14. Where to go next
 
 - `examples/` — runnable programs for every feature, including
   `examples/modules/` for multi-file programs and
   `examples/apps/api-client/` for a real-world sample app
   (weather, exchange rates, JSON over HTTPS), and
-  `examples/apps/gui-counter/` for a desktop GUI app.
+  `examples/apps/gui-counter/` for a desktop GUI app, and
+  `examples/apps/api-server/` for a concurrent HTTP JSON API.
 - [SPEC.md](SPEC.md) — the complete language reference.
 - [LIMITATIONS.md](LIMITATIONS.md) — known limits, stated plainly.
 - [benchmarks/RESULTS.md](benchmarks/RESULTS.md) — measured speed

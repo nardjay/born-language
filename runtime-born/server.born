@@ -1,0 +1,1048 @@
+// Born runtime server module, written in Born (2.6.0).
+//
+// A small HTTP/1.1 server: listen/accept, parse one request at a
+// time per client (server.next), answer with server.respond, loop
+// for keep-alive. Plain HTTP only; there is no HTTPS server yet
+// (the net client does TLS). The listener binds 0.0.0.0 (all
+// interfaces).
+//
+// Limits: header block at most 16 KiB (431 when exceeded), at most
+// 128 headers, body at most 1 MiB (413), 10 second receive/send
+// timeouts. Malformed requests get a 400 and the connection is
+// closed. Chunked request bodies are accepted. One thread per
+// client is the intended shape (see examples/apps/api-server);
+// using one client from several threads at once is not supported.
+//
+// Server entry (64 bytes): in use +0, generation +8, socket +16,
+// port +24. Client entry (1024 bytes, scanned by the GC because it
+// holds request strings): in use +0, generation +8, socket +16,
+// state +24 (0 no request yet, 1 request waiting for respond,
+// 2 responded, 3 closed), keep-alive +32, method +40, path +48,
+// body +56, header names +64, header values +72, header count
+// +80, read buffer +88, buffer capacity +96, buffer length +104,
+// buffer position +112, HEAD flag +120, close-after-respond +128,
+// HTTP/1.1 flag +136. Ids encode a generation like thread ids.
+
+import raw
+
+fun serverFail(msg str)
+  signalError(strFromCstr(litBytes(msg)))
+end
+
+fun srvStatusText(status int) int
+  if status == 100
+    ret litStr("Continue")
+  end
+  if status == 200
+    ret litStr("OK")
+  end
+  if status == 201
+    ret litStr("Created")
+  end
+  if status == 202
+    ret litStr("Accepted")
+  end
+  if status == 204
+    ret litStr("No Content")
+  end
+  if status == 301
+    ret litStr("Moved Permanently")
+  end
+  if status == 302
+    ret litStr("Found")
+  end
+  if status == 304
+    ret litStr("Not Modified")
+  end
+  if status == 400
+    ret litStr("Bad Request")
+  end
+  if status == 401
+    ret litStr("Unauthorized")
+  end
+  if status == 403
+    ret litStr("Forbidden")
+  end
+  if status == 404
+    ret litStr("Not Found")
+  end
+  if status == 405
+    ret litStr("Method Not Allowed")
+  end
+  if status == 408
+    ret litStr("Request Timeout")
+  end
+  if status == 413
+    ret litStr("Content Too Large")
+  end
+  if status == 431
+    ret litStr("Request Header Fields Too Large")
+  end
+  if status == 500
+    ret litStr("Internal Server Error")
+  end
+  if status == 501
+    ret litStr("Not Implemented")
+  end
+  if status == 503
+    ret litStr("Service Unavailable")
+  end
+  ret litStr("Status")
+end
+
+// Minimal error response, then the caller closes the connection.
+fun srvSendError(sock int, status int)
+  var body int = rt_str_concat(srvStatusText(status), litStr("\n"))
+  var head int = litStr("HTTP/1.1 ")
+  head = rt_str_concat(head, rt_int_str(status))
+  head = rt_str_concat(head, litStr(" "))
+  head = rt_str_concat(head, srvStatusText(status))
+  head = rt_str_concat(head, litStr("\r\nContent-Type: text/plain\r\nContent-Length: "))
+  head = rt_str_concat(head, rt_int_str(strLen(body)))
+  head = rt_str_concat(head, litStr("\r\nConnection: close\r\nServer: Born\r\n\r\n"))
+  netSendAll(sock, strBytes(head), strLen(head))
+  netSendAll(sock, strBytes(body), strLen(body))
+end
+
+fun srvCloseEntry(entry int)
+  var sock int = raw.load64(entry + 16)
+  if sock >= 0
+    netClose(sock)
+    raw.store64(entry + 16, -1)
+  end
+  raw.store64(entry + 24, 3)
+  raw.store64(entry + 40, emptyStr())
+  raw.store64(entry + 48, emptyStr())
+  raw.store64(entry + 56, emptyStr())
+  raw.store64(entry + 64, 0)
+  raw.store64(entry + 72, 0)
+  raw.store64(entry + 80, 0)
+end
+
+fun srvClientEntry(client int) int
+  if client <= 0
+    ret 0
+  end
+  var entry int = gClientTable + ((client - 1) % 256) * 1024
+  if raw.load64(entry) == 0 or raw.load64(entry + 8) != (client - 1) / 256
+    ret 0
+  end
+  ret entry
+end
+
+fun srvServerEntry(srv int) int
+  if srv <= 0
+    ret 0
+  end
+  var entry int = gServerTable + ((srv - 1) % 64) * 64
+  if raw.load64(entry) == 0 or raw.load64(entry + 8) != (srv - 1) / 64
+    ret 0
+  end
+  ret entry
+end
+
+fun rt_server_listen(port int) int
+  if port < 1 or port > 65535
+    serverFail("server.listen: port must be between 1 and 65535")
+    ret 0
+  end
+  var sock int = platListen(port)
+  if sock < 0
+    var msg int = rt_str_concat(litStr("server.listen: cannot listen on port "), rt_int_str(port))
+    msg = rt_str_concat(msg, litStr(" (already in use?)"))
+    signalError(msg)
+    ret 0
+  end
+  spinLock(raw.addr(gRegistryLock))
+  var i int = 0
+  while i < 64
+    var entry int = gServerTable + i * 64
+    if raw.load64(entry) == 0
+      raw.store64(entry, 1)
+      raw.store64(entry + 16, sock)
+      raw.store64(entry + 24, port)
+      var gen int = raw.load64(entry + 8)
+      spinUnlock(raw.addr(gRegistryLock))
+      clearError()
+      ret gen * 64 + i + 1
+    end
+    i += 1
+  end
+  spinUnlock(raw.addr(gRegistryLock))
+  netClose(sock)
+  serverFail("server.listen: too many servers (max 64 at once)")
+  ret 0
+end
+
+fun rt_server_accept(srv int) int
+  var entry int = srvServerEntry(srv)
+  if entry == 0
+    serverFail("server.accept: bad server id")
+    ret 0
+  end
+  var sock int = platAccept(raw.load64(entry + 16))
+  if sock < 0
+    serverFail("server.accept: accept failed (listener closed?)")
+    ret 0
+  end
+  netSetRecvTimeout(sock, 10000)
+  netSetSendTimeout(sock, 10000)
+  spinLock(raw.addr(gRegistryLock))
+  var i int = 0
+  while i < 256
+    var client int = gClientTable + i * 1024
+    if raw.load64(client) == 0
+      var k int = 0
+      while k < 1024
+        raw.store64(client + k, 0)
+        k += 8
+      end
+      raw.store64(client, 1)
+      raw.store64(client + 16, sock)
+      var gen int = raw.load64(client + 8)
+      spinUnlock(raw.addr(gRegistryLock))
+      clearError()
+      ret gen * 256 + i + 1
+    end
+    i += 1
+  end
+  spinUnlock(raw.addr(gRegistryLock))
+  netClose(sock)
+  serverFail("server.accept: too many clients (max 256 at once)")
+  ret 0
+end
+
+fun rt_server_close(srv int)
+  var entry int = srvServerEntry(srv)
+  if entry == 0
+    serverFail("server.close: bad server id")
+    ret
+  end
+  spinLock(raw.addr(gRegistryLock))
+  if raw.load64(entry) == 0 or raw.load64(entry + 8) != (srv - 1) / 64
+    spinUnlock(raw.addr(gRegistryLock))
+    serverFail("server.close: bad server id")
+    ret
+  end
+  var sock int = raw.load64(entry + 16)
+  raw.store64(entry, 0)
+  raw.store64(entry + 8, raw.band(raw.load64(entry + 8) + 1, 2147483647))
+  raw.store64(entry + 16, -1)
+  spinUnlock(raw.addr(gRegistryLock))
+  if sock >= 0
+    netClose(sock)
+  end
+  clearError()
+end
+
+fun rt_server_close_client(client int)
+  var entry int = srvClientEntry(client)
+  if entry == 0
+    serverFail("server.closeClient: bad client id")
+    ret
+  end
+  spinLock(raw.addr(gRegistryLock))
+  if raw.load64(entry) == 0 or raw.load64(entry + 8) != (client - 1) / 256
+    spinUnlock(raw.addr(gRegistryLock))
+    serverFail("server.closeClient: bad client id")
+    ret
+  end
+  var sock int = raw.load64(entry + 16)
+  var k int = 0
+  while k < 1024
+    raw.store64(entry + k, 0)
+    k += 8
+  end
+  raw.store64(entry + 8, raw.band((client - 1) / 256 + 1, 2147483647))
+  raw.store64(entry + 16, -1)
+  spinUnlock(raw.addr(gRegistryLock))
+  if sock >= 0
+    netClose(sock)
+  end
+  clearError()
+end
+
+// ---------------------------------------------------------------- request reading
+
+// Receive once into the client buffer, growing it when full (up to
+// a hard cap covering the header + body limits plus pipelining
+// slack). Returns false on close, timeout, or error.
+fun srvFill(entry int) bool
+  var buf int = raw.load64(entry + 88)
+  var cap int = raw.load64(entry + 96)
+  var len int = raw.load64(entry + 104)
+  if buf == 0
+    cap = 65536
+    buf = gcAllocCommon(cap, 8, 0)
+    raw.store64(entry + 88, buf)
+    raw.store64(entry + 96, cap)
+    len = 0
+    raw.store64(entry + 104, 0)
+    raw.store64(entry + 112, 0)
+  end
+  if len >= cap
+    if cap >= 1179648
+      ret false
+    end
+    var newCap int = cap * 2
+    if newCap > 1179648
+      newCap = 1179648
+    end
+    var newBuf int = gcAllocCommon(newCap, 8, 0)
+    memCopy(newBuf, buf, len)
+    buf = newBuf
+    cap = newCap
+    raw.store64(entry + 88, buf)
+    raw.store64(entry + 96, cap)
+  end
+  var n int = netRecv(raw.load64(entry + 16), buf + len, cap - len)
+  if n <= 0
+    ret false
+  end
+  raw.store64(entry + 104, len + n)
+  ret true
+end
+
+fun srvEnsure(entry int, need int) bool
+  while raw.load64(entry + 104) < need
+    if not srvFill(entry)
+      ret false
+    end
+  end
+  ret true
+end
+
+// Index just past the header terminator, or -1 when more bytes are
+// needed. Accepts CRLF and bare LF line endings.
+fun srvHeaderEnd(buf int, len int) int
+  var i int = 0
+  while i < len
+    if raw.load8(buf + i) == 10
+      if i + 1 < len and raw.load8(buf + i + 1) == 10
+        ret i + 2
+      end
+      if i + 2 < len and raw.load8(buf + i + 1) == 13 and raw.load8(buf + i + 2) == 10
+        ret i + 3
+      end
+    end
+    i += 1
+  end
+  ret -1
+end
+
+fun srvIsTokenChar(c int) bool
+  if c >= 33 and c <= 126
+    if c == 40 or c == 41 or c == 60 or c == 62 or c == 64
+      ret false
+    end
+    if c == 44 or c == 59 or c == 58 or c == 92 or c == 34
+      ret false
+    end
+    if c == 47 or c == 91 or c == 93 or c == 63 or c == 61
+      ret false
+    end
+    if c == 123 or c == 125
+      ret false
+    end
+    ret true
+  end
+  ret false
+end
+
+fun srvIsToken(buf int, from int, len int) bool
+  if len <= 0
+    ret false
+  end
+  var i int = 0
+  while i < len
+    if not srvIsTokenChar(raw.load8(buf + from + i))
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+// Case-insensitive equality of buf[from..from+len) with a
+// lowercase literal.
+fun srvCiEq(buf int, from int, len int, lit str) bool
+  if strLen(litStr(lit)) != len
+    ret false
+  end
+  var i int = 0
+  while i < len
+    var c int = raw.load8(buf + from + i)
+    if c >= 65 and c <= 90
+      c += 32
+    end
+    if c != raw.load8(litBytes(lit) + i)
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+// Does a comma-separated header value contain the token (ci)?
+fun srvHasToken(buf int, from int, len int, lit str) bool
+  var i int = 0
+  while i < len
+    var j int = i
+    while j < len and raw.load8(buf + from + j) != 44
+      j += 1
+    end
+    var a int = i
+    var b int = j
+    while a < b and (raw.load8(buf + from + a) == 32 or raw.load8(buf + from + a) == 9)
+      a += 1
+    end
+    while b > a and (raw.load8(buf + from + b - 1) == 32 or raw.load8(buf + from + b - 1) == 9)
+      b -= 1
+    end
+    if srvCiEq(buf, from + a, b - a, lit)
+      ret true
+    end
+    i = j + 1
+  end
+  ret false
+end
+
+fun rt_server_next(client int) int
+  var entry int = srvClientEntry(client)
+  if entry == 0
+    serverFail("server.next: bad client id")
+    ret 0
+  end
+  var state int = raw.load64(entry + 24)
+  if state == 1
+    serverFail("server.next: respond to the current request first")
+    ret 0
+  end
+  if state == 3
+    ret 0
+  end
+  if state == 2 and raw.load64(entry + 128) != 0
+    srvCloseEntry(entry)
+    ret 0
+  end
+  // Compact pipelined bytes to the front of the buffer.
+  var buf int = raw.load64(entry + 88)
+  var pos int = raw.load64(entry + 112)
+  var len int = raw.load64(entry + 104)
+  if buf != 0 and pos > 0
+    memCopy(buf, buf + pos, len - pos)
+    raw.store64(entry + 104, len - pos)
+    raw.store64(entry + 112, 0)
+  end
+  // Read until the header block is complete.
+  var headerEnd int = -1
+  while true
+    buf = raw.load64(entry + 88)
+    len = raw.load64(entry + 104)
+    if buf != 0
+      headerEnd = srvHeaderEnd(buf, len)
+    end
+    if headerEnd >= 0
+      break
+    end
+    if len > 16384
+      srvSendError(raw.load64(entry + 16), 431)
+      srvCloseEntry(entry)
+      ret 0
+    end
+    if not srvFill(entry)
+      srvCloseEntry(entry)
+      ret 0
+    end
+  end
+  if headerEnd > 16384
+    srvSendError(raw.load64(entry + 16), 431)
+    srvCloseEntry(entry)
+    ret 0
+  end
+  buf = raw.load64(entry + 88)
+  // Parse the request line: METHOD SP TARGET SP VERSION
+  var lineEnd int = 0
+  while lineEnd < headerEnd and raw.load8(buf + lineEnd) != 10
+    lineEnd += 1
+  end
+  var lineLen int = lineEnd
+  if lineLen > 0 and raw.load8(buf + lineLen - 1) == 13
+    lineLen -= 1
+  end
+  var sp1 int = -1
+  var sp2 int = -1
+  var i int = 0
+  while i < lineLen
+    if raw.load8(buf + i) == 32
+      if sp1 < 0
+        sp1 = i
+      else if sp2 < 0
+        sp2 = i
+      end
+    end
+    i += 1
+  end
+  var bad bool = false
+  if sp1 <= 0 or sp2 <= sp1 + 1 or sp2 + 1 >= lineLen
+    bad = true
+  end
+  var methodLen int = sp1
+  var targetStart int = sp1 + 1
+  var targetLen int = sp2 - sp1 - 1
+  var versionStart int = sp2 + 1
+  var versionLen int = lineLen - sp2 - 1
+  var is11 bool = false
+  if not bad
+    if not srvIsToken(buf, 0, methodLen) or methodLen > 32
+      bad = true
+    end
+    i = 0
+    while i < targetLen
+      var tc int = raw.load8(buf + targetStart + i)
+      if tc <= 32 or tc == 127
+        bad = true
+      end
+      i += 1
+    end
+    if srvCiEq(buf, versionStart, versionLen, "http/1.1")
+      is11 = true
+    else if srvCiEq(buf, versionStart, versionLen, "http/1.0")
+      is11 = false
+    else
+      bad = true
+    end
+  end
+  if bad
+    srvSendError(raw.load64(entry + 16), 400)
+    srvCloseEntry(entry)
+    ret 0
+  end
+  // Path: the target as sent (query string included), except
+  // absolute-form targets lose scheme and authority.
+  var pathStart int = targetStart
+  var pathLen int = targetLen
+  if targetLen > 7 and srvCiEq(buf, targetStart, 7, "http://")
+    pathStart = targetStart + 7
+    pathLen = targetLen - 7
+    var slash int = 0
+    while slash < pathLen and raw.load8(buf + pathStart + slash) != 47
+      slash += 1
+    end
+    if slash < pathLen
+      pathStart += slash
+      pathLen -= slash
+    else
+      pathStart = targetStart
+      pathLen = 0
+    end
+  end
+  var methodStr int = rt_str_new(buf, methodLen)
+  var pathStr int = rt_str_new(buf + pathStart, pathLen)
+  if pathLen == 0
+    pathStr = litStr("/")
+  end
+  // Parse headers.
+  var names int = gcAllocCommon(128 * 8, 0, 1)
+  var values int = gcAllocCommon(128 * 8, 0, 1)
+  var count int = 0
+  var p int = lineEnd + 1
+  var contentLength int = -1
+  var chunked bool = false
+  var teSeen bool = false
+  var connClose bool = false
+  var connKeep bool = false
+  var expectContinue bool = false
+  while p < headerEnd and not bad
+    var eol int = p
+    while eol < headerEnd and raw.load8(buf + eol) != 10
+      eol += 1
+    end
+    var llen int = eol - p
+    if llen > 0 and raw.load8(buf + p + llen - 1) == 13
+      llen -= 1
+    end
+    if llen == 0
+      break
+    end
+    if raw.load8(buf + p) == 32 or raw.load8(buf + p) == 9
+      bad = true
+      break
+    end
+    var colon int = -1
+    i = 0
+    while i < llen
+      if raw.load8(buf + p + i) == 58 and colon < 0
+        colon = i
+      end
+      i += 1
+    end
+    if colon <= 0 or not srvIsToken(buf, p, colon)
+      bad = true
+      break
+    end
+    var vStart int = p + colon + 1
+    var vEnd int = p + llen
+    while vStart < vEnd and (raw.load8(buf + vStart) == 32 or raw.load8(buf + vStart) == 9)
+      vStart += 1
+    end
+    while vEnd > vStart and (raw.load8(buf + vEnd - 1) == 32 or raw.load8(buf + vEnd - 1) == 9)
+      vEnd -= 1
+    end
+    i = vStart
+    while i < vEnd
+      var vc int = raw.load8(buf + i)
+      if (vc < 32 and vc != 9) or vc == 127
+        bad = true
+      end
+      i += 1
+    end
+    if bad
+      break
+    end
+    if count >= 128
+      srvSendError(raw.load64(entry + 16), 431)
+      srvCloseEntry(entry)
+      ret 0
+    end
+    raw.store64(names + count * 8, rt_str_new(buf + p, colon))
+    raw.store64(values + count * 8, rt_str_new(buf + vStart, vEnd - vStart))
+    count += 1
+    if srvCiEq(buf, p, colon, "content-length")
+      if vEnd == vStart
+        bad = true
+      end
+      var cl int = 0
+      i = vStart
+      while i < vEnd
+        var dc int = raw.load8(buf + i)
+        if dc < 48 or dc > 57
+          bad = true
+        else
+          cl = cl * 10 + (dc - 48)
+          if cl > 1048576
+            cl = 1048577
+          end
+        end
+        i += 1
+      end
+      if contentLength >= 0 and contentLength != cl
+        bad = true
+      end
+      contentLength = cl
+    else if srvCiEq(buf, p, colon, "transfer-encoding")
+      teSeen = true
+      if srvHasToken(buf, vStart, vEnd - vStart, "chunked")
+        chunked = true
+      end
+    else if srvCiEq(buf, p, colon, "connection")
+      if srvHasToken(buf, vStart, vEnd - vStart, "close")
+        connClose = true
+      end
+      if srvHasToken(buf, vStart, vEnd - vStart, "keep-alive")
+        connKeep = true
+      end
+    else if srvCiEq(buf, p, colon, "expect")
+      if srvCiEq(buf, vStart, vEnd - vStart, "100-continue")
+        expectContinue = true
+      end
+    end
+    p = eol + 1
+  end
+  if teSeen and not chunked
+    bad = true
+  end
+  if chunked and contentLength >= 0
+    bad = true
+  end
+  if bad
+    srvSendError(raw.load64(entry + 16), 400)
+    srvCloseEntry(entry)
+    ret 0
+  end
+  if contentLength > 1048576
+    srvSendError(raw.load64(entry + 16), 413)
+    srvCloseEntry(entry)
+    ret 0
+  end
+  if expectContinue and (chunked or contentLength > 0)
+    var cont int = litStr("HTTP/1.1 100 Continue\r\n\r\n")
+    netSendAll(raw.load64(entry + 16), strBytes(cont), strLen(cont))
+  end
+  // Read the body.
+  var bodyStr int = emptyStr()
+  var bodyEnd int = headerEnd
+  if chunked
+    var assembled int = gcAllocCommon(8192, 8, 0)
+    var assembledCap int = 8192
+    var assembledLen int = 0
+    var cpos int = headerEnd
+    var done bool = false
+    while not done and not bad
+      // Compact so cpos stays small.
+      buf = raw.load64(entry + 88)
+      len = raw.load64(entry + 104)
+      if cpos > 0
+        memCopy(buf, buf + cpos, len - cpos)
+        raw.store64(entry + 104, len - cpos)
+        cpos = 0
+      end
+      // Chunk-size line.
+      var eol2 int = -1
+      while eol2 < 0
+        buf = raw.load64(entry + 88)
+        len = raw.load64(entry + 104)
+        var j int = 0
+        while j < len
+          if raw.load8(buf + j) == 10
+            eol2 = j
+            break
+          end
+          j += 1
+        end
+        if eol2 < 0
+          if len > 1024
+            bad = true
+            break
+          end
+          if not srvFill(entry)
+            srvCloseEntry(entry)
+            ret 0
+          end
+        end
+      end
+      if bad
+        break
+      end
+      buf = raw.load64(entry + 88)
+      var sizeLen int = eol2
+      if sizeLen > 0 and raw.load8(buf + sizeLen - 1) == 13
+        sizeLen -= 1
+      end
+      var chunkSize int = 0
+      var digits int = 0
+      i = 0
+      while i < sizeLen and raw.load8(buf + i) != 59
+        var hc int = raw.load8(buf + i)
+        var hv int = -1
+        if hc >= 48 and hc <= 57
+          hv = hc - 48
+        else if hc >= 97 and hc <= 102
+          hv = hc - 87
+        else if hc >= 65 and hc <= 70
+          hv = hc - 55
+        end
+        if hv < 0
+          bad = true
+        else
+          chunkSize = chunkSize * 16 + hv
+          if chunkSize > 1048576
+            chunkSize = 1048577
+          end
+          digits += 1
+        end
+        i += 1
+      end
+      if digits == 0
+        bad = true
+      end
+      if bad
+        break
+      end
+      cpos = eol2 + 1
+      if chunkSize == 0
+        // Trailer lines until an empty line.
+        var trailerBytes int = 0
+        while true
+          buf = raw.load64(entry + 88)
+          len = raw.load64(entry + 104)
+          if cpos > 0
+            memCopy(buf, buf + cpos, len - cpos)
+            raw.store64(entry + 104, len - cpos)
+            cpos = 0
+            len = raw.load64(entry + 104)
+          end
+          var teol int = -1
+          var j2 int = 0
+          while j2 < len
+            if raw.load8(buf + j2) == 10
+              teol = j2
+              break
+            end
+            j2 += 1
+          end
+          if teol < 0
+            trailerBytes += len
+            if trailerBytes > 16384
+              bad = true
+              break
+            end
+            if not srvFill(entry)
+              srvCloseEntry(entry)
+              ret 0
+            end
+            continue
+          end
+          var tlen int = teol
+          if tlen > 0 and raw.load8(buf + tlen - 1) == 13
+            tlen -= 1
+          end
+          cpos = teol + 1
+          if tlen == 0
+            break
+          end
+        end
+        done = true
+        bodyEnd = cpos
+      else
+        if assembledLen + chunkSize > 1048576
+          srvSendError(raw.load64(entry + 16), 413)
+          srvCloseEntry(entry)
+          ret 0
+        end
+        if not srvEnsure(entry, cpos + chunkSize + 2)
+          srvCloseEntry(entry)
+          ret 0
+        end
+        buf = raw.load64(entry + 88)
+        if raw.load8(buf + cpos + chunkSize) != 13 or raw.load8(buf + cpos + chunkSize + 1) != 10
+          bad = true
+          break
+        end
+        if assembledLen + chunkSize > assembledCap
+          var newCap int = assembledCap * 2
+          while newCap < assembledLen + chunkSize
+            newCap = newCap * 2
+          end
+          var newBuf int = gcAllocCommon(newCap, 8, 0)
+          memCopy(newBuf, assembled, assembledLen)
+          assembled = newBuf
+          assembledCap = newCap
+        end
+        memCopy(assembled + assembledLen, buf + cpos, chunkSize)
+        assembledLen += chunkSize
+        cpos = cpos + chunkSize + 2
+      end
+    end
+    if bad
+      srvSendError(raw.load64(entry + 16), 400)
+      srvCloseEntry(entry)
+      ret 0
+    end
+    bodyStr = rt_str_new(assembled, assembledLen)
+    raw.store64(entry + 112, bodyEnd)
+  else if contentLength > 0
+    if not srvEnsure(entry, headerEnd + contentLength)
+      srvCloseEntry(entry)
+      ret 0
+    end
+    buf = raw.load64(entry + 88)
+    bodyStr = rt_str_new(buf + headerEnd, contentLength)
+    raw.store64(entry + 112, headerEnd + contentLength)
+  else
+    raw.store64(entry + 112, headerEnd)
+  end
+  var keepAlive bool = false
+  if is11 and not connClose
+    keepAlive = true
+  end
+  if not is11 and connKeep
+    keepAlive = true
+  end
+  if keepAlive
+    raw.store64(entry + 32, 1)
+  else
+    raw.store64(entry + 32, 0)
+  end
+  raw.store64(entry + 40, methodStr)
+  raw.store64(entry + 48, pathStr)
+  raw.store64(entry + 56, bodyStr)
+  raw.store64(entry + 64, names)
+  raw.store64(entry + 72, values)
+  raw.store64(entry + 80, count)
+  if srvCiEq(strBytes(methodStr), 0, strLen(methodStr), "head")
+    raw.store64(entry + 120, 1)
+  else
+    raw.store64(entry + 120, 0)
+  end
+  raw.store64(entry + 128, 0)
+  if is11
+    raw.store64(entry + 136, 1)
+  else
+    raw.store64(entry + 136, 0)
+  end
+  raw.store64(entry + 24, 1)
+  clearError()
+  ret 1
+end
+
+// ---------------------------------------------------------------- request accessors
+
+fun rt_server_method(client int) int
+  var entry int = srvClientEntry(client)
+  if entry == 0
+    serverFail("server.method: bad client id")
+    ret emptyStr()
+  end
+  if raw.load64(entry + 40) == 0
+    ret emptyStr()
+  end
+  ret raw.load64(entry + 40)
+end
+
+fun rt_server_path(client int) int
+  var entry int = srvClientEntry(client)
+  if entry == 0
+    serverFail("server.path: bad client id")
+    ret emptyStr()
+  end
+  if raw.load64(entry + 48) == 0
+    ret emptyStr()
+  end
+  ret raw.load64(entry + 48)
+end
+
+fun rt_server_body(client int) int
+  var entry int = srvClientEntry(client)
+  if entry == 0
+    serverFail("server.body: bad client id")
+    ret emptyStr()
+  end
+  if raw.load64(entry + 56) == 0
+    ret emptyStr()
+  end
+  ret raw.load64(entry + 56)
+end
+
+fun rt_server_header(client int, name int) int
+  var entry int = srvClientEntry(client)
+  if entry == 0
+    serverFail("server.header: bad client id")
+    ret emptyStr()
+  end
+  var names int = raw.load64(entry + 64)
+  var values int = raw.load64(entry + 72)
+  var count int = raw.load64(entry + 80)
+  var total int = 0
+  var found int = 0
+  var i int = 0
+  while i < count
+    var hn int = raw.load64(names + i * 8)
+    if strLen(hn) == strLen(name) and srvCiEqBytes(hn, name)
+      total += strLen(raw.load64(values + i * 8))
+      if found != 0
+        total += 2
+      end
+      found += 1
+    end
+    i += 1
+  end
+  if found == 0
+    ret emptyStr()
+  end
+  var s int = gcAllocCommon(8 + total + 1, 8, 1)
+  raw.store64(s, total)
+  var n int = 0
+  var first bool = true
+  i = 0
+  while i < count
+    var hn2 int = raw.load64(names + i * 8)
+    if strLen(hn2) == strLen(name) and srvCiEqBytes(hn2, name)
+      if not first
+        raw.store8(s + 8 + n, 44)
+        n += 1
+        raw.store8(s + 8 + n, 32)
+        n += 1
+      end
+      first = false
+      var val int = raw.load64(values + i * 8)
+      memCopy(s + 8 + n, strBytes(val), strLen(val))
+      n += strLen(val)
+    end
+    i += 1
+  end
+  raw.store8(s + 8 + n, 0)
+  ret s
+end
+
+// Case-insensitive equality of two Born strings.
+fun srvCiEqBytes(a int, b int) bool
+  if strLen(a) != strLen(b)
+    ret false
+  end
+  var i int = 0
+  while i < strLen(a)
+    var ca int = raw.load8(strBytes(a) + i)
+    var cb int = raw.load8(strBytes(b) + i)
+    if ca >= 65 and ca <= 90
+      ca += 32
+    end
+    if cb >= 65 and cb <= 90
+      cb += 32
+    end
+    if ca != cb
+      ret false
+    end
+    i += 1
+  end
+  ret true
+end
+
+fun rt_server_respond(client int, status int, contentType int, body int)
+  var entry int = srvClientEntry(client)
+  if entry == 0
+    serverFail("server.respond: bad client id")
+    ret
+  end
+  if raw.load64(entry + 24) != 1
+    serverFail("server.respond: no request is waiting for a response")
+    ret
+  end
+  if status < 100 or status > 599
+    serverFail("server.respond: status must be between 100 and 599")
+    ret
+  end
+  var badCt bool = strHasNul(contentType)
+  var i int = 0
+  while i < strLen(contentType)
+    var c int = raw.load8(strBytes(contentType) + i)
+    if c < 32 or c == 127
+      badCt = true
+    end
+    i += 1
+  end
+  if badCt
+    serverFail("server.respond: content type must not contain control characters")
+    ret
+  end
+  var keepAlive int = raw.load64(entry + 32)
+  var head int = litStr("HTTP/1.1 ")
+  head = rt_str_concat(head, rt_int_str(status))
+  head = rt_str_concat(head, litStr(" "))
+  head = rt_str_concat(head, srvStatusText(status))
+  head = rt_str_concat(head, litStr("\r\nContent-Type: "))
+  head = rt_str_concat(head, contentType)
+  head = rt_str_concat(head, litStr("\r\nContent-Length: "))
+  head = rt_str_concat(head, rt_int_str(strLen(body)))
+  if keepAlive != 0
+    head = rt_str_concat(head, litStr("\r\nConnection: keep-alive"))
+  else
+    head = rt_str_concat(head, litStr("\r\nConnection: close"))
+  end
+  head = rt_str_concat(head, litStr("\r\nServer: Born\r\n\r\n"))
+  var sock int = raw.load64(entry + 16)
+  var ok bool = netSendAll(sock, strBytes(head), strLen(head))
+  if ok and raw.load64(entry + 120) == 0 and strLen(body) > 0
+    ok = netSendAll(sock, strBytes(body), strLen(body))
+  end
+  raw.store64(entry + 24, 2)
+  if keepAlive == 0
+    raw.store64(entry + 128, 1)
+  end
+  if not ok
+    srvCloseEntry(entry)
+    serverFail("server.respond: connection closed while responding")
+    ret
+  end
+  clearError()
+end

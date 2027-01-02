@@ -1,0 +1,563 @@
+// Born runtime thread module, written in Born (2.6.0).
+//
+// True OS threads (Linux raw clone + futex, Windows CreateThread +
+// WaitOnAddress), mutexes, and bounded int channels. The thread
+// registry, per-thread state, allocator lock, and GC
+// stop-the-world machinery live in core.born and the platform
+// files; this file is the user-facing thread.* API.
+//
+// Ids are opaque ints. Thread ids encode a generation so a stale
+// id (already joined, slot reused) is a catchable error, never a
+// join of the wrong thread. Mutex ids are never reused (at most
+// 4096 mutexes per process). Channel ids encode a generation; a
+// channel entry is recycled once it is closed, drained, and no
+// thread is waiting on it, after which the old id is invalid.
+//
+// Shared heap data is the program's responsibility: guard it with
+// a mutex or pass values through a channel. The GC itself is safe
+// regardless (see core.born).
+
+import raw
+
+fun threadFail(msg str)
+  signalError(strFromCstr(litBytes(msg)))
+end
+
+fun atomicSwap(addr int, val int) int
+  while true
+    var cur int = raw.load64(addr)
+    if raw.cas(addr, cur, val) == cur
+      ret cur
+    end
+  end
+  ret 0
+end
+
+// ---------------------------------------------------------------- spawn/join
+
+// Reap a finished thread whose slot has been claimed for reaping
+// (join claimed, or detached and marked 3 by reapDetached /
+// rt_thread_detach): wait for the OS thread to fully exit, clear
+// the slot for reuse (generation bumped so stale ids are
+// rejected), and free its stacks. Returns the worker's uncaught
+// error string pointer, or 0. Must not hold the registry lock.
+fun reapDoneSlot(slot int) int
+  platThreadReap(slot)
+  spinLock(raw.addr(gRegistryLock))
+  var gen int = raw.load64(slot + 96)
+  var err int = raw.load64(slot + 72)
+  var stackBase int = raw.load64(slot + 328)
+  var stackSize int = raw.load64(slot + 344)
+  var altBase int = raw.load64(slot + 288)
+  var altSize int = raw.load64(slot + 352)
+  raw.store64(slot + 8, 0)
+  raw.store64(slot + 16, 0)
+  raw.store64(slot + 24, 0)
+  raw.store64(slot + 32, 0)
+  raw.store64(slot + 40, 0)
+  raw.store64(slot + 48, 0)
+  raw.store64(slot + 64, 0)
+  raw.store64(slot + 72, 0)
+  raw.store64(slot + 232, 0)
+  raw.store64(slot + 240, 0)
+  raw.store64(slot + 248, 0)
+  raw.store64(slot + 256, 0)
+  raw.store64(slot + 272, 0)
+  raw.store64(slot + 288, 0)
+  raw.store64(slot + 296, 0)
+  raw.store64(slot + 304, 0)
+  raw.store64(slot + 312, 0)
+  raw.store64(slot + 320, 0)
+  raw.store64(slot + 328, 0)
+  raw.store64(slot + 344, 0)
+  raw.store64(slot + 352, 0)
+  raw.store64(slot + 96, raw.band(gen + 1, 2147483647))
+  raw.store64(slot, 0)
+  spinUnlock(raw.addr(gRegistryLock))
+  platFree(stackBase, stackSize)
+  platFree(altBase, altSize)
+  ret err
+end
+
+// Reap every finished detached thread. A detached thread cannot
+// free its own stack, so reaping is lazy: spawn and detach call
+// this, which keeps a long-running server (thread per client,
+// detached) from filling the 255-slot table with finished
+// threads. The uncaught error of a detached worker is discarded:
+// nobody is left to throw it to, so detached workers should
+// catch their own failures.
+fun reapDetached()
+  while true
+    var found int = 0
+    spinLock(raw.addr(gRegistryLock))
+    var i int = 1
+    while i < 256
+      var slot int = gThreadSlots + i * 512
+      if raw.load64(slot) == 3 and raw.load64(slot + 296) == 2
+        raw.store64(slot + 296, 3)
+        found = slot
+        break
+      end
+      i += 1
+    end
+    spinUnlock(raw.addr(gRegistryLock))
+    if found == 0
+      ret
+    end
+    reapDoneSlot(found)
+  end
+end
+
+fun rt_thread_spawn(fn int, arg int) int
+  reapDetached()
+  spinLock(raw.addr(gRegistryLock))
+  var idx int = -1
+  var i int = 1
+  while i < 256
+    if raw.load64(gThreadSlots + i * 512) == 0
+      idx = i
+      break
+    end
+    i += 1
+  end
+  if idx < 0
+    spinUnlock(raw.addr(gRegistryLock))
+    threadFail("thread.spawn: too many threads (max 255 workers at once)")
+    ret 0
+  end
+  var slot int = gThreadSlots + idx * 512
+  var gen int = raw.load64(slot + 96)
+  raw.store64(slot + 8, 0)
+  raw.store64(slot + 16, 0)
+  raw.store64(slot + 24, 0)
+  raw.store64(slot + 32, 0)
+  raw.store64(slot + 40, 0)
+  raw.store64(slot + 48, 0)
+  raw.store64(slot + 56, 0)
+  raw.store64(slot + 64, 0)
+  raw.store64(slot + 72, 0)
+  raw.store64(slot + 88, 0)
+  raw.store64(slot + 232, 0)
+  raw.store64(slot + 240, 0)
+  raw.store64(slot + 248, 0)
+  raw.store64(slot + 256, 0)
+  raw.store64(slot + 264, 0)
+  raw.store64(slot + 272, 0)
+  raw.store64(slot + 280, 0)
+  raw.store64(slot + 288, 0)
+  raw.store64(slot + 296, 0)
+  raw.store64(slot + 304, fn)
+  raw.store64(slot + 312, arg)
+  raw.store64(slot + 320, 0)
+  raw.store64(slot + 328, 0)
+  raw.store64(slot + 336, 0)
+  raw.store64(slot + 344, 0)
+  raw.store64(slot + 352, 0)
+  raw.store64(slot, 1)
+  // From here on allocation takes the allocator lock and output
+  // is serialized, for the rest of the process.
+  gThreadsEver = 1
+  raw.fence()
+  spinUnlock(raw.addr(gRegistryLock))
+  if not platThreadStackAlloc(slot)
+    spinLock(raw.addr(gRegistryLock))
+    raw.store64(slot, 0)
+    raw.store64(slot + 96, raw.band(gen + 1, 2147483647))
+    spinUnlock(raw.addr(gRegistryLock))
+    threadFail("thread.spawn: cannot allocate a thread stack")
+    ret 0
+  end
+  if platThreadCreate(idx, slot) == 0
+    platFree(raw.load64(slot + 328), raw.load64(slot + 344))
+    spinLock(raw.addr(gRegistryLock))
+    raw.store64(slot, 0)
+    raw.store64(slot + 96, raw.band(gen + 1, 2147483647))
+    spinUnlock(raw.addr(gRegistryLock))
+    threadFail("thread.spawn: cannot create a thread")
+    ret 0
+  end
+  spinLock(raw.addr(gRegistryLock))
+  raw.store64(slot + 320, 1)
+  raw.fence()
+  platWakeWord(slot + 320, true)
+  spinUnlock(raw.addr(gRegistryLock))
+  platThreadResume(slot)
+  clearError()
+  ret gen * 256 + idx + 1
+end
+
+fun rt_thread_join(id int) int
+  if id <= 0
+    threadFail("thread.join: bad thread id")
+    ret 0
+  end
+  var idx int = (id - 1) % 256
+  var gen int = (id - 1) / 256
+  if idx == 0
+    threadFail("thread.join: cannot join the main thread")
+    ret 0
+  end
+  var slot int = gThreadSlots + idx * 512
+  spinLock(raw.addr(gRegistryLock))
+  if raw.load64(slot) == 0 or raw.load64(slot + 96) != gen or raw.load64(slot + 296) != 0
+    spinUnlock(raw.addr(gRegistryLock))
+    threadFail("thread.join: bad thread id (unknown, already joined, detached, or stale)")
+    ret 0
+  end
+  if raw.load64(slot + 8) == raw.tid()
+    spinUnlock(raw.addr(gRegistryLock))
+    threadFail("thread.join: a thread cannot join itself")
+    ret 0
+  end
+  raw.store64(slot + 296, 1)
+  spinUnlock(raw.addr(gRegistryLock))
+  var st int = raw.load64(slot)
+  while st != 3
+    platWaitWord(slot, st)
+    st = raw.load64(slot)
+  end
+  var result int = raw.load64(slot + 64)
+  var err int = reapDoneSlot(slot)
+  if err != 0
+    // The worker failed uncaught: rethrow in this thread.
+    signalError(err)
+    ret 0
+  end
+  clearError()
+  ret result
+end
+
+fun rt_thread_detach(id int)
+  if id <= 0
+    threadFail("thread.detach: bad thread id")
+    ret
+  end
+  var idx int = (id - 1) % 256
+  var gen int = (id - 1) / 256
+  if idx == 0
+    threadFail("thread.detach: cannot detach the main thread")
+    ret
+  end
+  var slot int = gThreadSlots + idx * 512
+  spinLock(raw.addr(gRegistryLock))
+  if raw.load64(slot) == 0 or raw.load64(slot + 96) != gen or raw.load64(slot + 296) != 0
+    spinUnlock(raw.addr(gRegistryLock))
+    threadFail("thread.detach: bad thread id (unknown, already joined, already detached, or stale)")
+    ret
+  end
+  if raw.load64(slot) == 3
+    // Already finished: claim and reap it now.
+    raw.store64(slot + 296, 3)
+    spinUnlock(raw.addr(gRegistryLock))
+    reapDoneSlot(slot)
+  else
+    raw.store64(slot + 296, 2)
+    spinUnlock(raw.addr(gRegistryLock))
+  end
+  reapDetached()
+  clearError()
+end
+
+fun rt_thread_sleep(ms int)
+  platSleep(ms)
+  clearError()
+end
+
+fun rt_thread_yield()
+  platYield()
+  clearError()
+end
+
+fun rt_thread_id() int
+  var slot int = curSlot()
+  var idx int = (slot - gThreadSlots) / 512
+  ret raw.load64(slot + 96) * 256 + idx + 1
+end
+
+// ---------------------------------------------------------------- mutexes
+// Entry (64 bytes): lock word +0 (0 free, 1 locked, 2 locked with
+// waiters), owner tid +8, in use +16. Classic futex mutex: the
+// slow path marks the word 2 so unlock knows to wake a waiter.
+
+fun mutexEntry(m int) int
+  if m < 1 or m > 4096
+    ret 0
+  end
+  var entry int = gMutexTable + (m - 1) * 64
+  if raw.load64(entry + 16) == 0
+    ret 0
+  end
+  ret entry
+end
+
+fun rt_thread_mutex() int
+  spinLock(raw.addr(gRegistryLock))
+  var i int = 0
+  while i < 4096
+    var entry int = gMutexTable + i * 64
+    if raw.load64(entry + 16) == 0
+      raw.store64(entry, 0)
+      raw.store64(entry + 8, 0)
+      raw.store64(entry + 16, 1)
+      spinUnlock(raw.addr(gRegistryLock))
+      clearError()
+      ret i + 1
+    end
+    i += 1
+  end
+  spinUnlock(raw.addr(gRegistryLock))
+  threadFail("thread.mutex: too many mutexes (max 4096 per process)")
+  ret 0
+end
+
+fun rt_thread_lock(m int)
+  var entry int = mutexEntry(m)
+  if entry == 0
+    threadFail("thread.lock: bad mutex id")
+    ret
+  end
+  var tid int = raw.tid()
+  if raw.load64(entry + 8) == tid
+    threadFail("thread.lock: mutex already locked by this thread (mutexes are not recursive)")
+    ret
+  end
+  if raw.cas(entry, 0, 1) == 0
+    raw.store64(entry + 8, tid)
+    clearError()
+    ret
+  end
+  while true
+    var prev int = atomicSwap(entry, 2)
+    if prev == 0
+      raw.store64(entry + 8, tid)
+      clearError()
+      ret
+    end
+    platWaitWord(entry, 2)
+  end
+end
+
+fun rt_thread_unlock(m int)
+  var entry int = mutexEntry(m)
+  if entry == 0
+    threadFail("thread.unlock: bad mutex id")
+    ret
+  end
+  if raw.load64(entry) == 0 or raw.load64(entry + 8) != raw.tid()
+    threadFail("thread.unlock: mutex is not locked by this thread")
+    ret
+  end
+  raw.store64(entry + 8, 0)
+  raw.fence()
+  var prev int = atomicSwap(entry, 0)
+  if prev == 2
+    platWakeWord(entry, false)
+  end
+  clearError()
+end
+
+// ---------------------------------------------------------------- channels
+// Entry (128 bytes): spinlock +0, generation +8, in use +16,
+// closed +24, capacity +32, head +40, count +48, buffer +56,
+// send generation +64, recv generation +72, waiters +88. Values
+// are plain ints in an arena buffer outside the GC heap.
+
+// Called with the channel lock held. When the channel is closed,
+// drained, and nobody is waiting, recycle the entry and return
+// the buffer for the caller to free after unlocking.
+fun chanRecycle(entry int) int
+  if raw.load64(entry + 16) != 0 and raw.load64(entry + 24) != 0 and raw.load64(entry + 48) == 0 and raw.load64(entry + 88) == 0
+    var buf int = raw.load64(entry + 56)
+    var cap int = raw.load64(entry + 32)
+    raw.store64(entry + 16, 0)
+    raw.store64(entry + 56, 0)
+    raw.store64(entry + 8, raw.band(raw.load64(entry + 8) + 1, 2147483647))
+    if buf != 0
+      // Stash the size in the (now free) capacity field for the
+      // caller's platFree; a new channel overwrites it on claim.
+      raw.store64(entry + 32, cap)
+    end
+    ret buf
+  end
+  ret 0
+end
+
+fun rt_thread_channel(cap int) int
+  if cap < 1 or cap > 65536
+    threadFail("thread.channel: capacity must be between 1 and 65536")
+    ret 0
+  end
+  var buf int = platArena(cap * 8)
+  if buf == 0
+    threadFail("thread.channel: cannot allocate the channel buffer")
+    ret 0
+  end
+  spinLock(raw.addr(gRegistryLock))
+  var i int = 0
+  while i < 256
+    var entry int = gChanTable + i * 128
+    if raw.load64(entry + 16) == 0
+      raw.store64(entry, 0)
+      raw.store64(entry + 16, 1)
+      raw.store64(entry + 24, 0)
+      raw.store64(entry + 32, cap)
+      raw.store64(entry + 40, 0)
+      raw.store64(entry + 48, 0)
+      raw.store64(entry + 56, buf)
+      raw.store64(entry + 64, 0)
+      raw.store64(entry + 72, 0)
+      raw.store64(entry + 88, 0)
+      var gen int = raw.load64(entry + 8)
+      spinUnlock(raw.addr(gRegistryLock))
+      clearError()
+      ret gen * 256 + i + 1
+    end
+    i += 1
+  end
+  spinUnlock(raw.addr(gRegistryLock))
+  platFree(buf, cap * 8)
+  threadFail("thread.channel: too many channels (max 256 at once)")
+  ret 0
+end
+
+fun rt_thread_send(ch int, value int)
+  if ch <= 0
+    threadFail("thread.send: bad channel id")
+    ret
+  end
+  var entry int = gChanTable + ((ch - 1) % 256) * 128
+  var gen int = (ch - 1) / 256
+  while true
+    spinLock(entry)
+    if raw.load64(entry + 16) == 0 or raw.load64(entry + 8) != gen
+      spinUnlock(entry)
+      threadFail("thread.send: bad channel id")
+      ret
+    end
+    if raw.load64(entry + 24) != 0
+      spinUnlock(entry)
+      threadFail("thread.send: channel is closed")
+      ret
+    end
+    var cap int = raw.load64(entry + 32)
+    var count int = raw.load64(entry + 48)
+    if count < cap
+      var pos int = (raw.load64(entry + 40) + count) % cap
+      raw.store64(raw.load64(entry + 56) + pos * 8, value)
+      raw.store64(entry + 48, count + 1)
+      raw.store64(entry + 72, raw.band(raw.load64(entry + 72) + 1, 2147483647))
+      spinUnlock(entry)
+      platWakeWord(entry + 72, false)
+      clearError()
+      ret
+    end
+    raw.store64(entry + 88, raw.load64(entry + 88) + 1)
+    var waitGen int = raw.load64(entry + 64)
+    spinUnlock(entry)
+    platWaitWord(entry + 64, waitGen)
+    spinLock(entry)
+    raw.store64(entry + 88, raw.load64(entry + 88) - 1)
+    var freeBuf int = chanRecycle(entry)
+    var freeCap int = raw.load64(entry + 32)
+    spinUnlock(entry)
+    if freeBuf != 0
+      platFree(freeBuf, freeCap * 8)
+    end
+  end
+end
+
+fun rt_thread_recv(ch int) int
+  if ch <= 0
+    threadFail("thread.recv: bad channel id")
+    ret 0
+  end
+  var entry int = gChanTable + ((ch - 1) % 256) * 128
+  var gen int = (ch - 1) / 256
+  while true
+    spinLock(entry)
+    if raw.load64(entry + 16) == 0 or raw.load64(entry + 8) != gen
+      // A just-recycled closed channel reports closed, not bad id.
+      var wasClosed bool = raw.load64(entry + 16) == 0 and raw.load64(entry + 8) == raw.band(gen + 1, 2147483647)
+      spinUnlock(entry)
+      if wasClosed
+        threadFail("thread.recv: channel is closed and empty")
+      else
+        threadFail("thread.recv: bad channel id")
+      end
+      ret 0
+    end
+    var cap int = raw.load64(entry + 32)
+    var count int = raw.load64(entry + 48)
+    if count > 0
+      var head int = raw.load64(entry + 40)
+      var value int = raw.load64(raw.load64(entry + 56) + head * 8)
+      raw.store64(entry + 40, (head + 1) % cap)
+      raw.store64(entry + 48, count - 1)
+      raw.store64(entry + 64, raw.band(raw.load64(entry + 64) + 1, 2147483647))
+      var freeBuf int = chanRecycle(entry)
+      var freeCap int = raw.load64(entry + 32)
+      spinUnlock(entry)
+      platWakeWord(entry + 64, false)
+      if freeBuf != 0
+        platFree(freeBuf, freeCap * 8)
+      end
+      clearError()
+      ret value
+    end
+    if raw.load64(entry + 24) != 0
+      var freeBuf2 int = chanRecycle(entry)
+      var freeCap2 int = raw.load64(entry + 32)
+      spinUnlock(entry)
+      if freeBuf2 != 0
+        platFree(freeBuf2, freeCap2 * 8)
+      end
+      threadFail("thread.recv: channel is closed and empty")
+      ret 0
+    end
+    raw.store64(entry + 88, raw.load64(entry + 88) + 1)
+    var waitGen int = raw.load64(entry + 72)
+    spinUnlock(entry)
+    platWaitWord(entry + 72, waitGen)
+    spinLock(entry)
+    raw.store64(entry + 88, raw.load64(entry + 88) - 1)
+    var freeBuf3 int = chanRecycle(entry)
+    var freeCap3 int = raw.load64(entry + 32)
+    spinUnlock(entry)
+    if freeBuf3 != 0
+      platFree(freeBuf3, freeCap3 * 8)
+    end
+  end
+  ret 0
+end
+
+fun rt_thread_close(ch int)
+  if ch <= 0
+    threadFail("thread.close: bad channel id")
+    ret
+  end
+  var entry int = gChanTable + ((ch - 1) % 256) * 128
+  var gen int = (ch - 1) / 256
+  spinLock(entry)
+  if raw.load64(entry + 16) == 0 or raw.load64(entry + 8) != gen
+    spinUnlock(entry)
+    threadFail("thread.close: bad channel id")
+    ret
+  end
+  if raw.load64(entry + 24) != 0
+    spinUnlock(entry)
+    threadFail("thread.close: channel is already closed")
+    ret
+  end
+  raw.store64(entry + 24, 1)
+  raw.store64(entry + 64, raw.band(raw.load64(entry + 64) + 1, 2147483647))
+  raw.store64(entry + 72, raw.band(raw.load64(entry + 72) + 1, 2147483647))
+  var freeBuf int = chanRecycle(entry)
+  var freeCap int = raw.load64(entry + 32)
+  spinUnlock(entry)
+  platWakeWord(entry + 64, true)
+  platWakeWord(entry + 72, true)
+  if freeBuf != 0
+    platFree(freeBuf, freeCap * 8)
+  end
+  clearError()
+end

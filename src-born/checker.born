@@ -401,6 +401,30 @@ fun chkInitModuleSigs()
   chkModuleSigs["gui.close"] = ">void"
   chkModuleSigs["gui.width"] = ">int"
   chkModuleSigs["gui.height"] = ">int"
+  // thread.spawn is checked specially below (its first argument is
+  // a bare function name, not a value).
+  chkModuleSigs["thread.join"] = "int>int"
+  chkModuleSigs["thread.detach"] = "int>void"
+  chkModuleSigs["thread.sleep"] = "int>void"
+  chkModuleSigs["thread.yield"] = ">void"
+  chkModuleSigs["thread.id"] = ">int"
+  chkModuleSigs["thread.mutex"] = ">int"
+  chkModuleSigs["thread.lock"] = "int>void"
+  chkModuleSigs["thread.unlock"] = "int>void"
+  chkModuleSigs["thread.channel"] = "int>int"
+  chkModuleSigs["thread.send"] = "int,int>void"
+  chkModuleSigs["thread.recv"] = "int>int"
+  chkModuleSigs["thread.close"] = "int>void"
+  chkModuleSigs["server.listen"] = "int>int"
+  chkModuleSigs["server.accept"] = "int>int"
+  chkModuleSigs["server.next"] = "int>bool"
+  chkModuleSigs["server.method"] = "int>str"
+  chkModuleSigs["server.path"] = "int>str"
+  chkModuleSigs["server.body"] = "int>str"
+  chkModuleSigs["server.header"] = "int,str>str"
+  chkModuleSigs["server.respond"] = "int,int,str,str>void"
+  chkModuleSigs["server.closeClient"] = "int>void"
+  chkModuleSigs["server.close"] = "int>void"
   // Runtime-only raw intrinsics (see gAllowRaw). raw.call and
   // raw.addr are variadic / generic and checked specially below.
   chkModuleSigs["raw.load8"] = "int>int"
@@ -430,6 +454,14 @@ fun chkInitModuleSigs()
   chkModuleSigs["raw.ushr"] = "int,int>int"
   chkModuleSigs["raw.bnot"] = "int>int"
   chkModuleSigs["raw.gcCollect"] = ">void"
+  chkModuleSigs["raw.cas"] = "int,int,int>int"
+  chkModuleSigs["raw.atomicAdd"] = "int,int>int"
+  chkModuleSigs["raw.callPtr"] = "int,int>int"
+  chkModuleSigs["raw.fence"] = ">void"
+  chkModuleSigs["raw.pause"] = ">void"
+  chkModuleSigs["raw.tid"] = ">int"
+  chkModuleSigs["raw.cloneCall"] = "int,int,int>int"
+  chkModuleSigs["raw.winThreadEntry"] = ">int"
 end
 
 fun chkModuleImported(node Node) bool
@@ -1091,6 +1123,44 @@ fun chkCheckExprInner(node Node, expected str) str
         end
       end
       ret result
+    end
+    if key == "thread.spawn"
+      // thread.spawn(worker, arg): worker is the bare name of a
+      // fun(int) int function, not a value (Born has no function
+      // values). It is checked here and turned into the function's
+      // address by codegen; the optimizer must never substitute it
+      // (it has no symbol).
+      if len(node.kids) != 2
+        chkErrorAt(node, "thread.spawn takes 2 argument(s), got " + str(len(node.kids)))
+      end
+      var w = node.kids[0]
+      if w.kind != "Ident"
+        chkErrorAt(w, "thread.spawn needs a function name, like: thread.spawn(worker, 42)")
+      end
+      if chkLookup(w.name) >= 0
+        chkErrorAt(w, "'" + w.name + "' is a variable, not a function; thread.spawn needs a function name")
+      end
+      if not has(chkFuncByName, w.name)
+        chkUnknownName(w)
+      end
+      var fn = chkFuncs[chkFuncByName[w.name]]
+      if fn.a != 1 or fn.kids[0].decl != "int" or fn.decl != "int"
+        var sig = "fun("
+        for i in 0..fn.a
+          if i > 0
+            sig = sig + ", "
+          end
+          sig = sig + typeStr(fn.kids[i].decl)
+        end
+        sig = sig + ") " + typeStr(fn.decl)
+        chkErrorAt(w, "thread.spawn worker '" + w.name + "' must be fun(int) int, got " + sig)
+      end
+      w.typ = "int"
+      var got = chkCheckExpr(node.kids[1], "int")
+      if not assignable("int", got)
+        chkErrorAt(node.kids[1], "thread.spawn argument 2 must be int, got " + typeStr(got))
+      end
+      ret "int"
     end
     if key == "raw.call" or key == "raw.addr" or key == "raw.funcAddr"
       if key == "raw.addr"

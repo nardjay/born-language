@@ -1,0 +1,64 @@
+import server
+import thread
+
+start
+  try
+    out thread.join(999999)
+  else err
+    out err
+  end
+  try
+    out thread.join(1)
+  else err
+    out err
+  end
+  var m = thread.mutex()
+  thread.lock(m)
+  try
+    thread.lock(m)
+  else err
+    out err
+  end
+  thread.unlock(m)
+  try
+    thread.unlock(m)
+  else err
+    out err
+  end
+  try
+    thread.lock(9999)
+  else err
+    out err
+  end
+  var ch = thread.channel(2)
+  thread.send(ch, 5)
+  thread.close(ch)
+  try
+    thread.send(ch, 6)
+  else err
+    out err
+  end
+  out thread.recv(ch)
+  try
+    out thread.recv(ch)
+  else err
+    out err
+  end
+  try
+    var bad = thread.channel(0)
+    out bad
+  else err
+    out err
+  end
+  try
+    var badSrv = server.listen(0)
+    out badSrv
+  else err
+    out err
+  end
+  try
+    server.close(9999)
+  else err
+    out err
+  end
+end

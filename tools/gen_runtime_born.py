@@ -5,7 +5,12 @@ The C++ compiler embeds the runtime as RtBlob tables (code/data byte
 arrays plus chunk, symbol and relocation tables; see tools/gen_runtime.py
 for how runtime-born/ becomes those tables). The Born-in-Born compiler needs
 the same tables as Born data, so this script re-emits them as Born
-global lists:
+globals. Byte and int tables are hex-encoded strings (decoded by
+rtbLoad for the selected target only), not list literals: as list
+literals they cost the Born compiler an AST node per byte/value and
+an 8-byte data slot per byte in the compiler binary itself, which
+pushed self-hosting past the 512 MiB heap when the runtime grew in
+2.6.0. Name tables stay list str.
 
     python3 tools/gen_runtime_born.py
 
@@ -15,15 +20,17 @@ and no timestamps or paths are written. Running it twice on the same
 runtime_blobs.h produces a byte-identical runtime-data.born.
 
 Layout emitted per target (Linux / Windows), all prefixed `rtb`:
-  rtb<Target>Code / rtb<Target>Data          list int, the raw bytes
+  rtb<Target>CodeHex / rtb<Target>DataHex    list str, hex bytes
   rtb<Target>ChunkNames                      list str, one name per chunk
                                              (first rt_* symbol in the
                                              chunk, else "chunk<index>")
-  rtb<Target>ChunkSec/Off/Size/Align         list int, parallel to names
+  rtb<Target>ChunkSec/Off/Size/Align         hex int tables (below)
   rtb<Target>SymNames                        list str
-  rtb<Target>SymSec/Off/Chunk                list int, parallel
+  rtb<Target>SymSec/Off/Chunk                hex int tables, parallel
   rtb<Target>RelPatchSec/PatchOff/Kind/TargetSec/TargetOff/Addend/
-             PatchChunk/TargetChunk          list int, parallel
+             PatchChunk/TargetChunk          hex int tables, parallel
+Hex int tables are list str of 8-hex-digit 32-bit two's-complement
+values; rtbDecodeInts sign-extends them back to list int.
   rtb<Target>RelImport                       list str, parallel ("" if none)
 
 Relocation kinds: 0 = REL32, 1 = ADDR64, 2 = ADDR32.
@@ -109,17 +116,30 @@ def chunk_names(blob):
     return names
 
 
-def emit_int_list(f, name, values, per_line=PER_LINE):
-    f.write("var %s list int = [" % name)
-    if not values:
+def emit_hex_list(f, name, hexstr):
+    """Emit a list str of 2000-char hex chunks."""
+    f.write("var %s list str = [" % name)
+    if not hexstr:
         f.write("]\n")
         return
     f.write("\n")
-    for i in range(0, len(values), per_line):
-        row = values[i:i + per_line]
-        comma = "," if i + per_line < len(values) else ""
-        f.write("  " + ", ".join(str(v) for v in row) + comma + "\n")
+    chunks = [hexstr[i:i + 2000] for i in range(0, len(hexstr), 2000)]
+    for i, chunk in enumerate(chunks):
+        comma = "," if i + 1 < len(chunks) else ""
+        f.write('  "%s"%s\n' % (chunk, comma))
     f.write("]\n")
+
+
+def emit_bytes_hex(f, name, values):
+    emit_hex_list(f, name + "Hex", bytes(values).hex())
+
+
+def emit_ints_hex(f, name, values):
+    for v in values:
+        if not -2**31 <= v < 2**31:
+            raise SystemExit("int table value out of 32-bit range: %d" % v)
+    emit_hex_list(f, name + "Hex",
+                  "".join("%08x" % (v & 0xFFFFFFFF) for v in values))
 
 
 def emit_str_list(f, name, values, per_line=4):
@@ -157,22 +177,76 @@ UNIFIED = [
 
 def emit_target(f, target, blob):
     p = "rtb" + target
-    emit_int_list(f, p + "Code", blob["code"])
-    emit_int_list(f, p + "Data", blob["data"])
+    emit_bytes_hex(f, p + "Code", blob["code"])
+    emit_bytes_hex(f, p + "Data", blob["data"])
     emit_str_list(f, p + "ChunkNames", chunk_names(blob))
     for idx, suffix in ((0, "ChunkSec"), (1, "ChunkOff"),
                         (2, "ChunkSize"), (3, "ChunkAlign")):
-        emit_int_list(f, p + suffix, [c[idx] for c in blob["chunks"]])
+        emit_ints_hex(f, p + suffix, [c[idx] for c in blob["chunks"]])
     emit_str_list(f, p + "SymNames", [s[0] for s in blob["symbols"]])
     for idx, suffix in ((1, "SymSec"), (2, "SymOff"), (3, "SymChunk")):
-        emit_int_list(f, p + suffix, [s[idx] for s in blob["symbols"]])
+        emit_ints_hex(f, p + suffix, [s[idx] for s in blob["symbols"]])
     rel_fields = [(0, "RelPatchSec"), (1, "RelPatchOff"), (2, "RelKind"),
                   (3, "RelTargetSec"), (4, "RelTargetOff"),
                   (6, "RelAddend"), (7, "RelPatchChunk"),
                   (8, "RelTargetChunk")]
     for idx, suffix in rel_fields:
-        emit_int_list(f, p + suffix, [r[idx] for r in blob["relocs"]])
+        emit_ints_hex(f, p + suffix, [r[idx] for r in blob["relocs"]])
     emit_str_list(f, p + "RelImport", [r[5] for r in blob["relocs"]])
+
+
+DECODER = """
+// Hex decoding with the nibble conversion inlined: this runs on
+// every compiler invocation that builds a program, over about
+// 150 KB of code bytes plus the int tables, so per-nibble
+// function calls were measurable (hundreds of ms).
+fun rtbDecodeBytes(parts list str) list int
+  var result list int = []
+  for part in parts
+    var n = len(part)
+    var i = 0
+    while i < n
+      var hi = str.byte(part, i)
+      var lo = str.byte(part, i + 1)
+      if hi > 57
+        hi -= 39
+      end
+      if lo > 57
+        lo -= 39
+      end
+      push(result, (hi - 48) * 16 + lo - 48)
+      i += 2
+    end
+  end
+  ret result
+end
+
+fun rtbDecodeInts(parts list str) list int
+  var result list int = []
+  for part in parts
+    var n = len(part)
+    var i = 0
+    while i < n
+      var v = 0
+      var k = 0
+      while k < 8
+        var c = str.byte(part, i + k)
+        if c > 57
+          c -= 39
+        end
+        v = v * 16 + c - 48
+        k += 1
+      end
+      if v >= 2147483648
+        v -= 4294967296
+      end
+      push(result, v)
+      i += 8
+    end
+  end
+  ret result
+end
+"""
 
 
 def main():
@@ -187,21 +261,40 @@ def main():
         f.write("// Runtime machine-code chunks plus chunk/symbol/reloc\n")
         f.write("// tables, one set per target. codegen.born calls\n")
         f.write("// rtbLoad(target) and then reads only the unified\n")
-        f.write("// rtb* globals below. Reloc kinds: 0 REL32, 1 ADDR64,\n")
-        f.write("// 2 ADDR32. Sections: 0 code, 1 data, 2 import.\n\n")
+        f.write("// rtb* globals below. Byte/int tables are hex-encoded\n")
+        f.write("// (see tools/gen_runtime_born.py for why) and decoded\n")
+        f.write("// by rtbLoad for the selected target only. Reloc kinds:\n")
+        f.write("// 0 REL32, 1 ADDR64, 2 ADDR32. Sections: 0 code,\n")
+        f.write("// 1 data, 2 import.\n\n")
+        f.write("import str\n\n")
         for target in ("Linux", "Windows"):
             emit_target(f, target, targets[target])
             f.write("\n")
         f.write("// Unified view of the selected target (rtbLoad sets these).\n")
         for suffix, typ in UNIFIED:
             f.write("var rtb%s %s = []\n" % (suffix, typ))
+        f.write(DECODER)
         f.write("\nfun rtbLoad(target str)\n")
         f.write("  if target == \"windows\"\n")
-        for suffix, _typ in UNIFIED:
-            f.write("    rtb%s = rtbWindows%s\n" % (suffix, suffix))
+        for suffix, typ in UNIFIED:
+            if typ == "list str":
+                f.write("    rtb%s = rtbWindows%s\n" % (suffix, suffix))
+            elif suffix in ("Code", "Data"):
+                f.write("    rtb%s = rtbDecodeBytes(rtbWindows%sHex)\n"
+                        % (suffix, suffix))
+            else:
+                f.write("    rtb%s = rtbDecodeInts(rtbWindows%sHex)\n"
+                        % (suffix, suffix))
         f.write("  else\n")
-        for suffix, _typ in UNIFIED:
-            f.write("    rtb%s = rtbLinux%s\n" % (suffix, suffix))
+        for suffix, typ in UNIFIED:
+            if typ == "list str":
+                f.write("    rtb%s = rtbLinux%s\n" % (suffix, suffix))
+            elif suffix in ("Code", "Data"):
+                f.write("    rtb%s = rtbDecodeBytes(rtbLinux%sHex)\n"
+                        % (suffix, suffix))
+            else:
+                f.write("    rtb%s = rtbDecodeInts(rtbLinux%sHex)\n"
+                        % (suffix, suffix))
         f.write("  end\n")
         f.write("end\n")
     for target in ("Linux", "Windows"):

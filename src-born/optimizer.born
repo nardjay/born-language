@@ -263,6 +263,10 @@ fun optCollectCalls(e Node)
     if cur.kind == "Call"
       optCallSet[cur.name] = true
     end
+    // thread.spawn(worker, arg) is a call edge to worker.
+    if cur.kind == "ModuleCall" and cur.name == "thread" and cur.sval == "spawn" and len(cur.kids) > 0 and cur.kids[0].kind == "Ident"
+      optCallSet[cur.kids[0].name] = true
+    end
     for kid in cur.kids
       if top < len(stack)
         stack[top] = kid

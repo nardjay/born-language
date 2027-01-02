@@ -1,0 +1,63 @@
+import gc
+import thread
+
+type Node
+  value int
+  kids list Node
+end
+
+var shared list int = []
+var sharedMap map str int = map()
+var cycle = Node { value: 0, kids: [] }
+
+fun allocator(n int) int
+  var total = 0
+  var i = 0
+  while i < n
+    var xs list str = []
+    var j = 0
+    while j < 20
+      push(xs, "item-{i}-{j}")
+      j += 1
+    end
+    total += len(xs[19])
+    if i % 50 == 0
+      gc.collect()
+    end
+    i += 1
+  end
+  ret total
+end
+
+start
+  var i = 0
+  while i < 100
+    push(shared, i)
+    sharedMap["k{i}"] = i * 2
+    i += 1
+  end
+  cycle = Node { value: 1, kids: [Node { value: 2, kids: [Node { value: 3, kids: [] }] }] }
+  push(cycle.kids[0].kids[0].kids, cycle)
+  var ids list int = []
+  var t = 0
+  while t < 4
+    push(ids, thread.spawn(allocator, 200))
+    t += 1
+  end
+  gc.collect()
+  var total = 0
+  t = 0
+  while t < 4
+    total += thread.join(ids[t])
+    t += 1
+  end
+  out total
+  var sum = 0
+  for v in shared
+    sum += v
+  end
+  out sum
+  out sharedMap["k99"]
+  out cycle.kids[0].kids[0].kids[0].value
+  out gc.collections() > 0
+end

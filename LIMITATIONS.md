@@ -21,7 +21,10 @@ exactly what Born does and does not do.
   `born fmt`, `born check --json`, HTTP, and HTTPS against a local
   TLS server (trusted certificate accepted, untrusted rejected).
   They have not yet been run on a physical Windows PC; that final
-  check is still to do. For 2.5.0, Wine ran `born.exe --version`
+  check is still to do. For 2.6.0, Wine ran `born.exe --version`
+  (`Born 2.6.0`), `main.exe`, the thread mutex/channel and GC
+  stress programs, and the sample API server (answered host
+  `curl` requests). For 2.5.0, Wine ran `born.exe --version`
   (`Born 2.5.0`) and the sample GUI counter
   (`examples/apps/gui-counter/gui-counter.exe`, a GUI-subsystem
   executable): the window rendered, and synthetic clicks, typing,
@@ -38,8 +41,9 @@ exactly what Born does and does not do.
   compiled the whole Born compiler to a byte-identical binary.
 - **Linux execution testing:** the full test suite runs on Linux
   under both compilers (C++ bootstrap and self-hosted Born):
-  179 tests passed, 0 failed with each, 2027-01-02 (2.5.0), including
-a GUI case run both headless and against an Xvfb display. The Born
+  192 tests passed, 0 failed with each, 2027-01-02 (2.6.0), including
+a GUI case run both headless and against an Xvfb display, thread
+mutex/channel/GC-stress cases, and an HTTP server self-test. The Born
   compiler is also fuzz-tested (`tools/fuzz.py`, 1,200 cases
   clean): malformed source must produce a clean error, never a
   crash or hang.
@@ -159,6 +163,38 @@ a GUI case run both headless and against an Xvfb display. The Born
   physical Windows PC run and a real Linux desktop run are still
   to do.
 
+## Threads and server (since 2.6.0), stated plainly
+
+- **Shared-data races are the program's responsibility.** Globals
+  and heap objects are shared memory; unsynchronized concurrent
+  mutation has unspecified results. Use `thread.mutex` or
+  `thread.channel`. The garbage collector itself is thread-safe
+  regardless: allocation is serialized once threads exist, and
+  collection stops every thread and scans its stack and registers.
+  A worker that fails while holding a mutex leaves it locked;
+  there is no deadlock detection and mutexes are not recursive.
+- **Caps:** 255 worker threads at once (8 MiB stack each), 4096
+  mutexes per process, 256 channels at once (capacity 1..65536
+  ints; no unbuffered channel and no non-blocking receive in
+  v1), 64 servers and 256 clients at once.
+- **Exit kills workers.** `start` returning, or `os.exit` from any
+  thread, exits the process even with workers running. Worker
+  stack overflow is the same clean process exit as on the main
+  thread, not catchable. `gui` is main-thread only.
+- **The server is plain HTTP.** No HTTPS server yet (the `net`
+  client does TLS); use a TLS-terminating proxy for public
+  exposure. The listener binds `0.0.0.0` — all interfaces — so a
+  Born server is reachable from the network, not just localhost.
+  Limits: 16 KiB header block, 128 headers, 1 MiB body, 10-second
+  receive/send timeouts. One client must be used from one thread
+  at a time, and closing a listener from another thread does not
+  reliably wake a blocked `server.accept`.
+- **Verification:** Linux thread/GC/server tests plus repeated
+  race-stress and 50-client load runs on the build VM; Windows
+  thread, GC-stress, and API-server programs under Wine. A
+  physical Windows PC run is still to do, as for the rest of Born.
+
+
 ## Error handling
 
 - Failures are explicit: `try ... else err ... end` handles library
@@ -192,17 +228,17 @@ in `benchmarks/RESULTS.md`). Fair workloads read their size from
 stdin, so no compiler can pre-compute the answer, and outputs are
 verified before timing:
 
-| Workload | Born 2.5.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
+| Workload | Born 2.6.0 | C (`gcc -O2`) | C++ (`g++ -O2`) | Born/C |
 |---|---:|---:|---:|---:|
-| fib(32), n from stdin | 1.46 ms | 7.66 ms | 7.64 ms | 0.19x |
-| loop sum 50M, n from stdin | 15.84 ms | 31.98 ms | 31.98 ms | 0.50x |
-| nested loops 3000x3000 | 15.70 ms | 15.82 ms | 15.83 ms | 0.99x |
-| call-heavy 20M small calls | 164.62 ms | 164.67 ms | 164.60 ms | 1.00x |
-| list push/sum 2M | 16.10 ms | 32.20 ms | 32.26 ms | 0.50x |
-| string building 8000 concats | 32.26 ms | 164.60 ms | 164.84 ms | 0.20x |
-| record access 1M | 64.37 ms | 64.53 ms | 64.40 ms | 1.00x |
-| empty program startup | 1.30 ms | 1.32 ms | 1.32 ms | 0.98x |
-| compile the fib program | 7.87 ms | 114.31 ms | 114.45 ms | 0.07x |
+| fib(32), n from stdin | 1.91 ms | 16.12 ms | 16.37 ms | 0.12x |
+| loop sum 50M, n from stdin | 16.20 ms | 32.37 ms | 32.48 ms | 0.50x |
+| nested loops 3000x3000 | 32.47 ms | 32.60 ms | 32.60 ms | 1.00x |
+| call-heavy 20M calls | 165.15 ms | 165.20 ms | 165.04 ms | 1.00x |
+| list push/sum 2M | 32.46 ms | 64.65 ms | 64.81 ms | 0.50x |
+| string building 8000 concats | 64.73 ms | 265.56 ms | 265.56 ms | 0.24x |
+| record access 1M | 114.90 ms | 114.99 ms | 114.94 ms | 1.00x |
+| empty program startup | 1.63 ms | 1.87 ms | 1.80 ms | 0.87x |
+| compile the fib program | 8.28 ms | 165.02 ms | 165.44 ms | 0.05x |
 
 - The build VM quantizes short runs into roughly 16 ms slices, so
   medians cluster and the last digits are noise; the nested-loop
@@ -294,7 +330,7 @@ verified before timing:
   `src-born/codegen.born` are not `fmt --check` clean. Both
   compilers format identically; this is a cosmetic quirk.
 
-## Production readiness (2.5.0), stated plainly
+## Production readiness (2.6.0), stated plainly
 
 Born is ready for its author's own tools and small production
 programs: self-hosted compiler and runtime (zero C in the shipped

@@ -32,7 +32,7 @@
 
 #include "runtime_blobs.h"
 
-static const char* kVersion = "Born 2.5.0";
+static const char* kVersion = "Born 2.6.0";
 // The raw module (raw memory / syscall / OS-call intrinsics) exists
 // only so the Born-written runtime (runtime-born/) can be compiled.
 // It is enabled solely by `born emit-runtime`; normal programs that
@@ -645,14 +645,14 @@ struct Parser {
           continue;
         }
         std::string mod = expectName("module");
-        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "raw"};
+        static const std::set<std::string> known = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "thread", "server", "raw"};
         if (mod == "raw" && !gAllowRaw)
           error(t, "module 'raw' is runtime-only (it exists so the Born "
                    "runtime itself can be written in Born); normal "
                    "programs cannot import it");
         if (!known.count(mod))
           error(t, "unknown module '" + mod +
-                       "' (modules are: fs, net, json, math, time, str, os, bit, gc, gui; "
+                       "' (modules are: fs, net, json, math, time, str, os, bit, gc, gui, thread, server; "
                        "for your own file write: import \"helper.born\")");
         prog.imports.insert(mod);
         prog.importsByFile[file].insert(mod);
@@ -1147,7 +1147,7 @@ struct Parser {
       take();
       std::string name = t.text;
       // Module call or constant: fs.read(...), math.PI
-      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "raw"};
+      static const std::set<std::string> modules = {"fs", "net", "json", "math", "time", "str", "os", "bit", "gc", "gui", "thread", "server", "raw"};
       if (modules.count(name) && cur().kind == Tok::Dot &&
           peekAt(1).kind == Tok::Ident) {
         take();  // dot
@@ -1753,6 +1753,35 @@ struct Checker {
       sigs["gui.close"] = {{}, T(TypeKind::Void)};
       sigs["gui.width"] = {{}, T(TypeKind::Int)};
       sigs["gui.height"] = {{}, T(TypeKind::Int)};
+      // thread.spawn is checked specially below (its first argument
+      // is a bare function name, not a value).
+      sigs["thread.join"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["thread.detach"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["thread.sleep"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["thread.yield"] = {{}, T(TypeKind::Void)};
+      sigs["thread.id"] = {{}, T(TypeKind::Int)};
+      sigs["thread.mutex"] = {{}, T(TypeKind::Int)};
+      sigs["thread.lock"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["thread.unlock"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["thread.channel"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["thread.send"] = {{T(TypeKind::Int), T(TypeKind::Int)},
+                              T(TypeKind::Void)};
+      sigs["thread.recv"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["thread.close"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
+      sigs["server.listen"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["server.accept"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
+      sigs["server.next"] = {{T(TypeKind::Int)}, T(TypeKind::Bool)};
+      sigs["server.method"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["server.path"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["server.body"] = {{T(TypeKind::Int)}, T(TypeKind::Str)};
+      sigs["server.header"] = {{T(TypeKind::Int), T(TypeKind::Str)},
+                                T(TypeKind::Str)};
+      sigs["server.respond"] = {{T(TypeKind::Int), T(TypeKind::Int),
+                                  T(TypeKind::Str), T(TypeKind::Str)},
+                                 T(TypeKind::Void)};
+      sigs["server.closeClient"] = {{T(TypeKind::Int)},
+                                     T(TypeKind::Void)};
+      sigs["server.close"] = {{T(TypeKind::Int)}, T(TypeKind::Void)};
       // Runtime-only raw intrinsics (see gAllowRaw). raw.call and
       // raw.addr are variadic / generic and checked specially below.
       for (const char* f : {"load8", "load16", "load32", "load64"})
@@ -1781,6 +1810,20 @@ struct Checker {
             {T(TypeKind::Int), T(TypeKind::Int)}, T(TypeKind::Int)};
       sigs["raw.bnot"] = {{T(TypeKind::Int)}, T(TypeKind::Int)};
       sigs["raw.gcCollect"] = {{}, T(TypeKind::Void)};
+      sigs["raw.cas"] = {{T(TypeKind::Int), T(TypeKind::Int),
+                           T(TypeKind::Int)},
+                          T(TypeKind::Int)};
+      sigs["raw.atomicAdd"] = {{T(TypeKind::Int), T(TypeKind::Int)},
+                                T(TypeKind::Int)};
+      sigs["raw.callPtr"] = {{T(TypeKind::Int), T(TypeKind::Int)},
+                              T(TypeKind::Int)};
+      sigs["raw.fence"] = {{}, T(TypeKind::Void)};
+      sigs["raw.pause"] = {{}, T(TypeKind::Void)};
+      sigs["raw.tid"] = {{}, T(TypeKind::Int)};
+      sigs["raw.cloneCall"] = {{T(TypeKind::Int), T(TypeKind::Int),
+                                 T(TypeKind::Int)},
+                                T(TypeKind::Int)};
+      sigs["raw.winThreadEntry"] = {{}, T(TypeKind::Int)};
     }
     return sigs;
   }
@@ -1979,6 +2022,45 @@ struct Checker {
             if (a.kind == TypeKind::Float || b.kind == TypeKind::Float)
               result = Type::simple(TypeKind::Float);
           }
+          break;
+        }
+        if (key == "thread.spawn") {
+          // thread.spawn(worker, arg): worker is the bare name of a
+          // fun(int) int function, not a value (Born has no function
+          // values). It is checked here and turned into the
+          // function's address by codegen; the optimizer must never
+          // substitute it (it has no symbol).
+          if (e->args.size() != 2)
+            errorAt(*e, "thread.spawn takes 2 argument(s), got " +
+                        std::to_string(e->args.size()));
+          ExprPtr w = e->args[0];
+          if (w->kind != Expr::Ident)
+            errorAt(*w, "thread.spawn needs a function name, like: "
+                        "thread.spawn(worker, 42)");
+          if (lookup(w->text))
+            errorAt(*w, "'" + w->text + "' is a variable, not a "
+                        "function; thread.spawn needs a function name");
+          auto fit = prog.functions.find(w->text);
+          if (fit == prog.functions.end()) unknownName(*w);
+          FuncDecl& fn = fit->second;
+          if (fn.params.size() != 1 ||
+              fn.params[0].type.kind != TypeKind::Int ||
+              fn.returnType.kind != TypeKind::Int) {
+            std::string sig = "fun(";
+            for (size_t i = 0; i < fn.params.size(); i++) {
+              if (i) sig += ", ";
+              sig += fn.params[i].type.str();
+            }
+            sig += ") " + fn.returnType.str();
+            errorAt(*w, "thread.spawn worker '" + w->text +
+                        "' must be fun(int) int, got " + sig);
+          }
+          w->type = Type::simple(TypeKind::Int);
+          Type got = checkExpr(e->args[1], Type::simple(TypeKind::Int));
+          if (!assignable(Type::simple(TypeKind::Int), got))
+            errorAt(*e->args[1], "thread.spawn argument 2 must be int, "
+                    "got " + got.str());
+          result = Type::simple(TypeKind::Int);
           break;
         }
         if (key == "raw.call" || key == "raw.addr" ||
@@ -2844,6 +2926,12 @@ struct Optimizer {
       ExprPtr cur = stack.back();
       stack.pop_back();
       if (cur->kind == Expr::Call) out.insert(cur->text);
+      // thread.spawn(worker, arg) is a call edge to worker: the
+      // function must be emitted even if nothing calls it directly.
+      if (cur->kind == Expr::ModuleCall && cur->text == "thread" &&
+          cur->text2 == "spawn" && !cur->args.empty() &&
+          cur->args[0]->kind == Expr::Ident)
+        out.insert(cur->args[0]->text);
       for (auto& a : cur->args) stack.push_back(a);
       for (auto& f : cur->fields) stack.push_back(f.second);
     }
@@ -5022,6 +5110,18 @@ struct CodeGen {
       for (const char* q = msg; *q; q++) a.byte((uint8_t)*q);
       funcRanges["stub:veh_handler"] = {begin, a.here()};
     }
+    // Stub: Windows thread entry. CreateThread calls the start
+    // routine with the parameter in rcx (Windows ABI); the Born
+    // trampoline takes it in rdi (Born ABI). Move and jump: the
+    // trampoline returns straight to RtlUserThreadStart.
+    {
+      size_t begin = a.here();
+      a.label("stub:win_thread_entry");
+      a.bytes({0x48, 0x89, 0xCF});  // mov rdi, rcx
+      a.leaCode(RAX, "fun:threadTrampoline");
+      a.bytes({0xFF, 0xE0});        // jmp rax
+      funcRanges["stub:win_thread_entry"] = {begin, a.here()};
+    }
   }
 
   std::string runtimeJson() {
@@ -5034,7 +5134,8 @@ struct CodeGen {
       chunkIdx[name] = (int)chunks.size();
       chunks.push_back({name, 0, r.first, r.second - r.first});
     }
-    for (const char* stub : {"stub:sig_restorer", "stub:veh_handler"}) {
+    for (const char* stub : {"stub:sig_restorer", "stub:veh_handler",
+                             "stub:win_thread_entry"}) {
       auto r = funcRanges[stub];
       chunkIdx[stub] = (int)chunks.size();
       chunks.push_back({stub, 0, r.first, r.second - r.first});
@@ -6072,10 +6173,20 @@ struct CodeGen {
       }
     }
     int depthBeforeArgs = depth - argc;
-    int pad = (depthBeforeArgs % 2 != 0) ? 8 : 0;
+    // On Windows the pushed arguments stay below the outgoing
+    // area until after the call, so the pad must align
+    // depthBeforeArgs + argc + stackArgs, not depthBeforeArgs
+    // alone (an odd argc <= 4 otherwise calls Windows with
+    // rsp % 16 == 8). On Linux the pushed arguments are popped
+    // before the call, so only depthBeforeArgs parity matters;
+    // applying the Windows formula there also made the two
+    // compilers emit different runtime chunks.
+    int stackArgs = argc > 4 ? argc - 4 : 0;
+    int pad = (target == Target::Windows)
+                  ? (((depthBeforeArgs + argc + stackArgs) % 2 != 0) ? 8 : 0)
+                  : ((depthBeforeArgs % 2 != 0) ? 8 : 0);
     if (target == Target::Windows) {
       // Shadow space plus stack arguments (5th+) above it.
-      int stackArgs = argc > 4 ? argc - 4 : 0;
       int total = 32 + stackArgs * 8 + pad;
       a.subRegImm(RSP, total);
       for (int i = 4; i < argc; i++) {
@@ -6174,7 +6285,8 @@ struct CodeGen {
         for (int i = 0; i < argc && i < 4; i++)
           a.loadRsp(winRegs[i], (argc - 1 - i) * 8);
         int stackArgs = argc > 4 ? argc - 4 : 0;
-        int total = 32 + stackArgs * 8 + pad;
+        int winPad = ((depthBeforeArgs + argc + stackArgs) % 2 != 0) ? 8 : 0;
+        int total = 32 + stackArgs * 8 + winPad;
         a.subRegImm(RSP, total);
         for (int i = 4; i < argc; i++) {
           a.loadRsp(RAX, total + (argc - 1 - i) * 8);
@@ -6236,16 +6348,9 @@ struct CodeGen {
       a.store(RAX, 48, 13);
       a.store(RAX, 56, 14);
       a.store(RAX, 64, 15);
-      // prev = g_born_try_top; g_born_try_top = frame. The global is
-      // the runtime-born global named gBornTryTop (first global slot
-      // is not assumed; look it up).
-      int idx = -1;
-      for (size_t i = 0; i < prog.globals.size(); i++)
-        if (prog.globals[i].name == "gBornTryTop") idx = (int)i;
-      if (idx < 0) internalError("raw.tryEnter needs global gBornTryTop");
-      a.loadRip(RCX, "globals", idx * 8);
-      a.store(RAX, 0, RCX);
-      a.storeRip("globals", idx * 8, RAX);
+      // The prev link and the per-thread try-top are maintained by
+      // rt_try_enter in Born (runtime-born/core.born) before this
+      // intrinsic runs; here we only capture the machine state.
       a.movRegImm64(RAX, 0);
       return;
     }
@@ -6321,6 +6426,113 @@ struct CodeGen {
     if (fn == "bnot") {
       genIntArg(0);
       a.bytes({0x48, 0xF7, 0xD0});  // not rax
+      return;
+    }
+    if (fn == "cas" || fn == "atomicAdd") {
+      // cas(addr, expected, desired) -> previous value at addr:
+      //   rcx = addr, rax = expected, rdx = desired
+      //   lock cmpxchg [rcx], rdx   (rax = previous)
+      // atomicAdd(addr, delta) -> previous value:
+      //   rcx = addr, rax = delta
+      //   lock xadd [rcx], rax      (rax = previous)
+      genIntArg(0); push(RAX);
+      genIntArg(1); push(RAX);
+      if (fn == "cas") {
+        genIntArg(2);
+        a.movRegReg(RDX, RAX);
+        pop(RAX);  // expected
+        pop(RCX);  // addr
+        a.bytes({0xF0, 0x48, 0x0F, 0xB1, 0x11});  // lock cmpxchg [rcx], rdx
+      } else {
+        pop(RAX);  // delta
+        pop(RCX);  // addr
+        a.bytes({0xF0, 0x48, 0x0F, 0xC1, 0x01});  // lock xadd [rcx], rax
+      }
+      return;
+    }
+    if (fn == "callPtr") {
+      // callPtr(fn, arg): call a Born-ABI function by address with
+      // one int argument in rdi; result in rax. The thread
+      // trampoline uses it to run the user's worker function.
+      genIntArg(0); push(RAX);
+      genIntArg(1); push(RAX);
+      a.loadRsp(RDI, 0);
+      a.loadRsp(RCX, 8);
+      int depthBeforeArgs = depth - 2;
+      int pad = (depthBeforeArgs % 2 != 0) ? 8 : 0;
+      a.addRegImm(RSP, 16);
+      if (pad) a.subRegImm(RSP, pad);
+      a.bytes({0xFF, 0xD1});  // call rcx
+      if (pad) a.addRegImm(RSP, pad);
+      depth = depthBeforeArgs;
+      for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
+      return;
+    }
+    if (fn == "fence") {
+      a.bytes({0x0F, 0xAE, 0xF0});  // mfence
+      a.movRegImm64(RAX, 0);
+      return;
+    }
+    if (fn == "pause") {
+      a.bytes({0xF3, 0x90});  // pause
+      a.movRegImm64(RAX, 0);
+      return;
+    }
+    if (fn == "tid") {
+      // Current OS thread id. Linux: gettid syscall. Windows: the
+      // TEB ClientId.UniqueThread field at gs:[0x48].
+      if (target == Target::Linux) {
+        a.movRegImm64(RAX, 186);
+        a.bytes({0x0F, 0x05});  // syscall (clobbers rcx, r11)
+        for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
+      } else {
+        a.bytes({0x65, 0x8B, 0x04, 0x25, 0x48, 0, 0, 0});
+      }
+      return;
+    }
+    if (fn == "cloneCall") {
+      // Linux only: cloneCall(fn, stackTop, clearTidAddr) -> child
+      // tid, or a negative errno. The runtime stores the trampoline
+      // argument (slot index) at stackTop-16 before the call. The
+      // child resumes here on the new stack: it loads that argument
+      // into rdi, calls fn (kept in r9, which clone preserves), and
+      // exits the thread. The parent returns the tid. Flags:
+      // CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|CHILD_SETTID|
+      // CHILD_CLEARTID. CHILD_SETTID matters: without it the
+      // clear-tid word is never set nonzero, so a joiner waiting
+      // for it to become 0 returns at once and frees the worker
+      // stack while the worker is still exiting on it.
+      if (target != Target::Linux)
+        internalError("raw.cloneCall is Linux-only");
+      genIntArg(0); push(RAX);
+      genIntArg(1); push(RAX);
+      genIntArg(2); push(RAX);
+      a.loadRsp(9, 16);    // fn
+      a.loadRsp(RSI, 8);   // stackTop
+      a.loadRsp(10, 0);    // clearTidAddr
+      a.addRegImm(RSP, 24);
+      depth -= 3;
+      a.movRegImm64(RDI, 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 |
+                         0x40000 | 0x1000000 | 0x200000);
+      a.xorRegReg(RDX, RDX);  // parent_tidptr
+      a.xorRegReg(8, 8);      // tls
+      a.movRegImm64(RAX, 56); // clone
+      a.bytes({0x0F, 0x05});  // syscall (clobbers rcx, r11)
+      std::string parent = newLabel("clone_parent");
+      a.testRegReg(RAX, RAX);
+      a.jcc(0x5, parent);     // jne: parent (tid or -errno)
+      // Child: rsp = stackTop (16-aligned), argument at [rsp-16].
+      a.bytes({0x48, 0x8B, 0x7C, 0x24, 0xF0});  // mov rdi, [rsp-16]
+      a.bytes({0x41, 0xFF, 0xD1});              // call r9
+      a.movRegImm64(RAX, 60);                   // exit (this thread)
+      a.xorRegReg(RDI, RDI);
+      a.bytes({0x0F, 0x05});
+      a.label(parent);
+      for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
+      return;
+    }
+    if (fn == "winThreadEntry") {
+      a.leaCode(RAX, "stub:win_thread_entry");
       return;
     }
     if (fn == "gcCollect") {
@@ -6404,6 +6616,17 @@ struct CodeGen {
       a.movqXmmReg(0, RAX);
       a.roundsd(0, 0, key == "math.floor" ? 1 : key == "math.ceil" ? 2 : 0);
       a.cvttsd2si(RAX, 0);
+      return;
+    }
+    if (key == "thread.spawn") {
+      // The worker is a bare function name (checked); pass its
+      // address and the int argument to the runtime.
+      a.leaCode(RAX, "fun:" + e->args[0]->text);
+      push(RAX);
+      genExpr(e->args[1]);
+      push(RAX);
+      callRuntime("rt_thread_spawn", {false, false}, false);
+      for (auto& kv : magicRegs) a.movRegImm64(kv.second, kv.first);
       return;
     }
     struct RtMap { const char* key; const char* fn; std::vector<Type> params; Type ret; };
@@ -6495,6 +6718,38 @@ struct CodeGen {
         {"gui.close", "rt_gui_close", {}, Type::simple(TypeKind::Void)},
         {"gui.width", "rt_gui_width", {}, I},
         {"gui.height", "rt_gui_height", {}, I},
+        {"thread.join", "rt_thread_join", {I}, I},
+        {"thread.detach", "rt_thread_detach", {I},
+         Type::simple(TypeKind::Void)},
+        {"thread.sleep", "rt_thread_sleep", {I},
+         Type::simple(TypeKind::Void)},
+        {"thread.yield", "rt_thread_yield", {},
+         Type::simple(TypeKind::Void)},
+        {"thread.id", "rt_thread_id", {}, I},
+        {"thread.mutex", "rt_thread_mutex", {}, I},
+        {"thread.lock", "rt_thread_lock", {I},
+         Type::simple(TypeKind::Void)},
+        {"thread.unlock", "rt_thread_unlock", {I},
+         Type::simple(TypeKind::Void)},
+        {"thread.channel", "rt_thread_channel", {I}, I},
+        {"thread.send", "rt_thread_send", {I, I},
+         Type::simple(TypeKind::Void)},
+        {"thread.recv", "rt_thread_recv", {I}, I},
+        {"thread.close", "rt_thread_close", {I},
+         Type::simple(TypeKind::Void)},
+        {"server.listen", "rt_server_listen", {I}, I},
+        {"server.accept", "rt_server_accept", {I}, I},
+        {"server.next", "rt_server_next", {I}, B},
+        {"server.method", "rt_server_method", {I}, S},
+        {"server.path", "rt_server_path", {I}, S},
+        {"server.body", "rt_server_body", {I}, S},
+        {"server.header", "rt_server_header", {I, S}, S},
+        {"server.respond", "rt_server_respond", {I, I, S, S},
+         Type::simple(TypeKind::Void)},
+        {"server.closeClient", "rt_server_close_client", {I},
+         Type::simple(TypeKind::Void)},
+        {"server.close", "rt_server_close", {I},
+         Type::simple(TypeKind::Void)},
     };
     for (auto& row : table) {
       if (key == row.key) {
@@ -6521,7 +6776,11 @@ struct CodeGen {
   void genRecordAlloc(size_t sizeBytes, int noscanFlag) {
     size_t need = (sizeBytes + 31) & ~(size_t)15;
     if (need < 32) need = 32;
-    if (emitRuntime || need > 512) {
+    // The inlined fast path mutates the free lists / bump pointer
+    // without the allocator lock, so it is disabled in programs
+    // that import thread (rt_alloc2 then takes the locked path
+    // once threads exist). Single-threaded programs keep it.
+    if (emitRuntime || need > 512 || prog.imports.count("thread")) {
       a.movRegImm64(RAX, (uint64_t)sizeBytes);
       push(RAX);
       a.movRegImm64(RAX, (uint64_t)noscanFlag);
@@ -6703,6 +6962,7 @@ struct CodeGen {
                             std::vector<uint64_t>& magics) {
     if (!e) return;
     if ((e->kind == Expr::Call && e->text != "push") ||
+        (e->kind == Expr::ModuleCall && e->text != "raw") ||
         e->kind == Expr::Ask ||
         e->kind == Expr::ListLit || e->kind == Expr::RecordLit ||
         (e->kind == Expr::Index && e->args[0]->type.kind == TypeKind::Map) ||

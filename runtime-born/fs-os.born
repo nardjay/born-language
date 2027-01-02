@@ -129,7 +129,7 @@ fun rt_fs_read_bytes(path int) int
     cap = 4
   end
   var res int = listNew(cap, true)
-  if gLastError != 0
+  if slotLastError() != 0
     ret res
   end
   var i int = 0

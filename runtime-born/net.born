@@ -26,9 +26,12 @@
 
 import raw
 
-// Error message of the last failed raw hop (the C code used an
-// out-parameter; Born returns one value).
-var gNetErr int = 0
+// The error message of the last failed raw hop, the hop error
+// code, and the most recent response (for net.status/net.header)
+// are per-thread slot fields (core.born), so net requests from
+// different threads run in parallel and each thread sees its own
+// response. Slot offsets: status +232, names +240, values +248,
+// count +256, hop error +264, net error +272.
 
 // Case-insensitive equality of buf[0..n) with a lowercase literal.
 fun ciEq(buf int, n int, lit str) bool
@@ -382,10 +385,11 @@ end
 // ---- most recent response, for net.status() / net.header() ----
 
 fun setRespState(status int, names int, values int, count int)
-  gRespStatus = status
-  gRespNames = names
-  gRespValues = values
-  gRespCount = count
+  var slot int = curSlot()
+  raw.store64(slot + 232, status)
+  raw.store64(slot + 240, names)
+  raw.store64(slot + 248, values)
+  raw.store64(slot + 256, count)
 end
 
 // Parse a header block (lines of "Name: value", CRLF or LF endings,
@@ -526,7 +530,7 @@ fun netCloseTransport(isTls bool, sock int, handle int)
 end
 
 fun respBad(url int) bool
-  gNetErr = errQuoted("net: bad response from '", strFromCstr(url))
+  raw.store64(curSlot() + 272, errQuoted("net: bad response from '", strFromCstr(url)))
   ret false
 end
 
@@ -790,7 +794,7 @@ end
 
 // Raw-socket hop: HTTP on both systems, HTTPS via the platform TLS
 // hooks (Linux OpenSSL). Windows HTTPS goes through platHttpsHop.
-// Returns the Hop, or 0 with gNetErr set. The transport is always
+// Returns the Hop, or 0 with the slot net error set. The transport is always
 // closed before an error is reported or an OOM unwinds.
 fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
   var host int = url
@@ -802,17 +806,17 @@ fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
   if isTls
     handle = platTlsConnect(host, port)
     if handle == 0
-      if gHopErr == 1
-        gNetErr = errQuoted("net: cannot connect to '", strFromCstr(host))
+      if raw.load64(curSlot() + 264) == 1
+        raw.store64(curSlot() + 272, errQuoted("net: cannot connect to '", strFromCstr(host)))
       else
-        gNetErr = errQuoted("net: TLS handshake or certificate verification failed for '", strFromCstr(host))
+        raw.store64(curSlot() + 272, errQuoted("net: TLS handshake or certificate verification failed for '", strFromCstr(host)))
       end
       ret 0
     end
   else
     sock = netConnect(host, port)
     if sock < 0
-      gNetErr = errQuoted("net: cannot connect to '", strFromCstr(host))
+      raw.store64(curSlot() + 272, errQuoted("net: cannot connect to '", strFromCstr(host)))
       ret 0
     end
   end
@@ -904,7 +908,7 @@ fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
   end
   if not sendOk
     netCloseTransport(isTls, sock, handle)
-    gNetErr = errQuoted("net: request failed for '", strFromCstr(host))
+    raw.store64(curSlot() + 272, errQuoted("net: request failed for '", strFromCstr(host)))
     ret 0
   end
   var cap int = 65536
@@ -974,7 +978,7 @@ fun netRawHop(url int, body int, isPost int, headers int, deadline int) int
   end
   netCloseTransport(isTls, sock, handle)
   if recvFailed
-    gNetErr = errQuoted("net: request failed for '", strFromCstr(host))
+    raw.store64(curSlot() + 272, errQuoted("net: request failed for '", strFromCstr(host)))
     ret 0
   end
   var hop int = gcAllocCommon(40, 0, 1)
@@ -1256,11 +1260,11 @@ fun netHttpRequest(url int, body int, isPost int, headerMap int) int
         // Linux: raw hop with the TLS hooks.
         hop = netRawHop(u, curBody, postInt, hdrs, deadline)
         if hop == 0
-          signalError(gNetErr)
+          signalError(raw.load64(curSlot() + 272))
           ret emptyStr()
         end
       else if hop == 0
-        if gHopErr == 4
+        if raw.load64(curSlot() + 264) == 4
           signalError(errQuoted("net: bad response from '", strFromCstr(u)))
         else
           signalError(errQuoted("net: HTTPS request failed (connection or certificate verification) for '", strFromCstr(u)))
@@ -1270,7 +1274,7 @@ fun netHttpRequest(url int, body int, isPost int, headerMap int) int
     else
       hop = netRawHop(u, curBody, postInt, hdrs, deadline)
       if hop == 0
-        signalError(gNetErr)
+        signalError(raw.load64(curSlot() + 272))
         ret emptyStr()
       end
     end
@@ -1337,7 +1341,7 @@ end
 // redirects), or 0 when no response has been received yet. Does
 // not touch lastError.
 fun rt_net_status() int
-  ret gRespStatus
+  ret raw.load64(curSlot() + 232)
 end
 
 // Value of a header from the most recent response, matched
@@ -1345,12 +1349,16 @@ end
 // missing header (or no response yet) gives "". Does not touch
 // lastError.
 fun rt_net_header(name int) int
+  var slot int = curSlot()
+  var respNames int = raw.load64(slot + 240)
+  var respValues int = raw.load64(slot + 248)
+  var respCount int = raw.load64(slot + 256)
   var total int = 0
   var found int = 0
   var i int = 0
-  while i < gRespCount
-    if netCiStrEq(raw.load64(gRespNames + i * 8), name)
-      total += strLen(raw.load64(gRespValues + i * 8))
+  while i < respCount
+    if netCiStrEq(raw.load64(respNames + i * 8), name)
+      total += strLen(raw.load64(respValues + i * 8))
       if found != 0
         total += 2
       end
@@ -1366,8 +1374,8 @@ fun rt_net_header(name int) int
   var n int = 0
   var first bool = true
   i = 0
-  while i < gRespCount
-    if netCiStrEq(raw.load64(gRespNames + i * 8), name)
+  while i < respCount
+    if netCiStrEq(raw.load64(respNames + i * 8), name)
       if not first
         raw.store8(s + 8 + n, 44)
         n += 1
@@ -1375,7 +1383,7 @@ fun rt_net_header(name int) int
         n += 1
       end
       first = false
-      var val int = raw.load64(gRespValues + i * 8)
+      var val int = raw.load64(respValues + i * 8)
       memCopy(s + 8 + n, strBytes(val), strLen(val))
       n += strLen(val)
     end

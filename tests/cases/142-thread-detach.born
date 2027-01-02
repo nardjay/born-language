@@ -1,0 +1,51 @@
+import thread
+
+var ch = 0
+
+fun sender(n int) int
+  thread.send(ch, n)
+  ret n
+end
+
+fun failing(n int) int
+  fail "detached boom"
+  ret n
+end
+
+start
+  ch = thread.channel(512)
+  // More detached workers than the 255-slot table: finished
+  // detached threads must be reaped, not fill the table.
+  var i = 1
+  while i <= 300
+    thread.detach(thread.spawn(sender, i))
+    i += 1
+  end
+  var sum = 0
+  var got = 0
+  while got < 300
+    sum += thread.recv(ch)
+    got += 1
+  end
+  out sum
+  // A detached worker that fails uncaught does not kill the
+  // process; its error is discarded.
+  thread.detach(thread.spawn(failing, 1))
+  thread.sleep(50)
+  var id = thread.spawn(sender, 7)
+  thread.detach(id)
+  try
+    thread.join(id)
+    out "join detached not caught"
+  else err
+    out err
+  end
+  try
+    thread.detach(id)
+    out "double detach not caught"
+  else err
+    out err
+  end
+  out thread.recv(ch)
+  out "done"
+end

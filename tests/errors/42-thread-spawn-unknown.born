@@ -1,0 +1,5 @@
+import thread
+
+start
+  out thread.spawn(nope, 1)
+end

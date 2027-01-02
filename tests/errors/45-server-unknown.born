@@ -1,0 +1,5 @@
+import server
+
+start
+  out server.frobnicate(1)
+end

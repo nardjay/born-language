@@ -35,7 +35,7 @@ not claim otherwise.
 - **Checked arithmetic traps.** Division/remainder by zero (int and
   float, including `-0.0`) is a runtime error, not a crash.
   `INT64_MIN / -1` wraps like other overflow instead of trapping.
-- **Explicit failures.** Library failures (`fs`/`net`/`json`) are
+- **Explicit failures.** Library failures (`fs`/`net`/`json`/`thread`/`server`/`gui`) are
   catchable with `try ... else err ... end`; the `else` block is
   required, so an error cannot be silently swallowed. Outside
   `try`, `lastError()` holds the most recent failure message, and
@@ -62,6 +62,23 @@ not claim otherwise.
   https-to-http downgrades are refused, credentials
   (Authorization/Cookie) are dropped when the origin changes,
   and certificates are verified on every hop.
+- **The HTTP server bounds its input.** `import server` (2.6.0)
+  caps the header block at 16 KiB and 128 headers (answered 431),
+  the body at 1 MiB (413), and answers malformed request lines,
+  headers, or body framing with 400 and a closed connection:
+  differing duplicate `Content-Length` values, `Content-Length`
+  together with chunked encoding, and non-chunked
+  `Transfer-Encoding` are all rejected rather than guessed at, so
+  request-smuggling ambiguity fails closed. Receive/send timeouts
+  are 10 seconds. Response status and content type are validated
+  so a program cannot inject response headers through them.
+- **Threads do not weaken memory safety.** The collector is
+  stop-the-world and scans every thread's stack and registers;
+  allocation is serialized once threads exist. What threads do
+  not give you is data-race freedom for your own shared
+  variables — that is the program's job with mutexes/channels
+  (see LIMITATIONS.md).
+
 - **Stack overflow is a clean error.** Unbounded recursion ends
   with `runtime error: stack overflow` and exit code 1 instead of
   a segfault.
@@ -76,6 +93,13 @@ not claim otherwise.
   trust, exactly as with any other executable. Compiling a
   `.born` file is safe in the sense above; running the result is
   running native code.
+- **The server is plain HTTP on all interfaces.** `server.listen`
+  binds `0.0.0.0` and there is no TLS server yet: traffic is
+  readable and modifiable on the network path, and the port is
+  reachable from other machines, not just localhost. Do not put a
+  Born server directly on the public internet for anything
+  sensitive; terminate TLS in a proxy in front of it, and treat
+  request data as untrusted input like any other.
 - **Integer overflow wraps.** Arithmetic wraps modulo 2^64, as in
   C, and is not checked. Overflow cannot corrupt memory (indexes
   are still bounds-checked), but it can silently produce wrong

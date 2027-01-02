@@ -4,6 +4,124 @@ All notable changes to Born. Versions follow semantic versioning
 (see README.md): within a major version, existing programs keep
 compiling with the same meaning.
 
+## 2.6.0 — threads and HTTP server
+
+- **`import thread`** (SPEC section 10.11): true OS threads.
+  `thread.spawn(worker, arg)` takes the bare name of a
+  `fun(int) int` function (Born has no closures; anything else is
+  a compile error in both compilers) and returns a thread id;
+  `thread.join(id)` returns the worker's result;
+  `thread.detach(id)` gives up joining so the runtime reaps the
+  thread when it finishes (a thread-per-client server would
+  otherwise fill the 255-slot table with finished handlers —
+  found by sustained load testing; detached results/errors are
+  discarded). Also
+  `thread.sleep`/`yield`/`id`, non-recursive mutexes
+  (`thread.mutex`/`lock`/`unlock`; relocking your own mutex or
+  unlocking one you do not hold is a catchable failure), and
+  bounded int channels (`thread.channel(cap)` 1..65536,
+  `send`/`recv`/`close`; receiving from a closed, drained channel
+  is a catchable failure). At most 255 workers at once, 8 MiB
+  stack each with a guard page.
+- **Per-thread errors.** `try`/`else`, `fail`, `lastError()`, and
+  the `net` response state (`net.status()`/`net.header()`) belong
+  to the calling thread, so concurrent `net` requests do not
+  serialize or mix responses. An uncaught failure inside a worker
+  unwinds only that thread; `thread.join` rethrows it in the
+  joining thread. `gui` calls from a worker are a catchable
+  failure (main-thread only); stdout writes and `ask` are
+  serialized once threads exist. `start` returning exits the
+  process even if workers still run — join what matters. Shared
+  globals/heap mutation is the program's responsibility via
+  mutex/channel; the GC stays safe regardless.
+- **Thread-safe GC, no pthread, still static on Linux.** Linux
+  threads are raw `clone` + mmap stacks + futex waits; Windows
+  uses `CreateThread` + `WaitOnAddress`/`WakeByAddress`
+  (imported from `kernelbase.dll`, which Wine implements, instead
+  of the `kernel32.dll` stubs). Allocation takes a spinlock only
+  once a thread has ever been spawned, so single-threaded
+  programs pay one flag check; the inline record-allocation fast
+  path is disabled in programs that import `thread`. Collection
+  is stop-the-world: the collector stops every other registered
+  thread — Linux via a `SIGUSR1` handler on an alt stack that
+  copies the interrupted registers and parks on a futex,
+  Windows via `SuspendThread` + `GetThreadContext` — scans each
+  stopped thread's registers and stack plus the globals, sweeps,
+  then resumes them. A heap pointer held only in a worker's
+  local or register survives collection.
+- **`import server`** (SPEC section 10.12): HTTP/1.1 server.
+  `server.listen(port)` binds `0.0.0.0`; `server.accept` blocks;
+  `server.next(client)` parses one request (loop it for
+  keep-alive; `Connection: close` honored; pipelining handled);
+  `server.method`/`path`/`body`/`header` read it;
+  `server.respond(client, status, contentType, body)` answers
+  once (HEAD body suppressed, `Content-Length` kept);
+  `server.closeClient`/`server.close` close. Chunked request
+  bodies and `Expect: 100-continue` are supported. Limits: header
+  block 16 KiB / 128 headers (431), body 1 MiB (413), malformed
+  request line/headers/framing 400 with the connection closed
+  (including ambiguous `Content-Length`/chunked combinations),
+  10-second receive/send timeouts. Plain HTTP only — no HTTPS
+  server yet; the `net` client TLS is unchanged. One thread per
+  client is the intended shape.
+- **Sample app:** `examples/apps/api-server/` — concurrent JSON
+  API (`GET /`, mutex-guarded `GET /api/count`, `POST /api/echo`,
+  404 JSON), thread per client. Load test on the build VM: 50
+  parallel clients x 20 keep-alive requests, all 1,000 responses
+  correct, counter values exactly 1..250 with no duplicates,
+  about 1,180 requests/second; sustained 10 rounds (10,000
+  requests) all correct with RSS plateauing at about 12.3 MiB.
+- **Compiler/runtime groundwork, both compilers in lockstep:**
+  spawn checker special case and call-edge reachability, new raw
+  intrinsics (`cas`, `atomicAdd`, `callPtr`, `fence`, `pause`,
+  `tid`, `cloneCall`, `winThreadEntry`) plus a third tiny
+  compiler-emitted stub (12-byte Windows thread entry; SPEC
+  13.1), per-thread try/error/net state in a runtime slot table.
+  Generated runtime data (`src-born/runtime-data.born`) is now
+  hex-encoded string chunks decoded per target instead of
+  int-list literals: the self-hosted compiler shrank from about
+  18 MB to about 2.4 MB and its self-compile no longer approaches
+  the 512 MiB heap. Also fixed two latent bugs thread testing
+  exposed: loop div/mod-by-constant magic hoisting now treats
+  module calls as calls in the C++ compiler (matching Born), and
+  Windows platform/raw calls with an odd argument count now keep
+  the stack 16-byte aligned at the call (Wine faulted on the old
+  padding in `WakeByAddressAll`/`ResumeThread` paths), and the
+  Linux clone flags now include `CLONE_CHILD_SETTID` — without it
+  the clear-tid word was never set, so `join` could free a worker
+  stack while the worker was still exiting on it (intermittent
+  segfault under race stress, caught by re-running it). The same
+  stress re-run caught two more: the join reap futex must use the
+  shared (not private) futex key to match the kernel's
+  clear-child-tid wake, and the Linux main-thread slot now
+  records a stack low bound so a worker-triggered collection
+  scans the main stack instead of freeing objects only main
+  locals referenced. Per-thread state also had a speed trap:
+  `clearError` resolved the current thread slot on every library
+  call, and the Born compiler building a program made about
+  740,000 `gettid` syscalls (build time about 790 ms for a small
+  program, self-compile about 16 s); with a no-threads fast path
+  those are about 20 ms and about 1.4 s.
+- **Proof:** 192/192 tests under both compilers (8 new program
+  cases: spawn/join, detach slot recycling, mutex counter exact total, channel sum,
+  worker fail + join rethrow, multi-thread GC stress with shared
+  list/map/record/cycle checksum, HTTP server self-test, error
+  cases; 5 new compile-error cases), fuzz 1,200 clean, stage 2 ==
+  stage 3 byte-identical, race stress (8 threads x 3,000 mutex
+  increments with allocation and explicit GC, 5,000-value channel)
+  exact 20/20 runs, single-thread fair benchmarks at or ahead of
+  C/C++ with no regression (fib 0.12x, loop 0.50x, list 0.50x,
+  string 0.24x, nested/calls/record parity), Windows thread,
+  mutex/channel, GC-stress, and API-server programs verified under
+  Wine (host `curl` against the Wine server); a physical Windows
+  PC run is still to do.
+- **Limits, plainly:** shared-data races are yours to prevent;
+  no unbuffered channel or non-blocking receive; caps of 255
+  workers / 4096 mutexes / 256 channels / 64 servers / 256
+  clients; worker stack overflow exits the process; closing a
+  listener may not wake a blocked `accept`; server is HTTP-only
+  on all interfaces. See LIMITATIONS.md.
+
 ## 2.5.0 — GUI window and widgets
 
 - **`import gui`** (SPEC section 10.10): one dark-themed window with

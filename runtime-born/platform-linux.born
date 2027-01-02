@@ -9,6 +9,7 @@ fun sys6(n int, a int, b int, c int, d int, e int, f int) int
 end
 
 fun platInit()
+  gPid = sys6(39, 0, 0, 0, 0, 0, 0)
 end
 
 fun platWrite(fd int, buf int, len int)
@@ -16,6 +17,9 @@ fun platWrite(fd int, buf int, len int)
   var left int = len
   while left > 0
     var w int = sys6(1, fd, p, left, 0, 0, 0)
+    if w == -4
+      continue
+    end
     if w <= 0
       break
     end
@@ -25,7 +29,14 @@ fun platWrite(fd int, buf int, len int)
 end
 
 fun platReadStdin(buf int, cap int) int
-  ret sys6(0, 0, buf, cap, 0, 0, 0)
+  while true
+    var got int = sys6(0, 0, buf, cap, 0, 0, 0)
+    if got == -4
+      continue
+    end
+    ret got
+  end
+  ret -1
 end
 
 fun platExit(code int)
@@ -109,10 +120,15 @@ fun platSleep(ms int)
   if ms <= 0
     ret
   end
-  var ts int = gcAllocCommon(16, 8, 1)
+  var ts int = gcAllocCommon(32, 8, 1)
   raw.store64(ts, ms / 1000)
   raw.store64(ts + 8, (ms % 1000) * 1000000)
-  sys6(35, ts, 0, 0, 0, 0, 0)
+  // nanosleep is never restarted after a signal (the GC stop
+  // signal included); loop with the remaining time.
+  while sys6(35, ts, ts + 16, 0, 0, 0, 0) == -4
+    raw.store64(ts, raw.load64(ts + 16))
+    raw.store64(ts + 8, raw.load64(ts + 24))
+  end
 end
 
 // ---------------------------------------------------------------- fs/os hooks
@@ -365,9 +381,9 @@ fun dnsResolve(host int, ip int) bool
   raw.store8(ns + 2, 8)
   raw.store8(ns + 3, 8)
   var path int = strFromCstr(litBytes("/etc/resolv.conf"))
-  gSuppressError += 1
+  slotSuppressAdd(1)
   var conf int = rt_fs_read(path)
-  gSuppressError -= 1
+  slotSuppressAdd(0 - 1)
   var p int = strBytes(conf)
   var endPos int = p + strLen(conf)
   var foundNs bool = false
@@ -398,10 +414,10 @@ fun dnsResolve(host int, ip int) bool
       p += 1
     end
   end
-  gDnsCounter += 1
+  var dnsCount int = raw.atomicAdd(raw.addr(gDnsCounter), 1) + 1
   var mix int = rt_time_millis() * 2654435761
   mix = raw.bxor(mix, sys6(39, 0, 0, 0, 0, 0, 0) * 40503)
-  mix = raw.bxor(mix, gDnsCounter * -7046029254386353131)
+  mix = raw.bxor(mix, dnsCount * -7046029254386353131)
   mix = raw.bxor(mix, raw.ushr(mix, 29))
   var dnsId int = raw.band(mix, 65535)
   var query int = gcAllocCommon(512, 8, 1)
@@ -470,7 +486,11 @@ fun dnsResolve(host int, ip int) bool
   raw.store8(addr, 2)
   raw.store8(addr + 3, 53)
   memCopy(addr + 4, ns, 4)
-  if sys6(44, s, query, qn, 0, addr, 16) < 0
+  var sent int = sys6(44, s, query, qn, 0, addr, 16)
+  while sent == -4
+    sent = sys6(44, s, query, qn, 0, addr, 16)
+  end
+  if sent < 0
     sys6(3, s, 0, 0, 0, 0, 0)
     ret false
   end
@@ -490,6 +510,9 @@ fun dnsResolve(host int, ip int) bool
     var srcLen int = gcAllocCommon(16, 8, 1)
     raw.store32(srcLen, 16)
     rn = sys6(45, s, resp, 2048, 0, src, srcLen)
+    if rn == -4
+      continue
+    end
     if rn < 0
       rn = -1
       break
@@ -594,7 +617,27 @@ fun netConnect(host int, port int) int
   raw.store8(addr + 2, raw.ushr(port, 8))
   raw.store8(addr + 3, raw.band(port, 255))
   memCopy(addr + 4, ip, 4)
-  if sys6(42, s, addr, 16, 0, 0, 0) < 0
+  var conn int = sys6(42, s, addr, 16, 0, 0, 0)
+  if conn == -4
+    // connect is not restarted after a signal (the GC stop signal
+    // included): the connection attempt continues in the kernel,
+    // so wait for writability and read the pending error.
+    var pfd int = gcAllocCommon(16, 8, 1)
+    raw.store32(pfd, s)
+    raw.store16(pfd + 4, 4)
+    var pr int = sys6(7, pfd, 1, 15000, 0, 0, 0)
+    while pr == -4
+      pr = sys6(7, pfd, 1, 15000, 0, 0, 0)
+    end
+    var errBuf int = gcAllocCommon(16, 8, 1)
+    raw.store32(errBuf + 8, 4)
+    if pr <= 0 or sys6(55, s, 1, 4, errBuf, errBuf + 8, 0) != 0 or raw.load32(errBuf) != 0
+      sys6(3, s, 0, 0, 0, 0, 0)
+      ret -1
+    end
+    conn = 0
+  end
+  if conn < 0
     sys6(3, s, 0, 0, 0, 0, 0)
     ret -1
   end
@@ -606,6 +649,9 @@ fun netSendAll(sock int, buf int, len int) bool
   var left int = len
   while left > 0
     var w int = sys6(44, sock, p, left, 16384, 0, 0)
+    if w == -4
+      continue
+    end
     if w <= 0
       ret false
     end
@@ -616,7 +662,24 @@ fun netSendAll(sock int, buf int, len int) bool
 end
 
 fun netRecv(sock int, buf int, cap int) int
-  ret sys6(45, sock, buf, cap, 0, 0, 0)
+  while true
+    var got int = sys6(45, sock, buf, cap, 0, 0, 0)
+    if got == -4
+      continue
+    end
+    ret got
+  end
+  ret -1
+end
+
+fun netSetSendTimeout(sock int, ms int)
+  if ms < 1
+    ms = 1
+  end
+  var tv int = gcAllocCommon(16, 8, 1)
+  raw.store64(tv, ms / 1000)
+  raw.store64(tv + 8, (ms % 1000) * 1000)
+  sys6(54, sock, 1, 21, tv, 16, 0)
 end
 
 fun netClose(sock int)
@@ -637,27 +700,27 @@ end
 fun platTlsConnect(host int, port int) int
   var sock int = netConnect(host, port)
   if sock < 0
-    gHopErr = 1
+    raw.store64(curSlot() + 264, 1)
     ret 0
   end
   var ctx int = raw.call("libssl.so.3", "SSL_CTX_new", raw.call("libssl.so.3", "TLS_client_method"))
   if ctx == 0
     netClose(sock)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   raw.call("libssl.so.3", "SSL_CTX_set_verify", ctx, 1, 0)
   if raw.call("libssl.so.3", "SSL_CTX_set_default_verify_paths", ctx) == 0
     raw.call("libssl.so.3", "SSL_CTX_free", ctx)
     netClose(sock)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var ssl int = raw.call("libssl.so.3", "SSL_new", ctx)
   if ssl == 0
     raw.call("libssl.so.3", "SSL_CTX_free", ctx)
     netClose(sock)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   raw.call("libssl.so.3", "SSL_set_fd", ssl, sock)
@@ -667,7 +730,7 @@ fun platTlsConnect(host int, port int) int
     raw.call("libssl.so.3", "SSL_free", ssl)
     raw.call("libssl.so.3", "SSL_CTX_free", ctx)
     netClose(sock)
-    gHopErr = 2
+    raw.store64(curSlot() + 264, 2)
     ret 0
   end
   var h int = gcAllocCommon(24, 8, 1)
@@ -932,3 +995,264 @@ fun platGuiPollEvent(evOut int)
   end
 end
 
+
+// ---------------------------------------------------------------- threads
+// True OS threads via raw clone (no pthread, stays static), futex
+// waits, and a SIGUSR1 stop-the-world handshake for the GC.
+
+fun platYield()
+  sys6(24, 0, 0, 0, 0, 0, 0)
+end
+
+fun platWaitWord(addr int, expected int)
+  // futex(addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0). The
+  // kernel compares the low 32 bits; callers keep wait words in
+  // 31 bits and always re-check their condition in a loop.
+  sys6(202, addr, 128, raw.band(expected, 2147483647), 0, 0, 0)
+end
+
+fun platWakeWord(addr int, all bool)
+  var n int = 1
+  if all
+    n = 2147483647
+  end
+  sys6(202, addr, 129, n, 0, 0, 0)
+end
+
+fun platFree(ptr int, size int)
+  if ptr != 0 and size > 0
+    sys6(11, ptr, size, 0, 0, 0, 0)
+  end
+end
+
+// GC stop signal handler. Runs on the thread's alternate stack in
+// signal context: no allocation, no locks. Copies the interrupted
+// registers from the ucontext into the thread's slot (layout in
+// core.born), acknowledges the stop generation, and parks on a
+// futex until the collector resumes it. A late delivery after the
+// resume sees gResumeGen already at the generation and returns.
+fun rt_gc_stop_handler(sig int, info int, uctx int) int
+  var tid int = raw.tid()
+  var slot int = 0
+  var i int = 0
+  while i < 256
+    var cand int = gThreadSlots + i * 512
+    var st int = raw.load64(cand)
+    if (st == 1 or st == 2) and raw.load64(cand + 8) == tid
+      slot = cand
+      break
+    end
+    i += 1
+  end
+  if slot == 0
+    ret 0
+  end
+  var gen int = gStopGen
+  // ucontext gregs start at uctx+40: r8 r9 r10 r11 r12 r13 r14 r15
+  // rdi rsi rbp rbx rdx rax rcx rsp rip. Slot order: rax rbx rcx
+  // rdx rsi rdi rbp rsp r8..r15.
+  var g int = uctx + 40
+  raw.store64(slot + 104, raw.load64(g + 104))
+  raw.store64(slot + 112, raw.load64(g + 88))
+  raw.store64(slot + 120, raw.load64(g + 112))
+  raw.store64(slot + 128, raw.load64(g + 96))
+  raw.store64(slot + 136, raw.load64(g + 72))
+  raw.store64(slot + 144, raw.load64(g + 64))
+  raw.store64(slot + 152, raw.load64(g + 80))
+  raw.store64(slot + 160, raw.load64(g + 120))
+  var k int = 0
+  while k < 8
+    raw.store64(slot + 168 + k * 8, raw.load64(g + k * 8))
+    k += 1
+  end
+  raw.fence()
+  raw.store64(slot + 88, gen)
+  while gResumeGen != gen
+    platWaitWord(raw.addr(gResumeGen), gResumeGen)
+  end
+  ret 0
+end
+
+var gGcSignalInstalled int = 0
+
+fun platInstallGcSignal()
+  if gGcSignalInstalled != 0
+    ret
+  end
+  var act int = platArena(4096)
+  if act == 0
+    ret
+  end
+  raw.store64(act, raw.funcAddr("rt_gc_stop_handler"))
+  // SA_SIGINFO | SA_RESTORER | SA_ONSTACK | SA_RESTART
+  raw.store64(act + 8, 4 + 67108864 + 134217728 + 268435456)
+  raw.store64(act + 16, raw.sigRestorer())
+  raw.store64(act + 24, 0)
+  if sys6(13, 10, act, 0, 8, 0, 0) == 0
+    gGcSignalInstalled = 1
+  end
+end
+
+fun platStopThreads()
+  if gThreadsEver == 0
+    ret
+  end
+  var gen int = raw.band(gStopGen + 1, 2147483647)
+  if gen == 0
+    gen = 1
+  end
+  gStopGen = gen
+  raw.fence()
+  var selfTid int = raw.tid()
+  var i int = 0
+  while i < 256
+    var slot int = gThreadSlots + i * 512
+    var st int = raw.load64(slot)
+    var tid int = raw.load64(slot + 8)
+    if (st == 1 or st == 2) and tid != 0 and tid != selfTid
+      sys6(234, gPid, tid, 10, 0, 0, 0)
+    end
+    i += 1
+  end
+  // Wait for every signalled thread to park. The handler runs even
+  // when the thread is blocked in a syscall or a futex wait.
+  i = 0
+  while i < 256
+    var slot2 int = gThreadSlots + i * 512
+    var st2 int = raw.load64(slot2)
+    var tid2 int = raw.load64(slot2 + 8)
+    if (st2 == 1 or st2 == 2) and tid2 != 0 and tid2 != selfTid
+      var spins int = 0
+      while raw.load64(slot2 + 88) != gen
+        raw.pause()
+        spins += 1
+        if spins >= 1000
+          platYield()
+          spins = 0
+        end
+      end
+    end
+    i += 1
+  end
+end
+
+fun platResumeThreads()
+  if gThreadsEver == 0
+    ret
+  end
+  gResumeGen = gStopGen
+  raw.fence()
+  platWakeWord(raw.addr(gResumeGen), true)
+end
+
+// Per-thread setup in the trampoline: alternate signal stack (the
+// stack-overflow guard and the GC stop handler both run on it).
+fun platThreadSetup(slot int)
+  var alt int = platArena(65536)
+  if alt == 0
+    ret
+  end
+  raw.store64(slot + 288, alt)
+  raw.store64(slot + 352, 65536)
+  // The sigaltstack struct lives in the slot scratch area: the
+  // trampoline must not allocate before its tid is registered.
+  var ss int = slot + 360
+  raw.store64(ss, alt)
+  raw.store32(ss + 8, 0)
+  raw.store64(ss + 16, 65536)
+  sys6(131, ss, 0, 0, 0, 0, 0)
+end
+
+// Create a worker thread for the claimed slot idx. The caller
+// (thread.born) holds no locks; the slot is already claimed with
+// worker/arg/stack filled in. Stores the OS tid in the slot and
+// returns 1, or 0 on failure. The worker waits for the go word.
+fun platThreadCreate(idx int, slot int) int
+  platInstallGcSignal()
+  var stackTop int = raw.load64(slot + 32)
+  raw.store64(stackTop - 16, idx)
+  raw.store64(slot + 336, 0)
+  var tid int = raw.cloneCall(raw.funcAddr("threadTrampoline"), stackTop, slot + 336)
+  if tid <= 0
+    ret 0
+  end
+  raw.store64(slot + 8, tid)
+  ret 1
+end
+
+fun platThreadResume(slot int)
+end
+
+// Wait until the worker has fully exited (the kernel zeroes the
+// clear-tid word and wakes the futex), so its stack can be freed.
+fun platThreadReap(slot int)
+  // No spin cap: returning early would free a stack the worker
+  // may still be executing on. The futex wakes when the kernel
+  // clears the word at thread exit (CLONE_CHILD_CLEARTID, with
+  // CLONE_CHILD_SETTID setting it at creation).
+  var ctid int = raw.load32(slot + 336)
+  while ctid != 0
+    // Capture the value once: re-reading it for the futex
+    // expected argument races with the kernel clearing it, and
+    // waiting with expected 0 on a word that is already 0 sleeps
+    // forever (the wake already happened).
+    // FUTEX_WAIT (shared), not FUTEX_WAIT_PRIVATE: the kernel's
+    // clear-child-tid wake uses the shared futex key, so a
+    // private wait here can sleep through the wake.
+    sys6(202, slot + 336, 0, ctid, 0, 0, 0)
+    ctid = raw.load32(slot + 336)
+  end
+end
+
+fun platThreadStackAlloc(slot int) bool
+  // 8 MiB stack plus a guard page below it.
+  var size int = 8388608 + 4096
+  var base int = sys6(9, 0, size, 3, 16418, -1, 0)
+  if base < 0 and base > -4096
+    ret false
+  end
+  sys6(10, base, 4096, 0, 0, 0, 0)
+  raw.store64(slot + 328, base)
+  raw.store64(slot + 344, size)
+  raw.store64(slot + 24, base + 4096)
+  raw.store64(slot + 32, base + size)
+  ret true
+end
+
+// ---------------------------------------------------------------- server transport
+
+fun platListen(port int) int
+  var s int = sys6(41, 2, 1, 6, 0, 0, 0)
+  if s < 0
+    ret -1
+  end
+  var one int = gcAllocCommon(16, 8, 1)
+  raw.store32(one, 1)
+  sys6(54, s, 1, 2, one, 4, 0)
+  var addr int = gcAllocCommon(16, 8, 1)
+  memSet(addr, 0, 16)
+  raw.store8(addr, 2)
+  raw.store8(addr + 2, raw.ushr(port, 8))
+  raw.store8(addr + 3, raw.band(port, 255))
+  // 0.0.0.0: all interfaces (documented in SPEC.md).
+  if sys6(49, s, addr, 16, 0, 0, 0) != 0
+    sys6(3, s, 0, 0, 0, 0, 0)
+    ret -1
+  end
+  if sys6(50, s, 128, 0, 0, 0, 0) != 0
+    sys6(3, s, 0, 0, 0, 0, 0)
+    ret -1
+  end
+  ret s
+end
+
+fun platAccept(srv int) int
+  while true
+    var c int = sys6(43, srv, 0, 0, 0, 0, 0)
+    if c == -4
+      continue
+    end
+    ret c
+  end
+  ret -1
+end

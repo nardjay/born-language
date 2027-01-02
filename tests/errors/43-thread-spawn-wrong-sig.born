@@ -1,0 +1,9 @@
+import thread
+
+fun worker(x str) int
+  ret len(x)
+end
+
+start
+  out thread.spawn(worker, 1)
+end

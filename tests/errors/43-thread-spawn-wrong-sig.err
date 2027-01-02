@@ -1,0 +1,1 @@
+thread.spawn worker 'worker' must be fun(int) int, got fun(str) int

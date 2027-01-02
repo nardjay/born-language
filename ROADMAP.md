@@ -218,11 +218,46 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   (maintainer steps), GUI v1 limits (one window, no layout/images,
   ASCII text input), byte strings, IPv4-only
 
+### Born 2.6.0 — threads and HTTP server
+
+- `import thread`: true OS threads (Linux `clone` + futex, fully
+  static, no pthread; Windows `CreateThread` + `WaitOnAddress`),
+  spawn/join with per-thread errors (uncaught worker failure is
+  rethrown by `join`), mutexes, bounded int channels. The GC is
+  stop-the-world: allocation serializes once threads exist, and a
+  collection stops every thread (Linux signal handler copying
+  ucontext registers and parking; Windows `SuspendThread` +
+  `GetThreadContext`) and scans each stack and registers as roots.
+  `gui` is enforced main-thread only; stdout/stdin are serialized;
+  `net` response state is per-thread.
+- `import server`: HTTP/1.1 server, keep-alive, chunked bodies,
+  `Expect: 100-continue`, strict limits (16 KiB headers, 1 MiB
+  body, 10 s timeouts, malformed answered 400). Plain HTTP only;
+  HTTPS server not yet. Sample concurrent JSON API in
+  `examples/apps/api-server/`, load-tested with 50 parallel
+  clients.
+- Compiler groundwork in both compilers: spawn checker special
+  case (bare `fun(int) int` name), threading raw intrinsics
+  (`cas`/`atomicAdd`/`callPtr`/`fence`/`pause`/`tid`/`cloneCall`/
+  `winThreadEntry`), inline record allocation disabled for
+  `import thread` programs, generated runtime data hex-encoded so
+  the self-compile stays well inside the heap. Also fixed a latent
+  Windows stack-alignment bug for platform calls with an odd
+  argument count, exposed by Wine thread testing.
+- 192/192 tests with each compiler, fuzz clean, stage 2 == stage 3
+  byte-identical, single-thread benchmarks at or ahead of C/C++
+  (no regression), Linux race-stress and server load runs, Windows
+  thread/GC/server programs under Wine.
+- Remaining production gaps: physical PC verification, CI/Release
+  (maintainer steps), HTTPS server, shared-data races are the
+  program's responsibility, byte strings, IPv4-only.
+
+
 ## Committed direction
 
 - **Speed stays a priority.** Future work must not regress runtime
   speed, compile time, or executable size without an explicit,
-  measured reason. As of 2.5.0 every fair benchmark workload is at
+  measured reason. As of 2.6.0 every fair benchmark workload is at
   or ahead of C/C++ on the build VM; keep it that way.
 - **Windows and Linux, x86-64 only for now.** No Mac and no Android
   until Xay changes that decision.
@@ -235,7 +270,8 @@ Detail in `docs/archive/SPEED-PLAN.md` (historical design note).
   (1.4.0), recursion speed (1.5.0), then self-host (2.0.0),
   loop parity + production pack (2.1.0), runtime in Born (2.2.0),
   fib benchmark win (2.3.0), garbage collection (2.4.0),
-  GUI window/widgets (2.5.0).
+  GUI window/widgets (2.5.0),
+  threads + HTTP server (2.6.0).
 
 ## Ideas, not committed
 

@@ -32,7 +32,7 @@ build.bat                  :: Windows: MinGW g++ if present, else MSVC cl
 Check:
 
 ```sh
-./born --version           # Born 2.5.0
+./born --version           # Born 2.6.0
 ./born build examples/main.born -o main && ./main
 # hello Xay / 45 / 55
 ```
@@ -48,6 +48,15 @@ it with the bootstrap:
 cmp born-born2 born-born3                          # must be identical
 python3 tests/run_tests.py --born ./born-born2     # suite vs Born compiler
 ```
+
+The generated `src-born/runtime-data.born` stores the runtime
+chunks as hex-encoded string chunks, decoded by the compiler at
+startup for the selected target only. (Int-list literals for the
+same data made the compiler binary about 18 MB and its
+self-compile exceed the 512 MiB heap in 2.6.0 development; the
+hex form keeps the self-hosted compiler about 2.4 MB.) Never
+hand-edit the generated file; regenerate it with
+`tools/gen_runtime.py` as described below.
 
 Stage 2 and stage 3 being byte-identical is the self-host proof:
 the Born compiler compiles itself deterministically to a fixed

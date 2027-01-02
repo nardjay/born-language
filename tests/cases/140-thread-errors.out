@@ -1,0 +1,11 @@
+thread.join: bad thread id (unknown, already joined, detached, or stale)
+thread.join: cannot join the main thread
+thread.lock: mutex already locked by this thread (mutexes are not recursive)
+thread.unlock: mutex is not locked by this thread
+thread.lock: bad mutex id
+thread.send: channel is closed
+5
+thread.recv: channel is closed and empty
+thread.channel: capacity must be between 1 and 65536
+server.listen: port must be between 1 and 65535
+server.close: bad server id

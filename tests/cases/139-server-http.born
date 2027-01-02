@@ -1,0 +1,63 @@
+import net
+import server
+import thread
+
+var srv int = 0
+var port int = 0
+
+fun handle(client int) int
+  while server.next(client)
+    var path = server.path(client)
+    if path == "/"
+      server.respond(client, 200, "text/plain", "hello {server.method(client)}")
+    else if path == "/echo"
+      server.respond(client, 200, "text/plain", server.body(client))
+    else if path == "/agent"
+      server.respond(client, 200, "text/plain", server.header(client, "x-test"))
+    else
+      server.respond(client, 404, "text/plain", "nope")
+    end
+  end
+  server.closeClient(client)
+  ret 0
+end
+
+fun acceptor(n int) int
+  var ids list int = []
+  var i = 0
+  while i < n
+    var c = server.accept(srv)
+    push(ids, thread.spawn(handle, c))
+    i += 1
+  end
+  i = 0
+  while i < n
+    thread.join(ids[i])
+    i += 1
+  end
+  ret n
+end
+
+start
+  var p = 18131
+  while p < 18141 and srv == 0
+    try
+      srv = server.listen(p)
+      port = p
+    else err
+      srv = 0
+      p += 1
+    end
+  end
+  var acc = thread.spawn(acceptor, 4)
+  out net.get("http://127.0.0.1:{port}/")
+  out net.status()
+  out net.post("http://127.0.0.1:{port}/echo", "ping")
+  out net.get("http://127.0.0.1:{port}/missing")
+  out net.status()
+  var headers map str str = map()
+  headers["X-Test"] = "born"
+  out net.getH("http://127.0.0.1:{port}/agent", headers)
+  out thread.join(acc)
+  server.close(srv)
+end

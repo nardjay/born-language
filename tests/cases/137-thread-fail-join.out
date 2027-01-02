@@ -1,0 +1,5 @@
+worker caught inner 8
+join caught boom 7
+join caught division by zero
+double join: thread.join: bad thread id (unknown, already joined, detached, or stale)
+alive

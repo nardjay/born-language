@@ -1,4 +1,4 @@
-// Born runtime gui module, written in Born (2.5.0).
+// Born runtime gui module, written in Born (2.6.0).
 //
 // One window, custom-drawn dark widgets, poll-event model (Born has
 // no closures, so there are no callbacks to keep alive):
@@ -56,6 +56,17 @@ fun guiFail(msg str)
   signalError(strFromCstr(litBytes(msg)))
 end
 
+// The gui state is process-global and the platform window belongs
+// to the main thread, so every gui call from a worker thread is a
+// catchable error instead of a data race.
+fun guiMainOnly() bool
+  if curSlot() != gThreadSlots
+    guiFail("gui: gui calls are only allowed on the main thread")
+    ret false
+  end
+  ret true
+end
+
 fun guiNeedWindow(who str) bool
   if gGuiOpen == 0
     signalError(errDetailC(who, litBytes(": no window is open (call gui.window first)")))
@@ -102,6 +113,9 @@ fun guiAddWidget(kind int, text int, x int, y int, w int, h int) int
 end
 
 fun rt_gui_window(title int, w int, h int)
+  if not guiMainOnly()
+    ret
+  end
   if gGuiOpen != 0
     guiFail("gui.window: a window is already open")
     ret
@@ -136,6 +150,9 @@ fun rt_gui_window(title int, w int, h int)
 end
 
 fun rt_gui_label(text int, x int, y int, w int, h int) int
+  if not guiMainOnly()
+    ret 0
+  end
   if not guiNeedWindow("gui.label")
     ret 0
   end
@@ -143,6 +160,9 @@ fun rt_gui_label(text int, x int, y int, w int, h int) int
 end
 
 fun rt_gui_button(text int, x int, y int, w int, h int) int
+  if not guiMainOnly()
+    ret 0
+  end
   if not guiNeedWindow("gui.button")
     ret 0
   end
@@ -150,6 +170,9 @@ fun rt_gui_button(text int, x int, y int, w int, h int) int
 end
 
 fun rt_gui_input(text int, x int, y int, w int, h int) int
+  if not guiMainOnly()
+    ret 0
+  end
   if not guiNeedWindow("gui.input")
     ret 0
   end
@@ -157,6 +180,9 @@ fun rt_gui_input(text int, x int, y int, w int, h int) int
 end
 
 fun rt_gui_checkbox(text int, x int, y int, w int, h int) int
+  if not guiMainOnly()
+    ret 0
+  end
   if not guiNeedWindow("gui.checkbox")
     ret 0
   end
@@ -164,6 +190,9 @@ fun rt_gui_checkbox(text int, x int, y int, w int, h int) int
 end
 
 fun rt_gui_list(x int, y int, w int, h int) int
+  if not guiMainOnly()
+    ret 0
+  end
   if not guiNeedWindow("gui.list")
     ret 0
   end
@@ -171,6 +200,9 @@ fun rt_gui_list(x int, y int, w int, h int) int
 end
 
 fun rt_gui_list_add(id int, text int)
+  if not guiMainOnly()
+    ret
+  end
   var rec int = guiCheckId("gui.listAdd", id)
   if rec == 0
     ret
@@ -203,6 +235,9 @@ fun rt_gui_list_add(id int, text int)
 end
 
 fun rt_gui_list_clear(id int)
+  if not guiMainOnly()
+    ret
+  end
   var rec int = guiCheckId("gui.listClear", id)
   if rec == 0
     ret
@@ -219,6 +254,9 @@ fun rt_gui_list_clear(id int)
 end
 
 fun rt_gui_selected(id int) int
+  if not guiMainOnly()
+    ret 0
+  end
   var rec int = guiCheckId("gui.selected", id)
   if rec == 0
     ret -1
@@ -228,6 +266,9 @@ fun rt_gui_selected(id int) int
 end
 
 fun rt_gui_set_text(id int, text int)
+  if not guiMainOnly()
+    ret
+  end
   var rec int = guiCheckId("gui.setText", id)
   if rec == 0
     ret
@@ -239,6 +280,9 @@ fun rt_gui_set_text(id int, text int)
 end
 
 fun rt_gui_text(id int) int
+  if not guiMainOnly()
+    ret emptyStr()
+  end
   var rec int = guiCheckId("gui.text", id)
   if rec == 0
     ret emptyStr()
@@ -248,6 +292,9 @@ fun rt_gui_text(id int) int
 end
 
 fun rt_gui_set_checked(id int, checked int)
+  if not guiMainOnly()
+    ret
+  end
   var rec int = guiCheckId("gui.setChecked", id)
   if rec == 0
     ret
@@ -262,6 +309,9 @@ fun rt_gui_set_checked(id int, checked int)
 end
 
 fun rt_gui_checked(id int) int
+  if not guiMainOnly()
+    ret 0
+  end
   var rec int = guiCheckId("gui.checked", id)
   if rec == 0
     ret 0
@@ -271,6 +321,9 @@ fun rt_gui_checked(id int) int
 end
 
 fun rt_gui_clicked(id int) int
+  if not guiMainOnly()
+    ret 0
+  end
   if id == gGuiClickedId and id != 0
     ret 1
   end
@@ -278,6 +331,9 @@ fun rt_gui_clicked(id int) int
 end
 
 fun rt_gui_changed(id int) int
+  if not guiMainOnly()
+    ret 0
+  end
   if id == gGuiChangedId and id != 0
     ret 1
   end
@@ -285,6 +341,9 @@ fun rt_gui_changed(id int) int
 end
 
 fun rt_gui_close()
+  if not guiMainOnly()
+    ret
+  end
   if gGuiOpen != 0
     platGuiClose()
     gGuiOpen = 0
@@ -293,10 +352,16 @@ fun rt_gui_close()
 end
 
 fun rt_gui_width() int
+  if not guiMainOnly()
+    ret 0
+  end
   ret gGuiW
 end
 
 fun rt_gui_height() int
+  if not guiMainOnly()
+    ret 0
+  end
   ret gGuiH
 end
 
@@ -559,6 +624,9 @@ fun guiInputDelete(rec int, before bool) bool
 end
 
 fun rt_gui_poll() int
+  if not guiMainOnly()
+    ret 0
+  end
   if gGuiOpen == 0
     guiFail("gui.poll: no window is open (call gui.window first)")
     ret 0

@@ -1,0 +1,23 @@
+import thread
+
+fun square(x int) int
+  ret x * x
+end
+
+fun fibWorker(n int) int
+  if n < 2
+    ret n
+  end
+  ret fibWorker(n - 1) + fibWorker(n - 2)
+end
+
+start
+  out thread.id()
+  var a = thread.spawn(square, 12)
+  var b = thread.spawn(fibWorker, 15)
+  out thread.join(a)
+  out thread.join(b)
+  thread.sleep(1)
+  thread.yield()
+  out "done"
+end

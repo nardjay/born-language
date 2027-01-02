@@ -689,6 +689,8 @@ import os
 import bit
 import gc
 import gui
+import thread
+import server
 ```
 
 ### 10.1 `fs` — files
@@ -1085,6 +1087,159 @@ supported, though UTF-8 text passed to labels/buttons renders as
 the platform font allows. No images, menus, dialogs, or layout
 engine in v1.
 
+### 10.11 `thread` — OS threads, mutexes, channels (since 2.6.0)
+
+True operating-system threads: Linux `clone` + futex (no pthread;
+programs stay fully static), Windows `CreateThread` +
+`WaitOnAddress`. Born has no closures or function values, so a
+worker is named directly: `thread.spawn(worker, arg)` where
+`worker` is the bare name of a `fun(int) int` function. Anything
+else — an unknown name, a variable, a function with a different
+signature — is a compile error. The worker receives one `int`
+argument and returns one `int`; pass more data through globals
+guarded by a mutex, or through a channel.
+
+```text
+import thread
+
+var counter = 0
+var lock = 0
+
+fun bumper(n int) int
+  var i = 0
+  while i < n
+    thread.lock(lock)
+    counter += 1
+    thread.unlock(lock)
+    i += 1
+  end
+  ret n
+end
+
+start
+  lock = thread.mutex()
+  var a = thread.spawn(bumper, 10000)
+  var b = thread.spawn(bumper, 10000)
+  thread.join(a)
+  thread.join(b)
+  out counter
+end
+```
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `thread.spawn(worker, arg)` | `int` | Start `worker(arg)` on a new OS thread; returns the thread id. At most 255 workers at once. |
+| `thread.join(id)` | `int` | Wait for the worker and return its result. Joining once only: a bad, stale, already-joined, or detached id, joining the main thread, or joining yourself is a library failure. |
+| `thread.detach(id)` | — | Give up the right to join: the runtime reaps the thread when it finishes (lazily, on later spawn/detach calls), so a long-running program spawning workers it never joins — a server with a thread per client — does not fill the thread table. The worker's result and uncaught error are discarded, so detached workers should catch their own failures. Detaching a bad, already-joined, or already-detached id, or the main thread, is a library failure. |
+| `thread.sleep(ms)` | — | Sleep this thread for `ms` milliseconds (`ms <= 0` returns at once). |
+| `thread.yield()` | — | Offer the CPU to another thread. |
+| `thread.id()` | `int` | This thread's id (the main thread is 1). |
+| `thread.mutex()` | `int` | Create a mutex; returns its id (at most 4096 per process, never reused). |
+| `thread.lock(m)` | — | Lock mutex `m`, waiting while another thread holds it. Locking a mutex this thread already holds is a library failure (mutexes are not recursive). |
+| `thread.unlock(m)` | — | Unlock a mutex this thread holds. Unlocking one it does not hold is a library failure. |
+| `thread.channel(cap)` | `int` | Create a bounded channel holding `cap` ints (1..65536; at most 256 channels at once). |
+| `thread.send(ch, value)` | — | Send an int, waiting while the channel is full. Sending on a closed channel is a library failure. |
+| `thread.recv(ch)` | `int` | Receive the oldest int, waiting while the channel is empty. Receiving from a closed, drained channel is a library failure. |
+| `thread.close(ch)` | — | Close a channel: blocked senders/receivers wake, buffered values can still be received, then `recv` fails. Closing twice is a library failure. |
+
+Semantics that matter:
+
+- **Errors are per-thread.** `try`/`else`, `fail`, `lastError()`,
+  and the `net` response state (`net.status()` / `net.header()`)
+  belong to the calling thread. A `fail` or checked runtime error
+  inside a worker unwinds only that thread; if it escapes the
+  worker, `thread.join` rethrows it in the joining thread
+  (catchable there), instead of killing the process. Outside
+  `try`, `join` returns 0 and sets `lastError()`.
+- **Shared data is your responsibility.** Globals, lists, maps,
+  and records are shared memory. Guard shared mutation with a
+  mutex or pass values through a channel; unsynchronized
+  concurrent mutation is a data race with unspecified results
+  (the GC itself stays safe regardless — section 12). A worker
+  that fails while holding a mutex leaves it locked.
+- **Output/input are serialized** once any thread has been
+  spawned: each `out`/`write` call is atomic against other
+  threads, and one `ask` reads at a time. `gui` calls are
+  main-thread only; calling them from a worker is a library
+  failure.
+- **Exit:** `start` returning (or `os.exit` from any thread)
+  exits the whole process even if workers are still running.
+  Join the workers you care about.
+- Each worker gets an 8 MiB stack with a guard page; unbounded
+  recursion in a worker ends with the same clean
+  `runtime error: stack overflow` process exit as on the main
+  thread (not catchable).
+- Ids are opaque ints with a generation encoded, so a stale id
+  is rejected instead of acting on a recycled thread/channel.
+
+### 10.12 `server` — HTTP server (since 2.6.0)
+
+A small HTTP/1.1 server. Plain HTTP only — there is no HTTPS
+server yet (the `net` client does TLS); put a TLS-terminating
+proxy in front for public use. The listener binds `0.0.0.0` (all
+interfaces). The intended shape is one thread per client; see
+`examples/apps/api-server/` for a complete concurrent JSON API.
+
+```text
+import server
+import thread
+
+fun handle(client int) int
+  while server.next(client)
+    if server.path(client) == "/"
+      server.respond(client, 200, "text/plain", "hello")
+    else
+      server.respond(client, 404, "text/plain", "not found")
+    end
+  end
+  server.closeClient(client)
+  ret 0
+end
+
+start
+  var srv = server.listen(8080)
+  while true
+    var client = server.accept(srv)
+    thread.detach(thread.spawn(handle, client))
+  end
+end
+```
+
+| Function | Returns | Meaning |
+|----------|---------|---------|
+| `server.listen(port)` | `int` | Listen on `0.0.0.0:port` (1..65535); returns the server id. A port already in use is a library failure. At most 64 servers at once. |
+| `server.accept(srv)` | `int` | Block until a client connects; returns the client id. At most 256 clients at once. |
+| `server.next(client)` | `bool` | Read and parse one HTTP request. `true` when a request is ready for `method`/`path`/`body`/`header`/`respond`; `false` when the connection is closed (client went away, timed out, malformed request answered 400, oversize answered 413/431, or `Connection: close` after the last response). Calling `next` before responding to the current request is a library failure. |
+| `server.method(client)` | `str` | Request method as sent (`"GET"`, `"POST"`, ...), or `""` with no current request. |
+| `server.path(client)` | `str` | Request target as sent, query string included (absolute-form targets lose scheme and authority). |
+| `server.body(client)` | `str` | Request body bytes (may contain NUL bytes), or `""`. |
+| `server.header(client, name)` | `str` | A request header value, matched case-insensitively; repeated headers join with `", "`; missing gives `""`. |
+| `server.respond(client, status, contentType, body)` | — | Send the response: status line, `Content-Type`, `Content-Length`, `Connection`, `Server: Born`, then the body bytes. Status must be 100..599; the content type must not contain control characters. For `HEAD` requests the body bytes are suppressed but `Content-Length` is kept. Responding twice, or with no request waiting, is a library failure. |
+| `server.closeClient(client)` | — | Close the client connection and free the id. Closing twice is a library failure. |
+| `server.close(srv)` | — | Close the listener. Existing clients keep working. Closing a listener from another thread does not reliably wake a blocked `accept`. |
+
+Rules and limits:
+
+- Header block at most 16 KiB and at most 128 headers (answered
+  `431`, connection closed); body at most 1 MiB (answered `413`);
+  malformed request line/headers/framing answered `400`.
+  Receive and send timeouts are 10 seconds; a timeout or client
+  close makes `next` return `false` with no response.
+- Keep-alive is supported by looping on `next`: HTTP/1.1 keeps
+  the connection unless `Connection: close`; HTTP/1.0 closes
+  unless `Connection: keep-alive`. Pipelined requests already in
+  the read buffer are handled.
+- `Content-Length` and chunked request bodies are both accepted
+  (both together is malformed); `Expect: 100-continue` is
+  answered before the body is read. Bare-LF line endings are
+  accepted as well as CRLF.
+- One client must be used from one thread at a time; concurrent
+  operations on the same client from several threads are not
+  supported. Different clients are fully independent.
+- Request strings stay valid until the next `server.next` or
+  `server.closeClient` on that client.
+
+
 ## 11. Errors
 
 ### 11.1 Compile errors
@@ -1115,7 +1270,7 @@ Checked runtime conditions:
   key, a shift count outside 0..63, or a byte/char code outside
   0..255,
 - a `fail` statement,
-- a library failure (`fs`/`net`/`json`, section 7.8).
+- a library failure (`fs`/`net`/`json`/`thread`/`server`/`gui`, section 7.8).
 
 Inside `try`, any of these jumps to the `else` block with the
 message. Outside `try`, division by zero, index errors, and `fail`
@@ -1150,7 +1305,16 @@ exceeds it fails with that same out-of-memory error. Because
 scanning is conservative, a stale word that merely looks like a
 heap pointer can retain some garbage longer than strictly
 necessary; it can never free live data. Collection pauses are
-proportional to the live heap. A long-running program that keeps
+proportional to the live heap. With threads (section 10.11) the
+collector is stop-the-world: allocation is serialized by a lock
+(taken only once a thread has been spawned, so single-threaded
+programs pay one flag check), and a collection first stops every
+other registered thread — a signal handler that copies the
+interrupted registers and parks on Linux, `SuspendThread` +
+`GetThreadContext` on Windows — then scans each stopped thread's
+registers and stack as roots alongside the globals, so a heap
+pointer held only in a worker's local or register survives.
+Threads resume after the sweep. A long-running program that keeps
 only a small live set therefore runs in bounded memory: the
 reference stress program (42M allocations of strings, lists, maps,
 and cyclic records with about 82 KB live) holds its heap flat at
@@ -1223,13 +1387,22 @@ a pointer value), `raw.toStr(ptr)`, `raw.floatBits(f)` /
 `raw.sinX87/cosX87/powX87` (x87 math, matching the historical
 runtime exactly), `raw.gcCollect()` (run the collector with all
 registers pushed as roots; the runtime's allocation path and
-`gc.collect()` go through it), and `raw.tryEnter(frame)` / `raw.throw(frame)`
-(try-frame capture and unwinding), plus `raw.sigRestorer()` and
-`raw.vehHandler()` (addresses of the two compiler-emitted stubs:
-the 9-byte Linux signal restorer and the 111-byte Windows
-stack-overflow exception handler — the only non-Born machine
-code in a shipped program, because both must run with almost no
-stack). `born emit-runtime <file> --target windows|linux [-o
+`gc.collect()` go through it), `raw.tryEnter(frame)` /
+`raw.throw(frame)` (try-frame capture and unwinding), and the
+threading intrinsics `raw.cas(addr, expected, desired)` /
+`raw.atomicAdd(addr, delta)` (locked compare-exchange / fetch-add,
+returning the previous value), `raw.callPtr(fn, arg)` (call a
+Born-ABI function by address), `raw.fence()` / `raw.pause()`,
+`raw.tid()` (OS thread id), `raw.cloneCall(fn, stackTop,
+clearTidAddr)` (Linux thread creation), and
+`raw.winThreadEntry()`, plus `raw.sigRestorer()` and
+`raw.vehHandler()` (addresses of the compiler-emitted stubs:
+the 9-byte Linux signal restorer, the 111-byte Windows
+stack-overflow exception handler, and the 12-byte Windows thread
+entry that moves the `CreateThread` parameter into the Born ABI
+register — the only non-Born machine code in a shipped program,
+because they must run with almost no stack or before any Born
+frame exists). `born emit-runtime <file> --target windows|linux [-o
 out.json]` compiles a runtime source file (no `start` block;
 `rt_*` functions use the platform ABI generated code calls them
 with, helpers keep the Born ABI) into the chunk/relocation JSON

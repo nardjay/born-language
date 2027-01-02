@@ -132,6 +132,8 @@ var cgStubSigBegin int = 0
 var cgStubSigEnd int = 0
 var cgStubVehBegin int = 0
 var cgStubVehEnd int = 0
+var cgStubWinBegin int = 0
+var cgStubWinEnd int = 0
 
 // Current frame / locals. cgLocalSyms holds checker sym ids and
 // negative pseudo ids for hidden loop variables.
@@ -3007,12 +3009,20 @@ fun cgGenPlatformCall(name str, e Node)
     pad = 8
   end
   if cgTarget == "windows"
-    // Shadow space plus stack arguments (5th+) above it.
+    // Shadow space plus stack arguments (5th+) above it. The
+    // pushed arguments stay below the outgoing area until after
+    // the call, so the pad must align depthBeforeArgs + argc +
+    // stackArgs, not depthBeforeArgs alone (an odd argc <= 4
+    // otherwise calls Windows with rsp % 16 == 8).
     var stackArgs = 0
     if argc > 4
       stackArgs = argc - 4
     end
-    var total = 32 + stackArgs * 8 + pad
+    var winPad = 0
+    if (depthBeforeArgs + argc + stackArgs) % 2 != 0
+      winPad = 8
+    end
+    var total = 32 + stackArgs * 8 + winPad
     asmSubRegImm(ASM_RSP, total)
     var k = 4
     while k < argc
@@ -3167,7 +3177,11 @@ fun cgGenRawCall(e Node)
       if argc > 4
         stackArgs = argc - 4
       end
-      var total = 32 + stackArgs * 8 + pad
+      var winPad = 0
+      if (depthBeforeArgs + argc + stackArgs) % 2 != 0
+        winPad = 8
+      end
+      var total = 32 + stackArgs * 8 + winPad
       asmSubRegImm(ASM_RSP, total)
       var k = 4
       while k < argc
@@ -3233,22 +3247,9 @@ fun cgGenRawCall(e Node)
     asmStore(ASM_RAX, 48, 13)
     asmStore(ASM_RAX, 56, 14)
     asmStore(ASM_RAX, 64, 15)
-    // prev = gBornTryTop; gBornTryTop = frame. The global is looked
-    // up by name; its slot is not assumed.
-    var idx = -1
-    var gi = 0
-    while gi < len(cgProg.globals)
-      if cgProg.globals[gi].name == "gBornTryTop"
-        idx = gi
-      end
-      gi += 1
-    end
-    if idx < 0
-      cgInternal("raw.tryEnter needs global gBornTryTop")
-    end
-    asmLoadRip(ASM_RCX, "globals", idx * 8)
-    asmStore(ASM_RAX, 0, ASM_RCX)
-    asmStoreRip("globals", idx * 8, ASM_RAX)
+    // The prev link and the per-thread try-top are maintained by
+    // rt_try_enter in Born (runtime-born/core.born) before this
+    // intrinsic runs; here we only capture the machine state.
     asmMovRegImm64(ASM_RAX, 0)
     ret
   end
@@ -3342,6 +3343,118 @@ fun cgGenRawCall(e Node)
     asmBytes([72, 247, 208])
     ret
   end
+  if fn == "cas" or fn == "atomicAdd"
+    // cas(addr, expected, desired) -> previous: lock cmpxchg.
+    // atomicAdd(addr, delta) -> previous: lock xadd.
+    cgGenExpr(e.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    cgPush(ASM_RAX)
+    if fn == "cas"
+      cgGenExpr(e.kids[2])
+      asmMovRegReg(ASM_RDX, ASM_RAX)
+      cgPop(ASM_RAX)
+      cgPop(ASM_RCX)
+      asmBytes([240, 72, 15, 177, 17])
+    else
+      cgPop(ASM_RAX)
+      cgPop(ASM_RCX)
+      asmBytes([240, 72, 15, 193, 1])
+    end
+    ret
+  end
+  if fn == "callPtr"
+    // callPtr(fn, arg): call a Born-ABI function by address with
+    // one int argument in rdi; result in rax.
+    cgGenExpr(e.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    cgPush(ASM_RAX)
+    asmLoadRsp(ASM_RDI, 0)
+    asmLoadRsp(ASM_RCX, 8)
+    var depthBeforeArgs = cgDepth - 2
+    var pad = 0
+    if depthBeforeArgs % 2 != 0
+      pad = 8
+    end
+    asmAddRegImm(ASM_RSP, 16)
+    if pad != 0
+      asmSubRegImm(ASM_RSP, pad)
+    end
+    asmBytes([255, 209])
+    if pad != 0
+      asmAddRegImm(ASM_RSP, pad)
+    end
+    cgDepth = depthBeforeArgs
+    cgRestoreMagic()
+    ret
+  end
+  if fn == "fence"
+    asmBytes([15, 174, 240])
+    asmMovRegImm64(ASM_RAX, 0)
+    ret
+  end
+  if fn == "pause"
+    asmBytes([243, 144])
+    asmMovRegImm64(ASM_RAX, 0)
+    ret
+  end
+  if fn == "tid"
+    // Current OS thread id. Linux: gettid syscall. Windows: TEB
+    // ClientId.UniqueThread at gs:[0x48].
+    if cgTarget != "windows"
+      asmMovRegImm64(ASM_RAX, 186)
+      asmBytes([15, 5])
+      cgRestoreMagic()
+    else
+      asmBytes([101, 139, 4, 37, 72, 0, 0, 0])
+    end
+    ret
+  end
+  if fn == "cloneCall"
+    // Linux only: cloneCall(fn, stackTop, clearTidAddr) -> child
+    // tid or negative errno. The runtime stores the trampoline
+    // argument at stackTop-16 first. The child resumes here on the
+    // new stack, loads that argument into rdi, calls fn (kept in
+    // r9, which clone preserves), and exits the thread.
+    if cgTarget == "windows"
+      cgInternal("raw.cloneCall is Linux-only")
+    end
+    cgGenExpr(e.kids[0])
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[2])
+    cgPush(ASM_RAX)
+    asmLoadRsp(9, 16)
+    asmLoadRsp(ASM_RSI, 8)
+    asmLoadRsp(10, 0)
+    asmAddRegImm(ASM_RSP, 24)
+    cgDepth -= 3
+    // Flags include CHILD_SETTID (16777216): without it the
+    // clear-tid word is never set nonzero and join frees the
+    // worker stack while the worker is still exiting on it.
+    asmMovRegImm64(ASM_RDI, 256 + 512 + 1024 + 2048 + 65536 + 262144 + 16777216 + 2097152)
+    asmXorRegReg(ASM_RDX, ASM_RDX)
+    asmXorRegReg(8, 8)
+    asmMovRegImm64(ASM_RAX, 56)
+    asmBytes([15, 5])
+    var parent = cgNewLabel("clone_parent")
+    asmTestRegReg(ASM_RAX, ASM_RAX)
+    asmJcc(5, parent)
+    asmBytes([72, 139, 124, 36, 240])
+    asmBytes([65, 255, 209])
+    asmMovRegImm64(ASM_RAX, 60)
+    asmXorRegReg(ASM_RDI, ASM_RDI)
+    asmBytes([15, 5])
+    asmLabel(parent)
+    cgRestoreMagic()
+    ret
+  end
+  if fn == "winThreadEntry"
+    asmLeaCode(ASM_RAX, "stub:win_thread_entry")
+    ret
+  end
   if fn == "gcCollect"
     // Conservative GC root capture (runtime only): push every
     // general register so gcCollectFrom can scan them plus the
@@ -3428,6 +3541,17 @@ fun cgGenModuleCall(e Node)
     ret
   end
   var key = cgModuleKey(e)
+  if key == "thread.spawn"
+    // The worker is a bare function name (checked); pass its
+    // address and the int argument to the runtime.
+    asmLeaCode(ASM_RAX, "fun:" + e.kids[0].name)
+    cgPush(ASM_RAX)
+    cgGenExpr(e.kids[1])
+    cgPush(ASM_RAX)
+    cgCallRuntime("rt_thread_spawn", [false, false], false)
+    cgRestoreMagic()
+    ret
+  end
   if key == "math.sqrt"
     cgGenExpr(e.kids[0])
     cgGenConvert(e.kids[0].typ, "float")
@@ -3665,6 +3789,50 @@ fun cgGenModuleCall(e Node)
     cgModRt(e, "rt_gui_width", "", "", "", "int")
   else if key == "gui.height"
     cgModRt(e, "rt_gui_height", "", "", "", "int")
+  else if key == "thread.join"
+    cgModRt(e, "rt_thread_join", "int", "", "", "int")
+  else if key == "thread.detach"
+    cgModRt(e, "rt_thread_detach", "int", "", "", "void")
+  else if key == "thread.sleep"
+    cgModRt(e, "rt_thread_sleep", "int", "", "", "void")
+  else if key == "thread.yield"
+    cgModRt(e, "rt_thread_yield", "", "", "", "void")
+  else if key == "thread.id"
+    cgModRt(e, "rt_thread_id", "", "", "", "int")
+  else if key == "thread.mutex"
+    cgModRt(e, "rt_thread_mutex", "", "", "", "int")
+  else if key == "thread.lock"
+    cgModRt(e, "rt_thread_lock", "int", "", "", "void")
+  else if key == "thread.unlock"
+    cgModRt(e, "rt_thread_unlock", "int", "", "", "void")
+  else if key == "thread.channel"
+    cgModRt(e, "rt_thread_channel", "int", "", "", "int")
+  else if key == "thread.send"
+    cgModRt(e, "rt_thread_send", "int", "int", "", "void")
+  else if key == "thread.recv"
+    cgModRt(e, "rt_thread_recv", "int", "", "", "int")
+  else if key == "thread.close"
+    cgModRt(e, "rt_thread_close", "int", "", "", "void")
+  else if key == "server.listen"
+    cgModRt(e, "rt_server_listen", "int", "", "", "int")
+  else if key == "server.accept"
+    cgModRt(e, "rt_server_accept", "int", "", "", "int")
+  else if key == "server.next"
+    cgModRt(e, "rt_server_next", "int", "", "", "bool")
+  else if key == "server.method"
+    cgModRt(e, "rt_server_method", "int", "", "", "str")
+  else if key == "server.path"
+    cgModRt(e, "rt_server_path", "int", "", "", "str")
+  else if key == "server.body"
+    cgModRt(e, "rt_server_body", "int", "", "", "str")
+  else if key == "server.header"
+    cgModRt(e, "rt_server_header", "int", "str", "", "str")
+  else if key == "server.respond"
+    cgModRt5(e, "rt_server_respond", "int", "int", "str", "str", "", "void")
+  else if key == "server.closeClient"
+    cgModRt(e, "rt_server_close_client", "int", "", "", "void")
+  else if key == "server.close"
+    cgModRt(e, "rt_server_close", "int", "", "", "void")
   else
     cgInternal("unmapped module call " + key)
   end
@@ -3698,7 +3866,11 @@ fun cgGenRecordAlloc(sizeBytes int, noscanFlag int)
   if need < 32
     need = 32
   end
-  if cgEmitRuntime or need > 512
+  // The inlined fast path mutates the free lists / bump pointer
+  // without the allocator lock, so it is disabled in programs that
+  // import thread (rt_alloc2 then takes the locked path once
+  // threads exist). Single-threaded programs keep it.
+  if cgEmitRuntime or need > 512 or containsStr(cgProg.imports, "thread")
     asmMovRegImm64(ASM_RAX, sizeBytes)
     cgPush(ASM_RAX)
     asmMovRegImm64(ASM_RAX, noscanFlag)
@@ -5156,6 +5328,19 @@ fun cgCollectCalls(root Node, into list str)
   while top > 0
     top -= 1
     var cur = stack[top]
+    // thread.spawn(worker, arg) is a call edge to worker: the
+    // function must be emitted even if nothing calls it directly.
+    if cur.kind == "ModuleCall" and cur.name == "thread" and cur.sval == "spawn" and len(cur.kids) > 0 and cur.kids[0].kind == "Ident" and has(cgFuncIndex, cur.kids[0].name)
+      var seenSpawn = false
+      for n in into
+        if n == cur.kids[0].name
+          seenSpawn = true
+        end
+      end
+      if not seenSpawn
+        push(into, cur.kids[0].name)
+      end
+    end
     if cur.kind == "Call" and has(cgFuncIndex, cur.name)
       var seen = false
       for n in into
@@ -5614,6 +5799,16 @@ fun cgGenRuntimeProgram()
     mi += 1
   end
   cgStubVehEnd = asmHere()
+  // Stub: Windows thread entry. CreateThread calls the start
+  // routine with the parameter in rcx (Windows ABI); the Born
+  // trampoline takes it in rdi (Born ABI). Move and jump: the
+  // trampoline returns straight to RtlUserThreadStart.
+  cgStubWinBegin = asmHere()
+  asmLabel("stub:win_thread_entry")
+  asmBytes([72, 137, 207])
+  asmLeaCode(ASM_RAX, "fun:threadTrampoline")
+  asmBytes([255, 224])
+  cgStubWinEnd = asmHere()
 end
 
 fun cgHexBytes(bytes list int) str
@@ -5652,6 +5847,11 @@ fun cgRuntimeJson() str
   push(chunkSec, 0)
   push(chunkOff, cgStubVehBegin)
   push(chunkSize, cgStubVehEnd - cgStubVehBegin)
+  chunkIdx["stub:win_thread_entry"] = len(chunkNames)
+  push(chunkNames, "stub:win_thread_entry")
+  push(chunkSec, 0)
+  push(chunkOff, cgStubWinBegin)
+  push(chunkSize, cgStubWinEnd - cgStubWinBegin)
   var dlNames = keys(cgDataLabels)
   // Sort by (offset, name), like the C++ pair sort.
   var a = 0

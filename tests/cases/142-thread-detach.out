@@ -1,0 +1,5 @@
+45150
+thread.join: bad thread id (unknown, already joined, detached, or stale)
+thread.detach: bad thread id (unknown, already joined, already detached, or stale)
+7
+done

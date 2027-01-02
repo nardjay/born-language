@@ -1,0 +1,14 @@
+import str
+import thread
+
+start
+  var total = 0
+  var i = 1
+  while i <= 100
+    thread.yield()
+    total += i / 7 + i % 7
+    total += len(str.upper("ab")) / 3
+    i += 1
+  end
+  out total
+end
