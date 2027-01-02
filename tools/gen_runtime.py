@@ -49,12 +49,14 @@ struct RtReloc { int patchSection; uint32_t patchOffset; int kind;
                  int targetSection; uint32_t targetOffset;
                  const char* importName; int64_t addend;
                  int patchChunk; int targetChunk; };
+struct RtSig { const char* name; const char* params; const char* ret; };
 struct RtBlob {
   const unsigned char* code; size_t codeLen;
   const unsigned char* data; size_t dataLen;
   const RtSymbol* symbols; size_t symbolCount;
   const RtReloc* relocs; size_t relocCount;
   const RtChunk* chunks; size_t chunkCount;
+  const RtSig* sigs; size_t sigCount;
 };
 """
 
@@ -113,14 +115,22 @@ def blob_lines(target, d):
                         abs_target, import_name, addend, patch_chunk,
                         target_chunk))
     lines.append("};")
+    lines.append("static const RtSig %sSigs[] = {" % name)
+    for sname, sig in sorted(d.get("sigs", [])):
+        params, _, ret = sig.partition(">")
+        lines.append('  {"%s", "%s", "%s"},' % (sname, params, ret))
+    if not d.get("sigs"):
+        lines.append('  {"", "", ""},')
+    lines.append("};")
     lines.append(
         "static const RtBlob %sBlob = {%sCode, sizeof(%sCode), "
         "%sData, sizeof(%sData), %sSymbols, "
         "sizeof(%sSymbols) / sizeof(RtSymbol), %sRelocs, "
         "sizeof(%sRelocs) / sizeof(RtReloc), %sChunks, "
-        "sizeof(%sChunks) / sizeof(RtChunk)};"
+        "sizeof(%sChunks) / sizeof(RtChunk), %sSigs, "
+        "sizeof(%sSigs) / sizeof(RtSig)};"
         % (name, name, name, name, name, name, name, name, name, name,
-           name))
+           name, name, name))
     return lines
 
 
@@ -136,7 +146,7 @@ def main():
     if born is None:
         born = os.path.join(ROOT, "born.exe" if os.name == "nt" else "born")
     lines = [HEADER]
-    for target in ("linux", "windows"):
+    for target in ("linux", "windows", "wasm"):
         d = emit(born, target)
         lines += blob_lines(target, d)
         lines.append("")

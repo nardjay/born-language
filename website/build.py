@@ -9,6 +9,7 @@ in the repo root, so the site stays in sync with the docs: edit the
     python3 website/build.py
 """
 import html
+import json
 import os
 import re
 import shutil
@@ -17,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SITE = os.path.join(ROOT, "website")
 DIST = os.path.join(SITE, "dist")
 GITHUB = "https://github.com/nardjay/born-language"
-VERSION = "2.6.0"
+VERSION = "2.7.0"
 
 # ---------------------------------------------------------------- css/js
 
@@ -142,6 +143,52 @@ footer nav{display:flex;gap:18px;margin-left:auto;flex-wrap:wrap;min-width:0}
 section h2{font-size:26px}article h1{font-size:29px}.fact{flex-basis:42%}
 pre{font-size:13.5px;padding:14px}th,td{padding:9px 12px 9px 0}}
 footer a{color:var(--muted)}
+.pg-head{padding:44px 0 28px}
+.pg-head h1{font-size:clamp(32px,5vw,44px);line-height:1.1;margin:0 0 14px;letter-spacing:-.8px}
+.pg-head p{color:var(--muted);margin:0 0 10px;max-width:760px}
+.pg-head p strong{color:var(--text)}
+.pg{padding:0 0 56px}
+.pg-toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:0 0 14px}
+.pg-toolbar label{color:var(--muted);font-size:14.5px;font-weight:600}
+.pg-select{flex:1 1 190px;min-width:0;max-width:320px;padding:10px 12px;border-radius:6px;
+border:1px solid var(--line);background:var(--surface);color:var(--text);
+font:15px inherit}
+.pg-select:focus,.pg-editor:focus,.pg-stdin:focus{outline:2px solid var(--accent-dim);outline-offset:-1px}
+button.btn{font-family:inherit;cursor:pointer}
+button.btn:disabled{opacity:.55;cursor:wait}
+.pg-grid{display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,.88fr);gap:20px;align-items:start}
+.pg-grid>*{min-width:0}
+@media(max-width:880px){.pg-grid{grid-template-columns:minmax(0,1fr)}}
+.pg-pane{border:1px solid var(--line);border-radius:8px;background:var(--code);overflow:hidden;min-width:0}
+.pg-pane .bar{display:flex;align-items:center;gap:8px;padding:8px 14px;min-width:0;
+border-bottom:1px solid var(--line);color:var(--faint);font-size:13px;
+font-family:ui-monospace,Consolas,Menlo,monospace;overflow-wrap:anywhere}
+.pg-editorwrap{display:flex;min-width:0}
+.pg-gutter{flex:0 0 auto;padding:14px 10px 14px 14px;text-align:right;color:#57524b;
+font:15px/1.6 ui-monospace,Consolas,Menlo,monospace;overflow:hidden;user-select:none;
+border-right:1px solid var(--line);white-space:pre}
+.pg-editor{flex:1 1 auto;min-width:0;width:100%;height:430px;resize:vertical;border:none;
+background:transparent;color:var(--text);padding:14px;overflow:auto;
+font:15px/1.6 ui-monospace,Consolas,Menlo,monospace;tab-size:2;white-space:pre}
+.pg-stdinwrap{border-top:1px solid var(--line);padding:12px 14px}
+.pg-stdinwrap label{display:block;color:var(--muted);font-size:13.5px;font-weight:600;margin:0 0 8px}
+.pg-stdin{width:100%;min-width:0;resize:vertical;border:1px solid var(--line);border-radius:6px;
+background:var(--surface);color:var(--text);padding:10px 12px;
+font:15px/1.55 ui-monospace,Consolas,Menlo,monospace}
+.pg-out{height:430px;overflow:auto;padding:14px;min-width:0}
+.pg-status{font:13px/1.55 ui-monospace,Consolas,Menlo,monospace;color:var(--muted);
+border-bottom:1px solid var(--line);padding:0 0 10px;margin:0 0 12px;overflow-wrap:anywhere}
+.pg-label{font-size:12px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;
+color:var(--faint);margin:14px 0 6px}
+.pg-label:first-of-type{margin-top:0}
+.pg-pre{margin:0;padding:0;overflow:visible;white-space:pre-wrap;overflow-wrap:anywhere;
+font:14.5px/1.6 ui-monospace,Consolas,Menlo,monospace;color:var(--text)}
+.pg-pre.err{color:#e39a8a}
+.pg-empty{color:var(--faint)}
+.pg-note{margin-top:20px}
+@media(max-width:480px){.pg-editor{height:340px;font-size:16px}
+.pg-gutter{font-size:16px}.pg-out{height:320px}.pg-select{max-width:none}
+.pg-toolbar .btn{flex:1 1 auto;justify-content:center}}
 """
 
 
@@ -315,6 +362,7 @@ def render_md(text):
 
 NAV = [("index.html", "Home"), ("tutorial.html", "Tutorial"),
        ("docs.html", "Docs"), ("examples.html", "Examples"),
+       ("playground.html", "Playground"),
        ("download.html", "Download"), ("limitations.html", "Limitations")]
 
 def page(title, desc, body, active):
@@ -334,9 +382,10 @@ def page(title, desc, body, active):
 <button class="burger" aria-label="Menu">{icon('code')}</button>
 <nav class="links">{links}</nav></div></header>
 {body}
-<footer><div class="wrap"><span>Born {VERSION} — MIT license. Windows + Linux, x86-64.</span>
+<footer><div class="wrap"><span>Born {VERSION} — MIT license. Windows + Linux (x86-64) + WebAssembly.</span>
 <nav><a href="tutorial.html">Tutorial</a><a href="docs.html">Docs</a>
-<a href="examples.html">Examples</a><a href="download.html">Download</a>
+<a href="examples.html">Examples</a><a href="playground.html">Playground</a>
+<a href="download.html">Download</a>
 <a href="limitations.html">Limitations</a><a href="changelog.html">Changelog</a>
 <a href="{GITHUB}">GitHub</a></nav></div></footer>
 <script src="site.js"></script></body></html>"""
@@ -400,21 +449,22 @@ def home():
     body = f"""
 <div class="hero"><div class="wrap">
 <div class="hero-grid"><div>
-<p class="eyebrow">Born {VERSION} · Windows + Linux · x86-64</p>
+<p class="eyebrow">Born {VERSION} · Windows + Linux · x86-64 · WebAssembly playground</p>
 <h1>Readable code.<br>Native speed.</h1>
 <p class="lead">Born compiles straight to x86-64 machine code — a Windows
-<code>.exe</code> or a Linux executable. No interpreter, no VM, no
-runtime to install. The compiler and the runtime are written in Born
-itself.</p>
+<code>.exe</code> or a Linux executable — or to a WebAssembly module
+for the browser. No interpreter, no VM, no runtime to install. The
+compiler and the runtime are written in Born itself.</p>
 <div class="btns">
 <a class="btn primary" href="download.html">Get started</a>
+<a class="btn" href="playground.html">Try the playground</a>
 <a class="btn" href="tutorial.html">Read the tutorial</a>
 <a class="btn" href="{GITHUB}">{icon('gh')}GitHub</a></div>
 </div><div>{codebox(HELLO, "hello.born")}</div></div>
 <div class="facts">
 <div class="fact"><b>0.12x</b><span>fib(32) time vs C (gcc -O2)</span></div>
 <div class="fact"><b>192 / 192</b><span>tests pass, both compilers</span></div>
-<div class="fact"><b>20 ms</b><span>for the Born compiler to compile a small program</span></div>
+<div class="fact"><b>21.5 ms</b><span>for the Born compiler to compile the fib program (median)</span></div>
 <div class="fact"><b>~21 KB</b><span>size of a small program</span></div>
 <div class="fact"><b>Zero C</b><span>in shipped compiler and programs</span></div>
 </div></div></div>
@@ -430,7 +480,9 @@ to write Born programs.</p>
 {codebox("born build hello.born\n./hello               # Linux\nhello.exe             # Windows", "Compile and run", "text")}
 </div></div>
 <p class="sub" style="margin:4px 0 0">Details, requirements and the
-full command list are on the <a href="download.html">download page</a>.</p>
+full command list are on the <a href="download.html">download page</a>.
+No install handy? The <a href="playground.html">playground</a> runs the
+real Born compiler, compiled to WebAssembly, in your browser.</p>
 </div></section>
 
 <section><div class="wrap">
@@ -468,10 +520,10 @@ No memo table, no benchmark special-casing. Record access is parity
 in this slice-quantized table and slightly ahead in dedicated
 medians (about 48 ms vs C about 49 ms); string building got much
 faster in 2.4.0 because the garbage collector reuses freed buffers.</p>
-<table><tr><th>Workload</th><th>Born {VERSION}</th><th>C (gcc -O2)</th><th>Born / C</th></tr>
+<table><tr><th>Workload</th><th>Born 2.6.0 (measured)</th><th>C (gcc -O2)</th><th>Born / C</th></tr>
 {rows}</table>
 <p class="sub" style="margin:0">Compiling the entire Born compiler
-with itself takes about 1.4 s. Dedicated fib
+with itself takes about 1.93 s. Dedicated fib
 runs measured fib(34) at 0.70 ms vs 13.71 ms for C. A stress program
 making 42M allocations with about 82 KB live holds its heap flat at
 about 8.5 MiB; the old arena died out-of-memory on it.</p>
@@ -491,7 +543,9 @@ programs contain no C-compiled code.</p>
 <section><div class="wrap">
 <h2>Standard library</h2>
 <p class="sub">Imported per file, nothing loaded that you did not ask
-for.</p>
+for. On the WebAssembly target, <code>net</code>/<code>gui</code>/
+<code>thread</code>/<code>server</code> are unsupported (compile
+error); the rest run in the browser playground.</p>
 <div class="stdlib">
 <div><code>fs</code> — read, write and append files, byte-exact IO</div>
 <div><code>net</code> — HTTP and HTTPS, certificates verified, redirects</div>
@@ -517,7 +571,7 @@ with a 512 MiB heap cap, and strings are bytes. The full list is in
 </div></section>"""
     return page("Born — readable code, native speed",
                 "Born is a self-hosted programming language that compiles "
-                "directly to native x86-64 code for Windows and Linux.",
+                "directly to native x86-64 code for Windows and Linux, or to WebAssembly for the browser.",
                 body, "index.html")
 
 def doc_page(md_file, title, desc, active, search=False, extra=""):
@@ -590,7 +644,9 @@ def examples_page():
 def download_page():
     body = f"""
 <section><div class="wrap"><h2>Get Born</h2>
-<p class="sub">Born {VERSION} for Windows and Linux, x86-64 only.
+<p class="sub">Born {VERSION} for Windows and Linux, x86-64 only, plus a
+WebAssembly target you can try right now in the
+<a href="playground.html">playground</a>.
 There is no published GitHub Release yet and no official binary
 download, so for now you build the compiler from source. It is one
 command, and the result is one binary with no other installs needed
@@ -611,7 +667,7 @@ build itself (see the self-hosting proof on the home page).</p>
 {codebox(HELLO, "hello.born")}
 {codebox("born build hello.born\n./hello          # Linux\nhello.exe        # Windows", "Shell", "text")}
 <h3>Compiler commands</h3>
-{codebox("born build main.born                 compile main.born\nborn build main.born -o app          name the output executable\nborn build main.born --target windows\nborn build main.born --target linux\nborn check main.born                 check only, no executable\nborn fmt main.born                   format in the canonical style\nborn check --json main.born          machine-readable diagnostics\nborn --version", "CLI", "text")}
+{codebox("born build main.born                 compile main.born\nborn build main.born -o app          name the output executable\nborn build main.born --target windows\nborn build main.born --target linux\nborn build main.born --target wasm     WebAssembly module (playground)\nborn check main.born                 check only, no executable\nborn fmt main.born                   format in the canonical style\nborn check --json main.born          machine-readable diagnostics\nborn --version", "CLI", "text")}
 <p class="sub">Next: the <a href="tutorial.html">tutorial</a> teaches the
 whole language, and the <a href="docs.html">spec</a> is the complete
 reference. Source, issues and releases live on
@@ -623,7 +679,8 @@ reference. Source, issues and releases live on
 FAQ = """
 <h2 id="faq">FAQ</h2>
 <h3>Is Born production-ready?</h3>
-<p>For your own tools and small apps, yes: self-hosted, 179/179 tests,
+<p>For your own tools and small apps, yes: self-hosted, 192/192 native tests
+(plus 118/119 applicable cases on the WebAssembly target),
 fuzz-tested, HTTPS with verification, explicit errors, and a garbage
 collector that bounds long-running allocating programs. For large
 systems, read the limits above first: a 512 MiB heap cap with
@@ -639,13 +696,623 @@ programs contain no C-compiled code. A C++ compiler is only needed to
 build the bootstrap compiler the first time.</p>
 <h3>macOS, Android, ARM?</h3>
 <p>Not supported, by decision for now. Born targets Windows and Linux
-on x86-64 only.</p>
+on x86-64 natively, plus WebAssembly for the browser console core.</p>
+<h3>Can I run Born in the browser?</h3>
+<p>Yes, since 2.7.0: the <a href="playground.html">playground</a> runs the
+real Born compiler compiled to WebAssembly on your device — no server,
+nothing uploaded. It is the console core: <code>net</code>,
+<code>gui</code>, <code>thread</code> and <code>server</code> are not
+supported on the wasm target, and <code>fs</code> is an in-memory file
+system that starts empty on every run.</p>
 <h3>Is there a GUI?</h3>
 <p>Yes, since 2.5.0: <code>import gui</code> opens one dark window
 with label, button, input, checkbox and list widgets and a poll-event
 loop — native Win32 on Windows, X11 on Linux. It is a v1: no layout
 engine, images or menus yet. There is no package manager.</p>
 """
+
+# ------------------------------------------------------------- playground
+# The playground runs the real Born compiler, compiled to WebAssembly
+# (website/born.wasm, copied to dist/). The JavaScript below is host
+# glue only -- the same `env` import surface as tools/wasm-host.mjs
+# (stdout/stdin, clock, math, in-memory virtual FS, args/env). It is
+# not a Born implementation: born.wasm compiles the source to a new
+# .wasm module, and that module is what runs. The glue is written to
+# dist/playground.js and also loads under Node (module.exports) so the
+# exact browser code path can be tested headlessly.
+
+PLAYGROUND_EXAMPLES = [
+ {"name": "Hello", "stdin": "", "code": """start
+  var name = "Xay"
+  var total = 0
+  out "hello {name}"
+  for i in 1..=10
+    total += i
+  end
+  out "1 + 2 + ... + 10 = {total}"
+end
+"""},
+ {"name": "Fibonacci", "stdin": "", "code": """fun fib(n int) int
+  if n < 2
+    ret n
+  end
+  ret fib(n - 1) + fib(n - 2)
+end
+
+start
+  for i in 0..=10
+    out "fib({i}) = {fib(i)}"
+  end
+end
+"""},
+ {"name": "Lists, maps and records", "stdin": "", "code": """type Player
+  name str
+  hp int
+end
+
+start
+  var party = [Player { name: "Xay", hp: 100 },
+               Player { name: "Kathlea", hp: 90 }]
+  var items = ["sword", "shield"]
+  push(items, "potion")
+
+  var scores map str int = map()
+  scores["Xay"] = 100
+  scores["Kathlea"] = 90
+
+  for i in 0..len(party)
+    out "{party[i].name} has {party[i].hp} hp"
+  end
+  for name in scores
+    out "score {name}: {scores[name]}"
+  end
+  out "{len(items)} items: {items[0]}, {items[1]}, {items[2]}"
+end
+"""},
+ {"name": "Try / errors", "stdin": "", "code": """import fs
+
+fun loadName(path str) str
+  try
+    ret fs.read(path)
+  else err
+    fail "cannot load name: {err}"
+  end
+end
+
+start
+  var text = "fallback"
+  try
+    text = fs.read("missing.txt")
+  else err
+    out "caught: {err}"
+  end
+  out text
+
+  try
+    out loadName("missing.txt")
+  else err
+    out "caught: {err}"
+  end
+end
+"""},
+ {"name": "Strings and JSON", "stdin": "", "code": r"""import str
+import json
+
+start
+  var parts = str.split("sword,shield,potion", ",")
+  for part in parts
+    out str.upper(part)
+  end
+  out str.join(parts, " + ")
+
+  var doc = "\{\"name\": \"Xay\", \"age\": 20, \"score\": 9.5\}"
+  out "valid: {json.valid(doc)}"
+  out "name: {json.get(doc, "name")}"
+  out "age: {json.getInt(doc, "age")}"
+  out "score: {json.getFloat(doc, "score")}"
+end
+"""},
+ {"name": "Ask (input)", "stdin": "Xay\n20\n", "code": """start
+  var name = ask "what is your name? "
+  var age = int(ask "how old are you? ")
+
+  out "hello {name}"
+  out "next year you are {age + 1}"
+end
+"""},
+]
+
+PLAYGROUND_JS = r"""/* Born playground host glue.
+   This is NOT a Born implementation. It only provides the `env`
+   imports a Born WebAssembly module expects (the same surface as
+   tools/wasm-host.mjs): stdout/stdin, clock, math, an in-memory
+   virtual file system, args and env. The Born compiler itself --
+   born.wasm, the real compiler compiled to WebAssembly -- compiles
+   the source in the browser, and the module it produces is run. */
+"use strict";
+
+class BornExit extends Error {
+  constructor(code) { super("born exit " + code); this.code = code; }
+}
+
+function makeHost(opts) {
+  opts = opts || {};
+  const state = {
+    stdout: "", stderr: "", exitCode: null,
+    files: opts.files || new Map(),
+    handles: new Map(), nextHandle: 3,
+    stdin: new TextEncoder().encode(opts.stdin || ""), stdinPos: 0,
+    memory: null,
+  };
+  // os.args() on wasm is exactly this list (no program name).
+  const args = (opts.args || []).slice();
+  const envMap = opts.env || {};
+  const cwd = opts.cwd || "/";
+  const dec = new TextDecoder();
+  const enc = new TextEncoder();
+  function mem() { return new Uint8Array(state.memory.buffer); }
+  function readStr(ptr, len) { return dec.decode(mem().subarray(ptr, ptr + len)); }
+  function writeBytes(ptr, bytes, cap) {
+    const n = Math.min(bytes.length, cap);
+    mem().set(bytes.subarray(0, n), ptr);
+    return n;
+  }
+  function vfsRead(p) {
+    const b = state.files.has(p) ? state.files.get(p)
+      : state.files.get(p.replace(/^\.\//, ""));
+    return b === undefined ? null : b;
+  }
+  function vfsWrite(p, bytes, append) {
+    if (append && state.files.has(p)) {
+      const old = state.files.get(p);
+      const merged = new Uint8Array(old.length + bytes.length);
+      merged.set(old); merged.set(bytes, old.length);
+      state.files.set(p, merged);
+    } else state.files.set(p, bytes.slice());
+    return true;
+  }
+  const imports = { env: {
+    write(fd, ptr, len) {
+      const text = readStr(ptr, len);
+      if (fd === 2) state.stderr += text; else state.stdout += text;
+      return len;
+    },
+    read_stdin(ptr, cap) {
+      const n = Math.min(cap, state.stdin.length - state.stdinPos);
+      if (n <= 0) return 0;
+      mem().set(state.stdin.subarray(state.stdinPos, state.stdinPos + n), ptr);
+      state.stdinPos += n;
+      return n;
+    },
+    exit(code) { state.exitCode = code; throw new BornExit(code); },
+    now_ms() { return BigInt(Date.now()); },
+    sleep_ms(ms) {
+      // Busy-wait host sleep, capped so a program cannot freeze the tab.
+      const wait = Math.min(Math.max(Number(ms) || 0, 0), 5000);
+      const end = Date.now() + wait;
+      while (Date.now() < end) { /* host sleep */ }
+    },
+    sin: Math.sin, cos: Math.cos, pow: Math.pow,
+    fs_open_read(ptr, len) {
+      const data = vfsRead(readStr(ptr, len));
+      if (data === null) return -1;
+      const h = state.nextHandle++;
+      state.handles.set(h, { data: new Uint8Array(data), pos: 0, write: null });
+      return h;
+    },
+    fs_read(h, ptr, cap) {
+      const e = state.handles.get(h);
+      if (!e || !e.data) return -1;
+      const n = Math.min(cap, e.data.length - e.pos);
+      if (n <= 0) return 0;
+      mem().set(e.data.subarray(e.pos, e.pos + n), ptr);
+      e.pos += n;
+      return n;
+    },
+    fs_open_write(ptr, len, append) {
+      const p = readStr(ptr, len);
+      const h = state.nextHandle++;
+      state.handles.set(h, { data: null, pos: 0,
+        write: { path: p, chunks: [], append: !!append } });
+      return h;
+    },
+    fs_write(h, ptr, len) {
+      const e = state.handles.get(h);
+      if (!e || !e.write) return 0;
+      e.write.chunks.push(mem().slice(ptr, ptr + len));
+      return 1;
+    },
+    fs_close(h) {
+      const e = state.handles.get(h);
+      if (e && e.write) {
+        let total = 0;
+        for (const c of e.write.chunks) total += c.length;
+        const all = new Uint8Array(total);
+        let off = 0;
+        for (const c of e.write.chunks) { all.set(c, off); off += c.length; }
+        vfsWrite(e.write.path, all, e.write.append);
+      }
+      state.handles.delete(h);
+    },
+    fs_exists(ptr, len) { return state.files.has(readStr(ptr, len)) ? 1 : 0; },
+    fs_remove(ptr, len) { return state.files.delete(readStr(ptr, len)) ? 1 : 0; },
+    fs_size(ptr, len) {
+      const data = vfsRead(readStr(ptr, len));
+      return data === null ? -1n : BigInt(data.length);
+    },
+    fs_is_dir(ptr, len) {
+      const p = readStr(ptr, len);
+      if (p === "." || p === "/" || p === "") return 1;
+      if (state.files.has(p.replace(/\/?$/, "/"))) return 1;
+      const prefix = p.replace(/\/?$/, "/");
+      for (const k of state.files.keys()) if (k.startsWith(prefix)) return 1;
+      return 0;
+    },
+    fs_mkdir(ptr, len) {
+      const key = readStr(ptr, len).replace(/\/?$/, "/");
+      if (state.files.has(key)) return 0;
+      state.files.set(key, new Uint8Array(0));
+      return 1;
+    },
+    fs_list(ptr, len, buf, cap) {
+      const p = readStr(ptr, len);
+      const prefix = p === "." || p === "" ? "" : p.replace(/\/?$/, "/");
+      const seen = new Set();
+      for (const k of state.files.keys()) {
+        if (prefix && !k.startsWith(prefix)) continue;
+        const rest = k.slice(prefix.length);
+        if (rest) seen.add(rest.split("/")[0]);
+      }
+      return writeBytes(buf, enc.encode([...seen].sort().join("\n")), cap);
+    },
+    fs_chmod(ptr, len) { return state.files.has(readStr(ptr, len)) ? 1 : 0; },
+    arg_count() { return args.length; },
+    arg_len(i) { return i >= 0 && i < args.length ? enc.encode(args[i]).length : -1; },
+    arg_copy(i, ptr, cap) {
+      if (i < 0 || i >= args.length) return -1;
+      return writeBytes(ptr, enc.encode(args[i]), cap);
+    },
+    env_len(ptr, len) {
+      const name = readStr(ptr, len);
+      return name in envMap ? enc.encode(envMap[name]).length : -1;
+    },
+    env_copy(ptr, len, buf, cap) {
+      const name = readStr(ptr, len);
+      if (!(name in envMap)) return -1;
+      return writeBytes(buf, enc.encode(envMap[name]), cap);
+    },
+    cwd_copy(ptr, cap) { return writeBytes(ptr, enc.encode(cwd), cap); },
+  } };
+  return { imports, state };
+}
+
+async function instantiateBorn(moduleOrBytes, host) {
+  const result = await WebAssembly.instantiate(moduleOrBytes, host.imports);
+  const instance = result.instance || result; // Module in -> Instance out
+  host.state.memory = instance.exports.memory;
+  return instance;
+}
+
+function callMain(instance, host) {
+  try {
+    const r = instance.exports.main();
+    return typeof r === "number" ? r
+      : (host.state.exitCode === null ? 0 : host.state.exitCode);
+  } catch (e) {
+    if (e instanceof BornExit) return e.code;
+    if (e instanceof RangeError) {
+      host.state.stderr += "runtime error: stack overflow\n";
+      return 1;
+    }
+    throw e;
+  }
+}
+
+function nowMs() {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+/* Compile Born source with the Born compiler (a WebAssembly.Module
+   or bytes). A fresh compiler instance per compile keeps runs
+   isolated; the virtual FS holds main.born in and main.wasm out. */
+async function compileBorn(compiler, source) {
+  const files = new Map([["main.born", new TextEncoder().encode(source)]]);
+  const host = makeHost({
+    args: ["build", "main.born", "--target", "wasm", "-o", "main.wasm"],
+    files, stdin: "",
+  });
+  const t0 = nowMs();
+  let code;
+  try {
+    code = callMain(await instantiateBorn(compiler, host), host);
+  } catch (e) {
+    return { ok: false, code: 1, wasm: null, compileMs: nowMs() - t0,
+      stdout: host.state.stdout,
+      stderr: host.state.stderr + "compiler error: " +
+        (e && e.message ? e.message : String(e)) + "\n" };
+  }
+  const wasm = files.get("main.wasm") || null;
+  let stderr = host.state.stderr;
+  if (code === 0 && !wasm) stderr += "compiler produced no main.wasm\n";
+  return { ok: code === 0 && !!wasm, code, wasm, compileMs: nowMs() - t0,
+    stdout: host.state.stdout, stderr };
+}
+
+/* Run a compiled Born module with the given standard input. */
+async function runBorn(wasm, stdin) {
+  let input = stdin || "";
+  if (input && !input.endsWith("\n")) input += "\n";
+  const host = makeHost({ args: [], files: new Map(), stdin: input });
+  const t0 = nowMs();
+  let code;
+  try {
+    code = callMain(await instantiateBorn(wasm, host), host);
+  } catch (e) {
+    return { code: 1, runMs: nowMs() - t0, stdout: host.state.stdout,
+      stderr: host.state.stderr + "runtime error: " +
+        (e && e.message ? e.message : String(e)) + "\n" };
+  }
+  return { code, runMs: nowMs() - t0,
+    stdout: host.state.stdout, stderr: host.state.stderr };
+}
+
+async function compileAndRun(compiler, source, stdin) {
+  const compile = await compileBorn(compiler, source);
+  if (!compile.ok) return { compile, run: null };
+  return { compile, run: await runBorn(compile.wasm, stdin) };
+}
+
+/* ---------------------------------------------------------- page UI */
+
+const PG_EXAMPLES = __EXAMPLES_JSON__;
+
+function pgEncodeCode(code) {
+  const bytes = new TextEncoder().encode(code);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function pgDecodeCode(text) {
+  const b64 = text.replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(b64 + "=".repeat((4 - b64.length % 4) % 4));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+if (typeof document !== "undefined") {
+  const root = document.getElementById("pg");
+  const editor = document.getElementById("pg-editor");
+  const gutter = document.getElementById("pg-gutter");
+  const stdinBox = document.getElementById("pg-stdin");
+  const select = document.getElementById("pg-example");
+  const runBtn = document.getElementById("pg-run");
+  const shareBtn = document.getElementById("pg-share");
+  const shareStatus = document.getElementById("pg-share-status");
+  const output = document.getElementById("pg-output");
+  const compilerSize = root && root.dataset.compilerSize
+    ? root.dataset.compilerSize : "about 4.4 MB";
+
+  function updateGutter() {
+    const lines = editor.value.split("\n").length;
+    let text = "";
+    for (let i = 1; i <= lines; i++) text += i + "\n";
+    gutter.textContent = text;
+    gutter.scrollTop = editor.scrollTop;
+  }
+  editor.addEventListener("input", updateGutter);
+  editor.addEventListener("scroll", () => { gutter.scrollTop = editor.scrollTop; });
+  editor.addEventListener("keydown", (e) => {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const s = editor.selectionStart, t = editor.selectionEnd;
+      editor.setRangeText("  ", s, t, "end");
+      updateGutter();
+    } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      run();
+    }
+  });
+
+  function setExample(i) {
+    const ex = PG_EXAMPLES[i];
+    if (!ex) return;
+    editor.value = ex.code;
+    stdinBox.value = ex.stdin || "";
+    updateGutter();
+  }
+  select.addEventListener("change", () => {
+    setExample(Number(select.value));
+    history.replaceState(null, "", location.pathname + location.search);
+    shareStatus.textContent = "";
+  });
+
+  const fromHash = /[#&]code=([A-Za-z0-9_-]+)/.exec(location.hash || "");
+  if (fromHash) {
+    try { editor.value = pgDecodeCode(fromHash[1]); updateGutter(); }
+    catch (e) { setExample(0); }
+  } else setExample(0);
+
+  function render(status, sections) {
+    output.textContent = "";
+    const bar = document.createElement("p");
+    bar.className = "pg-status";
+    bar.textContent = status;
+    output.appendChild(bar);
+    for (const sec of sections) {
+      const label = document.createElement("p");
+      label.className = "pg-label";
+      label.textContent = sec.label;
+      const pre = document.createElement("pre");
+      pre.className = "pg-pre" + (sec.err ? " err" : "") +
+        (sec.text ? "" : " pg-empty");
+      pre.textContent = sec.text || "(empty)";
+      output.appendChild(label);
+      output.appendChild(pre);
+    }
+  }
+  render("Not run yet. The compiler downloads on the first Run.", [
+    { label: "Output", text: "" },
+  ]);
+
+  let compilerModule = null;
+  let compilerPromise = null;
+  function loadCompiler() {
+    if (compilerModule) return Promise.resolve(compilerModule);
+    if (!compilerPromise) {
+      compilerPromise = fetch("born.wasm").then((res) => {
+        if (!res.ok) throw new Error("could not download born.wasm (HTTP " +
+          res.status + ")");
+        return res.arrayBuffer();
+      }).then((bytes) => WebAssembly.compile(bytes))
+        .then((mod) => { compilerModule = mod; return mod; })
+        .catch((e) => { compilerPromise = null; throw e; });
+    }
+    return compilerPromise;
+  }
+  function nextFrame() {
+    return new Promise((resolve) =>
+      requestAnimationFrame(() => setTimeout(resolve, 0)));
+  }
+
+  async function run() {
+    if (runBtn.disabled) return;
+    runBtn.disabled = true;
+    shareStatus.textContent = "";
+    try {
+      if (!compilerModule)
+        render("Loading the Born compiler (born.wasm, " + compilerSize +
+          ")...", [{ label: "Output", text: "" }]);
+      const compiler = await loadCompiler();
+      render("Compiling with the Born compiler...", [
+        { label: "Output", text: "" }]);
+      await nextFrame();
+      const compile = await compileBorn(compiler, editor.value);
+      const compileMs = Math.round(compile.compileMs);
+      if (!compile.ok) {
+        const sections = [];
+        if (compile.stdout)
+          sections.push({ label: "Compiler output", text: compile.stdout });
+        sections.push({ label: "Compiler errors", text: compile.stderr, err: true });
+        render("Compile failed in " + compileMs + " ms · exit code " +
+          compile.code, sections);
+        return;
+      }
+      render("Compiled in " + compileMs + " ms. Running...", [
+        { label: "Output", text: "" }]);
+      await nextFrame();
+      const result = await runBorn(compile.wasm, stdinBox.value);
+      const sections = [];
+      if (compile.stdout)
+        sections.push({ label: "Compiler output", text: compile.stdout });
+      if (compile.stderr)
+        sections.push({ label: "Compiler messages", text: compile.stderr, err: true });
+      sections.push({ label: "Output", text: result.stdout });
+      if (result.stderr)
+        sections.push({ label: "Errors", text: result.stderr, err: true });
+      render("Compiled in " + compileMs + " ms · ran in " +
+        Math.round(result.runMs) + " ms · exit code " + result.code, sections);
+    } catch (e) {
+      render("Could not run the playground.", [
+        { label: "Errors", err: true,
+          text: (e && e.message ? e.message : String(e)) + "\n" }]);
+    } finally {
+      runBtn.disabled = false;
+    }
+  }
+  runBtn.addEventListener("click", run);
+
+  shareBtn.addEventListener("click", async () => {
+    const url = location.origin + location.pathname + "#code=" +
+      pgEncodeCode(editor.value);
+    history.replaceState(null, "", url);
+    try {
+      await navigator.clipboard.writeText(url);
+      shareStatus.textContent = "Share link copied.";
+    } catch (e) {
+      shareStatus.textContent = "Share link is in the address bar.";
+    }
+  });
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { BornExit, makeHost, compileBorn, runBorn,
+    compileAndRun, PG_EXAMPLES, pgEncodeCode, pgDecodeCode };
+}
+"""
+
+def playground_js():
+    return PLAYGROUND_JS.replace(
+        "__EXAMPLES_JSON__", json.dumps(PLAYGROUND_EXAMPLES))
+
+def playground_page():
+    wasm_path = os.path.join(SITE, "born.wasm")
+    if os.path.exists(wasm_path):
+        size = f"{os.path.getsize(wasm_path) / 1_000_000:.1f} MB"
+    else:
+        size = "about 4.4 MB"
+    options = "".join(
+        f'<option value="{i}">{html.escape(ex["name"])}</option>'
+        for i, ex in enumerate(PLAYGROUND_EXAMPLES))
+    first = html.escape(PLAYGROUND_EXAMPLES[0]["code"])
+    body = f"""
+<div class="wrap pg-head">
+<p class="eyebrow">Playground · WebAssembly target</p>
+<h1>Run Born in your browser.</h1>
+<p><strong>The Born compiler itself, compiled to WebAssembly, compiles
+your code in your browser.</strong> This is not a JavaScript
+re-implementation: <code>born.wasm</code> ({size}) is the real Born
+compiler built for the WebAssembly target, and the module it produces
+from your source is what runs. It downloads only when you first press
+Run, and your code is compiled and run on this device — nothing is
+sent to a server.</p>
+<p>Edit the code, press <strong>Run</strong> (or Ctrl+Enter), and read
+the output. <strong>Share</strong> copies a link with your code encoded
+in the URL.</p>
+</div>
+<div class="wrap pg" id="pg" data-compiler-size="{size}">
+<div class="pg-toolbar">
+<label for="pg-example">Example</label>
+<select class="pg-select" id="pg-example">{options}</select>
+<button class="btn primary" id="pg-run" type="button">Run</button>
+<button class="btn" id="pg-share" type="button">Share</button>
+<span id="pg-share-status" role="status"></span>
+</div>
+<div class="pg-grid">
+<div class="pg-pane">
+<div class="bar">main.born</div>
+<div class="pg-editorwrap">
+<div class="pg-gutter" id="pg-gutter" aria-hidden="true">1</div>
+<textarea class="pg-editor" id="pg-editor" spellcheck="false"
+ wrap="off" aria-label="Born source code">{first}</textarea>
+</div>
+<div class="pg-stdinwrap">
+<label for="pg-stdin">Standard input (read by <code>ask</code>, one line per answer)</label>
+<textarea class="pg-stdin" id="pg-stdin" rows="2" spellcheck="false"
+ aria-label="Standard input"></textarea>
+</div>
+</div>
+<div class="pg-pane">
+<div class="bar">Output</div>
+<div class="pg-out" id="pg-output" aria-live="polite"></div>
+</div>
+</div>
+<div class="note pg-note"><strong>Limits in the browser:</strong> the
+console core of the language runs here. The <code>net</code>,
+<code>gui</code>, <code>thread</code> and <code>server</code> modules
+are not supported on the WebAssembly target, <code>fs</code> reads and
+writes an in-memory file system that starts empty on every run,
+<code>ask</code> reads the standard-input box above, and a single
+sleep is capped at 5 seconds so a program cannot freeze the tab. For
+the full language, <a href="download.html">build Born for Windows or
+Linux</a> and compile to a native executable.</div>
+<script src="playground.js"></script>
+</div>"""
+    return page("Playground — Born",
+                "Run Born in your browser: the real Born compiler, "
+                "compiled to WebAssembly, compiles your code on this device.",
+                body, "playground.html")
 
 def main():
     if os.path.isdir(DIST):
@@ -658,6 +1325,7 @@ def main():
         "docs.html": doc_page("SPEC.md", "Language spec — Born",
             "The complete Born language reference.", "docs.html", search=True),
         "examples.html": examples_page(),
+        "playground.html": playground_page(),
         "download.html": download_page(),
         "limitations.html": doc_page("LIMITATIONS.md", "Limitations — Born",
             "Born's known limits, stated plainly.", "limitations.html",
@@ -672,6 +1340,16 @@ def main():
         f.write(CSS)
     with open(os.path.join(DIST, "site.js"), "w") as f:
         f.write(JS)
+    with open(os.path.join(DIST, "playground.js"), "w", encoding="utf-8") as f:
+        f.write(playground_js())
+    # The real Born compiler, compiled to WebAssembly, for the
+    # playground. Built outside this script; copied when present.
+    wasm_src = os.path.join(SITE, "born.wasm")
+    if os.path.exists(wasm_src):
+        shutil.copyfile(wasm_src, os.path.join(DIST, "born.wasm"))
+    else:
+        print("warning: website/born.wasm not found; "
+              "playground Run will fail until it is placed there")
     for asset in ("born-logo.svg", "born-icon.svg"):
         src = os.path.join(ROOT, "assets", asset)
         if os.path.exists(src):

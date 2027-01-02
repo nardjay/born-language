@@ -54,7 +54,7 @@ PER_LINE = 20  # byte values per source line, matching gen_runtime.py
 def parse_header(text):
     """Return {target: dict(code, data, chunks, symbols, relocs)}."""
     targets = {}
-    for target in ("Linux", "Windows"):
+    for target in ("Linux", "Windows", "Wasm"):
         blob = {}
         for field, label in (("code", "Code"), ("data", "Data")):
             m = re.search(
@@ -99,6 +99,13 @@ def parse_header(text):
                 raise SystemExit("%s: reloc patch chunk out of range" % target)
             if rel[3] != 2 and not 0 <= rel[8] < len(blob["chunks"]):
                 raise SystemExit("%s: reloc target chunk out of range" % target)
+        m = re.search(r"kRt%sSigs\[\] = \{(.*?)\};" % target, text, re.S)
+        blob["sigs"] = [
+            (name, params, ret)
+            for name, params, ret in re.findall(
+                r'\{"([^"]*)",\s*"([^"]*)",\s*"([^"]*)"\}', m.group(1))
+            if name
+        ] if m else []
         targets[target] = blob
     return targets
 
@@ -172,6 +179,8 @@ UNIFIED = [
     ("RelTargetOff", "list int"), ("RelImport", "list str"),
     ("RelAddend", "list int"), ("RelPatchChunk", "list int"),
     ("RelTargetChunk", "list int"),
+    ("SigNames", "list str"), ("SigParams", "list str"),
+    ("SigRet", "list str"),
 ]
 
 
@@ -193,6 +202,9 @@ def emit_target(f, target, blob):
     for idx, suffix in rel_fields:
         emit_ints_hex(f, p + suffix, [r[idx] for r in blob["relocs"]])
     emit_str_list(f, p + "RelImport", [r[5] for r in blob["relocs"]])
+    emit_str_list(f, p + "SigNames", [s[0] for s in blob["sigs"]])
+    emit_str_list(f, p + "SigParams", [s[1] for s in blob["sigs"]])
+    emit_str_list(f, p + "SigRet", [s[2] for s in blob["sigs"]])
 
 
 DECODER = """
@@ -267,7 +279,7 @@ def main():
         f.write("// 0 REL32, 1 ADDR64, 2 ADDR32. Sections: 0 code,\n")
         f.write("// 1 data, 2 import.\n\n")
         f.write("import str\n\n")
-        for target in ("Linux", "Windows"):
+        for target in ("Linux", "Windows", "Wasm"):
             emit_target(f, target, targets[target])
             f.write("\n")
         f.write("// Unified view of the selected target (rtbLoad sets these).\n")
@@ -275,29 +287,25 @@ def main():
             f.write("var rtb%s %s = []\n" % (suffix, typ))
         f.write(DECODER)
         f.write("\nfun rtbLoad(target str)\n")
-        f.write("  if target == \"windows\"\n")
-        for suffix, typ in UNIFIED:
-            if typ == "list str":
-                f.write("    rtb%s = rtbWindows%s\n" % (suffix, suffix))
-            elif suffix in ("Code", "Data"):
-                f.write("    rtb%s = rtbDecodeBytes(rtbWindows%sHex)\n"
-                        % (suffix, suffix))
+        for branch, target in (("if", "Windows"), ("else if", "Wasm"),
+                               ("else", "Linux")):
+            if branch == "else":
+                f.write("  else\n")
             else:
-                f.write("    rtb%s = rtbDecodeInts(rtbWindows%sHex)\n"
-                        % (suffix, suffix))
-        f.write("  else\n")
-        for suffix, typ in UNIFIED:
-            if typ == "list str":
-                f.write("    rtb%s = rtbLinux%s\n" % (suffix, suffix))
-            elif suffix in ("Code", "Data"):
-                f.write("    rtb%s = rtbDecodeBytes(rtbLinux%sHex)\n"
-                        % (suffix, suffix))
-            else:
-                f.write("    rtb%s = rtbDecodeInts(rtbLinux%sHex)\n"
-                        % (suffix, suffix))
+                f.write("  %s target == \"%s\"\n"
+                        % (branch, target.lower()))
+            for suffix, typ in UNIFIED:
+                if typ == "list str":
+                    f.write("    rtb%s = rtb%s%s\n" % (suffix, target, suffix))
+                elif suffix in ("Code", "Data"):
+                    f.write("    rtb%s = rtbDecodeBytes(rtb%s%sHex)\n"
+                            % (suffix, target, suffix))
+                else:
+                    f.write("    rtb%s = rtbDecodeInts(rtb%s%sHex)\n"
+                            % (suffix, target, suffix))
         f.write("  end\n")
         f.write("end\n")
-    for target in ("Linux", "Windows"):
+    for target in ("Linux", "Windows", "Wasm"):
         b = targets[target]
         print("%s: code=%d data=%d chunks=%d symbols=%d relocs=%d" %
               (target.lower(), len(b["code"]), len(b["data"]),
