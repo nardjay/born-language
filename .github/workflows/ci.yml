@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build compiler
+        run: ./build.sh
+      - name: Version
+        run: ./born --version
+      - name: Runtime blobs are current
+        run: python3 tools/check_runtime.py --born ./born
+      - name: Full test suite
+        run: python3 tests/run_tests.py
+      - name: Compiler fuzz harness
+        run: python3 tools/fuzz.py --cases 600
+      - name: Self-host bootstrap (stage 2 == stage 3)
+        run: |
+          ./born build src-born/main.born -o born-born
+          ./born-born build src-born/main.born -o born-born2
+          ./born-born2 build src-born/main.born -o born-born3
+          cmp born-born2 born-born3
+          ./born-born2 --version
+      - name: Full test suite (self-hosted compiler)
+        run: python3 tests/run_tests.py --born ./born-born2
+      - name: Compiler fuzz harness (self-hosted compiler)
+        run: python3 tools/fuzz.py --born ./born-born2 --cases 600
+      - name: Examples are formatted
+        run: |
+          for f in examples/*.born examples/modules/*.born; do
+            ./born fmt --check "$f"
+          done
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Build compiler
+        run: build.bat
+      - name: Version
+        run: .\born.exe --version
+      - name: Smoke test (build and run the example)
+        shell: cmd
+        run: |
+          born.exe build examples\main.born -o main.exe || exit /b 1
+          main.exe > out.txt || exit /b 1
+          type out.txt
+          findstr /x "hello Xay" out.txt || exit /b 1
+          findstr /x "45" out.txt || exit /b 1
+          findstr /x "55" out.txt || exit /b 1
+      - name: Smoke test (modules, fmt, JSON diagnostics)
+        shell: cmd
+        run: |
+          born.exe build examples\modules\main.born -o modules.exe || exit /b 1
+          modules.exe || exit /b 1
+          born.exe fmt --check examples\main.born || exit /b 1
+          born.exe check --json examples\main.born || exit /b 1
+          born.exe build examples\selfhost-ready.born -o demo.exe || exit /b 1
+          demo.exe one two || exit /b 1
